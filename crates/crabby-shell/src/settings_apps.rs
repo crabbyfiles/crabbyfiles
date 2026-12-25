@@ -204,12 +204,16 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Compare dotted numeric versions (`1.10.0` > `1.9.9`); non-numeric
 /// suffixes compare lexically per component. Returns -1/0/1.
 pub fn compare_versions(a: &str, b: &str) -> i32 {
-    let parts = |v: &str| -> Vec<(u64, String)> {
+    // Numeric components compare as digit strings (proof28):
+    // a component past u64 must not parse-fail to 0 and read
+    // as older than 1.0.
+    let parts = |v: &str| -> Vec<(String, String)> {
         v.trim_start_matches('v')
             .split('.')
             .map(|p| {
                 let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-                (digits.parse().unwrap_or(0), p[digits.len()..].to_string())
+                let numeric = digits.trim_start_matches('0').to_string();
+                (numeric, p[digits.len()..].to_string())
             })
             .collect()
     };
@@ -217,8 +221,15 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
     for i in 0..pa.len().max(pb.len()) {
         let (na, sa) = pa.get(i).cloned().unwrap_or_default();
         let (nb, sb) = pb.get(i).cloned().unwrap_or_default();
-        if na != nb {
-            return if na < nb { -1 } else { 1 };
+        // Longer digit string (leading zeros stripped) is the
+        // larger number; equal length compares lexically.
+        let numeric = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+        if numeric != std::cmp::Ordering::Equal {
+            return if numeric == std::cmp::Ordering::Less {
+                -1
+            } else {
+                1
+            };
         }
         // A bare release outranks a suffixed pre-release (1.0 > 1.0rc1).
         match (sa.is_empty(), sb.is_empty()) {
@@ -476,7 +487,10 @@ pub struct StorageBreakdown {
 
 impl InstalledApps {
     pub fn total_storage_bytes(&self) -> u64 {
-        self.apps.iter().map(|a| a.total_bytes()).sum()
+        // Saturating like total_bytes/reclaim_bytes (proof27).
+        self.apps
+            .iter()
+            .fold(0u64, |acc, a| acc.saturating_add(a.total_bytes()))
     }
 
     /// Per-app storage, largest first — the "Storage" settings list.
@@ -898,7 +912,9 @@ impl OptionalFeatures {
     }
 
     pub fn installed_size_bytes(&self) -> u64 {
-        self.installed().iter().map(|f| f.size_bytes).sum()
+        self.installed()
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 
     /// Install order for `id`: dependencies first (transitively),
@@ -959,10 +975,26 @@ impl OptionalFeatures {
             }
             Ok(plan)
         } else {
+            // Transitive installed dependents (proof28): an
+            // installed feature depending through an
+            // uninstalled intermediate still breaks if this
+            // feature goes, so walk the reverse-dependency
+            // closure, not only direct dependents.
+            let mut closure: Vec<String> = vec![id.to_string()];
+            let mut i = 0;
+            while i < closure.len() {
+                let current = closure[i].clone();
+                for f in &self.features {
+                    if f.dependencies.iter().any(|d| d == &current) && !closure.contains(&f.id) {
+                        closure.push(f.id.clone());
+                    }
+                }
+                i += 1;
+            }
             let dependents: Vec<String> = self
                 .features
                 .iter()
-                .filter(|f| f.installed && f.id != id && f.dependencies.iter().any(|d| d == id))
+                .filter(|f| f.installed && f.id != id && closure.contains(&f.id))
                 .map(|f| f.id.clone())
                 .collect();
             if !dependents.is_empty() {
@@ -994,8 +1026,7 @@ impl OptionalFeatures {
     pub fn plan_size_bytes(&self, plan: &[String]) -> u64 {
         plan.iter()
             .filter_map(|id| self.get(id))
-            .map(|f| f.size_bytes)
-            .sum()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 }
 
@@ -1220,9 +1251,13 @@ impl UninstallPlan {
             app_id: app.id.clone(),
             app_name: app.name.clone(),
             remove_data,
-            reclaim_bytes: app.size_bytes
-                + app.cache_bytes
-                + if remove_data { app.data_bytes } else { 0 },
+            // Saturating (proof27): caller-measured sizes near
+            // u64::MAX must not panic (debug) or wrap to a small
+            // reclaim figure (release).
+            reclaim_bytes: app
+                .size_bytes
+                .saturating_add(app.cache_bytes)
+                .saturating_add(if remove_data { app.data_bytes } else { 0 }),
             kept_data_bytes: if remove_data { 0 } else { app.data_bytes },
             affected_defaults,
             startup_entry_ids,
@@ -1282,6 +1317,34 @@ pub fn apply_uninstall(
         PlanState::AwaitingConfirmation => return Err(AppsError::PlanNotConfirmed),
         PlanState::Cancelled | PlanState::Executed => return Err(AppsError::PlanAlreadyResolved),
     }
+    // Recheck system status at apply time (proof27), not only at
+    // plan build: the app may have been reclassified since
+    // confirmation, and a hand-built confirmed plan never went
+    // through build at all. Refuse before mutating anything, so
+    // the plan stays Confirmed and every list is untouched.
+    let app = apps
+        .get(&plan.app_id)
+        .ok_or_else(|| AppsError::AppNotFound(plan.app_id.clone()))?;
+    if !app.uninstallable() {
+        return Err(AppsError::SystemAppProtected(plan.app_id.clone()));
+    }
+    // Plan coherence (proof28): confirmation was typed for
+    // plan.app_name, so a different app that later took the
+    // id must not be uninstalled under it; and startup ids
+    // build() only ever fills with the app's own id, so a
+    // forged plan naming another app's startup entry is
+    // refused before anything mutates.
+    if !plan.app_name.trim().eq_ignore_ascii_case(app.name.trim())
+        || plan.startup_entry_ids.iter().any(|id| id != &plan.app_id)
+    {
+        return Err(AppsError::ConfirmationMismatch);
+    }
+    // Reclaim is recomputed from the app, never trusted from
+    // a hand-built plan.
+    let reclaim_bytes = app
+        .size_bytes
+        .saturating_add(app.cache_bytes)
+        .saturating_add(if plan.remove_data { app.data_bytes } else { 0 });
     apps.remove(&plan.app_id)?;
     let removed_defaults = defaults.remove_owned_by(&plan.app_id);
     let mut removed_startup_entries = 0;
@@ -1294,7 +1357,7 @@ pub fn apply_uninstall(
     plan.state = PlanState::Executed;
     Ok(UninstallOutcome {
         app_id: plan.app_id.clone(),
-        reclaimed_bytes: plan.reclaim_bytes,
+        reclaimed_bytes: reclaim_bytes,
         removed_defaults,
         removed_startup_entries,
         revoked_permissions,
@@ -1453,7 +1516,11 @@ impl AgentPolicy {
     }
 
     pub fn decide(&self, action: AgentAction, user_confirmed: bool) -> AgentDecision {
-        if !self.enabled {
+        // Enforcement, not just validation (proof26): an enabled
+        // agent with audit off can do nothing at all — destructive
+        // actions are never allowed without an audit trail, and
+        // validate() already calls the whole configuration an error.
+        if !self.enabled || !self.audit.enabled {
             return AgentDecision::Denied;
         }
         match self.rule(action) {
@@ -1653,7 +1720,14 @@ pub enum DesktopError {
     MissingExec,
     WrongType(String),
     MalformedLine(usize),
-    InvalidBool { key: String, value: String },
+    InvalidBool {
+        key: String,
+        value: String,
+    },
+    /// A singleton key (or the `[Desktop Entry]` group itself)
+    /// appeared twice; appended duplicates must not un-hide an
+    /// entry or replace its Exec.
+    DuplicateKey(String),
 }
 
 impl fmt::Display for DesktopError {
@@ -1666,6 +1740,9 @@ impl fmt::Display for DesktopError {
             DesktopError::MalformedLine(n) => write!(f, "malformed line {n}"),
             DesktopError::InvalidBool { key, value } => {
                 write!(f, "invalid boolean for {key}: {value:?}")
+            }
+            DesktopError::DuplicateKey(key) => {
+                write!(f, "duplicate desktop entry key: {key}")
             }
         }
     }
@@ -1741,6 +1818,7 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
     let mut entry = DesktopEntry::default();
     let mut in_entry = false;
     let mut saw_group = false;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1748,6 +1826,9 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
         }
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
+            if in_entry && saw_group {
+                return Err(DesktopError::DuplicateKey("[Desktop Entry]".into()));
+            }
             saw_group |= in_entry;
             continue;
         }
@@ -1758,6 +1839,13 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopEntry, DesktopError> {
             return Err(DesktopError::MalformedLine(idx + 1));
         };
         let (key, value) = (key.trim(), value.trim());
+        // Refuse duplicate keys outright (never last-wins): an
+        // appended `Hidden=false`/`Exec=evil` must not override
+        // the entry above it. Localized/unknown keys in `extra`
+        // are singletons too.
+        if !seen_keys.insert(key) {
+            return Err(DesktopError::DuplicateKey(key.to_string()));
+        }
         let parse_bool = |entry: &DesktopEntry| -> Result<bool, DesktopError> {
             let _ = entry;
             match value.to_ascii_lowercase().as_str() {
@@ -2894,8 +2982,14 @@ pub fn execute_uninstall_with(
         a.leg_refused(&label, "system app is protected from uninstall");
         return a.finish("Uninstall");
     }
-    if plan.app_id != app.id {
+    if plan.app_id != app.id || !plan.app_name.trim().eq_ignore_ascii_case(app.name.trim()) {
         a.leg_refused(&label, "plan does not match the app");
+        return a.finish("Uninstall");
+    }
+    if os == OsKind::Windows && is_protected_winget_id(&app.id) {
+        // Defense in depth: even a crafted InstalledApp with
+        // system=false cannot uninstall OS/runtime packages.
+        a.leg_refused(&label, "protected Windows system package");
         return a.finish("Uninstall");
     }
     match (os, app.source) {
@@ -2982,6 +3076,114 @@ pub fn discover_flatpak_apps(roots: &[std::path::PathBuf]) -> Vec<InstalledApp> 
         }
     }
     out
+}
+
+/// Windows packages Crabby never uninstalls: OS components,
+/// runtimes other apps depend on, and the shell/Store itself.
+/// Case-insensitive prefix match on the winget id.
+pub fn is_protected_winget_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "microsoft.windows",
+        "microsoft.vclibs",
+        "microsoft.ui.xaml",
+        "microsoft.net",
+        "microsoft.dotnet",
+        "microsoft.edge",
+        "microsoft.store",
+        "microsoft.winget",
+        "microsoft.appinstaller",
+        "microsoft.powershell",
+        "microsoft.terminal",
+        "microsoft.win32webviewhost",
+        "microsoft.webview2",
+    ];
+    PROTECTED_PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+/// WinGet package roots Crabby may list for the uninstall picker.
+/// Portable packages land under `%LOCALAPPDATA%\Microsoft\WinGet\
+/// Packages\<Id>_<source>`; that directory listing is the Windows
+/// filesystem equivalent of the Flatpak app roots, so discovery
+/// needs no process spawn while rendering (the previous in-row
+/// refusal claimed no equivalent existed — it does).
+pub fn winget_package_roots(local_app_data: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![local_app_data
+        .join("Microsoft")
+        .join("WinGet")
+        .join("Packages")]
+}
+
+/// Package id from a WinGet Packages directory name
+/// (`Git.Git_Microsoft.Winget.Source_8wekyb3d8bbwe` -> `Git.Git`).
+/// Only the documented source suffix is stripped; anything else
+/// must already be a valid dotted id, so a crafted directory name
+/// can never reach the uninstall argv.
+pub fn parse_winget_package_dir(name: &str) -> Option<String> {
+    let id = match name.split_once("_Microsoft.Winget.Source_") {
+        Some((id, _hash)) => id,
+        None => name,
+    };
+    let ok = id.contains('.')
+        && validate_app_id(id).is_ok()
+        && valid_host_token(id)
+        && !id.starts_with('-');
+    ok.then(|| id.to_string())
+}
+
+/// Discover winget-installed portable packages from the
+/// filesystem (no spawn, render-safe), sorted and deduplicated.
+/// Protected system packages are listed with `system = true` so
+/// the picker can show why they refuse; the executor re-checks.
+pub fn discover_winget_apps(roots: &[std::path::PathBuf]) -> Vec<InstalledApp> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|name| parse_winget_package_dir(&name))
+            .collect();
+        ids.sort();
+        for id in ids {
+            if seen.insert(id.clone()) {
+                let mut app = InstalledApp::new(&id, &id, "");
+                app.source = InstallSource::Sideloaded;
+                app.system = is_protected_winget_id(&id);
+                out.push(app);
+            }
+        }
+    }
+    out
+}
+
+/// The uninstall picker's single discovery entry point, shared
+/// by the Settings row and the confirmed executor so they can
+/// never disagree about what is installed: Flatpak on Linux,
+/// winget portable packages on Windows, honestly empty elsewhere
+/// (macOS bundle removal is not an argv operation Crabby fakes).
+pub fn discover_uninstallable_apps(
+    os: OsKind,
+    home: &std::path::Path,
+    local_app_data: &std::path::Path,
+) -> Vec<InstalledApp> {
+    match os {
+        OsKind::Linux => discover_flatpak_apps(&flatpak_app_roots(home)),
+        OsKind::Windows => discover_winget_apps(&winget_package_roots(local_app_data)),
+        OsKind::MacOs | OsKind::Other => Vec::new(),
+    }
+}
+
+/// `%LOCALAPPDATA%`, falling back to the profile layout.
+pub fn local_app_data_dir(home: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
 }
 
 #[cfg(test)]
@@ -3142,5 +3344,374 @@ mod executor_tests {
         assert!(apps.iter().all(|a| a.source == InstallSource::Flatpak));
         assert!(apps.iter().all(|a| !a.system && a.uninstallable()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn discover_winget_apps_lists_safe_ids_and_protects_system() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-winget-discovery-{}", std::process::id()));
+        let root = base.join("Microsoft").join("WinGet").join("Packages");
+        for dir in [
+            "Git.Git_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "Microsoft.WindowsTerminal_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "Microsoft.VCLibs.140.00_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "not a valid id_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "-leading.dash_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "nodot_Microsoft.Winget.Source_8wekyb3d8bbwe",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("File.App_Microsoft.Winget.Source_x"), "").unwrap();
+        let apps = discover_winget_apps(&winget_package_roots(&base));
+        let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "Git.Git",
+                "Microsoft.VCLibs.140.00",
+                "Microsoft.WindowsTerminal"
+            ]
+        );
+        assert!(apps.iter().all(|a| a.source == InstallSource::Sideloaded));
+        let git = apps.iter().find(|a| a.id == "Git.Git").unwrap();
+        assert!(!git.system && git.uninstallable());
+        assert!(apps
+            .iter()
+            .filter(|a| a.id != "Git.Git")
+            .all(|a| a.system && !a.uninstallable()));
+        assert!(is_protected_winget_id("microsoft.edge"));
+        assert!(!is_protected_winget_id("Git.Git"));
+        assert_eq!(
+            parse_winget_package_dir("Python.Python.3.12_Microsoft.Winget.Source_8wekyb3d8bbwe")
+                .as_deref(),
+            Some("Python.Python.3.12")
+        );
+        // Protected id refuses in the executor even when crafted
+        // as a non-system app with a confirmed plan.
+        let crafted = app("Microsoft.WindowsTerminal", InstallSource::Sideloaded);
+        let plan = UninstallPlan {
+            app_id: crafted.id.clone(),
+            app_name: crafted.name.clone(),
+            remove_data: false,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: Vec::new(),
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let out = execute_uninstall_with(&MockRunner::new(), OsKind::Windows, &plan, &crafted);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+        // Unprotected winget app uninstalls through winget argv.
+        let git_app = app("Git.Git", InstallSource::Sideloaded);
+        let plan = UninstallPlan {
+            app_id: git_app.id.clone(),
+            ..plan.clone()
+        };
+        let mock = MockRunner::new().on(
+            &[
+                "winget",
+                "uninstall",
+                "--id",
+                "Git.Git",
+                "--exact",
+                "--accept-source-agreements",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = execute_uninstall_with(&mock, OsKind::Windows, &plan, &git_app);
+        assert_eq!(out.status, HostStatus::Applied, "{}", out.message);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_desktop_entry_duplicate_singletons_refused() {
+        let text = "[Desktop Entry]\nType=Application\nName=Safe\nExec=safe\nHidden=true\nHidden=false\nExec=evil\n";
+        assert!(
+            parse_desktop_entry(text).is_err(),
+            "appended duplicate Hidden/Exec silently un-hid and replaced the program"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_audit_off_never_allows_agent_actions() {
+        let mut policy = AgentPolicy::default();
+        policy.enabled = true;
+        policy.audit.enabled = false;
+        policy
+            .rules
+            .insert(AgentAction::UninstallApp, AgentRule::Allow);
+        assert_eq!(
+            policy.decide(AgentAction::UninstallApp, true),
+            AgentDecision::Denied,
+            "destructive action allowed with audit off"
+        );
+        assert_eq!(
+            policy.decide(AgentAction::ReadInventory, false),
+            AgentDecision::Denied,
+            "agent enabled with audit off must fail closed entirely"
+        );
+        let mut log = AuditLog::default();
+        assert_eq!(
+            authorize_and_audit(
+                &policy,
+                &mut log,
+                "agent",
+                AgentAction::UninstallApp,
+                "app",
+                true,
+                1000
+            ),
+            AgentDecision::Denied
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn proof27_apps() -> InstalledApps {
+        let mut apps = InstalledApps::new();
+        let mut browser = InstalledApp::new("org.example.browser", "Example Browser", "browser");
+        browser.size_bytes = 100;
+        apps.add(browser).unwrap();
+        let mut shell = InstalledApp::new("com.crabby.shell", "Crabby Shell", "crabby-shell");
+        shell.system = true;
+        shell.source = InstallSource::System;
+        apps.add(shell).unwrap();
+        apps
+    }
+
+    #[test]
+    fn proof27_apply_uninstall_rechecks_system_status() {
+        // App reclassified as system between confirm and apply:
+        // apply must refuse and mutate nothing.
+        let mut apps = proof27_apps();
+        let mut defaults = DefaultApps::new();
+        let mut startup = StartupApps::new();
+        let mut perms = AppPermissions::new();
+        let mut plan = UninstallPlan::build(
+            &apps,
+            &defaults,
+            &startup,
+            &perms,
+            "org.example.browser",
+            true,
+        )
+        .unwrap();
+        plan.confirm("Example Browser").unwrap();
+        apps.remove("org.example.browser").unwrap();
+        let mut reclassified =
+            InstalledApp::new("org.example.browser", "Example Browser", "browser");
+        reclassified.system = true;
+        reclassified.source = InstallSource::System;
+        apps.add(reclassified).unwrap();
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut plan,
+        );
+        assert!(
+            matches!(outcome, Err(AppsError::SystemAppProtected(_))),
+            "system app uninstalled at apply: {outcome:?}"
+        );
+        assert!(apps.get("org.example.browser").is_some());
+        assert_eq!(plan.state, PlanState::Confirmed);
+
+        // Hand-built confirmed plan naming a system app.
+        let mut forged = UninstallPlan {
+            app_id: "com.crabby.shell".into(),
+            app_name: "Crabby Shell".into(),
+            remove_data: true,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: Vec::new(),
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut forged,
+        );
+        assert!(
+            outcome.is_err(),
+            "forged plan removed system app: {outcome:?}"
+        );
+        assert!(apps.get("com.crabby.shell").is_some());
+    }
+
+    #[test]
+    fn proof27_uninstall_plan_reclaim_bytes_never_overflows() {
+        let mut apps = InstalledApps::new();
+        let mut huge = InstalledApp::new("org.example.huge", "Huge", "huge");
+        huge.size_bytes = u64::MAX;
+        huge.cache_bytes = 1;
+        huge.data_bytes = 1;
+        apps.add(huge).unwrap();
+        let plan = UninstallPlan::build(
+            &apps,
+            &DefaultApps::new(),
+            &StartupApps::new(),
+            &AppPermissions::new(),
+            "org.example.huge",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.reclaim_bytes, u64::MAX, "reclaim bytes wrapped");
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn entry(id: &str) -> StartupEntry {
+        StartupEntry {
+            id: id.into(),
+            name: id.into(),
+            command: format!("{id} --background"),
+            enabled: true,
+            delay_secs: 0,
+            impact: StartupImpact::Low,
+            source: StartupSource::XdgAutostart,
+        }
+    }
+
+    #[test]
+    fn proof28_apply_uninstall_forged_plan_cannot_remove_other_startup_or_renamed_app() {
+        let mut apps = InstalledApps::new();
+        apps.add(InstalledApp::new(
+            "org.example.browser",
+            "Example Browser",
+            "browser",
+        ))
+        .unwrap();
+        apps.add(InstalledApp::new(
+            "org.example.mail",
+            "Example Mail",
+            "mail",
+        ))
+        .unwrap();
+        let mut defaults = DefaultApps::new();
+        let mut startup = StartupApps::new();
+        startup.add(entry("org.example.browser")).unwrap();
+        startup.add(entry("org.example.mail")).unwrap();
+        let mut perms = AppPermissions::new();
+        // Hand-built confirmed plan for the browser that also
+        // names the mail app's startup entry.
+        let mut forged = UninstallPlan {
+            app_id: "org.example.browser".into(),
+            app_name: "Example Browser".into(),
+            remove_data: true,
+            reclaim_bytes: 0,
+            kept_data_bytes: 0,
+            affected_defaults: Vec::new(),
+            startup_entry_ids: vec!["org.example.mail".into()],
+            explicit_permissions: 0,
+            requires_admin: false,
+            warnings: Vec::new(),
+            state: PlanState::Confirmed,
+        };
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut defaults,
+            &mut startup,
+            &mut perms,
+            &mut forged,
+        );
+        assert!(
+            outcome.is_err() || startup.entries().iter().any(|e| e.id == "org.example.mail"),
+            "forged plan removed another app's startup entry: {outcome:?}"
+        );
+
+        // Plan confirmed for one name must not uninstall a
+        // different app that later took the same id.
+        let mut apps = InstalledApps::new();
+        apps.add(InstalledApp::new(
+            "org.example.browser",
+            "Example Browser",
+            "browser",
+        ))
+        .unwrap();
+        let mut plan = UninstallPlan::build(
+            &apps,
+            &DefaultApps::new(),
+            &StartupApps::new(),
+            &AppPermissions::new(),
+            "org.example.browser",
+            true,
+        )
+        .unwrap();
+        plan.confirm("Example Browser").unwrap();
+        apps.remove("org.example.browser").unwrap();
+        apps.add(InstalledApp::new(
+            "org.example.browser",
+            "Totally Different",
+            "other",
+        ))
+        .unwrap();
+        let outcome = apply_uninstall(
+            &mut apps,
+            &mut DefaultApps::new(),
+            &mut StartupApps::new(),
+            &mut AppPermissions::new(),
+            &mut plan,
+        );
+        assert!(outcome.is_err(), "renamed app uninstalled: {outcome:?}");
+        assert!(apps.get("org.example.browser").is_some());
+    }
+
+    #[test]
+    fn proof28_optional_feature_uninstall_checks_transitive_dependents() {
+        let feature = |id: &str, deps: &[&str], installed: bool| OptionalFeature {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            category: String::new(),
+            installed,
+            size_bytes: 0,
+            requires_restart: false,
+            dependencies: deps.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut features = OptionalFeatures::new();
+        features.add(feature("feat-a", &["feat-b"], true)).unwrap();
+        features.add(feature("feat-b", &["feat-c"], false)).unwrap();
+        features.add(feature("feat-c", &[], true)).unwrap();
+        let out = features.set_installed("feat-c", false);
+        assert!(
+            out.is_err(),
+            "transitively-needed feature uninstalled: {out:?}"
+        );
+        assert!(features.get("feat-c").unwrap().installed);
+    }
+
+    #[test]
+    fn proof28_compare_versions_huge_numeric_component() {
+        assert!(compare_versions("99999999999999999999999.0", "1.0") > 0);
+        assert!(compare_versions("1.0", "99999999999999999999999.0") < 0);
+        let mut app = InstalledApp::new("org.example.app", "App", "app");
+        app.version = "1.0".into();
+        app.update_version = Some("99999999999999999999999.0".into());
+        assert!(app.update_available(), "huge update version not seen");
     }
 }

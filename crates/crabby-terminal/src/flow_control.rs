@@ -105,9 +105,15 @@ impl TokenBucket {
         granted
     }
 
-    /// Milliseconds until `bytes` will be available (0 if now).
+    /// Milliseconds until `bytes` will be available (0 if
+    /// now, `u64::MAX` when `bytes` exceeds the burst cap
+    /// and can never accumulate — a finite promise there
+    /// would send the caller to sleep and retry forever).
     pub fn wait_ms(&mut self, bytes: u64, now_ms: u64) -> u64 {
         self.refill(now_ms);
+        if bytes > self.burst_bytes {
+            return u64::MAX;
+        }
         let cost = bytes.saturating_mul(1000);
         if self.milli_tokens >= cost {
             return 0;
@@ -158,6 +164,15 @@ impl RateEstimator {
     pub fn observe(&mut self, bytes: usize, now_ms: u64) {
         let bytes = (bytes.min(MAX_EVENT_BYTES)) as u64;
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        // Clock regression (proof22): bytes observed while
+        // the clock ran backwards used to accumulate in
+        // pending/buckets, then divide by the next tiny
+        // forward interval into a fabricated peak. They
+        // count toward the total only; rate/burst state
+        // keeps the last forward timestamp. Chief-call.
+        if self.last_ms.is_some_and(|last| now_ms < last) {
+            return;
+        }
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         // Burst buckets.
         let bucket_start = now_ms - (now_ms % BURST_BUCKET_MS);
@@ -205,7 +220,10 @@ impl RateEstimator {
         let cutoff = now_ms.saturating_sub(window_ms);
         self.buckets
             .iter()
-            .filter(|(start, _)| *start >= cutoff)
+            // Future buckets (clock regression / forged
+            // timestamps) are not in a trailing window
+            // ending now (proof 19).
+            .filter(|(start, _)| *start >= cutoff && *start <= now_ms)
             .map(|(_, count)| *count)
             .sum()
     }
@@ -328,11 +346,28 @@ pub struct PacingPlan {
 
 impl PacingPlan {
     /// Events merged per frame, permille (1000 = 1:1).
+    /// Recomputed from retained frames, capped to the
+    /// planner's domain: forged totals must not mint a
+    /// permille no plan could produce (proof26).
     pub fn coalescing_permille(&self) -> usize {
-        if self.frames.is_empty() {
+        // Zero-event frames are forged (proof33):
+        // flush() refuses events==0, so they neither
+        // carry events nor dilute the denominator.
+        let frames: Vec<&Frame> = self
+            .frames
+            .iter()
+            .take(MAX_EVENTS)
+            .filter(|f| f.events > 0)
+            .collect();
+        if frames.is_empty() {
             return 0;
         }
-        self.total_events.saturating_mul(1000) / self.frames.len()
+        let events: usize = frames
+            .iter()
+            .map(|f| f.events.min(MAX_EVENTS))
+            .sum::<usize>()
+            .min(MAX_EVENTS);
+        events.saturating_mul(1000) / frames.len().max(1)
     }
 }
 
@@ -388,6 +423,10 @@ pub fn plan_frames(events: &[OutputEvent], config: PacingConfig) -> PacingPlan {
 
     for event in events.iter().take(MAX_EVENTS) {
         now = now.max(event.at_ms);
+        if event.bytes > MAX_EVENT_BYTES {
+            // A clamped byte total is not exact.
+            plan.truncated = true;
+        }
         let bytes = event.bytes.min(MAX_EVENT_BYTES);
         plan.total_events += 1;
         plan.total_bytes = plan.total_bytes.saturating_add(bytes);
@@ -558,7 +597,26 @@ impl Backpressure {
     /// Decide from the current queued (read but unrendered)
     /// byte depth. Hysteresis: pause at high-water, resume
     /// only at low-water, so the reader does not flap.
+    /// Re-impose constructor invariants: fields are public,
+    /// so a forged value must not turn the chunk size into
+    /// an unbounded read (proof 12).
+    fn sanitise(&mut self) {
+        self.high_water_bytes = self.high_water_bytes.clamp(16 * 1024, MAX_EVENT_BYTES);
+        self.low_water_bytes = self
+            .low_water_bytes
+            .min(self.high_water_bytes / 2)
+            .max(1024);
+        self.min_chunk_bytes = self.min_chunk_bytes.clamp(1024, 1024 * 1024);
+        self.max_chunk_bytes = self
+            .max_chunk_bytes
+            .clamp(self.min_chunk_bytes, 1024 * 1024);
+        self.chunk_bytes = self
+            .chunk_bytes
+            .clamp(self.min_chunk_bytes, self.max_chunk_bytes);
+    }
+
     pub fn on_queue_depth(&mut self, queued_bytes: usize) -> ReaderAction {
+        self.sanitise();
         if !self.paused && queued_bytes >= self.high_water_bytes {
             self.paused = true;
             self.congestion_events += 1;
@@ -578,6 +636,7 @@ impl Backpressure {
     /// A read+drain cycle completed without congestion: AIMD
     /// additive increase (one min-chunk per clean cycle).
     pub fn on_clean_drain(&mut self) {
+        self.sanitise();
         if !self.paused {
             self.chunk_bytes = self
                 .chunk_bytes
@@ -614,15 +673,61 @@ pub fn estimate_pacing(bytes_per_sec: usize, frame_interval_ms: u64) -> PacingEs
 
 /// Counts-only summary for agent/audit surfaces.
 pub fn summary(plan: &PacingPlan) -> String {
+    // Recompute from retained frames like sibling summaries:
+    // forged pub totals are not reported as fact (proof26).
+    let frames = &plan.frames[..plan.frames.len().min(MAX_EVENTS)];
+    // Zero-event frames mint nothing (proof33).
+    let valid: Vec<&Frame> = frames.iter().filter(|f| f.events > 0).collect();
+    let events: usize = valid
+        .iter()
+        .map(|f| f.events.min(MAX_EVENTS))
+        .sum::<usize>()
+        .min(MAX_EVENTS);
+    // An honest frame can reach 2*MAX_EVENT_BYTES-1
+    // (pending just under the sanitized frame cap plus
+    // one max-size event); capping at MAX_EVENT_BYTES
+    // silently shaved bytes off honest plans (proof32).
+    let frame_byte_cap = 2 * MAX_EVENT_BYTES - 1;
+    let bytes: usize = valid
+        .iter()
+        .map(|f| f.bytes.min(frame_byte_cap))
+        .fold(0usize, usize::saturating_add)
+        .min(MAX_EVENTS.saturating_mul(frame_byte_cap));
+    let immediate = valid
+        .iter()
+        .filter(|f| f.reason == FlushReason::ImmediateEcho)
+        .count();
+    // Honest frame latency is bounded by the sanitized
+    // max_latency_ms cap; a forged u64::MAX was echoed
+    // as exact (proof32).
+    let worst = valid
+        .iter()
+        .map(|f| f.max_latency_ms.min(10_000))
+        .max()
+        .unwrap_or(0);
+    let forged_frames = frames.iter().any(|f| {
+        f.events == 0
+            || f.bytes > frame_byte_cap
+            || f.events > MAX_EVENTS
+            || f.max_latency_ms > 10_000
+    });
     format!(
         "pacing plan: {} event(s), {} byte(s) -> {} frame(s) ({} immediate), worst latency {} ms, coalescing {} permille{}",
-        plan.total_events,
-        plan.total_bytes,
-        plan.frames.len(),
-        plan.immediate_frames,
-        plan.worst_latency_ms,
+        events,
+        bytes,
+        valid.len(),
+        immediate,
+        worst,
         plan.coalescing_permille(),
-        if plan.truncated { ", trace truncated" } else { "" }
+        // More frames than the planner cap is truncation
+        // whether or not the forged flag says so
+        // (proof31): the summary sliced them away while
+        // claiming a complete trace.
+        if plan.truncated || plan.frames.len() > MAX_EVENTS || forged_frames {
+            ", trace truncated"
+        } else {
+            ""
+        }
     )
 }
 

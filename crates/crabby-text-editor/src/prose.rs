@@ -169,6 +169,78 @@ pub fn raggedness(lines: &[String], width: usize) -> u64 {
 /// fenced code pass through; final-newline presence is
 /// preserved. Balanced mode uses [`wrap_balanced`] per
 /// paragraph.
+/// Fence marker if the line opens/closes a fenced code
+/// block: (char, run length). Only the same char with a
+/// run at least as long closes (proof21: a ```` fence was
+/// closed by a ``` line inside it, so code was reflowed /
+/// linted / auto-fixed as prose); 4+ spaces of indent is
+/// indented code, not a fence.
+fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let first = t.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let run = t.chars().take_while(|&c| c == first).count();
+    if run < 3 {
+        return None;
+    }
+    let rest = &t[run..];
+    // A backtick fence's info string may not contain
+    // backticks (that is inline code, not a fence).
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    // Third field: nothing but whitespace after the run,
+    // as a closing fence requires (proof29: ```rust inside
+    // a fence closed it).
+    Some((first, run, rest.trim().is_empty()))
+}
+
+/// Advance fence state for one line; true when the line is
+/// a fence marker (opening, or closing with a long-enough
+/// run of the same char).
+fn fence_step(in_fence: &mut Option<(char, usize)>, line: &str) -> bool {
+    match (*in_fence, fence_marker(line)) {
+        (None, Some((c, run, _))) => {
+            *in_fence = Some((c, run));
+            true
+        }
+        (Some((open, open_run)), Some((c, run, blank_rest)))
+            if c == open && run >= open_run && blank_rest =>
+        {
+            *in_fence = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Setext underline: a run of `=` or `-` (indent <= 3).
+fn is_setext_underline(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return false;
+    }
+    let t = t.trim_end();
+    !t.is_empty() && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-'))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return false;
+    }
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && t.as_bytes()
+            .get(hashes)
+            .is_none_or(|b| matches!(b, b' ' | b'\t'))
+}
+
 pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
     let width = clamp_width(width);
     if text.is_empty() {
@@ -179,30 +251,70 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
     let src: Vec<&str> = body.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
-    let mut in_fence = false;
+    let mut in_fence: Option<(char, usize)> = None;
+    // Indented code block state (proof29): 4+ spaces (or a
+    // tab) at a block start is code, passed through
+    // verbatim; an indented lazy continuation of a
+    // paragraph is not.
+    let mut block_start = true;
+    let mut in_indented_code = false;
     while i < src.len() {
         let line = src[i];
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        if fence_step(&mut in_fence, line) {
             out.push(line.to_string());
             i += 1;
+            block_start = true;
+            in_indented_code = false;
             continue;
         }
-        if in_fence || line.trim().is_empty() {
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        if in_fence.is_none()
+            && indented
+            && !line.trim().is_empty()
+            && (block_start || in_indented_code)
+        {
             out.push(line.to_string());
             i += 1;
+            in_indented_code = true;
+            block_start = false;
             continue;
         }
+        // A heading is its own block: gathering it into the
+        // following paragraph merged title and body text.
+        if in_fence.is_some() || line.trim().is_empty() || is_atx_heading(line) {
+            out.push(line.to_string());
+            i += 1;
+            block_start = true;
+            in_indented_code = false;
+            continue;
+        }
+        block_start = false;
+        in_indented_code = false;
         let mut j = i + 1;
         while j < src.len() {
             let next = src[j];
             if next.trim().is_empty()
-                || next.trim_start().starts_with("```")
+                || fence_marker(next).is_some()
+                || is_atx_heading(next)
                 || list_prefix(next).is_some()
+                || is_setext_underline(next)
             {
                 break;
             }
             j += 1;
+        }
+        // A paragraph directly over a setext underline is a
+        // heading, not prose: reflowing it merged title and
+        // underline into one line (proof32). Emit verbatim.
+        if j < src.len()
+            && is_setext_underline(src[j])
+            && list_prefix(line).is_none()
+            && !line.trim_start().starts_with('>')
+        {
+            out.extend(src[i..=j].iter().map(|l| l.to_string()));
+            i = j + 1;
+            block_start = true;
+            continue;
         }
         out.extend(reflow_paragraph(&src[i..j], width, mode));
         i = j;
@@ -290,6 +402,15 @@ fn reflow_paragraph(para: &[&str], width: usize, mode: WrapMode) -> Vec<String> 
     wrap_with_prefix(&words, width, mode, indent, indent)
 }
 
+/// Longest prefix reflow repeats on every wrapped line.
+/// Copying an unbounded first-line indent/quote prefix onto
+/// every line amplified ~120KB of input into ~1GB.
+const MAX_REFLOW_PREFIX_CHARS: usize = 256;
+
+fn bound_prefix(prefix: &str) -> String {
+    prefix.chars().take(MAX_REFLOW_PREFIX_CHARS).collect()
+}
+
 fn wrap_with_prefix(
     words: &[&str],
     width: usize,
@@ -297,6 +418,9 @@ fn wrap_with_prefix(
     first_prefix: &str,
     rest_prefix: &str,
 ) -> Vec<String> {
+    let first_prefix = bound_prefix(first_prefix);
+    let rest_prefix = bound_prefix(rest_prefix);
+    let (first_prefix, rest_prefix) = (first_prefix.as_str(), rest_prefix.as_str());
     if words.is_empty() {
         return vec![first_prefix.trim_end().to_string()];
     }
@@ -327,8 +451,18 @@ fn wrap_with_prefix(
 
 const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "fig", "no",
-    "vol", "pp", "approx", "dept", "est",
+    "vol", "pp", "approx", "dept", "est", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+    "sept", "oct", "nov", "dec", "u.s", "u.s.a", "u.k", "a.m", "p.m",
 ];
+
+/// Dotted initials/abbreviations (`U.S.A`, `J.R.R`) are not
+/// sentence stops (proof33).
+fn is_dotted_abbreviation(word: &str) -> bool {
+    word.contains('.')
+        && word
+            .split('.')
+            .all(|part| part.chars().count() == 1 && part.chars().all(|c| c.is_alphabetic()))
+}
 
 /// Split prose into sentences with byte offsets. Handles
 /// common abbreviations (`Dr.`, `e.g.`), decimals (`3.14`),
@@ -359,17 +493,25 @@ pub fn split_sentences(text: &str) -> Vec<(usize, String)> {
             if c == '.' && !is_ellipsis {
                 // Abbreviation / initial check on the word
                 // before the stop.
+                // Bounded scan: abbreviations are at most
+                // 6 chars and initials 1, so a longer word
+                // can be neither. Taking the whole prefix
+                // here made "a.a.a..." quadratic (the word
+                // scan includes '.'), with an allocation
+                // per dot.
                 let before = &text[start..offset];
                 let word: String = before
                     .chars()
                     .rev()
                     .take_while(|ch| ch.is_alphabetic() || *ch == '.')
+                    .take(7)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
                     .collect();
                 let lower = word.to_lowercase();
                 if ABBREVIATIONS.contains(&lower.as_str())
+                    || is_dotted_abbreviation(&word)
                     || (word.chars().count() == 1
                         && word
                             .chars()
@@ -538,7 +680,7 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         });
     };
 
-    let mut in_fence = false;
+    let mut in_fence: Option<(char, usize)> = None;
     let mut blank_run = 0usize;
     let mut line_offset = 0usize;
     let lines: Vec<&str> = text.split('\n').collect();
@@ -555,15 +697,35 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         report.lines_checked += 1;
         let this_offset = line_offset;
         line_offset += line.len() + 1;
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        // A CR before the LF is part of the CRLF terminator,
+        // not content: "a \r\n" has trailing whitespace and
+        // a clean CRLF blank line is empty (proof27). The
+        // final unterminated segment keeps a lone CR.
+        let line: &str = if line_idx + 1 < lines.len() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
+        if fence_step(&mut in_fence, line) {
             blank_run = 0;
             continue;
         }
-        if in_fence {
+        if in_fence.is_some() {
             continue;
         }
         if line.trim().is_empty() {
+            // A whitespace-only line is trailing whitespace
+            // too (proof25: it escaped lint and fixing).
+            if options.check_trailing_whitespace && !line.is_empty() {
+                push(
+                    &mut report,
+                    StyleRule::TrailingWhitespace,
+                    this_offset,
+                    line_idx,
+                    0,
+                    "trailing whitespace".to_string(),
+                );
+            }
             blank_run += 1;
             if options.check_blank_lines && blank_run == 3 {
                 push(
@@ -579,9 +741,11 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         }
         blank_run = 0;
         let chars: Vec<char> = line.chars().collect();
+        // Indentation is spaces *and* tabs: the spaces in
+        // "\t  text" are indent, not a double space (proof27).
         let first_non_space = chars
             .iter()
-            .position(|&ch| ch != ' ')
+            .position(|&ch| !matches!(ch, ' ' | '\t'))
             .unwrap_or(chars.len());
         // Byte offset of each char index, for O(1) positions
         // (a hostile megabyte-long line must stay linear).
@@ -758,24 +922,44 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         return (text.to_string(), 0);
     }
     let mut fixes = 0usize;
-    let mut in_fence = false;
+    let mut in_fence: Option<(char, usize)> = None;
     let final_newline = text.ends_with('\n');
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let mut out_lines: Vec<String> = Vec::new();
-    for line in body.split('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            out_lines.push(line.to_string());
+    // Split into (content, terminator) so each line keeps
+    // its own CRLF/LF ending: joining with "\n" rewrote
+    // clean CRLF files and counted the CRs as trailing-
+    // whitespace fixes (proof27). A lone CR on the final
+    // unterminated line stays content.
+    let parts: Vec<&str> = text.split('\n').collect();
+    let line_count = if final_newline {
+        parts.len() - 1
+    } else {
+        parts.len()
+    };
+    let mut segments: Vec<(&str, &str)> = Vec::with_capacity(line_count);
+    for (idx, part) in parts.iter().take(line_count).enumerate() {
+        if idx + 1 < parts.len() {
+            match part.strip_suffix('\r') {
+                Some(content) => segments.push((content, "\r\n")),
+                None => segments.push((*part, "\n")),
+            }
+        } else {
+            segments.push((*part, ""));
+        }
+    }
+    let mut out_lines: Vec<(String, &str)> = Vec::new();
+    for (line, terminator) in segments {
+        if fence_step(&mut in_fence, line) {
+            out_lines.push((line.to_string(), terminator));
             continue;
         }
-        if in_fence {
-            out_lines.push(line.to_string());
+        if in_fence.is_some() {
+            out_lines.push((line.to_string(), terminator));
             continue;
         }
         let mut fixed = line.to_string();
         if options.check_trailing_whitespace {
             let trimmed = fixed.trim_end();
-            if trimmed.len() != fixed.len() && !trimmed.is_empty() {
+            if trimmed.len() != fixed.len() {
                 fixes += 1;
                 fixed = trimmed.to_string();
             }
@@ -783,14 +967,22 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         if options.check_punctuation_spacing {
             let mut rebuilt = String::with_capacity(fixed.len());
             let chars: Vec<char> = fixed.chars().collect();
+            // Incremental indent tracking: rescanning the
+            // prefix per candidate was quadratic on a space
+            // flood. prefix_all_indent describes chars[..i];
+            // tabs count as indentation too (proof27).
+            let mut prefix_all_indent = true;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' '
                     && matches!(chars.get(i + 1), Some(',' | '.' | ';' | ':' | '!' | '?'))
                     && i > 0
-                    && !(i < 64 && chars[..i].iter().all(|&ch| ch == ' '))
+                    && !prefix_all_indent
                 {
                     fixes += 1;
                     continue;
+                }
+                if !matches!(c, ' ' | '\t') {
+                    prefix_all_indent = false;
                 }
                 rebuilt.push(c);
             }
@@ -799,15 +991,26 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         if options.check_double_space {
             let mut rebuilt = String::with_capacity(fixed.len());
             let chars: Vec<char> = fixed.chars().collect();
+            // Incremental state instead of rescanning back
+            // over the whole space run per space (quadratic
+            // on a space flood): whether the prefix is all
+            // indentation (spaces *and* tabs — "\t  text"
+            // is indented, proof27), and the last non-space
+            // before i.
+            let mut prefix_all_indent = true;
+            let mut prev_non_space: Option<char> = None;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' ' && chars.get(i + 1) == Some(&' ') {
-                    let in_indent = chars[..=i].iter().all(|&ch| ch == ' ') && i < 64;
-                    let prev_non_space = chars[..i].iter().rev().find(|&&ch| ch != ' ').copied();
+                    let in_indent = prefix_all_indent;
                     let sentence_gap = matches!(prev_non_space, Some('.' | '!' | '?'));
                     if !in_indent && !(sentence_gap && options.allow_sentence_double_space) {
                         fixes += 1;
                         continue;
                     }
+                }
+                if !matches!(c, ' ' | '\t') {
+                    prefix_all_indent = false;
+                    prev_non_space = Some(c);
                 }
                 rebuilt.push(c);
             }
@@ -821,9 +1024,16 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
                     && chars[i + 1] == ' '
                     && chars[i + 2].is_lowercase()
                 {
+                    // Bounded scan: abbreviations are short,
+                    // and an unbounded backward scan per stop
+                    // was quadratic on "a.a.a.\u{2026} b" text.
+                    // A word longer than the bound is not an
+                    // abbreviation, which the checks below
+                    // already conclude from the truncated form.
                     let word_before: String = chars[..i]
                         .iter()
                         .rev()
+                        .take(32)
                         .take_while(|ch| ch.is_alphabetic() || **ch == '.')
                         .collect::<Vec<_>>()
                         .into_iter()
@@ -842,12 +1052,14 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
             }
             fixed = rebuilt.into_iter().collect();
         }
-        out_lines.push(fixed);
+        out_lines.push((fixed, terminator));
     }
-    let mut result = out_lines.join("\n");
-    if final_newline {
-        result.push('\n');
-    } else if options.check_final_newline && !result.is_empty() {
+    let mut result = String::with_capacity(text.len());
+    for (line, terminator) in &out_lines {
+        result.push_str(line);
+        result.push_str(terminator);
+    }
+    if !final_newline && options.check_final_newline && !result.is_empty() {
         result.push('\n');
         fixes += 1;
     }
@@ -991,5 +1203,57 @@ mod tests {
         }
         let big = "word ".repeat(300_000);
         assert!(lint_style(&big, &StyleOptions::default()).truncated);
+    }
+
+    #[test]
+    fn proof5_split_sentences_dot_flood_is_linear() {
+        let text = "a.".repeat(100_000);
+        let out = split_sentences(&text);
+        assert_eq!(out.len(), 1);
+    }
+    #[test]
+    fn proof8_style_fixes_space_flood_linear_and_reflow_prefix_bounded() {
+        // Double-space fix rescanned backwards over the whole
+        // space run for every space (and the indent check
+        // scanned the run forwards): quadratic on a space flood.
+        let text = format!(".{}x", " ".repeat(400_000));
+        let (fixed, _) = apply_style_fixes(&text, &StyleOptions::default());
+        assert_eq!(fixed, ". x\n");
+        let text = format!("{}x", " ".repeat(400_000));
+        let (fixed, _) = apply_style_fixes(&text, &StyleOptions::default());
+        assert!(fixed.trim_end().ends_with('x'));
+        // A huge first-line indent was copied onto every
+        // wrapped line: ~120KB in, ~1GB out.
+        let text = format!("{}a\n{}", " ".repeat(100_000), "a\n".repeat(10_000));
+        let out = reflow_text(&text, 8, WrapMode::Greedy);
+        assert!(
+            out.len() < 4_000_000,
+            "reflow prefix amplification: {} bytes",
+            out.len()
+        );
+    }
+    #[test]
+    fn proof12_reflow_keeps_heading_separate() {
+        let text = "# Title\nbody text that is long enough to wrap around here\n";
+        let out = reflow_text(text, 20, WrapMode::Greedy);
+        assert!(out.starts_with("# Title\n"), "{out:?}");
+        assert!(!out.contains("Title body"), "{out:?}");
+    }
+    #[test]
+    fn proof12_style_fix_preserves_deep_indent() {
+        let text = format!("{}x  y\n", " ".repeat(100));
+        assert_eq!(
+            lint_style(&text, &StyleOptions::default()).count(StyleRule::DoubleSpace),
+            1
+        );
+        let (fixed, _) = apply_style_fixes(&text, &StyleOptions::default());
+        assert_eq!(fixed, format!("{}x y\n", " ".repeat(100)));
+    }
+    #[test]
+    fn proof12_tilde_fence_is_code() {
+        let text = "~~~\nkeep  this , code\n~~~\n";
+        assert!(lint_style(text, &StyleOptions::default()).is_clean());
+        assert_eq!(apply_style_fixes(text, &StyleOptions::default()).0, text);
+        assert_eq!(reflow_text(text, 20, WrapMode::Greedy), text);
     }
 }

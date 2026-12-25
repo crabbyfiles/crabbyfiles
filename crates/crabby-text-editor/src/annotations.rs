@@ -97,7 +97,13 @@ pub struct Date {
 
 impl Date {
     pub fn new(year: i32, month: u32, day: u32) -> Option<Date> {
-        if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        // Years outside the ISO format made to_string_iso
+        // output Date::parse rejects (proof18).
+        if !(0..=9999).contains(&year)
+            || !(1..=12).contains(&month)
+            || day == 0
+            || day > days_in_month(year, month)
+        {
             return None;
         }
         Some(Date { year, month, day })
@@ -269,13 +275,14 @@ impl AnnotationReport {
             *counts.entry(a.owner.clone()).or_insert(0) += 1;
         }
         let mut out: Vec<(Option<String>, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| {
-            b.1.cmp(&a.1).then_with(|| match (&a.0, &b.0) {
-                (Some(x), Some(y)) => x.cmp(y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
+        // Unowned last unconditionally (proof15: count-desc
+        // was primary, so a mostly-unowned report put None
+        // first despite the documented order).
+        out.sort_by(|a, b| match (&a.0, &b.0) {
+            (Some(x), Some(y)) => b.1.cmp(&a.1).then_with(|| x.cmp(y)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
         });
         out
     }
@@ -318,18 +325,50 @@ fn truncate_bytes(s: &str, cap: usize) -> String {
     s[..end].to_string()
 }
 
-/// Does the text before the marker on this line contain a
-/// comment opener?
-fn in_comment_prefix(prefix: &str) -> bool {
-    let p = prefix.trim_end();
-    // Block-comment continuation lines: leading `*`.
-    let t = p.trim_start();
-    if t.starts_with('*') && !t.starts_with("**") {
+/// Earliest byte end of any comment opener in `line`, or
+/// `usize::MAX` when none. Computed once per line: testing
+/// every marker's whole prefix with nine `contains` scans
+/// was quadratic on marker-flood lines.
+fn earliest_comment_opener_end(line: &str) -> usize {
+    // Multi-char openers count anywhere; single-char openers
+    // (# ; % ") must start a token (line start or after
+    // whitespace) — `100% TODO` and `don't TODO` are prose,
+    // not comments. The apostrophe was never a documented
+    // opener at all.
+    let mut best = usize::MAX;
+    for opener in ["//", "/*", "<!--", "--"] {
+        if let Some(at) = line.find(opener) {
+            best = best.min(at + opener.len());
+        }
+    }
+    let bytes = line.as_bytes();
+    let first_non_ws = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    for (i, &b) in bytes.iter().enumerate() {
+        // `"` opens a Vimscript comment only as the first
+        // non-whitespace on the line; after code it is a
+        // string quote, and markers inside strings are not
+        // comment tasks (proof33).
+        let quote_opens = b != b'"' || first_non_ws == Some(i);
+        if matches!(b, b'#' | b';' | b'%' | b'"')
+            && quote_opens
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            best = best.min(i + 1);
+            break;
+        }
+    }
+    best
+}
+
+/// Does the text before the marker at `start` contain a
+/// comment opener (or open a block-comment continuation)?
+fn in_comment_prefix(line: &str, start: usize, opener_end: usize) -> bool {
+    if opener_end <= start {
         return true;
     }
-    ["//", "#", "/*", "<!--", "--", ";", "%", "\"", "'"]
-        .iter()
-        .any(|opener| p.contains(opener))
+    // Block-comment continuation lines: leading `*`.
+    let t = line[..start].trim_start();
+    t.starts_with('*') && !t.starts_with("**")
 }
 
 fn is_word_byte(c: u8) -> bool {
@@ -436,12 +475,39 @@ fn parse_tail(
     }
     let message = message.trim_end();
 
-    // due:YYYY-MM-DD inside the message.
+    // due:YYYY-MM-DD inside the message. Word boundary
+    // required ("overdue:" is not a due date, proof26) and
+    // trailing junk after the date invalidates it with a
+    // diagnostic instead of parsing a prefix.
     if due.is_none() {
-        if let Some(idx) = message.to_ascii_lowercase().find("due:") {
+        let lower = message.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find("due:") {
+            let idx = search_from + rel;
+            let boundary = idx == 0
+                || !message[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !boundary {
+                search_from = idx + 4;
+                continue;
+            }
             let tail = message[idx + 4..].trim_start();
             let candidate: String = tail.chars().take(10).collect();
-            if let Some(date) = Date::parse(&candidate) {
+            let junk_after = tail[candidate.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+            if junk_after {
+                diagnostics.push(AnnotationDiagnostic {
+                    line: line_no,
+                    message: format!(
+                        "{} due: date has trailing junk after {candidate}",
+                        kind.label()
+                    ),
+                });
+            } else if let Some(date) = Date::parse(&candidate) {
                 due = Some(date);
             } else if candidate.len() == 10 {
                 diagnostics.push(AnnotationDiagnostic {
@@ -449,6 +515,7 @@ fn parse_tail(
                     message: format!("{} due: date {candidate} is not a real date", kind.label()),
                 });
             }
+            break;
         }
     }
 
@@ -480,6 +547,7 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
         let line_no = idx + 1;
         let bytes = line.as_bytes();
         let mut i = 0usize;
+        let mut opener_end: Option<usize> = None;
         while i < bytes.len() {
             if !bytes[i].is_ascii_alphabetic() {
                 i += 1;
@@ -488,6 +556,23 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
             let start = i;
             while i < bytes.len() && is_word_byte(bytes[i]) {
                 i += 1;
+            }
+            // Whole word on the left too: `_TODO` / `1TODO`
+            // tokenise starting at the T but are glued. The
+            // neighbour checks are char-based: byte checks
+            // treated the UTF-8 bytes of `é` as a boundary,
+            // so `éTODO` / `TODOé` counted as whole words
+            // (proof32).
+            let glued_left = line[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let glued_right = line[i..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if glued_left || glued_right {
+                continue;
             }
             let word = &line[start..i];
             let kind = if options.case_insensitive {
@@ -501,7 +586,8 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
             // '!' or whitespace is required so `TODOS:` and
             // identifiers never match (token scan covers that);
             // a bare marker at end of line still counts.
-            let in_comment = in_comment_prefix(&line[..start]);
+            let opener_end = *opener_end.get_or_insert_with(|| earliest_comment_opener_end(line));
+            let in_comment = in_comment_prefix(line, start, opener_end);
             if options.only_comments && !in_comment {
                 continue;
             }
@@ -509,13 +595,23 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
             let (message, owner, priority, explicit, due) =
                 parse_tail(kind, &line[i..], line_no, &mut diags);
             report.stats.diagnostics += diags.len();
-            report.diagnostics.extend(diags);
+            for diag in diags {
+                if report.diagnostics.len() < MAX_ANNOTATIONS {
+                    report.diagnostics.push(diag);
+                } else {
+                    report.truncated = true;
+                }
+            }
             if message.is_empty() {
                 report.stats.diagnostics += 1;
-                report.diagnostics.push(AnnotationDiagnostic {
-                    line: line_no,
-                    message: format!("{} marker has no message", kind.label()),
-                });
+                if report.diagnostics.len() < MAX_ANNOTATIONS {
+                    report.diagnostics.push(AnnotationDiagnostic {
+                        line: line_no,
+                        message: format!("{} marker has no message", kind.label()),
+                    });
+                } else {
+                    report.truncated = true;
+                }
             }
             report.stats.total += 1;
             match kind {
@@ -557,6 +653,27 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
     report
 }
 
+/// Escape message/owner text for Markdown: a TODO message
+/// containing `[click](javascript:...)` rendered as a live
+/// link in the checklist (proof13). Display-hostile chars
+/// are dropped, as in outline/marks.
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if crate::unicode_audit::is_display_hostile(c) {
+            continue;
+        }
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '|' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Render a triage list as Markdown (capped at `limit` rows).
 pub fn render_triage(report: &AnnotationReport, today: Date, limit: usize) -> String {
     let mut out = String::new();
@@ -568,7 +685,7 @@ pub fn render_triage(report: &AnnotationReport, today: Date, limit: usize) -> St
             a.line
         ));
         if let Some(owner) = &a.owner {
-            out.push_str(&format!(" @{owner}"));
+            out.push_str(&format!(" @{}", escape_markdown(owner)));
         }
         if let Some(due) = a.due {
             out.push_str(&format!(" due {}", due.to_string_iso()));
@@ -578,7 +695,7 @@ pub fn render_triage(report: &AnnotationReport, today: Date, limit: usize) -> St
             }
         }
         if !a.message.is_empty() {
-            out.push_str(&format!(": {}", a.message));
+            out.push_str(&format!(": {}", escape_markdown(&a.message)));
         }
         out.push('\n');
     }
@@ -754,5 +871,55 @@ mod tests {
         assert!(r.truncated);
         let _ = scan(&"TODO(".repeat(50_000));
         let _ = scan("");
+    }
+    #[test]
+    fn proof4_marker_flood_bounded_diagnostics() {
+        // One long line of prose markers (only_comments default):
+        // prefix rescans made this quadratic; diagnostics capped.
+        let text = "TODO ".repeat(100_000);
+        let r = scan(&text);
+        assert_eq!(r.stats.total, 0);
+        let text2 = "// TODO\n".repeat(50_000);
+        let r2 = scan(&text2);
+        assert!(
+            r2.diagnostics.len() <= MAX_ANNOTATIONS,
+            "{}",
+            r2.diagnostics.len()
+        );
+        assert!(r2.truncated);
+        assert_eq!(r2.stats.diagnostics, 50_000);
+    }
+
+    #[test]
+    fn proof10_only_comments_spoof_and_glued_markers() {
+        // Any apostrophe/%/; anywhere before the marker counted
+        // as a comment opener, and markers glued to a preceding
+        // word byte counted as whole words.
+        let text = "don't TODO: x\n100% TODO: x\n// _TODO: x\n// 1TODO: x\n";
+        let report = scan_annotations(text, &AnnotationOptions::default());
+        assert_eq!(report.stats.total, 0, "{:?}", report.annotations);
+        // Real comment markers still count.
+        let report = scan_annotations(
+            "// TODO: x\ncode(); // FIXME: y\n# NOTE: z\n",
+            &AnnotationOptions::default(),
+        );
+        assert_eq!(report.stats.total, 3);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_triage_escapes_markdown_injection() {
+        let report = scan_annotations(
+            "// TODO: [click](javascript:alert)\n",
+            &AnnotationOptions::default(),
+        );
+        let rendered = render_triage(&report, Date::new(2026, 1, 1).unwrap(), 10);
+        assert!(
+            !rendered.contains("](javascript:"),
+            "live link injected: {rendered}"
+        );
     }
 }
