@@ -54,9 +54,31 @@ pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
 
 /// Atomic save: unique `create_new` temp (never follows a planted
 /// symlink at a predictable name), 0600 on Unix, fsync, rename over.
+/// Refuses to replace a symlink / non-regular file / hardlink:
+/// rename would silently swap the link (or fork a hardlinked audit
+/// log into two divergent copies) instead of writing the file the
+/// caller named.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "{} is not a regular file (symlinks refused); not overwritten",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "{} is hardlinked; refusing to fork it by rename",
+                    path.display()
+                ));
+            }
+        }
+    }
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -87,8 +109,18 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
                     .and_then(|_| std::fs::rename(&tmp, path));
                 if r.is_err() {
                     let _ = std::fs::remove_file(&tmp);
+                    return r.map_err(|e| e.to_string());
                 }
-                return r.map_err(|e| e.to_string());
+                // Fsync the directory so the rename itself is
+                // durable; without it a crash can resurrect the
+                // old audit/prefs file after a reported save.
+                #[cfg(unix)]
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
@@ -564,7 +596,7 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
     Ok((out, dropped, anchor_seq, anchor_hash))
 }
 pub fn save_audit(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
-    write_atomic(path, &audit_to_text(entries))
+    save_audit_checkpoint(path, entries, 0, 0, "genesis")
 }
 pub fn save_audit_checkpoint(
     path: &Path,
@@ -573,6 +605,37 @@ pub fn save_audit_checkpoint(
     anchor_seq: u64,
     anchor_hash: &str,
 ) -> Result<(), String> {
+    // No-clobber: never overwrite an existing log that is newer
+    // than (or diverges from) the one being saved — two GUI
+    // instances, or a stale session, must not silently roll the
+    // audit trail back. A corrupt existing log is evidence and
+    // is preserved, not replaced.
+    if path.exists() {
+        let (existing, _, existing_anchor_seq, existing_anchor_hash) = load_audit_checkpoint(path)
+            .map_err(|e| {
+                format!("existing audit log not overwritten (it failed verification: {e})")
+            })?;
+        let existing_head = existing.last().map(|e| (e.seq, e.hash.as_str()));
+        let new_head = entries.last().map(|e| (e.seq, e.hash.as_str()));
+        let existing_tip = existing_head
+            .map(|(seq, _)| seq)
+            .unwrap_or(existing_anchor_seq);
+        let new_tip = new_head.map(|(seq, _)| seq).unwrap_or(anchor_seq);
+        if existing_tip > new_tip {
+            return Err(format!(
+                "existing audit log is newer (seq {existing_tip} > {new_tip}); not overwritten"
+            ));
+        }
+        if existing_tip == new_tip {
+            let existing_hash = existing_head
+                .map(|(_, h)| h)
+                .unwrap_or(existing_anchor_hash.as_str());
+            let new_hash = new_head.map(|(_, h)| h).unwrap_or(anchor_hash);
+            if existing_hash != new_hash {
+                return Err("existing audit log diverges at the same seq; not overwritten".into());
+            }
+        }
+    }
     write_atomic(
         path,
         &audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash),
@@ -1361,5 +1424,60 @@ mod proof158_tests {
         assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
         assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tgenesis").is_err());
         assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tanchorhash").is_ok());
+    }
+
+    #[test]
+    fn resume1_audit_save_never_clobbers_newer_corrupt_or_symlink() {
+        let dir = std::env::temp_dir().join(format!("crabby-fw-noclobber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.txt");
+        let mk = |seq: u64, prev: &str| {
+            let mut e = AuditEntry {
+                seq,
+                unix: 42,
+                actor: "a".into(),
+                action: "x".into(),
+                target: "-".into(),
+                outcome: "read".into(),
+                detail: "d".into(),
+                prev_hash: prev.into(),
+                hash: String::new(),
+            };
+            e.hash = crate::audit_hash(&e);
+            e
+        };
+        let e1 = mk(1, "genesis");
+        let e2 = mk(2, &e1.hash);
+        save_audit(&path, &[e1.clone(), e2.clone()]).unwrap();
+        // Stale session saving only seq 1 must not roll back seq 2.
+        assert!(save_audit(&path, &[e1.clone()]).is_err());
+        assert_eq!(load_audit(&path).unwrap().len(), 2);
+        // Divergent same-tip log refused.
+        let mut fork = mk(2, &e1.hash);
+        fork.detail = "fork".into();
+        fork.hash = crate::audit_hash(&fork);
+        assert!(save_audit(&path, &[e1.clone(), fork]).is_err());
+        // Corrupt existing log is preserved, not replaced.
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(save_audit(&path, &[e1.clone()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "garbage");
+        #[cfg(unix)]
+        {
+            // Symlink destination refused; target untouched.
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_atomic(&link, "evil").is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            // Hardlinked destination refused (rename would fork it).
+            let hard = dir.join("hard.txt");
+            std::fs::hard_link(&victim, &hard).unwrap();
+            assert!(write_atomic(&hard, "evil").is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
