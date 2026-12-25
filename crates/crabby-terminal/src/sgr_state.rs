@@ -826,8 +826,24 @@ pub struct AttrPatch {
     pub underline_color: Option<Color>,
 }
 
+/// Exclusive pairs canonicalised like rendering:
+/// rapid/encircled win over blink/framed.
+fn canonical_exclusive(mut attrs: Attrs) -> Attrs {
+    if attrs.rapid_blink {
+        attrs.blink = false;
+    }
+    if attrs.encircled {
+        attrs.framed = false;
+    }
+    attrs
+}
+
 impl AttrPatch {
     pub fn apply_to(&self, base: Attrs) -> Attrs {
+        // Canonicalise a forged both-true base first
+        // (proof33): turning the rendered side off must
+        // not resurrect the sibling rendering dropped.
+        let base = canonical_exclusive(base);
         // Exclusive pairs (proof32): blink/rapid and
         // framed/encircled are one rendition slot each.
         // A patch setting one side true clears the
@@ -931,6 +947,13 @@ impl AttrPatch {
     /// Smallest patch turning `from` into `to` (fields that
     /// already match stay `None`).
     pub fn between(from: Attrs, to: Attrs) -> AttrPatch {
+        // Diff the canonical forms (proof33): rapid ->
+        // both-true diffed per-field to blink=Some(true)
+        // alone, which apply_to reads as blink claiming
+        // the slot, landing opposite the target's
+        // rendering.
+        let from = canonical_exclusive(from);
+        let to = canonical_exclusive(to);
         fn diff<T: PartialEq>(a: T, b: T) -> Option<T> {
             if a == b {
                 None

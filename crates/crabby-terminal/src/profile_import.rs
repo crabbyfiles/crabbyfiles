@@ -1355,17 +1355,195 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
             .unwrap_or(raw_key);
         // Duplicate keys refuse for every key, not only
         // the queried one (proof32): a duplicate is a
-        // TOML error alacritty itself cannot load.
-        if seen_keys.iter().any(|k| k == entry_key) {
+        // TOML error alacritty itself cannot load. A
+        // dotted key extending a defined key (or a
+        // defined key after its dotted children) is the
+        // same error (proof33); sibling dotted keys
+        // (note.b / note.c) stay valid.
+        if seen_keys.iter().any(|k| {
+            k == entry_key
+                || k.strip_prefix(entry_key)
+                    .is_some_and(|rest| rest.starts_with('.'))
+                || entry_key
+                    .strip_prefix(k.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        }) {
             return Err("duplicate");
         }
         seen_keys.push(entry_key.to_string());
+        // Every value must be a TOML value (proof33):
+        // unknown keys accepted garbage scalars, nested
+        // duplicate keys and empty array slots, minting
+        // a profile from a file alacritty cannot load.
+        if !valid_toml_value(value.trim(), 0) {
+            return Err("malformed");
+        }
         if entry_key != key {
             continue;
         }
         found = Some(value.trim().to_string());
     }
     Ok(found)
+}
+
+/// Split on top-level commas (outside strings and nested
+/// arrays/tables). `None` on unbalanced quotes/depth.
+fn split_toml_top_level(inner: &str) -> Option<Vec<String>> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in inner.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '[' | '{' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                    cur.push(c);
+                }
+                ',' if depth == 0 => entries.push(std::mem::take(&mut cur)),
+                c => cur.push(c),
+            },
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    entries.push(cur);
+    Some(entries)
+}
+
+/// Whether `value` is a TOML value, recursively for
+/// arrays/inline tables (proof33). Scalars are checked
+/// by shape, not evaluated: strings via `toml_string`
+/// (plus single-line triple-quoted forms), booleans,
+/// and number/date/time spellings by charset. Bare
+/// words and punctuation garbage are not values.
+fn valid_toml_value(value: &str, depth: usize) -> bool {
+    if depth > 16 || value.is_empty() {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("\"\"\"") {
+        return rest
+            .strip_suffix("\"\"\"")
+            .is_some_and(|inner| !inner.contains("\"\"\""));
+    }
+    if let Some(rest) = value.strip_prefix("'''") {
+        return rest
+            .strip_suffix("'''")
+            .is_some_and(|inner| !inner.contains("'''"));
+    }
+    match value.chars().next() {
+        Some('"' | '\'') => toml_string(value).is_some(),
+        Some('[') => {
+            let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+                return false;
+            };
+            if inner.trim().is_empty() {
+                return true;
+            }
+            let Some(entries) = split_toml_top_level(inner) else {
+                return false;
+            };
+            // Trailing comma is legal in arrays; any other
+            // empty slot is not.
+            entries.iter().enumerate().all(|(i, entry)| {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    i + 1 == entries.len()
+                } else {
+                    valid_toml_value(entry, depth + 1)
+                }
+            })
+        }
+        Some('{') => {
+            let Some(inner) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) else {
+                return false;
+            };
+            if inner.trim().is_empty() {
+                return true;
+            }
+            let Some(entries) = split_toml_top_level(inner) else {
+                return false;
+            };
+            let mut seen_keys: Vec<String> = Vec::new();
+            entries.iter().all(|entry| {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    return false;
+                }
+                let Some((raw_key, entry_value)) = entry.split_once('=') else {
+                    return false;
+                };
+                let raw_key = raw_key.trim();
+                let entry_key = raw_key
+                    .strip_prefix('"')
+                    .and_then(|k| k.strip_suffix('"'))
+                    .or_else(|| {
+                        raw_key
+                            .strip_prefix('\'')
+                            .and_then(|k| k.strip_suffix('\''))
+                    })
+                    .unwrap_or(raw_key);
+                if entry_key.is_empty()
+                    || seen_keys.iter().any(|k| {
+                        k == entry_key
+                            || k.strip_prefix(entry_key)
+                                .is_some_and(|rest| rest.starts_with('.'))
+                            || entry_key
+                                .strip_prefix(k.as_str())
+                                .is_some_and(|rest| rest.starts_with('.'))
+                    })
+                {
+                    return false;
+                }
+                seen_keys.push(entry_key.to_string());
+                valid_toml_value(entry_value.trim(), depth + 1)
+            })
+        }
+        _ => {
+            if matches!(value, "true" | "false") {
+                return true;
+            }
+            let unsigned = value
+                .strip_prefix('+')
+                .or_else(|| value.strip_prefix('-'))
+                .unwrap_or(value);
+            if matches!(unsigned, "inf" | "nan") {
+                return true;
+            }
+            // Number / date / time shape: starts with a
+            // digit, then only the spelling charset, and
+            // does not end on a separator.
+            unsigned.starts_with(|c: char| c.is_ascii_digit())
+                && unsigned
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '+'))
+                && !unsigned.ends_with(['_', '-', ':', '.', '+'])
+                && !unsigned.contains("..")
+        }
+    }
 }
 
 /// Import kitty's `shell` (and `cwd` via `working_directory` is not

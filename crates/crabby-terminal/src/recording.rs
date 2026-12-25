@@ -645,7 +645,12 @@ impl Recorder {
             header.pop(); // closing brace
             header.push_str(&format!(
                 ",\"crabby_truncated\":{},\"crabby_dropped_events\":{},\"crabby_pending_bytes\":{},\"crabby_pending_clipboard_drop\":{}}}",
-                self.truncated || self.pending_clipboard_drop,
+                // Dropped events fold into truncated
+                // (proof33), like clipboard-drop: they
+                // only accumulate once truncation latches,
+                // so dropped>0 with truncated=false is a
+                // false-ready complete cast.
+                self.truncated || self.pending_clipboard_drop || self.dropped_events > 0,
                 self.dropped_events,
                 self.pending_output.len(),
                 self.pending_clipboard_drop
@@ -662,7 +667,8 @@ impl Recorder {
 
     pub fn summary(&self) -> CastSummary {
         let mut summary = summarize(&self.events);
-        summary.truncated = self.truncated || self.pending_clipboard_drop;
+        summary.truncated =
+            self.truncated || self.pending_clipboard_drop || self.dropped_events > 0;
         summary.dropped_events = self.dropped_events;
         summary.pending_bytes = self.pending_output.len();
         summary
@@ -1136,6 +1142,9 @@ fn parse_header(line: &str) -> Result<(CastHeader, (bool, usize, usize, bool)), 
     }
     if declared.3 && declared.2 > 0 {
         return Err("header crabby_pending_bytes while clipboard-dropping".to_string());
+    }
+    if declared.1 > 0 && !declared.0 {
+        return Err("header crabby_dropped_events without truncation".to_string());
     }
     // Env is intentionally not imported: replay does not need
     // the recorder's environment, and echoing it back into a

@@ -123,6 +123,16 @@ impl Grid {
             // (proof29): push it back instead of consuming it
             // as a CSI final / string payload.
             let mut pending: Option<char> = None;
+            // A C1 introducer aborting a sequence starts
+            // the real one, like ESC (proof33): consumed
+            // as payload, the following sequence's tail
+            // printed as cells.
+            let is_c1_intro = |c: char| {
+                matches!(
+                    c,
+                    '\u{90}' | '\u{98}' | '\u{9b}' | '\u{9d}' | '\u{9e}' | '\u{9f}'
+                )
+            };
             'row: while x < cols {
                 let Some(ch) = pending.take().or_else(|| chars.next()) else {
                     break;
@@ -148,7 +158,12 @@ impl Grid {
                                     terminated = true;
                                     break;
                                 }
-                                if c == '\x18' || c == '\x1a' {
+                                if is_c1_intro(c) {
+                                    pending = Some(c);
+                                    terminated = true;
+                                    break;
+                                }
+                                if c == '\x18' || c == '\x1a' || c == '\u{9c}' {
                                     terminated = true;
                                     break;
                                 }
@@ -181,6 +196,11 @@ impl Grid {
                                 // rest of the payload as
                                 // cells. C1 ST ends any string.
                                 if (c == '\x07' && intro == ']') || c == '\u{9c}' {
+                                    terminated = true;
+                                    break;
+                                }
+                                if is_c1_intro(c) {
+                                    pending = Some(c);
                                     terminated = true;
                                     break;
                                 }
@@ -221,7 +241,7 @@ impl Grid {
                             if examined >= 8192 && ('\x20'..='\x2f').contains(&c) {
                                 break 'row;
                             }
-                            if c == '\x1b' {
+                            if c == '\x1b' || is_c1_intro(c) {
                                 pending = Some(c);
                             }
                         }
@@ -235,26 +255,32 @@ impl Grid {
                 // must not print as cells either. Same
                 // examined cap and abort rules as the ESC
                 // forms above; BEL terminates OSC only.
-                if matches!(
-                    ch,
-                    '\u{90}' | '\u{98}' | '\u{9b}' | '\u{9d}' | '\u{9e}' | '\u{9f}'
-                ) {
+                if is_c1_intro(ch) {
                     let mut examined = 0usize;
                     let mut terminated = false;
                     for c in chars.by_ref().take(8192) {
                         examined += 1;
                         if ch == '\u{9b}' {
-                            if c == '\x1b' {
+                            if c == '\x1b' || is_c1_intro(c) {
                                 pending = Some(c);
                                 terminated = true;
                                 break;
                             }
-                            if c == '\x18' || c == '\x1a' || ('\x40'..='\x7e').contains(&c) {
+                            if c == '\x18'
+                                || c == '\x1a'
+                                || c == '\u{9c}'
+                                || ('\x40'..='\x7e').contains(&c)
+                            {
                                 terminated = true;
                                 break;
                             }
                         } else {
                             if (c == '\x07' && ch == '\u{9d}') || c == '\u{9c}' {
+                                terminated = true;
+                                break;
+                            }
+                            if is_c1_intro(c) {
+                                pending = Some(c);
                                 terminated = true;
                                 break;
                             }
