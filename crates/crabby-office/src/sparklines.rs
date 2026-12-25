@@ -644,4 +644,33 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn apply_record_refusal_leaves_book_unchanged() {
+        // Padded sheet makes whole-book validate() refuse after the
+        // entry/step mutation; a refused apply_record must not stick.
+        let mut book = SparklinesBook::demo();
+        book.sheet = " Budget ".into();
+        let before = book.clone();
+        assert!(book
+            .apply_record("B8|line|B9:G9|1.2.3|yes|active")
+            .is_err());
+        assert_eq!(book, before, "refused record_entry left entry stuck");
+
+        let mut book = SparklinesBook::demo();
+        book.sheet = " Budget ".into();
+        let before = book.clone();
+        assert!(book.apply_record("state:B6:active").is_err());
+        assert_eq!(book, before, "refused state step left B6 mutated");
+        assert_eq!(
+            book.entries.iter().find(|e| e.cell == "B6").unwrap().state,
+            "stale"
+        );
+
+        let mut book = SparklinesBook::demo();
+        book.sheet = " Budget ".into();
+        let before = book.clone();
+        assert!(book.apply_record("values:B4:1.3.2.6.5.8").is_err());
+        assert_eq!(book, before, "refused values step left B4 mutated");
+    }
 }
