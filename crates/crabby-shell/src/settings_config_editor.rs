@@ -107,13 +107,14 @@ impl ConfigValue {
         // kind_label) are the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
-            // have no whitespace- or `#`-bearing form, so
-            // hand-edited space around the scalar payload
+            // have no whitespace-, `#`-, or `;`-bearing form,
+            // so hand-edited space around the scalar payload
             // (`num: 5`, `bool:\ttrue`) and a
             // whitespace-separated inline comment after it
-            // (`num:5 # size`) are framing and stay tolerated
-            // there. Whitespace or bare junk inside the
-            // payload still fails the parse/match below.
+            // (`num:5 # size`, `num:5 ; size`) are framing
+            // and stay tolerated there. Whitespace or bare
+            // junk inside the payload still fails the
+            // parse/match below.
             "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
             "num" | "number" => strip_scalar_comment(rest)
                 .trim()
@@ -439,7 +440,12 @@ impl ConfigTree {
             // accepts it, esc emits it literally), so trimming
             // it here silently changed values at skipped == 0.
             let line = line.trim_start();
-            if line.is_empty() || line.starts_with('#') {
+            // `;` is the other INI comment marker (GTK
+            // settings.ini, systemd units): a `;` line can
+            // never be data — no valid path starts with it —
+            // so it is the same uncounted framing as `#`,
+            // not a corrupt line.
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
             let ok = (|| {
@@ -482,16 +488,17 @@ fn config_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split(['\n', '\r'])
 }
 
-/// Drop a whitespace-separated inline `#` comment after a
-/// scalar (num:/bool:/wrapper) payload. Only a `#` preceded
-/// by a space or tab starts the comment: a glued
-/// `num:5#note` stays corrupt, and an empty payload before
-/// the comment (`num: # note`) still fails its parse.
-/// Never applied to str:/list:, where `#` is data.
+/// Drop a whitespace-separated inline `#`/`;` comment after
+/// a scalar (num:/bool:/wrapper) payload. Only a marker
+/// preceded by a space or tab starts the comment: a glued
+/// `num:5#note`/`num:5;note` stays corrupt, and an empty
+/// payload before the comment (`num: # note`) still fails
+/// its parse. Never applied to str:/list:, where both
+/// markers are data.
 fn strip_scalar_comment(rest: &str) -> &str {
     let bytes = rest.as_bytes();
     for i in 1..bytes.len() {
-        if bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t') {
+        if matches!(bytes[i], b'#' | b';') && matches!(bytes[i - 1], b' ' | b'\t') {
             return &rest[..i];
         }
     }
