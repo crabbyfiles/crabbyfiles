@@ -1396,7 +1396,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// parameter(s) are recorded (SOS, REI, ISO
 /// speed, or their combinations), so a stated
 /// sensitivity tag never stands beside a stated
-/// type whose set excludes it.
+/// type whose set excludes it. Flash bit 5
+/// states no flash function, so such a value
+/// states no fired/return/compulsory-firing/
+/// red-eye bit, and no positive FlashEnergy
+/// stands beside it.
 /// MakerNote is manufacturer-opaque UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
@@ -1496,6 +1500,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut sensing_value, mut cfa_stated) = (None::<u16>, false);
         let mut sensitivity_type: Option<u16> = None;
         let (mut sos_stated, mut rei_stated, mut iso_stated) = (false, false, false);
+        let (mut flash_value, mut flash_energy_positive) = (None::<u16>, false);
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2628,8 +2633,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // Flash: bits 0..=6 stated (fired,
                     // return, mode, function, red-eye);
                     // return 1 and mode 3 are reserved.
+                    // Bit 5 states no flash function,
+                    // so beside it no fired, return,
+                    // compulsory-firing, or red-eye bit
+                    // states a flash it denies: such a
+                    // value is exactly 0x20 (unknown
+                    // mode) or 0x30 (compulsory
+                    // suppression).
                     let v = short1(value);
-                    ty == 3 && n == 1 && v & !0x7F == 0 && (v >> 1) & 3 != 1 && (v >> 3) & 3 != 3
+                    flash_value = (ty == 3 && n == 1).then_some(v);
+                    ty == 3
+                        && n == 1
+                        && v & !0x7F == 0
+                        && (v >> 1) & 3 != 1
+                        && (v >> 3) & 3 != 3
+                        && (v & 0x20 == 0 || matches!(v, 0x20 | 0x30))
                 }
                 0x8824 => ty == 2,
                 0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
@@ -2738,7 +2756,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // XResolution is; FlashEnergy and
                 // DigitalZoomRatio may state zero.
                 0xA20E | 0xA20F | 0xA215 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
-                0xA20B | 0xA404 => ty == 5 && n == 1,
+                0xA20B | 0xA404 => {
+                    // FlashEnergy: the strobe energy at
+                    // capture; a positive value beside
+                    // a stated no flash function is
+                    // checked below.
+                    if tag == 0xA20B && ty == 5 && n == 1 {
+                        flash_energy_positive = rats(value)[0].0 > 0;
+                    }
+                    ty == 5 && n == 1
+                }
                 0x8828 | 0xA20C => {
                     // OECF / SpatialFrequencyResponse
                     // table: columns and rows SHORTs,
@@ -3101,6 +3128,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
             if (sos_stated && !named.0) || (rei_stated && !named.1) || (iso_stated && !named.2) {
                 return false;
             }
+        }
+        // Flash bit 5 states no flash function, so a
+        // positive FlashEnergy (the strobe energy at
+        // capture) beside it states a strobe the
+        // Flash value denies. Alone, beside a flash
+        // function present, and at zero it states as
+        // before.
+        if flash_value.is_some_and(|v| v & 0x20 != 0) && flash_energy_positive {
+            return false;
         }
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
@@ -42665,10 +42701,7 @@ mod proof223b_tests {
             (exif(&[flash(0x01)]), "pin: Flash fired"),
             (exif(&[flash(0x57)]), "pin: Flash fired return red-eye"),
             (exif(&[flash(0x20)]), "pin: Flash no function"),
-            (
-                exif(&[flash(0x30)]),
-                "pin: Flash no function suppression",
-            ),
+            (exif(&[flash(0x30)]), "pin: Flash no function suppression"),
             (exif(&[flash(0x40)]), "pin: Flash red-eye supported"),
             (exif(&[energy(5)]), "pin: FlashEnergy positive alone"),
             (exif(&[energy(0)]), "pin: FlashEnergy zero alone"),
@@ -42694,10 +42727,7 @@ mod proof223b_tests {
                 "Flash no function return not detected",
             ),
             (exif(&[flash(0x26)]), "Flash no function return detected"),
-            (
-                exif(&[flash(0x28)]),
-                "Flash no function compulsory firing",
-            ),
+            (exif(&[flash(0x28)]), "Flash no function compulsory firing"),
             (exif(&[flash(0x60)]), "Flash no function red-eye"),
             (
                 exif(&[flash(0x20), energy(5)]),
