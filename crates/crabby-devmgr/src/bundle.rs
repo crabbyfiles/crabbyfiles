@@ -240,7 +240,13 @@ impl Prefs {
         // (and overwritten on save).
         if let Ok(p) = std::env::var("CRABBY_DEVMGR_PREFS") {
             let p = PathBuf::from(p);
-            if p.is_absolute() {
+            // Env override must still name a prefs file, not any
+            // regular file save would overwrite (authorized_keys…).
+            if p.is_absolute()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".conf"))
+            {
                 return Some(p);
             }
         }
@@ -259,11 +265,38 @@ impl Prefs {
         // Bounded load: a hostile/huge prefs file must not be read whole.
         Self::path_from_env()
             .and_then(|p| {
-                let md = std::fs::symlink_metadata(&p).ok()?;
-                if !md.is_file() {
-                    return None;
+                // Open once, no-follow + non-blocking, fstat the
+                // handle: check-then-open let a FIFO swap hang the
+                // load and a symlink swap redirect it.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(
+                            crate::libc_o_nofollow()
+                                | if cfg!(target_os = "macos") {
+                                    0x0004
+                                } else {
+                                    0o4000
+                                },
+                        ) // O_NONBLOCK
+                        .open(&p)
+                        .ok()?;
+                    let md = f.metadata().ok()?;
+                    if !md.is_file() || md.nlink() > 1 {
+                        return None;
+                    }
+                    Some(f)
                 }
-                std::fs::File::open(p).ok()
+                #[cfg(not(unix))]
+                {
+                    let md = std::fs::symlink_metadata(&p).ok()?;
+                    if !md.is_file() {
+                        return None;
+                    }
+                    std::fs::File::open(p).ok()
+                }
             })
             .and_then(|f| {
                 use std::io::Read;
@@ -380,7 +413,7 @@ fn csv_field(s: &str) -> String {
     // RFC 4180 quoting; leading/trailing whitespace is quoted too so
     // it survives parsers that trim unquoted fields, and a bare CR
     // can never split the record.
-    if guarded.contains([',', '"', '\n', '\r'])
+    if guarded.contains([',', '"', '\n', '\r', '\t', ';'])
         || s.starts_with(char::is_whitespace)
         || s.ends_with(char::is_whitespace)
     {
@@ -426,8 +459,11 @@ pub fn export_text(devices: &[Device]) -> String {
         out.push_str(&format!("{}: {n}\n", cat.label()));
     }
     out.push('\n');
-    for d in devices {
-        out.push_str(&format!("{}\n", d.summary()));
+    for d in devices.iter().take(100_000) {
+        out.push_str(&format!(
+            "{}\n",
+            crate::sanitize_untrusted(&d.summary(), 512)
+        ));
     }
     out
 }
@@ -480,9 +516,9 @@ pub fn accessibility_tree(
             role: "listitem",
             label: format!(
                 "{}, {}, driver {}",
-                d.name,
+                crate::sanitize_untrusted(&d.name, 256),
                 locale.status(d.status),
-                d.driver.as_deref().unwrap_or("none")
+                crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256)
             ),
             selected: selected == Some(d.id.as_str()),
             level: 2,
@@ -493,9 +529,9 @@ pub fn accessibility_tree(
 pub fn announcement(d: &Device, locale: Locale) -> String {
     format!(
         "{} — {}, {}",
-        d.name,
+        crate::sanitize_untrusted(&d.name, 256),
         locale.status(d.status),
-        diagnose(d).headline
+        crate::sanitize_untrusted(&diagnose(d).headline, 256)
     )
 }
 

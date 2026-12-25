@@ -863,7 +863,12 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
     let rest = &t[digits.len()..];
     if !rest.is_empty() {
         let inner = rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')'))?;
-        if inner.is_empty() || inner.contains(['(', ')']) {
+        if inner.is_empty()
+            || inner.contains(['(', ')'])
+            || inner.chars().any(|c| c.is_ascii_digit())
+        {
+            // "0 (device failed, code 43)" is contradictory evidence,
+            // not a clean code 0.
             return None;
         }
     }
@@ -877,9 +882,13 @@ fn restart_required(d: &Device) -> bool {
 }
 
 fn driver_not_applicable(d: &Device) -> bool {
+    // Category and bus must agree: a spoofed bus="cpu" on a Network
+    // device must not exempt it from needing a driver.
     matches!(d.category, Category::Processors | Category::Firmware)
-        || d.bus == "cpu"
-        || d.bus == "dmi"
+        && matches!(
+            d.bus.as_str(),
+            "cpu" | "dmi" | "system_profiler" | "windows" | "acpi" | "platform"
+        )
 }
 
 /// Scan free-text error/detail properties for a few unambiguous
@@ -894,7 +903,12 @@ fn inferred_code_from_text(d: &Device) -> Option<u32> {
             hay.push('\n');
         }
     }
-    if hay.is_empty() {
+    if hay.is_empty()
+        || hay.contains("did not fail")
+        || hay.contains("not failed")
+        || hay.contains("no problem")
+        || hay.contains("working properly")
+    {
         return None;
     }
     if hay.contains("cannot start") || hay.contains("failed to start") {
@@ -960,8 +974,38 @@ fn assessment_from_code(
 /// Assess one device: reported code if enumeration recorded one,
 /// otherwise an explicitly-labelled inference from status and
 /// properties.
+fn problem_evidence_ambiguous(d: &Device) -> bool {
+    let keys = ["Problem code", "ProblemCode", "CM_PROB", "Error code"];
+    let mut vals: Vec<&str> = Vec::new();
+    for (k, v) in &d.properties {
+        if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) && !vals.contains(&v.as_str()) {
+            vals.push(v.as_str());
+        }
+    }
+    vals.len() > 1
+}
 pub fn assess_device(d: &Device) -> ProblemAssessment {
+    if problem_evidence_ambiguous(d) {
+        return ProblemAssessment {
+            device_id: d.id.clone(), device_name: d.name.clone(),
+            source: AssessmentSource::Reported, code: None,
+            severity: Severity::Warning,
+            headline: "Conflicting problem codes reported".into(),
+            explanation: "Enumeration recorded conflicting problem-code properties; neither copy is trusted, so this is not reported as working properly.".into(),
+            remediation: vec!["Check the OS device properties / event log to resolve the conflict.".into()],
+        };
+    }
     if let Some(code) = reported_problem_code(d) {
+        if code == 0 && matches!(d.status, Status::Disabled | Status::NoDriver) {
+            return ProblemAssessment {
+                device_id: d.id.clone(), device_name: d.name.clone(),
+                source: AssessmentSource::Reported, code: Some(0),
+                severity: Severity::Warning,
+                headline: "Problem code 0 conflicts with device status".into(),
+                explanation: format!("Enumeration reported code 0 but status is {}; the contradiction is not resolved in the device's favour.", d.status.label()),
+                remediation: vec!["Refresh enumeration and check the OS device properties.".into()],
+            };
+        }
         if code == 0 {
             return ProblemAssessment {
                 device_id: d.id.clone(),
@@ -2096,17 +2140,20 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
     // Deduplicate by (device id, kind, title), keeping the worst severity
     // (and, on a tie, the first detail seen).
     let mut deduped: Vec<PlanStep> = Vec::new();
+    let mut index: std::collections::HashMap<(Option<String>, RemediationKind, String), usize> =
+        std::collections::HashMap::new();
     for s in steps {
-        match deduped
-            .iter_mut()
-            .find(|e| e.device_id == s.device_id && e.kind == s.kind && e.title == s.title)
-        {
-            Some(existing) => {
-                if s.severity > existing.severity {
-                    *existing = s;
+        let key = (s.device_id.clone(), s.kind, s.title.clone());
+        match index.get(&key) {
+            Some(&i) => {
+                if s.severity > deduped[i].severity {
+                    deduped[i] = s;
                 }
             }
-            None => deduped.push(s),
+            None => {
+                index.insert(key, deduped.len());
+                deduped.push(s);
+            }
         }
     }
     // Worst first; kind order breaks ties; title keeps it stable
@@ -2123,7 +2170,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         duplicate_groups: duplicates.len(),
         ..Default::default()
     };
-    let mut affected: Vec<String> = Vec::new();
+    let mut affected: std::collections::HashSet<String> = std::collections::HashSet::new();
     for s in &deduped {
         match s.kind {
             RemediationKind::EnableDevice => counts.enable += 1,
@@ -2132,9 +2179,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
             RemediationKind::Investigate => counts.investigate += 1,
         }
         if let Some(id) = &s.device_id {
-            if !affected.contains(id) {
-                affected.push(id.clone());
-            }
+            affected.insert(id.clone());
         }
     }
     counts.affected_devices = affected.len();
@@ -2877,5 +2922,48 @@ mod proof168_tests {
             assert_eq!(truthy(v), None, "{v:?}");
         }
         assert_eq!(truthy("Yes"), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod devmgr2_tests {
+    use super::*;
+    fn d(props: Vec<(&str, &str)>, status: Status) -> Device {
+        Device {
+            id: "x:1".into(),
+            name: "N".into(),
+            category: Category::Network,
+            status,
+            manufacturer: None,
+            driver: None,
+            bus: "usb".into(),
+            location: "L".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+    #[test]
+    fn conflicting_codes_not_working() {
+        let a = assess_device(&d(
+            vec![("Problem code", "0"), ("Error code", "43")],
+            Status::Working,
+        ));
+        assert_eq!(a.severity, Severity::Warning);
+        let b = assess_device(&d(
+            vec![("Problem code", "0 (device failed, code 43)")],
+            Status::Working,
+        ));
+        assert_ne!(b.headline, "No problem reported");
+        let c = assess_device(&d(vec![("Problem code", "0")], Status::Disabled));
+        assert_eq!(c.severity, Severity::Warning);
+    }
+    #[test]
+    fn spoofed_cpu_bus_not_exempt() {
+        let mut dev = d(vec![], Status::NoDriver);
+        dev.bus = "cpu".into();
+        assert!(!driver_not_applicable(&dev));
     }
 }
