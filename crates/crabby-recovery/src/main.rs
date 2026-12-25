@@ -262,7 +262,18 @@ impl App {
         }
     }
 
+    /// Confirmation is bound to the reviewed action: any
+    /// rescan, label edit or dialog reopen voids the typed
+    /// phrase and admin acknowledgement (provider re-pick on
+    /// refresh must not inherit a phrase typed for another).
+    fn clear_create_confirmation(&mut self) {
+        self.create_phrase.clear();
+        self.create_admin = false;
+        self.dialog_result = None;
+    }
+
     fn refresh(&mut self) {
+        self.clear_create_confirmation();
         if self.state.sample_data {
             self.status = "Sample data (--demo): refresh keeps the sample set.".into();
             return;
@@ -2682,7 +2693,19 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 }
 
 fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    if png.is_empty() {
+        return Err("render produced an empty PNG; refusing to report success".into());
+    }
     let dest = std::path::Path::new(path);
+    // Render truncates its destination: require a .png name so
+    // an env/flag typo cannot overwrite an arbitrary config.
+    if dest
+        .extension()
+        .map(|e| !e.eq_ignore_ascii_case("png"))
+        .unwrap_or(true)
+    {
+        return Err("render destination must end in .png".into());
+    }
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2696,22 +2719,39 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     // in the same window remains a named residual race.)
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // No truncate at open: identity (regular, singly-linked) is
+    // verified on the fd first, then set_len(0). Truncating at
+    // open destroyed a hardlink alias swapped in after the
+    // path check before any recheck could refuse. O_NONBLOCK
+    // keeps a swapped-in FIFO from hanging the open.
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
+        const FLAGS: i32 = 0o400000 | 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW).mode(0o644);
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(FLAGS).mode(0o644);
     }
     let mut file = opts
         .open(dest)
         .map_err(|e| format!("write screenshot png: {e}"))?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !meta.is_file() {
         return Err("refusing non-regular render destination".into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err("refusing hard-linked render destination".into());
+        }
+    }
+    file.set_len(0)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
     file.write_all(png)
         .map_err(|e| format!("write screenshot png: {e}"))
 }
@@ -2857,7 +2897,9 @@ fn main() {
                 if app.create_label.is_empty() {
                     app.create_label = "Before driver update".into();
                 }
-                app.create_admin = true;
+                // Admin acknowledgement is never pre-checked:
+                // a QA screenshot path must not mint consent.
+                app.create_admin = false;
                 app.focus = Field::Phrase;
             }
             "drive" => app.dialog = Some(Dialog::Drive),
@@ -2937,6 +2979,10 @@ fn main() {
                         Field::Label => {
                             let take = room(&app.create_label);
                             app.create_label.extend(s.chars().take(take));
+                            // Label changed after confirming:
+                            // phrase/admin no longer bind.
+                            app.create_phrase.clear();
+                            app.create_admin = false;
                         }
                         Field::Phrase => {
                             let take = room(&app.create_phrase);
@@ -2956,7 +3002,7 @@ fn main() {
                 Key::Escape => {
                     if app.dialog.is_some() {
                         app.dialog = None;
-                        app.dialog_result = None;
+                        app.clear_create_confirmation();
                     }
                 }
                 Key::Tab => {
@@ -2981,6 +3027,8 @@ fn main() {
                         match app.focus {
                             Field::Label => {
                                 app.create_label.pop();
+                                app.create_phrase.clear();
+                                app.create_admin = false;
                             }
                             Field::Phrase => {
                                 app.create_phrase.pop();
@@ -3068,11 +3116,22 @@ mod render_dest_tests {
 /// (rc101) on a non-UTF8 argument; a usage error is the honest
 /// refusal, so collect via `args_os` and convert explicitly.
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Count/length caps before collecting: unbounded argv must
+    // not be retained (and echoed) whole.
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 64 {
+            return Err("too many arguments".to_string());
+        }
+        if a.len() > 4096 {
+            return Err("argument too long".to_string());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
