@@ -26,14 +26,17 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 79] = [
-    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
-    "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
-    "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
-    "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
-    "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma", "lzo", "apex",
-    "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb", "mobi", "fb2", "lit", "azw",
-    "asar", "nsp", "chd",
+#[rustfmt::skip]
+const ARCHIVE_EXTS: [&str; 99] = [
+    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso",
+    "deb", "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2",
+    "tbz", "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br",
+    "docx", "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg",
+    "appx", "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma",
+    "lzo", "apex", "capex", "msu", "xbps", "pk3", "pk4", "vpk", "chm", "ddeb", "mobi", "fb2",
+    "lit", "azw", "asar", "nsp", "chd", "xci", "flatpak", "appimage", "vdi", "qcow2", "sit",
+    "zoo", "pea", "mpkg", "tipa", "rpa", "wbfs", "rvz", "3ds", "unitypackage", "sparseimage",
+    "swm", "arc", "cb7", "lha",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -72,6 +75,39 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     // Fullwidth dot/digit/letter spellings and Unicode
     // trailing spaces are the volume name other
     // toolchains normalize; judge the normalized form.
+    // A single decorated digit suffix (`a.zip.\u{278a}`)
+    // normalizes to one ASCII digit, which the numeric
+    // branch rightly refuses as ambiguous plain spelling;
+    // the decorated form itself is the volume marker.
+    if let Some((stem, suffix)) = file_name.rsplit_once('.') {
+        let mut chars = suffix.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            let cp = c as u32;
+            let digit = match cp {
+                0x2460..=0x2468 => Some(cp - 0x2460 + 1),
+                0x2474..=0x247c => Some(cp - 0x2474 + 1),
+                0x24f5..=0x24fd => Some(cp - 0x24f5 + 1),
+                0x2776..=0x277f => Some(cp - 0x2776 + 1),
+                0x2780..=0x2789 => Some(cp - 0x2780 + 1),
+                0x278a..=0x2793 => Some(cp - 0x278a + 1),
+                0x1fbf0..=0x1fbf9 => Some(cp - 0x1fbf0),
+                0xff10..=0xff19 => Some(cp - 0xff10),
+                0x2080..=0x2089 => Some(cp - 0x2080),
+                0x1d7ce..=0x1d7ff => Some((cp - 0x1d7ce) % 10),
+                _ => None,
+            };
+            if let Some(digit) = digit {
+                if has_archive_ext(stem) {
+                    return Some(SplitVolume {
+                        scheme: "numeric suffix (<archive>.NNN)",
+                        index: Some(digit),
+                        is_first: digit == 1,
+                        base_name: stem.to_string(),
+                    });
+                }
+            }
+        }
+    }
     let mut normalized = String::with_capacity(file_name.len());
     for c in file_name.chars() {
         let cp = c as u32;
@@ -111,6 +147,22 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
             '\u{24f5}'..='\u{24fd}' => char::from_u32(cp - 0x24f5 + '1' as u32).unwrap_or(c),
             '\u{2776}'..='\u{277f}' => char::from_u32(cp - 0x2776 + '1' as u32).unwrap_or(c),
             '\u{2780}'..='\u{2789}' => char::from_u32(cp - 0x2780 + '1' as u32).unwrap_or(c),
+            '\u{247d}'..='\u{2487}' => {
+                // Parenthesized ten..twenty: multi-digit.
+                normalized.push_str(&(cp - 0x247d + 10).to_string());
+                continue;
+            }
+            '\u{24fe}' => {
+                normalized.push_str("10");
+                continue;
+            }
+            '\u{278a}'..='\u{2793}' => char::from_u32(cp - 0x278a + '1' as u32).unwrap_or(c),
+            '\u{1d7ce}'..='\u{1d7ff}' => {
+                // Math digit alphabets, five rows of ten.
+                normalized.push(char::from_u32((cp - 0x1d7ce) % 10 + '0' as u32).unwrap_or(c));
+                continue;
+            }
+            '\u{1fbf0}'..='\u{1fbf9}' => char::from_u32(cp - 0x1fbf0 + '0' as u32).unwrap_or(c),
             '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
             _ => c,
         });

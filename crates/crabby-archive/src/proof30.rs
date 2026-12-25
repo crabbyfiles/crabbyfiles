@@ -253,10 +253,7 @@ fn proof30_sevenzip_substream_count_cap() {
         probe_archive("x.7z", &data).warnings
     );
     // A merely large count past the entry cap.
-    let data = streams_files30(
-        Some(&[0x0d, 0xc0, 0x40, 0x42, 0x0f]),
-        &files30(&["a.txt"], None),
-    );
+    let data = streams_files30(Some(&[0x0d, 0xcf, 0x41, 0x42]), &files30(&["a.txt"], None));
     assert!(
         warn30("x.7z", &data, &["substream count", "substreams, past"]),
         "7z over-cap substream count probed clean: {:?}",
@@ -386,9 +383,9 @@ fn proof30_rar5_locator_offsets_land_on_service_headers() {
     );
     // Quick-open offset landing on a file header.
     let main = rar5_main_locator30(0x01, &[0]);
-    let file_at = 8 + main.len() as u64;
+    let file_at = main.len() as u64;
     let main = rar5_main_locator30(0x01, &[file_at]);
-    assert_eq!(8 + main.len() as u64, file_at);
+    assert_eq!(main.len() as u64, file_at);
     let data = rar5_30(vec![main, file.clone(), qo.clone(), end.clone()]);
     assert!(
         warn30("x.rar", &data, &["locator offset", "locator quick-open"]),
@@ -398,7 +395,7 @@ fn proof30_rar5_locator_offsets_land_on_service_headers() {
     // Recovery offset landing on the quick-open header,
     // and quick-open offset landing on the comment header.
     let main = rar5_main_locator30(0x02, &[0]);
-    let qo_at = 8 + main.len() as u64 + file.len() as u64;
+    let qo_at = main.len() as u64 + file.len() as u64;
     let main = rar5_main_locator30(0x02, &[qo_at]);
     let data = rar5_30(vec![main, file.clone(), qo.clone(), end.clone()]);
     assert!(
@@ -407,7 +404,7 @@ fn proof30_rar5_locator_offsets_land_on_service_headers() {
         probe_archive("x.rar", &data).warnings
     );
     let main = rar5_main_locator30(0x01, &[0]);
-    let cmt_at = 8 + main.len() as u64 + file.len() as u64;
+    let cmt_at = main.len() as u64 + file.len() as u64;
     let main = rar5_main_locator30(0x01, &[cmt_at]);
     let data = rar5_30(vec![main, file, cmt, qo, end]);
     assert!(
@@ -425,7 +422,7 @@ fn rar5_locator_agreeing_offset_not_flagged30() {
     let file = rar5_block30(2, &rar5_file_fields30(b"a.txt"), &[], &[]);
     let qo = rar5_block30(3, &rar5_file_fields30(b"QO"), &[], &[]);
     let main = rar5_main_locator30(0x01, &[0]);
-    let qo_at = 8 + main.len() as u64 + file.len() as u64;
+    let qo_at = main.len() as u64 + file.len() as u64;
     let main = rar5_main_locator30(0x01, &[qo_at]);
     let data = rar5_30(vec![main, file, qo, end]);
     assert!(
@@ -511,7 +508,8 @@ fn boot30(data: &mut [u8]) {
     let cat = 20 * 2048;
     data[cat] = 1; // validation header id
     data[cat + 1] = 0; // platform x86
-    data[cat + 28..cat + 32].copy_from_slice(&[0xaa, 0x55, 0x55, 0xaa]);
+    data[cat + 30] = 0x55;
+    data[cat + 31] = 0xaa;
     // Checksum word makes the 16 words sum to zero.
     let sum: u32 = (0..16)
         .map(|i| u16::from_le_bytes([data[cat + i * 2], data[cat + i * 2 + 1]]) as u32)
