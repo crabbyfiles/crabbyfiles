@@ -709,13 +709,16 @@ impl Settings {
         set("appearance.taskbar_pct", i(self.taskbar_pct));
         set("appearance.sidebar_pct", i(self.sidebar_pct));
         set("appearance.density_preset", s(&self.density_preset));
-        // Mirror to Explorer's preset key (shared file).
+        // Mirror to Explorer's preset key (shared file), from
+        // the actual sliders: an imported/hand-edited label
+        // can disagree with them, and Explorer must follow
+        // what is really in effect.
         set(
             "appearance.density",
-            s(match self.density_preset.as_str() {
-                "compact" => "compact",
-                "spacious" | "large" => "spacious",
-                _ => "comfortable",
+            s(match self.density().density_preset() {
+                crabby_suite_ui::Density::Compact => "compact",
+                crabby_suite_ui::Density::Spacious => "spacious",
+                crabby_suite_ui::Density::Comfortable => "comfortable",
             }),
         );
         set(
@@ -787,6 +790,16 @@ impl Settings {
     }
     pub fn publish_density(&self) {
         crabby_suite_ui::set_density(self.density());
+    }
+    /// The preset label is derived from the sliders, never an
+    /// independent preference: fine-tuning any slider off a
+    /// preset reads "custom", landing exactly on one reads
+    /// that preset. Every slider mutation syncs through here
+    /// so the Density row, the agent descriptor, and the
+    /// Explorer mirror cannot claim a preset the sliders no
+    /// longer match.
+    fn sync_density_preset(&mut self) {
+        self.density_preset = self.density().preset_name().into();
     }
 }
 
@@ -3189,7 +3202,11 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 "Density",
                 "Compact to Large; sliders fine-tune",
                 &DENSITY_PRESETS,
-                &s.density_preset,
+                // Effective preset from the sliders, like the
+                // Wi-Fi/Bluetooth rows under airplane mode: a
+                // stored label that disagrees (import/hand
+                // edit) must not render as the current density.
+                s.density().preset_name(),
             ),
             slider(
                 "personalization.ui_scale",
@@ -3922,18 +3939,19 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
         }
         ("accessibility.text_scale", Action::Step(d)) => {
             s.text_scale_pct = slider_clamp(s.text_scale_pct as i64 + d as i64 * 5, 80, 225, 5);
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Text size {}%", s.text_scale_pct))
         }
         ("personalization.ui_scale", Action::Step(d)) => {
             s.ui_scale_pct = slider_clamp(s.ui_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("UI scale {}%", s.ui_scale_pct))
         }
         ("personalization.padding", Action::Step(d)) => {
             s.padding_pct = slider_clamp(s.padding_pct as i64 + d as i64 * 5, 60, 160, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (
                 Effect::None,
@@ -3942,24 +3960,25 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
         }
         ("personalization.icon_scale", Action::Step(d)) => {
             s.icon_scale_pct = slider_clamp(s.icon_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Icon size {}%", s.icon_scale_pct))
         }
         ("personalization.radius", Action::Step(d)) => {
             s.radius_pct = slider_clamp(s.radius_pct as i64 + d as i64 * 10, 0, 200, 10);
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Corner radius {}%", s.radius_pct))
         }
         ("personalization.taskbar_size", Action::Step(d)) => {
             s.taskbar_pct = slider_clamp(s.taskbar_pct as i64 + d as i64 * 5, 75, 150, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Taskbar size {}%", s.taskbar_pct))
         }
         ("personalization.sidebar_size", Action::Step(d)) => {
             s.sidebar_pct = slider_clamp(s.sidebar_pct as i64 + d as i64 * 5, 75, 150, 5);
-            s.density_preset = s.density().preset_name().into();
+            s.sync_density_preset();
             s.publish_density();
             (Effect::None, format!("Sidebar width {}%", s.sidebar_pct))
         }
@@ -4248,6 +4267,8 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
             if let Some(v) = TEXT_SCALES.get(i) {
                 s.text_scale_pct = *v;
             }
+            s.sync_density_preset();
+            s.publish_density();
             (Effect::None, format!("Text size {}%", s.text_scale_pct))
         }
         "personalization.theme" => {
@@ -4406,7 +4427,7 @@ pub fn apply_choice_value(s: &mut Settings, id: &str, value: &str) -> String {
 }
 /// Direct percent set for steppers (agent API).
 pub fn set_stepper_value(s: &mut Settings, id: &str, pct_value: u8) -> Option<Effect> {
-    match id {
+    let effect = match id {
         "display.brightness" => {
             s.brightness_pct = pct_value.min(100);
             Some(Effect::Brightness)
@@ -4458,7 +4479,22 @@ pub fn set_stepper_value(s: &mut Settings, id: &str, pct_value: u8) -> Option<Ef
             Some(Effect::None)
         }
         _ => None,
+    };
+    // Agent path, same rule as the GUI sliders: the preset
+    // label follows the sliders it describes.
+    if matches!(
+        id,
+        "accessibility.text_scale"
+            | "personalization.ui_scale"
+            | "personalization.padding"
+            | "personalization.icon_scale"
+            | "personalization.radius"
+            | "personalization.taskbar_size"
+            | "personalization.sidebar_size"
+    ) {
+        s.sync_density_preset();
     }
+    effect
 }
 
 /// Slider range (lo, hi, step) for a stepper row id, for bar-click
@@ -4946,7 +4982,20 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "personalization.theme" => s.theme = d.theme,
         "personalization.accent" => s.accent = d.accent,
         "personalization.wallpaper" => s.wallpaper = d.wallpaper,
-        "personalization.density_preset" => s.density_preset = d.density_preset,
+        "personalization.density_preset" => {
+            // The preference is the slider set, not just its
+            // label: resetting it restores the default density
+            // values, not spacious sliders under a Default row.
+            s.ui_scale_pct = d.ui_scale_pct;
+            s.text_scale_pct = d.text_scale_pct;
+            s.padding_pct = d.padding_pct;
+            s.icon_scale_pct = d.icon_scale_pct;
+            s.radius_pct = d.radius_pct;
+            s.taskbar_pct = d.taskbar_pct;
+            s.sidebar_pct = d.sidebar_pct;
+            s.density_preset = d.density_preset;
+            s.publish_density();
+        }
         "personalization.ui_scale" => s.ui_scale_pct = d.ui_scale_pct,
         "personalization.padding" => s.padding_pct = d.padding_pct,
         "personalization.icon_scale" => s.icon_scale_pct = d.icon_scale_pct,
@@ -4984,6 +5033,19 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "accessibility.sticky_keys" => s.sticky_keys = d.sticky_keys,
         "accessibility.screen_reader" => s.screen_reader = d.screen_reader,
         _ => return false,
+    }
+    if matches!(
+        id,
+        "accessibility.text_scale"
+            | "personalization.ui_scale"
+            | "personalization.padding"
+            | "personalization.icon_scale"
+            | "personalization.radius"
+            | "personalization.taskbar_size"
+            | "personalization.sidebar_size"
+    ) {
+        s.sync_density_preset();
+        s.publish_density();
     }
     true
 }
@@ -7012,6 +7074,111 @@ mod tests {
         // Normal state keeps the confirmation gate.
         s.airplane_mode = false;
         assert!(confirmation_for("bluetooth.enabled", Action::Toggle, &s, &snap).is_some());
+    }
+
+    #[test]
+    fn density_preset_label_follows_sliders_on_every_surface() {
+        // Five GUI sliders already recompute the preset label
+        // (fine-tuning a preset reads "custom"), but text size
+        // and corner radius did not, the text-size choice did
+        // not, and the agent stepper path recomputed for none
+        // of them: the Density row (and the Explorer
+        // appearance.density mirror) kept claiming the old
+        // preset for sliders that no longer match it.
+        let mut s = Settings::default();
+        apply(&mut s, "accessibility.text_scale", Action::Step(1));
+        assert_eq!(s.density_preset, "custom", "text step");
+        let mut s = Settings::default();
+        apply(&mut s, "personalization.radius", Action::Step(1));
+        assert_eq!(s.density_preset, "custom", "radius step");
+        let mut s = Settings::default();
+        apply(&mut s, "accessibility.text_scale", Action::Choice(3));
+        assert_eq!(s.text_scale_pct, 130);
+        assert_eq!(s.density_preset, "custom", "text choice");
+        // Agent stepper: away from a preset and back onto one.
+        let mut s = Settings::default();
+        assert!(set_stepper_value(&mut s, "personalization.ui_scale", 125).is_some());
+        assert_eq!(s.density_preset, "custom", "agent ui_scale");
+        for (id, v) in [
+            ("accessibility.text_scale", 110),
+            ("personalization.padding", 125),
+            ("personalization.icon_scale", 110),
+            ("personalization.radius", 110),
+            ("personalization.taskbar_size", 110),
+            ("personalization.sidebar_size", 110),
+            ("personalization.ui_scale", 100),
+        ] {
+            assert!(set_stepper_value(&mut s, id, v).is_some(), "{id}");
+        }
+        assert_eq!(s.density_preset, "spacious", "agent sliders reach spacious");
+    }
+
+    #[test]
+    fn density_preset_reset_and_row_follow_actual_sliders() {
+        // Resetting the Density preference reset only its label:
+        // sliders stayed spacious under a "Default" row.
+        // Resetting one slider likewise left the old preset
+        // label on sliders that no longer match it.
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        let spacious = DENSITY_PRESETS
+            .iter()
+            .position(|p| *p == "spacious")
+            .unwrap();
+        apply(
+            &mut s,
+            "personalization.density_preset",
+            Action::Choice(spacious),
+        );
+        assert_eq!(s.density_preset, "spacious");
+        assert!(reset_setting(&mut s, "personalization.density_preset"));
+        assert_eq!(s, Settings::default(), "density reset restores sliders");
+        apply(
+            &mut s,
+            "personalization.density_preset",
+            Action::Choice(spacious),
+        );
+        // "Custom" is an indicator, not a slider set: choosing
+        // it must not claim Custom while sliders stay spacious.
+        let custom = DENSITY_PRESETS.iter().position(|p| *p == "custom").unwrap();
+        let (_, status) = apply(
+            &mut s,
+            "personalization.density_preset",
+            Action::Choice(custom),
+        );
+        assert_eq!(s.density_preset, "spacious", "custom choice: {status}");
+        assert!(
+            status.contains("Spacious"),
+            "custom choice status: {status}"
+        );
+        assert!(reset_setting(&mut s, "personalization.padding"));
+        assert_eq!(s.padding_pct, 100);
+        assert_eq!(s.density_preset, "custom", "single-slider reset");
+        // Imported/hand-edited divergence: stored label says
+        // spacious, sliders are default. The row and the
+        // Explorer mirror must show the effective density.
+        let mut s = Settings::default();
+        s.density_preset = "spacious".into();
+        let row = rows(Category::Personalization, &s, &snap)
+            .into_iter()
+            .find(|r| r.id == "personalization.density_preset")
+            .expect("density row");
+        let RowKind::Choice { options, selected } = row.kind else {
+            panic!("density row is a choice: {:?}", row.kind);
+        };
+        assert_eq!(options[selected], "Default");
+        assert_eq!(
+            s.to_config().get_string("appearance.density"),
+            Some("comfortable")
+        );
+        // And a custom wide padding mirrors as spacious even
+        // when the stored label still says default.
+        s.density_preset = "default".into();
+        s.padding_pct = 130;
+        assert_eq!(
+            s.to_config().get_string("appearance.density"),
+            Some("spacious")
+        );
     }
 
     #[test]
