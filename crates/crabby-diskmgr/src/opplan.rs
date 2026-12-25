@@ -989,6 +989,12 @@ pub struct OperationPlan {
     pub target_index: Option<u32>,
     pub feasible: bool,
     pub execution_enabled: bool,
+    /// Fingerprint of the exact table+geometry this plan was
+    /// built from (see `table_fingerprint`). An executor must
+    /// re-probe and refuse if the current fingerprint differs:
+    /// a stored plan must never run against a swapped or
+    /// repartitioned disk.
+    pub expected_table_fingerprint: String,
     pub blockers: Vec<PlanIssue>,
     pub warnings: Vec<PlanIssue>,
     pub notes: Vec<String>,
@@ -1044,6 +1050,56 @@ impl OperationPlan {
     }
 }
 
+/// Stable fingerprint of a partition table on a specific disk
+/// geometry: kind, disk GUID, CRC verdicts, warnings, and every
+/// partition's index/type/range/name/unique GUID/bootable flag,
+/// plus disk size and sector size. FNV-1a over a canonical
+/// encoding — corruption/staleness detection, not a MAC.
+pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_size: u64) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(table.kind.as_bytes());
+    mix(table.disk_guid.as_deref().unwrap_or("").as_bytes());
+    mix(format!("{:?}/{:?}", table.header_crc_ok, table.entries_crc_ok).as_bytes());
+    mix(&disk_size_bytes.to_le_bytes());
+    mix(&sector_size.to_le_bytes());
+    for w in &table.warnings {
+        mix(w.as_bytes());
+    }
+    let mut parts: Vec<&TablePartition> = table.partitions.iter().collect();
+    parts.sort_by_key(|p| (p.index, p.first_lba, p.last_lba));
+    for part in parts {
+        mix(&part.index.to_le_bytes());
+        mix(part.type_name.as_bytes());
+        mix(&part.first_lba.to_le_bytes());
+        mix(&part.last_lba.to_le_bytes());
+        mix(part.name.as_bytes());
+        mix(part.unique_guid.as_deref().unwrap_or("").as_bytes());
+        mix(&[part.bootable as u8]);
+    }
+    format!("{h:016x}")
+}
+
+/// True only if `plan` was built from exactly this table and
+/// geometry. Executors must re-probe, call this, and re-plan on
+/// mismatch — never execute a stored plan directly.
+pub fn plan_matches_table(
+    plan: &OperationPlan,
+    table: &PartitionTable,
+    disk_size_bytes: u64,
+    sector_size: u64,
+) -> bool {
+    !plan.expected_table_fingerprint.is_empty()
+        && plan.expected_table_fingerprint == table_fingerprint(table, disk_size_bytes, sector_size)
+}
+
 fn step(kind: PlanStepKind, description: String) -> PlanStep {
     PlanStep {
         order: 0, // renumbered by finish_plan
@@ -1069,6 +1125,7 @@ fn finish_plan(
     consumed_range: Option<SectorRange>,
     max_size_bytes: Option<u64>,
     min_size_bytes: Option<u64>,
+    expected_table_fingerprint: String,
 ) -> OperationPlan {
     for (i, s) in steps.iter_mut().enumerate() {
         s.order = i as u32 + 1;
@@ -1085,6 +1142,7 @@ fn finish_plan(
         target_index,
         feasible: blockers.is_empty(),
         execution_enabled: DESTRUCTIVE_ACTIONS_ENABLED,
+        expected_table_fingerprint,
         blockers,
         warnings,
         notes,
@@ -1162,6 +1220,43 @@ fn common_blockers(
         out.push(PlanIssue::new(
             "table-crc-mismatch",
             "partition table CRC check failed; repair the table before planning changes".into(),
+        ));
+    }
+    // Partial/unmodelled tables must never yield a feasible plan:
+    // a truncated GPT entry array makes live partitions look like
+    // free space, and hybrid/unknown layouts hide partitions the
+    // planner cannot see. Parser warnings are therefore blockers,
+    // not decoration.
+    if !table.warnings.is_empty() {
+        out.push(PlanIssue::new(
+            "table-warnings",
+            format!(
+                "partition table parse reported {} warning(s) (first: {});                  refusing to plan changes on a partial or unmodelled table",
+                table.warnings.len(),
+                table.warnings[0]
+            ),
+        ));
+    }
+    match analysis.table_kind {
+        TableKind::Gpt | TableKind::Hybrid => {
+            if table.header_crc_ok != Some(true) || table.entries_crc_ok != Some(true) {
+                out.push(PlanIssue::new(
+                    "table-crc-unverified",
+                    "GPT header/entries CRC not verified; refusing to plan changes".into(),
+                ));
+            }
+        }
+        TableKind::Unknown => out.push(PlanIssue::new(
+            "unknown-table-kind",
+            "unrecognised partition table kind; refusing to plan changes".into(),
+        )),
+        TableKind::Mbr => {}
+    }
+    if analysis.table_kind == TableKind::Hybrid {
+        out.push(PlanIssue::new(
+            "hybrid-table",
+            "hybrid MBR: MBR-side partitions are not modelled and may hide in gaps;              refusing to plan changes"
+                .into(),
         ));
     }
     if overlap_blocks && !analysis.overlaps.is_empty() {
@@ -1633,6 +1728,7 @@ pub fn plan_create_with_options(
         None,
         max_size_bytes,
         None,
+        table_fingerprint(table, disk_size_bytes, sector_size),
     )
 }
 
@@ -1846,6 +1942,7 @@ pub fn plan_delete(
         None,
         None,
         None,
+        table_fingerprint(table, disk_size_bytes, sector_size),
     )
 }
 
@@ -2260,6 +2357,7 @@ pub fn plan_resize(
         consumed,
         max_size_bytes,
         min_size_bytes,
+        table_fingerprint(table, disk_size_bytes, sector_size),
     )
 }
 
@@ -2559,12 +2657,16 @@ mod tests {
         }
     }
     fn table(kind: &'static str, partitions: Vec<TablePartition>) -> PartitionTable {
+        // A clean GPT fixture carries verified CRCs, as the real
+        // parser reports for an intact table; unverified CRC is
+        // now a planner blocker (tested separately).
+        let crc = if kind == "MBR" { None } else { Some(true) };
         PartitionTable {
             kind,
             disk_guid: None,
             partitions,
-            header_crc_ok: None,
-            entries_crc_ok: None,
+            header_crc_ok: crc,
+            entries_crc_ok: crc,
             warnings: Vec::new(),
         }
     }
@@ -3237,5 +3339,65 @@ mod tests {
         );
         let a = analyze_layout(&t, DISK, SECTOR);
         assert!(a.warnings.iter().any(|w| w.contains("duplicate")));
+    }
+
+    #[test]
+    fn partial_or_unmodelled_tables_never_feasible() {
+        let req = CreateRequest::new(
+            SectorRange::new(43_008, 61_439),
+            8 * MIB,
+            "Linux filesystem",
+        );
+        // Parser warnings (truncated entries, ghost, overlap...)
+        // block, even when geometry looks clean.
+        let mut t = gpt_two();
+        t.warnings
+            .push("GPT entry array truncated in supplied bytes".into());
+        let plan = plan_create(&t, DISK, SECTOR, &req);
+        assert!(
+            !plan.feasible && plan.has_blocker("table-warnings"),
+            "{}",
+            plan.summary()
+        );
+        // Unverified GPT CRC blocks.
+        let mut t = gpt_two();
+        t.entries_crc_ok = None;
+        let plan = plan_create(&t, DISK, SECTOR, &req);
+        assert!(!plan.feasible && plan.has_blocker("table-crc-unverified"));
+        // Hybrid and unknown kinds block.
+        let mut t = gpt_two();
+        t.kind = "hybrid";
+        let plan = plan_create(&t, DISK, SECTOR, &req);
+        assert!(!plan.feasible && plan.has_blocker("hybrid-table"));
+        let t = table("unknown", vec![]);
+        let plan = plan_create(&t, DISK, SECTOR, &req);
+        assert!(!plan.feasible && plan.has_blocker("unknown-table-kind"));
+    }
+
+    #[test]
+    fn plan_fingerprint_binds_table_and_geometry() {
+        let t = gpt_two();
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(
+                SectorRange::new(43_008, 61_439),
+                8 * MIB,
+                "Linux filesystem",
+            ),
+        );
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(plan_matches_table(&plan, &t, DISK, SECTOR));
+        // Repartitioned / swapped disk: fingerprint differs.
+        let mut other = gpt_two();
+        other.partitions[1].last_lba += 2048;
+        assert!(!plan_matches_table(&plan, &other, DISK, SECTOR));
+        // Same table, different geometry.
+        assert!(!plan_matches_table(&plan, &t, DISK * 2, SECTOR));
+        assert!(!plan_matches_table(&plan, &t, DISK, 4096));
+        // Delete/resize plans carry fingerprints too.
+        let del = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan_matches_table(&del, &t, DISK, SECTOR));
     }
 }

@@ -578,8 +578,10 @@ pub(crate) fn sample_macos() -> DiskSnapshot {
             4 * 1024 * 1024,
         )
         .ok()?;
-        out.success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        // Truncated output is a partial device list: parsing it
+        // as complete could hide the very disk a confirmation
+        // names. Refuse it like a failed run.
+        (out.success() && !out.truncated).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let Some(list) = run(&["list"]) else {
         return DiskSnapshot {
@@ -594,23 +596,38 @@ pub(crate) fn sample_macos() -> DiskSnapshot {
     // handful of partitions; cap defensively).
     let disks = parse_diskutil_list(&list);
     let mut infos = Vec::new();
+    let mut skipped = 0usize;
     for disk in &disks {
-        if infos.len() >= 64 {
-            break;
-        }
-        if let Some(text) = run(&["info", &disk.name]) {
-            infos.push(parse_diskutil_info(&text));
-        }
-        for part in &disk.partitions {
+        for name in std::iter::once(&disk.name).chain(disk.partitions.iter().map(|part| &part.name))
+        {
             if infos.len() >= 64 {
-                break;
+                skipped += 1;
+                continue;
             }
-            if let Some(text) = run(&["info", &part.name]) {
-                infos.push(parse_diskutil_info(&text));
+            match run(&["info", name]) {
+                Some(text) => {
+                    let info = parse_diskutil_info(&text);
+                    // Bind response to request: device numbers are
+                    // reused on eject/attach between list and info,
+                    // so a response naming another identifier must
+                    // not refine this device.
+                    if info.identifier == *name {
+                        infos.push(info);
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                None => skipped += 1,
             }
         }
     }
-    snapshot_from_diskutil(&list, &infos)
+    let mut snap = snapshot_from_diskutil(&list, &infos);
+    if skipped > 0 {
+        snap.warnings.push(format!(
+            "{skipped} diskutil info result(s) missing, capped, truncated, or              mismatched; mount/read-only state for those devices is unmeasured"
+        ));
+    }
+    snap
 }
 
 #[cfg(windows)]
