@@ -878,7 +878,7 @@ pub fn write_config_document(cfg: &Config) -> std::io::Result<()> {
     write_config_atomic(&Settings::file_path(), cfg)
 }
 
-fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
+pub(crate) fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -1065,10 +1065,13 @@ pub fn parse_display_mode(modes: &str) -> Option<String> {
 }
 
 pub fn backlight_pct(brightness: u64, max: u64) -> Option<u8> {
-    if max == 0 {
+    // Brightness past max is incoherent, not 100%
+    // (proof19): refuse rather than clamp a forged or
+    // broken readout into full brightness.
+    if max == 0 || brightness > max {
         return None;
     }
-    Some(((brightness.min(max) as u128 * 100 + max as u128 / 2) / max as u128) as u8)
+    Some(((brightness as u128 * 100 + max as u128 / 2) / max as u128) as u8)
 }
 
 /// `/proc/asound/cards`: lines like ` 0 [PCH ]: HDA-Intel - HDA Intel PCH`.
@@ -1092,79 +1095,198 @@ pub fn parse_asound_cards(text: &str) -> Vec<String> {
 }
 
 pub fn parse_resolv(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect()
+    // Exact keyword + a single parseable IP (proof19):
+    // "nameserverXYZ" and "999.1.1.1" are not DNS servers.
+    // Deduped and capped.
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("nameserver") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let mut tokens = rest.split_whitespace();
+        let (Some(ip), None) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if ip.parse::<std::net::IpAddr>().is_ok() && !out.iter().any(|v| v == ip) {
+            out.push(ip.to_string());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Default gateway from `/proc/net/route` (little-endian hex IPv4).
 pub fn parse_default_gateway(text: &str) -> Option<String> {
-    for line in text.lines().skip(1) {
+    // Mask and metric matter (proof19): destination 0 with
+    // a non-zero mask is not a default route, and the
+    // kernel picks the lowest metric, not the first line.
+    // Equal-metric defaults via different gateways are
+    // ambiguous and claim neither.
+    let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
+    for line in text.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 3 && f[1] == "00000000" && f[2] != "00000000" {
-            let v = u32::from_str_radix(f[2], 16).ok()?;
-            return Some(format!(
-                "{}.{}.{}.{}",
-                v & 0xff,
-                (v >> 8) & 0xff,
-                (v >> 16) & 0xff,
-                (v >> 24) & 0xff
-            ));
+        if f.len() < 8 || f[0] == "Iface" {
+            continue;
+        }
+        if f[1] != "00000000" || f[7] != "00000000" {
+            continue;
+        }
+        if f[2].len() != 8 || !f[2].bytes().all(|b| b.is_ascii_hexdigit()) || f[2] == "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(f[3], 16) else {
+            continue;
+        };
+        if flags & 0x1 == 0 {
+            continue;
+        }
+        let metric_ok = !f[6].is_empty()
+            && f[6].bytes().all(|b| b.is_ascii_digit())
+            && !(f[6].len() > 1 && f[6].starts_with('0'));
+        if !metric_ok {
+            continue;
+        }
+        let Ok(metric) = f[6].parse::<u32>() else {
+            continue;
+        };
+        let v = u32::from_str_radix(f[2], 16).ok()?;
+        let gateway = format!(
+            "{}.{}.{}.{}",
+            v & 0xff,
+            (v >> 8) & 0xff,
+            (v >> 16) & 0xff,
+            (v >> 24) & 0xff
+        );
+        match &best {
+            None => best = Some((metric, gateway)),
+            Some((m, _)) if metric < *m => {
+                best = Some((metric, gateway));
+                ambiguous = false;
+            }
+            Some((m, g)) if metric == *m && *g != gateway => ambiguous = true,
+            _ => {}
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, g)| g)
+    }
 }
 
 /// Human accounts from `/etc/passwd` (uid 1000..60000, real shell).
 pub fn parse_passwd(text: &str) -> Vec<Account> {
+    // Exactly seven fields and canonical ids (proof19):
+    // a garbage gid must not become root group 0, and a
+    // duplicate name/uid claims its identity first.
+    let canonical = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
     let mut out = Vec::new();
+    let mut claimed_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut claimed_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for line in text.lines() {
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 7 {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Ok(uid) = f[2].parse::<u32>() else {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let name_claimed = !claimed_names.insert(f[0]);
+        let ids = match (canonical(f[2]), canonical(f[3])) {
+            (Some(uid), Some(gid)) => Some((uid, gid)),
+            _ => None,
+        };
+        let uid_claimed = match ids {
+            Some((uid, _)) => !claimed_uids.insert(uid),
+            None => false,
+        };
+        if f.len() != 7 || name_claimed || uid_claimed {
+            continue;
+        }
+        let Some((uid, gid)) = ids else {
             continue;
         };
-        let shell = f[6].trim();
-        if !(1000..60000).contains(&uid) || shell.ends_with("nologin") || shell.ends_with("/false")
+        let shell = f[6];
+        if f[0].is_empty()
+            || f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            || !(1000..60000).contains(&uid)
+            || shell.is_empty()
+            || shell.chars().any(|c| c.is_control() || c.is_whitespace())
+            || shell.ends_with("nologin")
+            || shell.ends_with("/false")
         {
             continue;
         }
         out.push(Account {
             name: f[0].to_string(),
             uid,
-            gid: f[3].parse().unwrap_or(0),
+            gid,
             gecos: f[4].split(',').next().unwrap_or("").trim().to_string(),
             home: f[5].to_string(),
             shell: shell.to_string(),
         });
     }
     out.sort_by_key(|a| a.uid);
+    out.truncate(512);
     out
 }
 
 /// Groups a user belongs to from `/etc/group`, plus admin membership
 /// (sudo/wheel/admin). Primary group is resolved by the caller.
 pub fn parse_groups(text: &str, user: &str) -> (Vec<String>, bool) {
-    let mut groups = Vec::new();
+    // An empty user is nobody (proof19): "".split(',')
+    // yielded [""] and reported sudo membership. Exactly
+    // four fields, canonical gid, and a duplicated admin
+    // group poisons the admin claim instead of unioning.
+    if user.is_empty() || user.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return (Vec::new(), false);
+    }
+    let mut groups: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut admin = false;
+    let mut admin_poisoned = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 {
+        if f.len() != 4
+            || f[0].is_empty()
+            || f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            || f[2].is_empty()
+            || !f[2].bytes().all(|b| b.is_ascii_digit())
+            || (f[2].len() > 1 && f[2].starts_with('0'))
+        {
             continue;
         }
-        if f[3].split(',').any(|m| m.trim() == user) {
+        let is_admin_group = matches!(f[0], "sudo" | "wheel" | "admin");
+        if !seen.insert(f[0]) {
+            if is_admin_group {
+                admin_poisoned = true;
+            }
+            continue;
+        }
+        if f[3].split(',').any(|m| m == user) {
             groups.push(f[0].to_string());
-            if matches!(f[0], "sudo" | "wheel" | "admin") {
+            if is_admin_group {
                 admin = true;
             }
         }
     }
     groups.sort();
-    (groups, admin)
+    (groups, admin && !admin_poisoned)
 }
 
 pub fn parse_os_release(text: &str) -> Option<String> {
@@ -1176,11 +1298,27 @@ pub fn parse_os_release(text: &str) -> Option<String> {
 }
 
 pub fn parse_uptime(text: &str) -> u64 {
-    text.split_whitespace()
-        .next()
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|v| v as u64)
-        .unwrap_or(0)
+    // Canonical /proc decimal only (proof19): "inf"
+    // saturated to u64::MAX and "-5" read as a reading.
+    let Some(first) = text.split_whitespace().next() else {
+        return 0;
+    };
+    let (whole, frac) = match first.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (first, None),
+    };
+    let plain = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && !(whole.len() > 1 && whole.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !plain {
+        return 0;
+    }
+    match first.parse::<f64>() {
+        // Beyond a century is corrupt, not uptime.
+        Ok(v) if v.is_finite() && (0.0..=100.0 * 365.25 * 86_400.0).contains(&v) => v as u64,
+        _ => 0,
+    }
 }
 
 pub fn format_uptime(secs: u64) -> String {
@@ -1253,9 +1391,41 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A mime type safe to write as a mimeapps.list key: exactly
+/// `type/subtype`, each an RFC 6838 restricted name (starts
+/// alphanumeric, then alphanumerics or `!#$&^_.+-`). Anything
+/// else — empty, a second `/`, `=`, `;`, brackets, whitespace
+/// or controls — is injection-shaped in an INI-like file: a
+/// newline or `=` in the key would forge a second default.
+fn valid_mime_type(mime: &str) -> bool {
+    let Some((ty, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    !subtype.contains('/')
+        && [ty, subtype].iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 127
+                && part
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && part.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+                })
+        })
+}
+
 /// Set (or with `None`, remove) one mimeapps.list default, preserving
 /// every other line. Creates the section when missing.
+/// Injection-shaped inputs (proof27) — a mime key that is not
+/// a plain `type/subtype`, or a desktop id that is not a plain
+/// file stem per [`valid_desktop_id`] — return `text`
+/// unchanged, so nothing is written under a forged key/value.
 pub fn mimeapps_set(text: &str, mime: &str, desktop_id: Option<&str>) -> String {
+    if !valid_mime_type(mime) || desktop_id.is_some_and(|id| !valid_desktop_id(id)) {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_defaults = false;
     let mut done = false;
@@ -1305,31 +1475,68 @@ pub fn mimeapps_set(text: &str, mime: &str, desktop_id: Option<&str>) -> String 
 /// One autostart `.desktop` file. Enabled unless Hidden=true or
 /// X-GNOME-Autostart-enabled=false (freedesktop conventions).
 pub fn parse_autostart(text: &str, file: &str) -> Option<StartupEntry> {
+    // Fail closed (proof19): booleans are recognised
+    // case-insensitively and anything else refuses the
+    // entry (Hidden=TRUE used to stay enabled); Type must
+    // be exactly Application and Exec non-empty, or the
+    // entry is not startable; duplicate singleton keys or
+    // a repeated [Desktop Entry] group refuse.
     let mut in_entry = false;
+    let mut seen_entry = false;
     let (mut name, mut exec, mut typ) = (String::new(), String::new(), String::new());
+    let mut seen: Vec<&str> = Vec::new();
     let mut enabled = true;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
+            if line == "[Desktop Entry]" {
+                if seen_entry {
+                    return None;
+                }
+                seen_entry = true;
+            }
             in_entry = line == "[Desktop Entry]";
             continue;
         }
-        if !in_entry || line.starts_with('#') {
+        if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            continue;
+            return None;
         };
-        match (k.trim(), v.trim()) {
-            ("Name", v) if name.is_empty() => name = v.to_string(),
-            ("Exec", v) => exec = v.to_string(),
-            ("Type", v) => typ = v.to_string(),
-            ("Hidden", "true") => enabled = false,
-            ("X-GNOME-Autostart-enabled", "false") => enabled = false,
+        let (k, v) = (k.trim(), v.trim());
+        if matches!(
+            k,
+            "Name" | "Exec" | "Type" | "Hidden" | "X-GNOME-Autostart-enabled"
+        ) {
+            if seen.contains(&k) {
+                return None;
+            }
+            seen.push(k);
+        }
+        match k {
+            "Name" => name = v.to_string(),
+            "Exec" => exec = v.to_string(),
+            "Type" => typ = v.to_string(),
+            "Hidden" => match v.to_ascii_lowercase().as_str() {
+                "true" => enabled = false,
+                "false" => {}
+                _ => return None,
+            },
+            "X-GNOME-Autostart-enabled" => match v.to_ascii_lowercase().as_str() {
+                "false" => enabled = false,
+                "true" => {}
+                _ => return None,
+            },
             _ => {}
         }
     }
-    if name.is_empty() || (!typ.is_empty() && typ != "Application") {
+    if name.is_empty()
+        || name.chars().any(|c| c.is_control())
+        || typ != "Application"
+        || exec.is_empty()
+        || exec.chars().any(|c| c.is_control())
+    {
         return None;
     }
     Some(StartupEntry {
@@ -1340,9 +1547,32 @@ pub fn parse_autostart(text: &str, file: &str) -> Option<StartupEntry> {
     })
 }
 
+/// How many `[Desktop Entry]` group headers `text` carries.
+/// Exactly one is a flippable entry: none means there is no
+/// entry to flip, and a repeat is the corrupt shape
+/// [`parse_autostart`] already refuses.
+fn desktop_entry_groups(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.trim() == "[Desktop Entry]")
+        .count()
+}
+
 /// Flip an autostart entry by rewriting Hidden /
 /// X-GNOME-Autostart-enabled, preserving other lines.
+/// Without exactly one `[Desktop Entry]` group (proof27) the
+/// text comes back unchanged: appending `Hidden=` under some
+/// other group (or nowhere) must not pretend an entry was
+/// flipped, and callers can tell nothing happened.
 pub fn autostart_set_enabled(text: &str, enabled: bool) -> String {
+    if desktop_entry_groups(text) != 1 {
+        return text.to_string();
+    }
+    // An entry parse_autostart refuses (missing Name/Type/Exec,
+    // garbage or duplicated Hidden) must not flip into a
+    // still-unparseable entry under a success report (proof28).
+    if parse_autostart(text, "entry.desktop").is_none() {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_entry = false;
     let mut wrote = false;
@@ -2140,6 +2370,7 @@ pub(crate) fn row_info(id: &str, label: &str, desc: &str, value: String) -> Row 
 pub(crate) fn row_toggle(id: &str, label: &str, desc: &str, on: bool) -> Row {
     toggle(id, label, desc, on)
 }
+#[allow(dead_code)]
 pub(crate) fn row_toggle_locked(id: &str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id: id.into(),
@@ -2160,6 +2391,7 @@ pub(crate) fn row_choice(
 pub(crate) fn row_stepper_pct(id: &str, label: &str, desc: &str, pct: u16) -> Row {
     slider(id, label, desc, pct.min(100), 0, 100)
 }
+#[allow(dead_code)]
 pub(crate) fn row_button(id: &str, label: &str, desc: &str, button: &str, danger: bool) -> Row {
     Row {
         id: id.into(),
@@ -3746,27 +3978,43 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("Airplane mode {}", on_off(s.airplane_mode)),
             )
         }
-        ("personalization.theme", Action::Choice(i)) => {
-            if let Some(v) = THEMES.get(i) {
+        ("personalization.theme", Action::Choice(i)) => match THEMES.get(i) {
+            Some(v) => {
                 s.theme = v.to_string();
+                (Effect::Theme, format!("Theme: {}", title_case(&s.theme)))
             }
-            (Effect::Theme, format!("Theme: {}", title_case(&s.theme)))
-        }
-        ("personalization.accent", Action::Choice(i)) => {
-            if let Some(v) = ACCENTS.get(i) {
-                s.accent = v.to_string();
-            }
-            (Effect::None, format!("Accent: {}", title_case(&s.accent)))
-        }
-        ("personalization.wallpaper", Action::Choice(i)) => {
-            if let Some(v) = WALLPAPERS.get(i) {
-                s.wallpaper = v.to_string();
-            }
-            (
+            // Out-of-range index (proof28): no effect, no
+            // label for a value never chosen.
+            None => (
                 Effect::None,
-                format!("Wallpaper: {}", title_case(&s.wallpaper)),
-            )
-        }
+                format!("Unknown choice for personalization.theme"),
+            ),
+        },
+        ("personalization.accent", Action::Choice(i)) => match ACCENTS.get(i) {
+            Some(v) => {
+                s.accent = v.to_string();
+                (Effect::None, format!("Accent: {}", title_case(&s.accent)))
+            }
+            // Out-of-range index (proof28): no effect, no
+            // label for a value never chosen.
+            None => (
+                Effect::None,
+                format!("Unknown choice for personalization.accent"),
+            ),
+        },
+        ("personalization.wallpaper", Action::Choice(i)) => match WALLPAPERS.get(i) {
+            Some(v) => {
+                s.wallpaper = v.to_string();
+                (
+                    Effect::None,
+                    format!("Wallpaper: {}", title_case(&s.wallpaper)),
+                )
+            }
+            None => (
+                Effect::None,
+                "Unknown choice for personalization.wallpaper".to_string(),
+            ),
+        },
         ("notifications.dnd", Action::Toggle) => {
             s.do_not_disturb = !s.do_not_disturb;
             (
@@ -3856,6 +4104,37 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
 }
 
 fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) {
+    // Out-of-range index (proof28): refuse with no backend
+    // effect instead of silently keeping the old (possibly
+    // forged) value and reporting it as chosen. The agent
+    // path already validates the index; the GUI path must too.
+    let option_count = match id {
+        "personalization.density_preset" => Some(DENSITY_PRESETS.len()),
+        "display.scale" => Some(DISPLAY_SCALES.len()),
+        "display.orientation" => Some(Orientation::ALL.len()),
+        "accessibility.text_scale" => Some(TEXT_SCALES.len()),
+        "personalization.theme" => Some(THEMES.len()),
+        "personalization.accent" => Some(ACCENTS.len()),
+        "personalization.wallpaper" => Some(WALLPAPERS.len()),
+        "power.plan" => Some(POWER_PLANS.len()),
+        "power.lid_action" => Some(LID_ACTIONS.len()),
+        "power.screen_off" => Some(SCREEN_OFF_MINS.len()),
+        "power.sleep" => Some(SLEEP_MINS.len()),
+        "accounts.lock_after" => Some(LOCK_AFTER_MINS.len()),
+        "storage.cleanup_schedule" => Some(CLEANUP_SCHEDULES.len()),
+        "printers.color" => Some(PRINTER_COLORS.len()),
+        "gaming.capture_quality" => Some(CAPTURE_QUALITIES.len()),
+        "time.language" => Some(LANGUAGES.len()),
+        "time.keyboard_layout" => Some(KEYBOARD_LAYOUTS.len()),
+        "time.time_format" => Some(TIME_FORMATS.len()),
+        "time.date_format" => Some(DATE_FORMATS.len()),
+        "time.first_day" => Some(FIRST_DAYS.len()),
+        "update.channel" => Some(UPDATE_CHANNELS.len()),
+        _ => None,
+    };
+    if option_count.is_some_and(|count| i >= count) {
+        return (Effect::None, format!("Unknown choice for {id}"));
+    }
     fn set_str(field: &mut String, options: &[&str], i: usize) -> bool {
         match options.get(i) {
             Some(v) => {
@@ -4254,6 +4533,18 @@ pub fn confirmation_for(
                 "The Bluetooth radio will be unblocked via rfkill when available.".into()
             },
             if s.bluetooth_enabled { "Turn off" } else { "Turn on" },
+            false,
+        ),
+        ("accounts.auto_login", Action::Toggle) if !s.auto_login => c(
+            "Turn on automatic login?",
+            "Anyone with physical access will reach your desktop without a password.".into(),
+            "Turn on",
+            true,
+        ),
+        ("privacy.nearby_discoverable", Action::Toggle) if !s.nearby_discoverable => c(
+            "Make this device discoverable nearby?",
+            "Nearby devices will be able to see and contact this device.".into(),
+            "Make discoverable",
             false,
         ),
         ("privacy.agent_access", Action::Toggle) if !s.agent_access => c(
@@ -4664,13 +4955,12 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> std::io::Result<()> {
 /// Write every mimeapps.list key a role owns in one read/write, so
 /// browser http/https/text/html can never half-apply.
 pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Result<()> {
+    // Same predicates `mimeapps_set` enforces (proof27), so a
+    // refused key/id surfaces here as an error instead of an
+    // unchanged file written back under a success report.
     if mimes.is_empty()
         || !valid_desktop_id(desktop_id)
-        || mimes.iter().any(|m| {
-            m.is_empty()
-                || !m.contains('/')
-                || m.chars().any(|c| c.is_control() || c.is_whitespace())
-        })
+        || mimes.iter().any(|m| !valid_mime_type(m))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -5143,6 +5433,21 @@ pub fn set_startup_enabled(file_name: &str, enabled: bool) -> std::io::Result<()
     }
     let path = autostart_dir().join(file_name);
     let text = std::fs::read_to_string(&path)?;
+    // No single [Desktop Entry] group: nothing can flip, so
+    // refuse instead of writing the unchanged text back as a
+    // success (proof27).
+    if desktop_entry_groups(&text) != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "autostart file has no single [Desktop Entry] group",
+        ));
+    }
+    if parse_autostart(&text, file_name).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "autostart file is not a valid desktop entry",
+        ));
+    }
     std::fs::write(&path, autostart_set_enabled(&text, enabled))
 }
 
@@ -5567,6 +5872,50 @@ impl AgentApi {
         if !desc.writable {
             return Err(format!("{id} is not writable ({})", desc.kind));
         }
+        // The plan is the confirmation surface (proof28): it
+        // must not bless a value set() would refuse. Mirror
+        // set_inner's value validation per kind.
+        match desc.kind {
+            "toggle" => {
+                parse_bool(value)
+                    .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+            }
+            "choice" => {
+                let ok = if is_dynamic_choice(id) {
+                    desc.options
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(value.trim()))
+                        || (id == "time.timezone"
+                            && settings_time_language::valid_timezone(value.trim()))
+                } else {
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .is_ok_and(|i| i < desc.options.len())
+                        || desc.options.iter().any(|o| {
+                            o.eq_ignore_ascii_case(value.trim())
+                                || o.replace(' ', "-").eq_ignore_ascii_case(value.trim())
+                        })
+                };
+                if !ok {
+                    return Err(format!(
+                        "{value} is not an option for {id}: {}",
+                        desc.options.join(", ")
+                    ));
+                }
+            }
+            "stepper" => {
+                let pct: i64 = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
+                if !(0..=100).contains(&pct) {
+                    return Err(format!("percent for {id} out of range: {value}"));
+                }
+            }
+            _ => {}
+        }
         Ok(format!(
             "set {} ({}) from {:?} to {:?}{}",
             desc.id,
@@ -5636,10 +5985,27 @@ impl AgentApi {
         value: &str,
         confirmed: bool,
     ) -> Result<(Effect, String), String> {
-        let result = self.set_inner(id, value, confirmed);
+        let result = self.set_inner(id, value, confirmed, false);
         match &result {
             Ok((_, status)) => self.record("set", id, status.clone(), true),
             Err(e) => self.record("set", id, e.clone(), false),
+        }
+        result
+    }
+
+    /// The user's own set (Settings GUI journal undo/redo
+    /// buttons, confirmed CLI): same validation, writability
+    /// and backend legs as [`AgentApi::set`], but the
+    /// Privacy > Agent access gate does not apply — the user
+    /// acting on their own settings is not an agent. The
+    /// explicit click/`--confirm` is the confirmation, so
+    /// sensitive/consequential ids are treated as confirmed;
+    /// redacted journal entries never reach here.
+    pub fn set_as_user(&mut self, id: &str, value: &str) -> Result<(Effect, String), String> {
+        let result = self.set_inner(id, value, true, true);
+        match &result {
+            Ok((_, status)) => self.record("set_as_user", id, status.clone(), true),
+            Err(e) => self.record("set_as_user", id, e.clone(), false),
         }
         result
     }
@@ -5649,8 +6015,11 @@ impl AgentApi {
         id: &str,
         value: &str,
         confirmed: bool,
+        as_user: bool,
     ) -> Result<(Effect, String), String> {
-        self.write_gate()?;
+        if !as_user {
+            self.write_gate()?;
+        }
         let desc = self.get(id)?;
         if !desc.writable {
             return Err(format!(
@@ -6012,7 +6381,10 @@ impl AgentApi {
         self.write_gate()?;
         match target {
             None => {
-                if self.permissions.require_confirmation && !confirmed {
+                // Reset-all always touches sensitive rows, so
+                // host confirmation is unconditional (proof28),
+                // exactly as for a sensitive single reset.
+                if !confirmed {
                     return Err(
                         "confirmation required: reset all settings (pass confirmed=true)".into(),
                     );
@@ -6025,7 +6397,11 @@ impl AgentApi {
                 let name = t.trim_start_matches("category:");
                 let cat =
                     Category::from_name(name).ok_or_else(|| format!("no such category: {name}"))?;
-                if self.permissions.require_confirmation && !confirmed {
+                // A category containing sensitive rows needs
+                // unconditional host confirmation (proof28);
+                // other categories follow the host setting.
+                let touches_sensitive = category_setting_ids(cat).iter().any(|id| is_sensitive(id));
+                if (touches_sensitive || self.permissions.require_confirmation) && !confirmed {
                     return Err(format!(
                         "confirmation required: reset {} settings (pass confirmed=true)",
                         cat.label()
@@ -6038,7 +6414,10 @@ impl AgentApi {
                 // Unknown id is explicit; known-but-not-resettable
                 // and sensitive-without-confirmation are distinct.
                 let desc = self.get(id)?;
-                if desc.sensitive && !confirmed {
+                if (desc.sensitive
+                    || (desc.requires_confirmation && self.permissions.require_confirmation))
+                    && !confirmed
+                {
                     return Err(format!(
                         "confirmation required: {} (host must confirm this exact change)",
                         self.plan_reset(Some(id))?
@@ -6319,7 +6698,7 @@ mod tests {
             parse_resolv("# c\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n"),
             vec!["1.1.1.1", "8.8.8.8"]
         );
-        let route = "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003\neth0 0001A8C0 00000000 0001\n";
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\neth0 0001A8C0 00000000 0001 0 0 100 FFFFFF00 0 0 0\n";
         assert_eq!(parse_default_gateway(route).as_deref(), Some("192.168.1.1"));
         let users = parse_passwd(
             "root:x:0:0:root:/root:/bin/bash\nroshan:x:1000:1000:Roshan K:/home/roshan:/bin/bash\nsvc:x:999:999::/home/svc:/usr/sbin/nologin\nnobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n",
@@ -7368,5 +7747,288 @@ mod tests {
         let (_, status) = api.set("personalization.radius", "14%", false).unwrap();
         assert_eq!(api.settings.radius_pct, 10);
         assert!(status.contains("10%"), "{status}");
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_parse_groups_empty_user_is_not_admin() {
+        // "".split(',') yields [""], which equalled an empty
+        // user and reported sudo membership.
+        let (groups, admin) = parse_groups("sudo:x:27:\n", "");
+        assert!(groups.is_empty() && !admin, "{groups:?} admin={admin}");
+        // Duplicate admin group lines unioned members.
+        let (_groups, admin) = parse_groups("sudo:x:27:mallory\nsudo:x:27:alice\n", "alice");
+        assert!(!admin, "duplicate sudo lines unioned");
+    }
+
+    #[test]
+    fn proof19_parse_passwd_garbage_gid_is_not_root_group() {
+        // Garbage gid defaulted to 0 (root group), extra
+        // fields and duplicate names were accepted.
+        let text = "eve:x:+1000:garbage:Eve:/home/eve:/bin/bash:extra\n\
+                    alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                    alice:x:1001:1001:Alice2:/home/alice2:/bin/bash\n";
+        let accounts = parse_passwd(text);
+        assert_eq!(accounts.len(), 1, "{accounts:?}");
+        assert_eq!(accounts[0].name, "alice");
+        assert_eq!(accounts[0].gid, 1000);
+    }
+
+    #[test]
+    fn proof19_parse_autostart_hidden_case_and_missing_fields() {
+        // Only exact lowercase true/false were recognised:
+        // Hidden=TRUE stayed enabled, and entries with no
+        // Type/Exec were listed as startable.
+        let entry = parse_autostart(
+            "[Desktop Entry]\nName=X\nType=Application\nExec=/bin/true\nHidden=TRUE\n",
+            "x.desktop",
+        );
+        assert!(
+            entry.map(|e| e.enabled) != Some(true),
+            "Hidden=TRUE shown enabled"
+        );
+        assert!(
+            parse_autostart("[Desktop Entry]\nName=X\n", "x.desktop").is_none(),
+            "missing Type/Exec accepted"
+        );
+    }
+
+    #[test]
+    fn proof19_parse_resolv_requires_keyword_and_ip() {
+        // strip_prefix without a word boundary or IP
+        // validation minted DNS servers from junk.
+        let servers = parse_resolv(
+            "nameserverXYZ\nnameserver 999.1.1.1\nnameserver 1.1.1.1 # evil\n\
+             nameserver 1.1.1.1\nnameserver 1.1.1.1\n",
+        );
+        assert_eq!(servers, vec!["1.1.1.1".to_string()]);
+    }
+
+    #[test]
+    fn proof19_parse_default_gateway_mask_and_metric() {
+        // Mask and metric were ignored: a /32 row and a
+        // high-metric first row won over the real default.
+        let header = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n";
+        let host_route = format!("{header}eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\tFFFFFFFF\n");
+        assert_eq!(parse_default_gateway(&host_route), None);
+        let two = format!(
+            "{header}eth0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n\
+             wlan0\t00000000\t0201A8C0\t0003\t0\t0\t0\t00000000\n"
+        );
+        assert_eq!(
+            parse_default_gateway(&two).as_deref(),
+            Some("192.168.1.2"),
+            "lowest metric must win"
+        );
+        let short = format!("{header}eth0\t00000000\t1\t0003\t0\t0\t0\t00000000\n");
+        assert_eq!(parse_default_gateway(&short), None);
+    }
+
+    #[test]
+    fn proof19_backlight_over_max_and_uptime_inf_refused() {
+        // Forged brightness > max clamped to 100%; an "inf"
+        // uptime saturated to u64::MAX seconds.
+        assert_eq!(backlight_pct(200, 100), None);
+        assert_eq!(parse_uptime("inf 0"), 0);
+        assert_eq!(parse_uptime("-5 0"), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_autostart_disable_without_entry_group_is_not_false_success() {
+        // No [Desktop Entry] group: appending Hidden=true under
+        // some other group (or nowhere) must not pretend the
+        // entry was disabled. The text must come back unchanged
+        // so callers can tell nothing was flipped.
+        for text in [
+            "[Desktop Action new-window]\nExec=browser --new-window\n",
+            "Name=Browser\nExec=browser\nType=Application\n",
+            "",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "disable without [Desktop Entry] rewrote text: {text:?}"
+            );
+            assert_eq!(
+                autostart_set_enabled(text, true),
+                text,
+                "enable without [Desktop Entry] rewrote text: {text:?}"
+            );
+        }
+        // A real entry still flips, and re-parses disabled.
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof27_mimeapps_set_refuses_injection_shaped_inputs() {
+        let text = "[Default Applications]\ntext/html=old.desktop\n";
+        // Newline in the desktop id must not inject a second
+        // default; newline/equals in the mime key likewise.
+        let injected = mimeapps_set(
+            text,
+            "text/html",
+            Some("evil.desktop\nx-scheme-handler/http=evil"),
+        );
+        assert_eq!(injected, text, "desktop id injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html\nx-scheme-handler/http", Some("evil"));
+        assert_eq!(injected, text, "mime key injection rewrote mimeapps");
+        let injected = mimeapps_set(text, "text/html=evil", Some("evil"));
+        assert_eq!(injected, text, "mime key with '=' rewrote mimeapps");
+        assert_eq!(mimeapps_set(text, "text/html", Some("../evil")), text);
+        assert_eq!(mimeapps_set(text, "", Some("evil")), text);
+        // Legitimate set still works.
+        let ok = mimeapps_set(text, "text/html", Some("chromium"));
+        assert!(ok.contains("text/html=chromium.desktop"), "{ok}");
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn agent(require_confirmation: bool) -> AgentApi {
+        let mut api = AgentApi::new(
+            Settings {
+                agent_access: true,
+                ..Default::default()
+            },
+            Snapshot::default(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation,
+            },
+        );
+        api.apply_system_writes = false;
+        api
+    }
+
+    #[test]
+    fn proof28_agent_reset_requires_confirmation_for_sensitive_and_consequential() {
+        // Sensitive rows need host confirmation on every reset,
+        // even when the host disabled confirmation generally:
+        // a category/all reset must not launder that away.
+        let mut api = agent(false);
+        api.settings.auto_login = true;
+        assert!(
+            api.reset(Some("category:Users"), false).is_err(),
+            "unconfirmed category reset touched sensitive rows"
+        );
+        assert!(
+            api.settings.auto_login,
+            "auto_login reset without confirmation"
+        );
+        assert!(
+            api.reset(None, false).is_err(),
+            "unconfirmed reset-all accepted"
+        );
+        assert!(api.settings.auto_login);
+        // Consequential ids need confirmation when the host
+        // requires it, exactly as set does.
+        let mut api = agent(true);
+        api.settings.power_plan = "performance".into();
+        assert!(
+            api.reset(Some("power.plan"), false).is_err(),
+            "consequential reset without confirmation accepted"
+        );
+        assert_eq!(api.settings.power_plan, "performance");
+        assert!(api.reset(Some("power.plan"), true).is_ok());
+    }
+
+    #[test]
+    fn proof28_apply_choice_out_of_range_is_not_false_success() {
+        let mut s = Settings::default();
+        s.power_plan = "evil".into();
+        let (effect, status) = apply(&mut s, "power.plan", Action::Choice(999));
+        assert_eq!(
+            effect,
+            Effect::None,
+            "out-of-range choice emitted backend effect"
+        );
+        assert!(
+            !status.contains("Evil"),
+            "out-of-range choice reported forged value as chosen: {status}"
+        );
+        assert_eq!(s.power_plan, "evil", "value must stay untouched on refusal");
+        let mut s = Settings::default();
+        s.language = "de".into();
+        let (effect, status) = apply(&mut s, "time.language", Action::Choice(999));
+        assert_eq!(effect, Effect::None);
+        assert!(
+            !status.contains("English"),
+            "false language label: {status}"
+        );
+        assert_eq!(s.language, "de");
+    }
+
+    #[test]
+    fn proof28_plan_set_refuses_garbage_values() {
+        // The plan is the confirmation surface: it must not
+        // bless values set() would refuse.
+        let api = agent(true);
+        for (id, value) in [
+            ("network.wifi", "banana"),
+            ("power.plan", "ludicrous"),
+            ("display.brightness", "banana"),
+        ] {
+            assert!(
+                api.plan_set(id, value).is_err(),
+                "plan_set blessed garbage {id}={value}"
+            );
+        }
+        assert!(api.plan_set("network.wifi", "on").is_ok());
+    }
+
+    #[test]
+    fn proof28_autostart_flip_refuses_invalid_entry() {
+        // A [Desktop Entry] group that parse_autostart refuses
+        // (no Name/Type/Exec, garbage Hidden) must not flip
+        // "successfully" into a still-unparseable entry.
+        for text in [
+            "[Desktop Entry]\nExec=browser\n",
+            "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\nHidden=banana\n",
+            "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\nHidden=true\nHidden=false\n",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "invalid entry flipped: {text:?}"
+            );
+            assert_eq!(autostart_set_enabled(text, true), text);
+        }
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof28_confirmation_for_covers_auto_login_and_nearby() {
+        let s = Settings::default();
+        let snap = Snapshot::default();
+        assert!(
+            confirmation_for("accounts.auto_login", Action::Toggle, &s, &snap).is_some(),
+            "enabling auto-login needs no GUI confirmation"
+        );
+        assert!(
+            confirmation_for("privacy.nearby_discoverable", Action::Toggle, &s, &snap).is_some(),
+            "enabling nearby discoverable needs no GUI confirmation"
+        );
     }
 }
