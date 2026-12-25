@@ -1174,37 +1174,59 @@ fn parse_port(s: &str) -> Option<u16> {
     s.parse::<u16>().ok()
 }
 
-/// Resolve `.` / `..` segments and guarantee a leading `/`.
-fn normalize_path(path: &str) -> String {
+/// Resolve `.` / `..` segments and guarantee a leading `/`,
+/// following the WHATWG path state: an empty segment (from
+/// `//` in the path) is a real segment and is preserved --
+/// servers route on it, so `//a//b` must not collapse to
+/// `/a/b` -- and `..` pops whatever segment precedes it,
+/// empty or not. For `file:` URLs a lone drive-letter
+/// segment is never popped (WHATWG shorten-path), so
+/// `file:///C:/../a` stays on drive C.
+fn normalize_path(path: &str, is_file: bool) -> String {
+    // Callers always pass an absolute path; the piece before
+    // the leading `/` is not a segment, every piece after it
+    // is (including the empty piece a trailing `/` leaves).
+    let pieces: Vec<&str> = path.split('/').collect();
+    let pieces = if pieces.first() == Some(&"") {
+        &pieces[1..]
+    } else {
+        &pieces[..]
+    };
     let mut segs: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for (i, seg) in pieces.iter().enumerate() {
+        let is_last = i + 1 == pieces.len();
         // Percent-encoded dot segments (%2e, .%2e, %2e., %2e%2e)
         // are dot segments too (WHATWG); leaving them in lets a
         // link escape the directory it appears to stay under
         // when the server decodes them.
         let decoded = seg.to_ascii_lowercase().replace("%2e", ".");
         match decoded.as_str() {
-            "" | "." => {}
+            "." => {
+                // A trailing dot segment leaves a trailing
+                // slash (`/a/.` -> `/a/`); a mid-path one
+                // simply vanishes, empty neighbours included.
+                if is_last {
+                    segs.push("");
+                }
+            }
             ".." => {
-                segs.pop();
+                let lone_drive = is_file
+                    && segs.len() == 1
+                    && segs[0].len() == 2
+                    && segs[0].as_bytes()[0].is_ascii_alphabetic()
+                    && segs[0].as_bytes()[1] == b':';
+                if !lone_drive {
+                    segs.pop();
+                }
+                if is_last {
+                    segs.push("");
+                }
             }
             _ => segs.push(seg),
         }
     }
     let mut out = String::from("/");
     out.push_str(&segs.join("/"));
-    let lower_path = path.to_ascii_lowercase();
-    if (path.ends_with('/')
-        || lower_path.ends_with("/.")
-        || lower_path.ends_with("/..")
-        || lower_path.ends_with("/%2e")
-        || lower_path.ends_with("/%2e%2e")
-        || lower_path.ends_with("/.%2e")
-        || lower_path.ends_with("/%2e."))
-        && !out.ends_with('/')
-    {
-        out.push('/');
-    }
     encode_url_component(&out)
 }
 
@@ -1364,7 +1386,7 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
             scheme,
             host,
             port: None,
-            path: normalize_path(&path),
+            path: normalize_path(&path, true),
             query: query.filter(|q| !q.is_empty()),
             fragment: fragment.filter(|f| !f.is_empty()),
         });
@@ -1422,7 +1444,7 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         scheme,
         host,
         port,
-        path: normalize_path(path),
+        path: normalize_path(path, false),
         query: query.filter(|q| !q.is_empty()),
         fragment: fragment.filter(|f| !f.is_empty()),
     })
@@ -2398,6 +2420,48 @@ mod tests {
         }
         let remote = parse_absolute("file://evil.example/etc/passwd").unwrap();
         assert_eq!(remote.host, "evil.example");
+    }
+
+    #[test]
+    fn chief0941_empty_path_segments_are_preserved() {
+        // WHATWG path state: an empty segment (from `//` in
+        // the path) is a real segment, not noise to collapse.
+        // Servers route on it, so `//a//b` and `/a/b` are
+        // different URLs; collapsing silently retargets the
+        // request (and every cache/cookie/history key derived
+        // from the stored URL). Expected values cross-checked
+        // against node's WHATWG URL implementation.
+        for (raw, path) in [
+            ("https://example.com//a//b", "//a//b"),
+            ("https://example.com/a//", "/a//"),
+            ("https://example.com///", "///"),
+            ("https://example.com/a///b///", "/a///b///"),
+            // Dot segments interact with the empty segment:
+            // `..` pops the empty segment, not `a`, and `.`
+            // leaves it in place.
+            ("https://example.com/a//../b", "/a/b"),
+            ("https://example.com/a//./b", "/a//b"),
+            ("https://example.com//../a", "/a"),
+            ("https://example.com//./a", "//a"),
+            ("https://example.com/a//..", "/a/"),
+            ("https://example.com/a//.", "/a//"),
+            ("https://example.com/a//%2e%2e/b", "/a/b"),
+            ("file:///a//b", "/a//b"),
+            ("file:////a//b", "//a//b"),
+            ("file:///C:/a//b", "/C:/a//b"),
+            // WHATWG shorten-path: a lone file drive letter
+            // is never popped by `..` (https has no such
+            // protection, so the same path there loses it).
+            ("file:///C:/../a", "/C:/a"),
+            ("file:///C:/a/../../b", "/C:/b"),
+            ("file:///C:/..", "/C:/"),
+            ("https://example.com/C:/../a", "/a"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.path, path, "{raw}");
+            // The stored form must re-parse to itself.
+            assert_eq!(parse_absolute(&u.display()).unwrap(), u, "{raw}");
+        }
     }
 
     #[test]
