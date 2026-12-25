@@ -154,8 +154,14 @@ impl IndexedFilesProvider {
         // opening it could block forever. A non-regular
         // cache is rebuilt (and save_cache refuses to
         // replace it), never read.
-        let cache_is_regular = match std::fs::metadata(&cache_path) {
-            Ok(m) => m.is_file(),
+        // Pin the cache through a non-blocking regular-file
+        // open first: checking metadata then reopening by
+        // name lets a FIFO swapped in between hang the
+        // loader. On Unix the loader reads through
+        // /dev/fd/<pinned>, the same regular file.
+        let pinned_cache = crate::store_paths::open_regular_file(&cache_path);
+        let cache_is_regular = match &pinned_cache {
+            Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
         };
@@ -165,7 +171,17 @@ impl IndexedFilesProvider {
         let loaded = if !cache_is_regular {
             None
         } else {
-            match FileIndex::load(&cache_path) {
+            #[cfg(unix)]
+            let load_result = match &pinned_cache {
+                Ok(file) => {
+                    use std::os::unix::io::AsRawFd;
+                    FileIndex::load(Path::new(&format!("/dev/fd/{}", file.as_raw_fd())))
+                }
+                Err(_) => FileIndex::load(&cache_path),
+            };
+            #[cfg(not(unix))]
+            let load_result = FileIndex::load(&cache_path);
+            match load_result {
                 Ok(index) if index.roots() == roots.as_slice() => Some(index),
                 Ok(_) => {
                     warning = Some("cache was built for different roots".to_string());
@@ -246,6 +262,11 @@ impl IndexedFilesProvider {
         self.report.content_docs = self.index.content_doc_count();
         self.report.truncated = self.index.is_truncated();
         self.report.update = Some(stats);
+        // A successful refresh ends any stale serving: the
+        // note must not keep claiming the update failed.
+        if matches!(self.report.source, IndexSource::LoadedStale(_)) {
+            self.report.source = IndexSource::LoadedAndUpdated;
+        }
         if let Some(cache) = &self.cache_path {
             let (saved, warning) = save_cache(&self.index, cache);
             self.report.cache_saved = saved;
@@ -633,6 +654,10 @@ pub(crate) fn saved_name_key(name: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSearchStore {
     searches: Vec<SavedSearch>,
+    /// The loaded file had content past the read/scan caps
+    /// (or an invalid-UTF-8 tail): this in-memory copy is
+    /// partial and must never be saved over the original.
+    truncated: bool,
 }
 
 impl SavedSearchStore {
@@ -641,6 +666,12 @@ impl SavedSearchStore {
     }
     pub fn is_empty(&self) -> bool {
         self.searches.is_empty()
+    }
+    /// True when loading cut content off (oversized file,
+    /// scan cap, invalid tail): saving would destroy the
+    /// unloaded tail, so save refuses.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
     }
     /// Most recently run first, then name.
     pub fn list(&self) -> Vec<&SavedSearch> {
@@ -774,7 +805,8 @@ impl SavedSearchStore {
         // startup, and entries are held to the same limits
         // upsert enforces.
         let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for line in lines.take(MAX_SAVED_SEARCHES * 4) {
+        let mut lines = lines.peekable();
+        for line in lines.by_ref().take(MAX_SAVED_SEARCHES * 4) {
             if line.is_empty() {
                 continue;
             }
@@ -837,6 +869,9 @@ impl SavedSearchStore {
                 run_count,
             });
         }
+        if lines.any(|l| !l.is_empty()) {
+            store.truncated = true;
+        }
         store
     }
     /// Atomic save (temp sibling + rename), creating
@@ -850,6 +885,12 @@ impl SavedSearchStore {
     /// direct save remains the explicit
     /// replacement/recovery path.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.truncated {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "saved-searches store was truncated on load; refusing to overwrite the unloaded tail",
+            ));
+        }
         crate::store_paths::atomic_write(path, self.serialize().as_bytes(), "saved-searches")
     }
     /// Missing file = empty store (first run), other IO errors
@@ -866,12 +907,23 @@ impl SavedSearchStore {
                 // before it, and replacement-char lines must
                 // not be accepted as real entries.
                 let mut bytes = Vec::new();
-                file.take(1024 * 1024).read_to_end(&mut bytes)?;
-                let text = match std::str::from_utf8(&bytes) {
-                    Ok(t) => t.to_string(),
-                    Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+                // One byte past the cap detects overflow
+                // instead of silently truncating.
+                file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                let oversized = bytes.len() > 1024 * 1024;
+                bytes.truncate(1024 * 1024);
+                let (text, invalid_tail) = match std::str::from_utf8(&bytes) {
+                    Ok(t) => (t.to_string(), false),
+                    Err(e) => (
+                        String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+                        true,
+                    ),
                 };
-                Ok(Self::deserialize(&text))
+                let mut store = Self::deserialize(&text);
+                if oversized || invalid_tail {
+                    store.truncated = true;
+                }
+                Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),

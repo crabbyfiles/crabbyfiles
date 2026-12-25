@@ -306,7 +306,13 @@ impl Parser {
             // Right-associative; exponent may itself be signed
             // (`2^-2`) and a power chain (`2^3^2`).
             let exp = self.nested(|p| p.unary())?;
-            Some(base.powf(exp))
+            // Invalid intermediates must not launder through
+            // IEEE powf: sqrt(-1)^0 and 1^NaN are not 1.
+            let result = base.powf(exp);
+            if !base.is_finite() || !exp.is_finite() || !result.is_finite() {
+                return None;
+            }
+            Some(result)
         } else {
             Some(base)
         }
@@ -346,7 +352,7 @@ impl Parser {
                         if !self.eat(')') {
                             return None;
                         }
-                        match name.as_str() {
+                        let result = match name.as_str() {
                             "sqrt" => arg.sqrt(),
                             "abs" => arg.abs(),
                             "round" => arg.round(),
@@ -362,7 +368,11 @@ impl Parser {
                             "asin" => arg.asin(),
                             "acos" => arg.acos(),
                             _ => arg.atan(),
+                        };
+                        if !result.is_finite() {
+                            return None;
                         }
+                        result
                     }
                     _ => return None,
                 }

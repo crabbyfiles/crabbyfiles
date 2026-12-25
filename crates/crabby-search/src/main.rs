@@ -99,6 +99,10 @@ struct App {
     pending_copy: Option<String>,
     can_undo: bool,
     store_path: Option<PathBuf>,
+    /// History as loaded (serialized): persist only writes
+    /// when it changed, and never when the on-disk file was
+    /// foreign/oversized/unreadable (`None` = do not write).
+    history_loaded: Option<String>,
     close_requested: bool,
     /// Index maintenance host (watcher + armed timer), live
     /// mode with a scan root / index only; demo never ticks.
@@ -174,16 +178,39 @@ impl App {
         let mut engine = Engine::new(providers);
         if demo {
             engine.history = demo_history(now);
-        } else if let Some(path) = &store_path {
-            // Bounded lossy read: a hostile/runaway store file
-            // must not be slurped whole at startup.
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            if crabby_search::store_paths::open_regular_file(path)
-                .and_then(|f| f.take(4 * 1024 * 1024).read_to_end(&mut bytes))
-                .is_ok()
-            {
-                engine.history = History::deserialize(&String::from_utf8_lossy(&bytes));
+        }
+        // History load with clobber protection: a foreign,
+        // oversized, invalid-UTF-8 or unreadable store file
+        // is never overwritten on exit; a missing file is a
+        // fresh store. (Demo never persists.)
+        let mut history_loaded: Option<String> = None;
+        if !demo {
+            if let Some(path) = &store_path {
+                use std::io::Read;
+                match crabby_search::store_paths::open_regular_file(path) {
+                    Ok(file) => {
+                        let mut bytes = Vec::new();
+                        if file
+                            .take(4 * 1024 * 1024 + 1)
+                            .read_to_end(&mut bytes)
+                            .is_ok()
+                            && bytes.len() <= 4 * 1024 * 1024
+                        {
+                            if let Ok(text) = std::str::from_utf8(&bytes) {
+                                if bytes.is_empty()
+                                    || text.split('\n').next() == Some("# crabby-search history v1")
+                                {
+                                    engine.history = History::deserialize(text);
+                                    history_loaded = Some(engine.history.serialize());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        history_loaded = Some(engine.history.serialize());
+                    }
+                    Err(_) => {}
+                }
             }
         }
         let perms = AgentPermissions {
@@ -218,6 +245,7 @@ impl App {
             pending_copy: None,
             can_undo: false,
             store_path,
+            history_loaded,
             close_requested: false,
             index_host: None,
             chip_cache: None,
@@ -312,8 +340,23 @@ impl App {
         if self.demo {
             return;
         }
+        // Only write a changed history over a store we
+        // actually loaded (or a missing fresh one), through
+        // the atomic writer that refuses symlink/non-regular
+        // destinations: closing the overlay must never
+        // clobber a foreign or truncated file.
+        let Some(loaded) = &self.history_loaded else {
+            return;
+        };
+        let current = self.api.engine.history.serialize();
+        if current == *loaded {
+            return;
+        }
         if let Some(path) = &self.store_path {
-            let _ = std::fs::write(path, self.api.engine.history.serialize());
+            if crabby_search::store_paths::atomic_write(path, current.as_bytes(), "history").is_ok()
+            {
+                self.history_loaded = Some(current);
+            }
         }
     }
 
@@ -1645,9 +1688,26 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                             ChildCheck::Exited(status) if status.success() => {
                                 return (format!("{description}: {shown} ran successfully."), true);
                             }
-                            ChildCheck::Exited(status) => {
+                            ChildCheck::Exited(status)
+                                if matches!(status.code(), Some(126 | 127)) =>
+                            {
+                                // 126/127: not executable / not
+                                // found -- nothing ran, so the
+                                // next chain entry may try.
                                 failures.push(format!("{shown} exited with {status}"));
                                 continue;
+                            }
+                            ChildCheck::Exited(status) => {
+                                // Any other quick failure may
+                                // have performed the action
+                                // before failing: running the
+                                // next entry would do it twice.
+                                return (
+                                    format!(
+                                        "{description}: {shown} exited with {status}; not trying another opener."
+                                    ),
+                                    false,
+                                );
                             }
                             ChildCheck::Unknown => {
                                 // It spawned; do not spawn a
@@ -2804,14 +2864,37 @@ mod resume2_tests {
     #[cfg(unix)]
     #[test]
     fn spawn_chain_tries_next_and_never_fakes_started() {
-        // Immediate failing exit falls through to the next.
+        // A quick non-126/127 failure may have performed
+        // the action: no fall-through (would do it twice).
         let plan = HostPlan::SpawnChain {
             description: "test".into(),
             argv_chain: vec![vec!["/bin/false".into()], vec!["/bin/true".into()]],
         };
         let (msg, acted) = run_host_plan(&plan, false);
+        assert!(!acted, "{msg}");
+        assert!(msg.contains("not trying another opener"), "{msg}");
+        // 127 (not found) ran nothing: fall through.
+        let base127 =
+            std::env::temp_dir().join(format!("crabby-search-spawn127-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base127);
+        std::fs::create_dir_all(&base127).unwrap();
+        let missing = base127.join("missing");
+        std::fs::write(&missing, "#!/bin/sh\nexit 127\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![
+                vec![missing.to_string_lossy().into_owned()],
+                vec!["/bin/true".into()],
+            ],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
         assert!(acted, "{msg}");
         assert!(msg.contains("/bin/true"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base127);
         // All failing: not acted, never "started".
         let plan = HostPlan::SpawnChain {
             description: "test".into(),
@@ -2820,7 +2903,6 @@ mod resume2_tests {
         let (msg, acted) = run_host_plan(&plan, false);
         assert!(!acted, "{msg}");
         assert!(!msg.contains("started /"), "{msg}");
-        assert!(msg.contains("nothing started"), "{msg}");
         // Spawn failure (bad interpreter) also falls through.
         let base =
             std::env::temp_dir().join(format!("crabby-search-spawn-test-{}", std::process::id()));

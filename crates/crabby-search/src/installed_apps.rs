@@ -131,6 +131,22 @@ fn desktop_unescape(value: &str) -> String {
     out
 }
 
+/// Show-in/exclusion lists: truncation here is a bypass
+/// (the current desktop past the cap would be dropped and
+/// the entry shown), so these scan far more entries/chars.
+/// Still bounded against a hostile file.
+fn split_list_all(value: &str) -> Vec<String> {
+    value
+        .chars()
+        .take(65_536)
+        .collect::<String>()
+        .split(';')
+        .take(1024)
+        .map(|v| sanitize(&desktop_unescape(v), 64))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 fn split_list(value: &str) -> Vec<String> {
     // Split on unescaped ';' only: `one\;two` is one keyword.
     let mut parts: Vec<String> = Vec::new();
@@ -197,10 +213,30 @@ pub fn exec_program_name(exec: &str) -> Option<String> {
                         }
                         continue;
                     }
+                    // Attached short options: -uNAME, -C/path,
+                    // and combined flags ending in u/C with
+                    // the argument attached or next.
+                    _ if tok.starts_with('-') && tok.len() > 1 && !tok.starts_with("--") => {
+                        let flags = &tok[1..];
+                        if flags.chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                            continue;
+                        }
+                        if let Some(pos) = flags.find(['u', 'C']) {
+                            if flags[..pos].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                                if pos + 1 == flags.len() {
+                                    tokens.next()?;
+                                }
+                                continue;
+                            }
+                        }
+                        return None;
+                    }
+                    _ if tok.starts_with("--") => return None,
                     _ => {}
                 }
             }
-            if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('-') {
+            if !options_done && tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('-')
+            {
                 // Assignment name must be a valid env identifier;
                 // `1FOO=bar` makes env fail, it is not a wrapper.
                 let name = tok.split('=').next().unwrap_or("");
@@ -413,8 +449,8 @@ pub fn parse_desktop_entry(
             "Exec" => exec = Some(value.to_string()),
             "Keywords" => keywords = split_list(value),
             "Categories" => categories = split_list(value),
-            "OnlyShowIn" => only_show_in = Some(split_list(value)),
-            "NotShowIn" => not_show_in = split_list(value),
+            "OnlyShowIn" => only_show_in = Some(split_list_all(value)),
+            "NotShowIn" => not_show_in = split_list_all(value),
             _ => {
                 if valid_localized_name_key(key) && localized_name.is_none() {
                     localized_name = Some(sanitize(&desktop_unescape(value), 128));
@@ -1249,9 +1285,12 @@ mod tests {
     #[test]
     fn proof48_exec_env_options_and_plist_value_stealing() {
         assert_eq!(
-            exec_program_name("env -i -u HOME -- FOO=bar /opt/app/run").as_deref(),
+            exec_program_name("env -i -u HOME -- /opt/app/run").as_deref(),
             Some("run")
         );
+        // `--` ends env parsing: FOO=bar is the program env
+        // would try to execute, not an assignment.
+        assert_eq!(exec_program_name("env -- FOO=bar /opt/app/run"), None);
         assert_eq!(exec_program_name("env"), None);
         assert_eq!(exec_program_name("env FOO=bar"), None);
         assert_eq!(exec_program_name("env -u"), None);

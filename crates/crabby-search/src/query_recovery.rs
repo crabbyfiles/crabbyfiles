@@ -829,6 +829,32 @@ pub fn diagnose_query(raw: &str) -> Vec<QueryDiagnostic> {
                     ),
                 );
             }
+            // A broken operator inside an OR kills that
+            // alternative silently: warn once per term.
+            for alt in body.split('|') {
+                if let Some((op, value)) = alt.split_once(':') {
+                    if !op.is_empty()
+                        && op.chars().all(|c| c.is_ascii_alphabetic())
+                        && (!KNOWN_OPERATORS.contains(&op)
+                            || operator_value_error(op, value).is_some())
+                    {
+                        push(
+                            &mut out,
+                            diag(
+                                DiagnosticKind::UnknownOperator,
+                                Severity::Warning,
+                                &term.raw,
+                                format!(
+                                    "`{op}:` inside `{}` is not a usable search operator; that alternative searches literal text.",
+                                    echo(&term.raw)
+                                ),
+                                None,
+                            ),
+                        );
+                        break;
+                    }
+                }
+            }
             continue;
         }
         let Some(op) = term.operator.as_deref() else {
@@ -1201,7 +1227,22 @@ pub fn plan_relaxations(raw: &str) -> Vec<Relaxation> {
                 None
             };
             match phrase_text {
-                Some(text) if text.split_whitespace().count() > 1 => {
+                Some(text)
+                    if text.split_whitespace().count() > 1
+                        // Words that would become operators,
+                        // negations or OR syntax are literal
+                        // phrase text: emitting them bare is
+                        // not a widening rewrite, so keep the
+                        // phrase whole.
+                        && !text.split_whitespace().any(|w| {
+                            w.starts_with(['-', '!'])
+                                || w.contains('|')
+                                || w.split_once(':').is_some_and(|(op, _)| {
+                                    !op.is_empty()
+                                        && op.chars().all(|c| c.is_ascii_alphabetic())
+                                })
+                        }) =>
+                {
                     changed.push(t.raw.clone());
                     if t.operator.as_deref() == Some("content") {
                         kept.extend(text.split_whitespace().map(|w| format!("content:{w}")));

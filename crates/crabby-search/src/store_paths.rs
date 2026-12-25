@@ -443,7 +443,7 @@ fn dest_snapshot(path: &Path, what: &str) -> std::io::Result<DestSnapshot> {
 /// masked to owner bits, never wider than `0600`; a new
 /// file is `0600`). The rename itself is fsynced via the
 /// parent directory on Unix.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8], what: &str) -> std::io::Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8], what: &str) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

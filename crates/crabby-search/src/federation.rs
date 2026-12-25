@@ -641,11 +641,11 @@ pub fn plan_federation(
     let mut seen_per_source = [0usize; 5];
 
     for cand in candidates.iter().take(MAX_FED_CANDIDATES) {
-        seen_per_source[cand.source.index()] += 1;
-        if seen_per_source[cand.source.index()] > MAX_CANDIDATES_PER_SOURCE {
-            truncated_candidates += 1;
-            continue;
-        }
+        // Per-source quota is charged below, only for
+        // candidates that are visible, valid and matching:
+        // private/invalid rows must not starve visible ones
+        // behind them. Total work stays bounded by
+        // MAX_FED_CANDIDATES.
         // Match first, count second: suppressed private/
         // opted-out candidates are counted only when they
         // would have matched this query, so the counts never
@@ -673,6 +673,11 @@ pub fn plan_federation(
         }
         if !valid_id(&cand.id) {
             invalid_skipped += 1;
+            continue;
+        }
+        seen_per_source[cand.source.index()] += 1;
+        if seen_per_source[cand.source.index()] > MAX_CANDIDATES_PER_SOURCE {
+            truncated_candidates += 1;
             continue;
         }
 
@@ -705,11 +710,24 @@ pub fn plan_federation(
             },
             title_fold: title_f,
             subtitle_fold: fold(&subtitle),
-            dedup_key: cand
-                .dedup_key
-                .as_deref()
-                .and_then(|k| sanitize_label(k, MAX_FED_ID_CHARS))
-                .map(|k| fold(&k)),
+            dedup_key: cand.dedup_key.as_deref().and_then(|k| {
+                sanitize_label(k, MAX_FED_ID_CHARS).map(|clean| {
+                    let folded = fold(&clean);
+                    if k.chars().count() > MAX_FED_ID_CHARS {
+                        // Keys differing only past the cap
+                        // must not collide: bind the whole
+                        // key with a hash suffix.
+                        let mut hash = 0xcbf29ce484222325u64;
+                        for b in k.bytes() {
+                            hash ^= b as u64;
+                            hash = hash.wrapping_mul(0x100000001b3);
+                        }
+                        format!("{folded}#{hash:016x}")
+                    } else {
+                        folded
+                    }
+                })
+            }),
         });
     }
 
@@ -729,29 +747,86 @@ pub fn plan_federation(
     // title+subtitle, or a Recent row naming an item another
     // source already returned (the canonical row survives and
     // records the merge).
+    // Hash-indexed dedup (the linear scan was quadratic at
+    // the candidate caps). Each map holds the first kept
+    // index for its predicate, so the survivor is the same
+    // first match the linear scan chose.
     let mut kept: Vec<Scored> = Vec::new();
     let mut duplicates_removed = 0usize;
+    let mut by_key: std::collections::HashMap<String, usize> = Default::default();
+    let mut by_id: std::collections::HashMap<String, usize> = Default::default();
+    let mut by_title_sub: std::collections::HashMap<(String, String), usize> = Default::default();
+    let mut by_title: std::collections::HashMap<String, usize> = Default::default();
+    let mut by_title_recent: std::collections::HashMap<String, usize> = Default::default();
     for item in scored {
-        let dup = kept.iter_mut().find(|k| {
-            (item.dedup_key.is_some() && item.dedup_key == k.dedup_key)
-                || item.result.id == k.result.id
-                || (item.title_fold == k.title_fold
-                    && item.subtitle_fold == k.subtitle_fold
-                    && !item.subtitle_fold.is_empty())
-                || (item.title_fold == k.title_fold
-                    && (item.result.source == Source::Recent || k.result.source == Source::Recent))
-        });
-        match dup {
-            Some(existing) => {
+        let mut dup_idx: Option<usize> = None;
+        let mut identity_match = false;
+        if let Some(key) = &item.dedup_key {
+            if let Some(&i) = by_key.get(key) {
+                dup_idx = Some(i);
+                identity_match = true;
+            }
+        }
+        if let Some(&i) = by_id.get(&item.result.id) {
+            if dup_idx.is_none_or(|d| i < d) {
+                dup_idx = Some(i);
+                identity_match = true;
+            }
+        }
+        if !item.subtitle_fold.is_empty() {
+            if let Some(&i) =
+                by_title_sub.get(&(item.title_fold.clone(), item.subtitle_fold.clone()))
+            {
+                if dup_idx.is_none_or(|d| i < d) {
+                    dup_idx = Some(i);
+                    identity_match = false;
+                }
+            }
+        }
+        let title_hit = if item.result.source == Source::Recent {
+            by_title.get(&item.title_fold)
+        } else {
+            by_title_recent.get(&item.title_fold)
+        };
+        if let Some(&i) = title_hit {
+            if dup_idx.is_none_or(|d| i < d) {
+                dup_idx = Some(i);
+                identity_match = false;
+            }
+        }
+        match dup_idx {
+            Some(i) => {
                 duplicates_removed += 1;
+                let existing = &mut kept[i];
                 let src = item.result.source;
                 if src != existing.result.source && !existing.result.merged_sources.contains(&src) {
                     existing.result.merged_sources.push(src);
                     existing.result.merged_sources.sort();
                 }
-                existing.result.pinned |= item.result.pinned;
+                // Pinned transfers only on an identity match
+                // (same key/id): a title-merged stranger must
+                // not make the survivor display as pinned.
+                if identity_match {
+                    existing.result.pinned |= item.result.pinned;
+                }
             }
-            None => kept.push(item),
+            None => {
+                let i = kept.len();
+                if let Some(key) = &item.dedup_key {
+                    by_key.entry(key.clone()).or_insert(i);
+                }
+                by_id.entry(item.result.id.clone()).or_insert(i);
+                if !item.subtitle_fold.is_empty() {
+                    by_title_sub
+                        .entry((item.title_fold.clone(), item.subtitle_fold.clone()))
+                        .or_insert(i);
+                }
+                by_title.entry(item.title_fold.clone()).or_insert(i);
+                if item.result.source == Source::Recent {
+                    by_title_recent.entry(item.title_fold.clone()).or_insert(i);
+                }
+                kept.push(item);
+            }
         }
     }
 

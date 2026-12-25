@@ -157,3 +157,142 @@ pub fn demo_history(now: i64) -> History {
     }
     h
 }
+
+#[cfg(test)]
+mod search5_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn versioned_interpreters_and_windows_executable_shapes_refused() {
+        for id in [
+            "python3.11",
+            "ruby3.2",
+            "perl5",
+            "php8.2",
+            "lua5.4",
+            "pythonw",
+            "wsl",
+            "busybox",
+        ] {
+            let meta = vec![("Program".to_string(), id.to_string())];
+            assert!(
+                host_plan(&ItemAction::LaunchApp(id.into()), &meta, "/home/u").is_none(),
+                "{id} must not launch"
+            );
+        }
+        for path in [
+            r"C:\Users\u\Downloads\evil.exe.",
+            r"C:\Users\u\Downloads\evil.exe ",
+            r"C:\Users\u\Downloads\evil.exe::$DATA",
+            r"C:\Users\u\Downloads\evil.hta",
+            "/home/u/Downloads/evil.vbe",
+        ] {
+            let meta = vec![("Kind".to_string(), "File".to_string())];
+            assert!(
+                host_plan(&ItemAction::OpenPath(path.into()), &meta, "/home/u").is_none(),
+                "{path} must not open"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_sleep_lock_need_confirmation_and_refusals_keep_quota() {
+        let perms = AgentPermissions {
+            can_execute: true,
+            require_confirmation: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Engine::new(demo_providers(NOW)), perms).with_quota(
+            crabby_agent_types::SessionQuota {
+                max_requests: 100,
+                max_mutations: 1,
+                expires_at_unix: None,
+            },
+        );
+        for id in ["actions:screenshot", "actions:sleep", "actions:lock-screen"] {
+            assert!(api.execute(id, false, NOW).is_err(), "{id} unconfirmed");
+        }
+        // Refusals did not burn the single mutation.
+        assert!(api.execute("actions:screenshot", true, NOW).is_ok());
+    }
+
+    #[test]
+    fn sensitive_shapes_extended_and_linear() {
+        for text in [
+            "sk_live_51H7exampleexample",
+            "ASIAIOSFODNN7EXAMPLE",
+            "AIzaSyExampleExampleExample123",
+            "glpat-exampleexample1234",
+            "xoxa-exampleexample",
+        ] {
+            assert!(providers::looks_sensitive(text), "{text}");
+        }
+        let hostile = format!("x{}", "sk-".repeat(80_000));
+        assert!(!providers::looks_sensitive(&hostile));
+    }
+
+    #[test]
+    fn exclusion_spellings_and_long_glob() {
+        assert!(pattern_matches("οδος", "ΟΔΟΣ/file"));
+        let long = format!("{}.ssh", "**/".repeat(3000));
+        let patterns = vec![long];
+        assert!(exclusion_for(&patterns, ".ssh/id_rsa").is_some());
+    }
+
+    #[test]
+    fn saved_store_truncation_refuses_save() {
+        let mut text = String::from("# crabby-search saved searches v1\n");
+        for i in 0..900 {
+            text.push_str(&format!("name{i}\tquery{i}\t1\t0\t0\n"));
+        }
+        let store = SavedSearchStore::deserialize(&text);
+        assert!(store.is_truncated());
+        let path = std::env::temp_dir().join(format!("crabby-search5-{}.txt", std::process::id()));
+        assert!(store.save(&path).is_err());
+    }
+
+    #[test]
+    fn notshowin_past_cap_and_env_attached_options() {
+        let fillers = (0..40)
+            .map(|i| format!("Desk{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x-bin\nNotShowIn={fillers};GNOME;\n"
+        );
+        assert!(
+            parse_desktop_entry(&text, std::path::Path::new("/x.desktop"), Some("GNOME")).is_none()
+        );
+        assert_eq!(
+            exec_program_name("env -uFOO realprog").as_deref(),
+            Some("realprog")
+        );
+        assert_eq!(
+            exec_program_name("env -C/tmp realprog").as_deref(),
+            Some("realprog")
+        );
+    }
+
+    #[test]
+    fn query_recovery_or_diagnostic_and_phrase_injection() {
+        assert!(!diagnose_query("size:garbage|report").is_empty());
+        let relaxations = plan_relaxations("\"ext:pdf report\"");
+        assert!(
+            relaxations
+                .iter()
+                .all(|r| !r.query.split_whitespace().any(|w| w == "ext:pdf")),
+            "{relaxations:?}"
+        );
+    }
+
+    #[test]
+    fn calc_and_unit_edges() {
+        assert_eq!(calc::evaluate("sqrt(-1)^0"), None);
+        assert_eq!(calc::evaluate("1^sqrt(-1)"), None);
+        assert!(unit_convert::parse_conversion("1e308 km 1 m in mi").is_some());
+        let neg = unit_convert::parse_conversion("-0 ft 6 in in cm").unwrap();
+        assert!(neg.result < 0.0, "{}", neg.result);
+    }
+}

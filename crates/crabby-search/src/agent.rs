@@ -281,6 +281,17 @@ fn dangerous_program(program: &str) -> bool {
         .or_else(|| base.strip_suffix(".bat"))
         .or_else(|| base.strip_suffix(".cmd"))
         .unwrap_or(&base);
+    // Versioned spellings name the same interpreter:
+    // python3.11, ruby3.2, perl5, php8.2, lua5.4, node18.
+    // Judge the stem with trailing version digits/dots (and
+    // the Windows pythonw launcher suffix) stripped too.
+    let unversioned = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let unversioned = unversioned.strip_suffix('w').unwrap_or(unversioned);
+    let stem = if unversioned.is_empty() {
+        stem
+    } else {
+        unversioned
+    };
     matches!(
         stem,
         "sh" | "bash"
@@ -336,7 +347,32 @@ fn dangerous_program(program: &str) -> bool {
             | "kill"
             | "killall"
             | "pkill"
-    ) || stem.starts_with("python2")
+            | "wsl"
+            | "busybox"
+            | "java"
+            | "dotnet"
+            | "ssh"
+            | "openssl"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "find"
+            | "xargs"
+            | "tclsh"
+            | "wish"
+            | "groovy"
+            | "julia"
+            | "rscript"
+            | "nu"
+            | "elvish"
+            | "xonsh"
+            | "setpriv"
+            | "dbus-launch"
+            | "npx"
+            | "uvx"
+            | "deno"
+            | "bun"
+    ) || stem.starts_with("python")
         || stem.starts_with("mkfs.")
 }
 
@@ -388,6 +424,12 @@ fn normalize_absolute_path(path: &str) -> Option<String> {
 fn executable_target(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    // Windows association strips trailing dots/spaces and
+    // resolves alternate data streams: `evil.exe.`,
+    // `evil.exe ` and `evil.exe::$DATA` all run evil.exe.
+    let leaf = leaf.trim_end_matches(['.', ' ']);
+    let leaf = leaf.split("::$").next().unwrap_or(leaf);
+    let leaf = leaf.trim_end_matches(['.', ' ']);
     if let Some((_, ext)) = leaf.rsplit_once('.') {
         if matches!(
             ext,
@@ -428,6 +470,14 @@ fn executable_target(path: &str) -> bool {
                 | "reg"
                 | "inf"
                 | "gadget"
+                | "hta"
+                | "vbe"
+                | "msp"
+                | "wsh"
+                | "scf"
+                | "pif"
+                | "application"
+                | "xbap"
         ) {
             return true;
         }
@@ -928,6 +978,24 @@ impl AgentApi {
         verdict.map_err(|e| e.to_string())
     }
 
+    /// Charge a request and verify mutation quota remains,
+    /// without consuming it: a refused operation (no
+    /// confirmation, query-only, not wired, nothing to undo)
+    /// must not burn the mutation budget a later confirmed
+    /// operation needs. Call `commit_mutation` only once
+    /// the mutation actually happened.
+    fn charge_mutation_request(&mut self, now: i64) -> Result<(), String> {
+        let verdict = self
+            .quota
+            .check(self.requests_done, self.mutations_done, true, now);
+        self.requests_done = self.requests_done.saturating_add(1);
+        verdict.map_err(|e| e.to_string())
+    }
+
+    fn commit_mutation(&mut self) {
+        self.mutations_done = self.mutations_done.saturating_add(1);
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         // Audit details carry caller-supplied ids: strip
         // control characters so an id cannot forge log lines,
@@ -1120,7 +1188,14 @@ impl AgentApi {
                         && (w.starts_with(['/', '~'])
                             || w.contains(":/")
                             || w.contains(":\\")
-                            || w.split(['/', '\\']).count() > 2)
+                            || w.split(['/', '\\']).count() > 2
+                            // Two-component relative paths
+                            // (`private/vault`) are paths too;
+                            // only plain word/word prose with
+                            // a short second half is spared.
+                            || w.split(['/', '\\']).count() == 2
+                                && w.split(['/', '\\'])
+                                    .all(|part| part.chars().count() >= 3))
                     {
                         "[path]"
                     } else {
@@ -1709,7 +1784,7 @@ impl AgentApi {
     /// every successful execute, including catalog items the
     /// user/agent intended to open.
     pub fn execute(&mut self, id: &str, confirmed: bool, now: i64) -> Result<Execution, String> {
-        if let Err(e) = self.charge(true, now) {
+        if let Err(e) = self.charge_mutation_request(now) {
             self.log(
                 now,
                 "execute",
@@ -1776,7 +1851,7 @@ impl AgentApi {
                 ));
             }
         };
-        if item.action.is_destructive() && self.permissions.require_confirmation && !confirmed {
+        if item.action.needs_confirmation() && self.permissions.require_confirmation && !confirmed {
             self.log(
                 now,
                 "execute",
@@ -1784,7 +1859,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("confirmation required for this destructive action".into());
+            return Err("confirmation required for this action".into());
         }
 
         let mut execution = Execution {
@@ -1916,6 +1991,21 @@ impl AgentApi {
                                 "Cannot apply this saved search; nothing was applied.".into();
                         } else {
                             match saved.apply(name, now) {
+                                Ok(applied)
+                                    if !self.permissions.can_read_sensitive
+                                        && (crate::providers::looks_sensitive(&applied.name)
+                                            || crate::providers::looks_sensitive(
+                                                &applied.query,
+                                            )) =>
+                                {
+                                    // The entry changed between
+                                    // the pre-check and apply:
+                                    // never hand back a
+                                    // credential-shaped query.
+                                    execution.message =
+                                        "Saved search query withheld without the sensitive-content permission."
+                                            .into();
+                                }
                                 Ok(applied) => {
                                     execution.wired = true;
                                     let shown = sanitize_text(&applied.name, 128, "saved search");
@@ -1981,6 +2071,9 @@ impl AgentApi {
         // just erased history) and not when nothing happened
         // (Info rows, unknown/invalid actions).
         let acted = execution.wired || execution.host_plan.is_some();
+        if acted {
+            self.commit_mutation();
+        }
         if acted && id != "actions:clear-recents" {
             self.engine.history.record(id, now);
         }
@@ -2065,7 +2158,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        if let Err(e) = self.charge(true, now) {
+        if let Err(e) = self.charge_mutation_request(now) {
             self.log(
                 now,
                 "save_saved_search",
@@ -2112,6 +2205,7 @@ impl AgentApi {
         let snapshot = saved.snapshot();
         match saved.save(name, query, now) {
             Ok((entry, replaced)) => {
+                self.commit_mutation();
                 if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
                     self.undo_stack.remove(0);
                 }
@@ -2153,7 +2247,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        if let Err(e) = self.charge(true, now) {
+        if let Err(e) = self.charge_mutation_request(now) {
             self.log(
                 now,
                 "delete_saved_search",
@@ -2200,6 +2294,7 @@ impl AgentApi {
         let snapshot = saved.snapshot();
         match saved.delete(name) {
             Ok(true) => {
+                self.commit_mutation();
                 if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
                     self.undo_stack.remove(0);
                 }
@@ -2242,7 +2337,7 @@ impl AgentApi {
     }
 
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
-        if let Err(e) = self.charge(true, now) {
+        if let Err(e) = self.charge_mutation_request(now) {
             self.log(
                 now,
                 "undo",
@@ -2262,8 +2357,12 @@ impl AgentApi {
             );
             return Err("permission denied: agent is query-only".into());
         }
-        match self.undo_stack.pop() {
-            Some(Undo::RestoreHistory(history)) => {
+        match self.undo_stack.last() {
+            Some(Undo::RestoreHistory(_)) => {
+                let Some(Undo::RestoreHistory(history)) = self.undo_stack.pop() else {
+                    unreachable!()
+                };
+                self.commit_mutation();
                 let n = history.entries.len();
                 self.engine.history = history;
                 self.log(
@@ -2276,9 +2375,15 @@ impl AgentApi {
                 Ok(format!("Restored {n} search recents."))
             }
             Some(Undo::RestoreSavedSearches(saved, snapshot)) => {
+                // Clone for the attempt: a failed restore
+                // keeps the undo entry for a later retry
+                // instead of losing it permanently.
+                let (saved, snapshot) = (saved.clone(), snapshot.clone());
                 let n = snapshot.len();
                 match saved.restore(snapshot) {
                     Ok(()) => {
+                        self.undo_stack.pop();
+                        self.commit_mutation();
                         self.log(
                             now,
                             "undo",

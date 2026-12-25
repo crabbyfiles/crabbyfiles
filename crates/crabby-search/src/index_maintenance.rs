@@ -263,6 +263,11 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
         for c in s.chars() {
             if matches!(c, 'ß' | 'ẞ') {
                 out.push_str("ss");
+            } else if c == 'ς' {
+                // Final sigma: Σ lowercases to σ, so a
+                // naturally spelled Greek exclusion ending
+                // in ς must fold to the same form.
+                out.push('σ');
             } else {
                 out.extend(c.to_lowercase());
             }
@@ -401,8 +406,26 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
 pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str> {
     patterns
         .iter()
-        .filter(|p| p.chars().count() <= 8192)
-        .find(|p| pattern_matches(p, label))
+        .find(|p| {
+            if p.chars().count() <= 8192 {
+                pattern_matches(p, label)
+            } else {
+                // A long pattern can still match: repeated
+                // `**/` components collapse to one. Collapse
+                // consecutive `**` components before judging
+                // length instead of silently dropping the
+                // exclusion (a privacy leak).
+                let mut parts: Vec<&str> = Vec::new();
+                for part in p.split(['/', '\\']) {
+                    if part == "**" && parts.last() == Some(&"**") {
+                        continue;
+                    }
+                    parts.push(part);
+                }
+                let collapsed = parts.join("/");
+                collapsed.chars().count() <= 8192 && pattern_matches(&collapsed, label)
+            }
+        })
         .map(|p| p.as_str())
 }
 

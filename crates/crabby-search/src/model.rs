@@ -175,6 +175,17 @@ impl ItemAction {
         matches!(self, ItemAction::RunAction(id)
             if matches!(id.as_str(), "empty-trash" | "clear-recents" | "restart" | "shut-down"))
     }
+    /// Actions an agent caller must confirm when the host
+    /// requires confirmation: destructive ones, plus
+    /// screenshot (captures the screen and overwrites the
+    /// previous shot), sleep and lock-screen (disrupt the
+    /// session) -- none of which may run unconfirmed just
+    /// because they destroy no files.
+    pub fn needs_confirmation(&self) -> bool {
+        self.is_destructive()
+            || matches!(self, ItemAction::RunAction(id)
+                if matches!(id.as_str(), "screenshot" | "sleep" | "lock-screen"))
+    }
     /// Whether executing does the thing today: in-library
     /// (copy/theme/clear-recents) or via the overlay host
     /// plan (launch/open/settings/system actions). Info rows
@@ -646,6 +657,11 @@ pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
 /// not fuzzy subsequence: `-cat` must not exclude every item
 /// whose title merely contains c…a…t in order.
 fn contained_in(token: &str, field: &str) -> bool {
+    // fold_query caps at MAX_FUZZY_QUERY_CHARS: a longer
+    // token must not match/exclude on its truncated prefix.
+    if token.chars().count() > MAX_FUZZY_QUERY_CHARS {
+        return false;
+    }
     let needle = fold_query(token);
     if needle.is_empty() {
         return false;

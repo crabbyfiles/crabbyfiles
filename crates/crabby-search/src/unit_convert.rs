@@ -853,6 +853,32 @@ fn parse_compound(left: &str, to: &'static Unit) -> Option<Conversion> {
             })
             .map(|(i, c)| i + c.len_utf8())
             .last()?;
+        // Exponent tail (`1e308 km 1 m`): the unit scan
+        // would otherwise eat `e308` as a unit name.
+        let num_len = {
+            let tail = &rest[num_len..];
+            let mut chars = tail.char_indices();
+            match chars.next() {
+                Some((_, 'e' | 'E')) => {
+                    let mut end = num_len + 1;
+                    let mut rest_chars = tail[1..].chars();
+                    if matches!(rest_chars.clone().next(), Some('+' | '-')) {
+                        end += 1;
+                        rest_chars.next();
+                    }
+                    let digits: usize = rest_chars
+                        .take_while(|c| c.is_ascii_digit())
+                        .map(|c| c.len_utf8())
+                        .sum();
+                    if digits > 0 {
+                        end + digits
+                    } else {
+                        num_len
+                    }
+                }
+                _ => num_len,
+            }
+        };
         let (num_text, after_num) = rest.split_at(num_len);
         let value = parse_number(num_text)?;
         let after_num = after_num.trim_start_matches([' ', '\t']);
@@ -879,16 +905,27 @@ fn parse_compound(left: &str, to: &'static Unit) -> Option<Conversion> {
     if terms.len() < 2 {
         return None;
     }
-    let sign = if terms[0].0 < 0.0 { -1.0 } else { 1.0 };
+    // Sign from the written sign, so -0 ft 6 in stays
+    // negative. Sum in first-unit terms ratio-first: going
+    // through base units overflows (1e308 km) even when the
+    // compound result is finite.
+    let sign = if terms[0].0.is_sign_negative() {
+        -1.0
+    } else {
+        1.0
+    };
     if terms[1..].iter().any(|(v, _)| *v < 0.0) {
         return None;
     }
-    let total_base: f64 = terms.iter().map(|(v, u)| v.abs() * u.to_base).sum::<f64>() * sign;
-    if !total_base.is_finite() {
+    let first_unit = terms[0].1;
+    let first_value: f64 = terms
+        .iter()
+        .map(|(v, u)| v.abs() * (u.to_base / first_unit.to_base))
+        .sum::<f64>()
+        * sign;
+    if !first_value.is_finite() {
         return None;
     }
-    let first_unit = terms[0].1;
-    let first_value = total_base / first_unit.to_base;
     let result = convert(first_value, first_unit, to)?;
     Some(Conversion {
         value: first_value,
