@@ -6,6 +6,42 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 14:11 EST: correctness fixes
+
+- Core: Windows-normalized parent spellings cannot
+  escape a folder-compare sync root — components made
+  only of dots/spaces (`.. `, `...`, `..%20/evil`)
+  resolve as parent/current/root under Win32
+  trailing-dot/space stripping, so a crafted sync
+  plan could copy or delete outside its root; they
+  are now refused, while ordinary dotted names stay
+  valid.
+- Browser: `Transfer-Encoding` is parsed as tokens,
+  not substrings — all fields combine in order, only
+  a sole exact `chunked` coding gets chunked framing,
+  and unsupported codings (`chunked2`, `gzip`,
+  `chunked, gzip`) are rejected instead of being
+  dechunked or delivered still-encoded. The read
+  loop classifies only real TE fields, so "chunked"
+  in another header's value no longer changes
+  framing.
+- Mail (#912): interleaved hostile address-list
+  patterns are bounded — patterns mixing brackets,
+  quotes, backslashes, and separators that did not
+  finish in 20–90s at small sizes now parse in
+  milliseconds at larger ones, with neighbour
+  recovery preserved and no fabricated mailboxes.
+  #912 stays open.
+- Office: ODS row-mark clones (validation names and
+  style:map conditions repeated across columns/rows)
+  are charged against the 64 MiB workbook byte
+  budget before cloning — a ~16 KiB part could
+  previously materialise ~256 MiB of marks silently;
+  over-budget marks now truncate with a warning.
+- Shell: offline-storage bytes require a listed app
+  on load — a hand-edited state file could previously
+  load stored bytes for an app not in inventory.
+
 ### Chief cycle 2026-12-25 13:41 EST: correctness fixes
 
 - Core: a `..` after a missing path component
