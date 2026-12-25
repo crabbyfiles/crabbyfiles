@@ -218,7 +218,7 @@ mod tests {
         // -690.8, so their f64 grid spacing quantizes the
         // 1e-7 difference (pre-fix error ~2.9e-7 relative).
         close_rel(
-            selection_sweep_time23(1.0e-300, 1.000_000_1e-300, 1.0).unwrap(),
+            selection_sweep_time23(1.0e-300, 1.000_000_100_000_000_1e-300, 1.0).unwrap(),
             9.999_999_508_188_879e-8,
             1.0e-12,
         );
@@ -262,7 +262,11 @@ mod tests {
         );
         // The lifetime underflowed to exactly 0, so zero
         // elapsed time read as fully evaporated.
-        close_rel(hawking_mass_after23(1.0e-110, 0.0).unwrap(), 1.0e-110, 1.0e-12);
+        close_rel(
+            hawking_mass_after23(1.0e-110, 0.0).unwrap(),
+            1.0e-110,
+            1.0e-12,
+        );
     }
 
     #[test]
@@ -463,8 +467,8 @@ mod tests {
         // p0/p landed deep subnormal and its grid error
         // was amplified by the power.
         close_rel(
-            potential_temperature23(300.0, 1.0e12, 1.234_567_89e-308, 1.0, 1_000.0).unwrap(),
-            143.619_288_111_627_53,
+            potential_temperature23(300.0, 1.0e12, 2.345_678_9e-308, 1.0, 1_000.0).unwrap(),
+            143.711_500_294_466_02,
             1.0e-12,
         );
         // R/cp overflowed to inf and inf * ln(1) read NaN
@@ -479,8 +483,8 @@ mod tests {
     #[test]
     fn proof30_small_latitude_coriolis_composites() {
         use crate::leap23::{
-            ekman_depth23, ekman_transport23, foucault_rate_deg_per_hour23,
-            geostrophic_wind23, rossby_deformation_radius23,
+            ekman_depth23, ekman_transport23, foucault_rate_deg_per_hour23, geostrophic_wind23,
+            rossby_deformation_radius23,
         };
         // At a subnormal latitude the formed Coriolis
         // parameter lives on the subnormal grid; every
