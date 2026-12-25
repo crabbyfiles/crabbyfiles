@@ -2084,9 +2084,17 @@ pub struct SessionProps {
 
 pub fn parse_session_props(text: &str) -> SessionProps {
     let mut props = SessionProps::default();
+    // Duplicate keys: first value wins (proof30); a garbage
+    // duplicate must not zero counts or clear the idle hint.
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
-            match key.trim() {
+            let key = key.trim();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            match key {
                 "seats" => props.seats = value.trim().parse().unwrap_or(0),
                 "sessions" => props.sessions = value.trim().parse().unwrap_or(0),
                 "active_sessions" => props.active_sessions = value.trim().parse().unwrap_or(0),
@@ -2836,5 +2844,26 @@ mod proof25_tests {
         buf[0] = 1;
         buf[28] = 0;
         assert_eq!(x11_parse_setup(&buf), None);
+    }
+    #[test]
+    fn proof30_session_props_duplicate_first_wins() {
+        let p = parse_session_props(
+            "seats=1\nseats=9\nsessions=2\nsessions=9\nactive_sessions=1\n\
+             active_sessions=0\nidle_hint=true\nidle_hint=false\ninhibitors=1\ninhibitors=0\n",
+        );
+        assert_eq!(p.seats, 1, "duplicate rewrote seats");
+        assert_eq!(p.sessions, 2, "duplicate rewrote sessions");
+        assert_eq!(p.active_sessions, 1, "duplicate hid active session");
+        assert!(p.idle_hint, "duplicate cleared idle hint");
+        assert_eq!(p.inhibitors, 1, "duplicate hid inhibitor");
+    }
+
+    #[test]
+    fn proof30_session_props_garbage_duplicate_does_not_zero_counts() {
+        let p = parse_session_props(
+            "sessions=2\nsessions=garbage\nidle_hint=true\nidle_hint=garbage\n",
+        );
+        assert_eq!(p.sessions, 2, "garbage duplicate zeroed sessions");
+        assert!(p.idle_hint, "garbage duplicate cleared idle hint");
     }
 }

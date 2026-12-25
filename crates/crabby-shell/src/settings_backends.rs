@@ -1376,9 +1376,16 @@ pub struct TimeLocaleState {
 /// `timedatectl show` KEY=VALUE lines.
 pub fn parse_timedatectl_show(text: &str) -> TimeLocaleState {
     let mut st = TimeLocaleState::default();
+    // Duplicate keys: first value wins (proof30).
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
-            match k.trim() {
+            let k = k.trim();
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            match k {
                 "Timezone" if !v.trim().is_empty() => st.timezone = Some(v.trim().into()),
                 "NTP" => st.ntp = Some(v.trim() == "yes"),
                 _ => {}
@@ -1392,14 +1399,24 @@ pub fn parse_timedatectl_show(text: &str) -> TimeLocaleState {
 /// "VC Keymap: us" lines.
 pub fn parse_localectl(text: &str) -> TimeLocaleState {
     let mut st = TimeLocaleState::default();
+    // Duplicate locale/keymap lines: first wins (proof30).
+    let (mut seen_locale, mut seen_keymap) = (false, false);
     for line in text.lines() {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("System Locale:") {
+            if seen_locale {
+                continue;
+            }
+            seen_locale = true;
             st.locale = rest
                 .split_whitespace()
                 .find_map(|t| t.strip_prefix("LANG="))
                 .map(str::to_string);
         } else if let Some(rest) = l.strip_prefix("VC Keymap:") {
+            if seen_keymap {
+                continue;
+            }
+            seen_keymap = true;
             let v = rest.trim();
             if !v.is_empty() && v != "n/a" {
                 st.keymap = Some(v.to_string());
@@ -2474,5 +2491,31 @@ mod proof24_tests {
             vec![("wlan0".to_string(), "UP".to_string())],
             "{ifaces:?}"
         );
+    }
+    #[test]
+    fn proof30_timedatectl_duplicate_first_wins() {
+        let st = parse_timedatectl_show(
+            "Timezone=Europe/Berlin\nTimezone=America/New_York\nNTP=yes\nNTP=no\n",
+        );
+        assert_eq!(
+            st.timezone.as_deref(),
+            Some("Europe/Berlin"),
+            "duplicate moved timezone"
+        );
+        assert_eq!(st.ntp, Some(true), "duplicate flipped NTP off");
+    }
+
+    #[test]
+    fn proof30_localectl_duplicate_first_wins() {
+        let st = parse_localectl(
+            "   System Locale: LANG=en_US.UTF-8\n   System Locale: LANG=de_DE.UTF-8\n\
+                VC Keymap: us\n       VC Keymap: de\n",
+        );
+        assert_eq!(
+            st.locale.as_deref(),
+            Some("en_US.UTF-8"),
+            "duplicate changed locale"
+        );
+        assert_eq!(st.keymap.as_deref(), Some("us"), "duplicate changed keymap");
     }
 }

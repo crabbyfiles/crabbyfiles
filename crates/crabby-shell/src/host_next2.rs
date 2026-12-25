@@ -2312,14 +2312,22 @@ pub const KIOSK_APP_CLASSES: &[&str] = &["assigned", "allowed", "blocked"];
 impl KioskRegistry {
     pub fn from_text(text: &str) -> Self {
         let mut registry = KioskRegistry::default();
+        // First line per app id wins (proof30): an appended
+        // duplicate must not flip blocked to allowed/assigned,
+        // and a garbage first class still claims the id
+        // (fail-closed), so garbage-then-allowed stays denied.
+        let mut seen: Vec<String> = Vec::new();
         for line in text.lines() {
             if let Some((id, class)) = line.split_once('=') {
                 let (id, class) = (id.trim(), class.trim());
-                if !id.is_empty()
-                    && id.len() <= 128
-                    && KIOSK_APP_CLASSES.contains(&class)
-                    && registry.apps.len() < 256
-                {
+                if id.is_empty() || id.len() > 128 || seen.iter().any(|s| s == id) {
+                    continue;
+                }
+                if seen.len() >= 1024 {
+                    continue;
+                }
+                seen.push(id.to_string());
+                if KIOSK_APP_CLASSES.contains(&class) && registry.apps.len() < 256 {
                     registry.apps.insert(id.to_string(), class.to_string());
                 }
             }
@@ -2962,5 +2970,35 @@ mod tests {
         ] {
             assert!(agent_assess5(op).is_none(), "{op} must not assess");
         }
+    }
+    #[test]
+    fn proof30_kiosk_duplicate_blocked_to_allowed_first_wins() {
+        let r = KioskRegistry::from_text(
+            "org.example.App=blocked\norg.example.App=allowed\n\
+             org.example.Other=blocked\norg.example.Other=assigned\n",
+        );
+        assert_eq!(
+            r.gate("org.example.App").0,
+            "deny",
+            "duplicate unblocked kiosk app"
+        );
+        assert_eq!(
+            r.gate("org.example.Other").0,
+            "deny",
+            "duplicate assigned kiosk app"
+        );
+    }
+
+    #[test]
+    fn proof30_kiosk_garbage_first_line_claims_app() {
+        // A garbage class line still claims the id (fail-closed,
+        // proof29 rule): a later valid duplicate must not
+        // quietly allowlist the app.
+        let r = KioskRegistry::from_text("org.example.App=garbage\norg.example.App=allowed\n");
+        assert_eq!(
+            r.gate("org.example.App").0,
+            "deny",
+            "garbage-then-allowed allowlisted"
+        );
     }
 }
