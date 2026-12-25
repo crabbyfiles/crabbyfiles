@@ -458,7 +458,11 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// unmapped), and the Latin ligatures (U+FB00..=U+FB06,
 /// expanding to two-to-three ASCII letters; the
 /// Armenian/Hebrew presentation forms after them map to
-/// non-ASCII and stay unmapped), and the modifier
+/// non-ASCII and stay unmapped), and the Latin
+/// digraphs/ligature expanding to two ASCII letters
+/// (IJ U+0132/U+0133, LJ U+01C7..=U+01C9, NJ
+/// U+01CA..=U+01CC, DZ U+01F1..=U+01F3; the caron
+/// forms map to non-ASCII and stay unmapped), and the modifier
 /// letters whose compatibility form is a single ASCII
 /// letter (spacing modifiers, phonetic-extension
 /// modifier capitals/smalls, subscript i/r/u/v), and
@@ -785,6 +789,16 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 const LIGATURES: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
                 mapped.push_str(LIGATURES[(c as u32 - 0xfb00) as usize]);
             }
+            // Latin digraphs/ligature whose compatibility
+            // form is two ASCII letters: IJ, LJ, NJ, and
+            // DZ, capital/titlecase/small alike (the
+            // caron neighbours U+01C4..=U+01C6 expand to
+            // non-ASCII and stay unmapped; case kept,
+            // callers lowercase).
+            '\u{132}' | '\u{133}' => mapped.push_str("IJ"),
+            '\u{1c7}'..='\u{1c9}' => mapped.push_str("LJ"),
+            '\u{1ca}'..='\u{1cc}' => mapped.push_str("NJ"),
+            '\u{1f1}'..='\u{1f3}' => mapped.push_str("DZ"),
             // Letterlike symbols UTS46 maps to ASCII
             // letters: numero, service mark, telephone
             // sign, trademark, and facsimile sign expand
@@ -3453,6 +3467,73 @@ mod tests {
                 parse_absolute(&format!("https://a{c}b.example.com/a")).is_none(),
                 "U+{cp:04X}"
             );
+        }
+    }
+
+    #[test]
+    fn latin_digraph_host_spellings_canonicalize() {
+        // The Latin digraphs/ligature whose UTS46
+        // compatibility form is two plain ASCII letters
+        // -- IJ (U+0132/U+0133), LJ (U+01C7..=U+01C9),
+        // NJ (U+01CA..=U+01CC), and DZ
+        // (U+01F1..=U+01F3), capital/titlecase/small
+        // alike -- are the same host as their ASCII
+        // spelling, never a distinct origin. (Verified
+        // against Node v24.22.1's WHATWG URL parser,
+        // codepoint by codepoint: all 11 expand
+        // lowercased as sole label, embedded, as the
+        // TLD, and percent-encoded. Neighbours such as
+        // U+01C4..=U+01C6 (DZ with caron) expand to
+        // non-ASCII, stay distinct punycode hosts in
+        // Node, and stay unmapped here.)
+        for (cp, expansion) in [
+            (0x0132, "ij"),
+            (0x0133, "ij"),
+            (0x01c7, "lj"),
+            (0x01c8, "lj"),
+            (0x01c9, "lj"),
+            (0x01ca, "nj"),
+            (0x01cb, "nj"),
+            (0x01cc, "nj"),
+            (0x01f1, "dz"),
+            (0x01f2, "dz"),
+            (0x01f3, "dz"),
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{expansion}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+            let raw = format!("https://x{c}y.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{expansion}y.example.com"), "{raw}");
+            let raw = format!("https://example.{c}/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("example.{expansion}"), "{raw}");
+        }
+        // Percent-encoded UTF-8 decodes, then maps
+        // (U+0132, U+01C8, U+01F3).
+        for (raw, host) in [
+            ("https://a%c4%b2b.example.com/a", "aijb.example.com"),
+            ("https://a%c7%88b.example.com/a", "aljb.example.com"),
+            ("https://a%c7%b3b.example.com/a", "adzb.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // Non-ASCII neighbours stay unmapped: kept as
+        // typed (lowercased), never folded to ASCII.
+        // (U+0130 lowercases to i + combining dot and
+        // is refused by the label rules, as before.)
+        assert!(parse_absolute("https://a\u{130}b.example.com/a").is_none());
+        for cp in [
+            0x0131, 0x0134, 0x01c4, 0x01c5, 0x01c6, 0x01cd, 0x01f0, 0x01f4,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let u = parse_absolute(&format!("https://a{c}b.example.com/a"))
+                .unwrap_or_else(|| panic!("U+{cp:04X}"));
+            let kept: String = c.to_lowercase().collect();
+            assert_eq!(u.host, format!("a{kept}b.example.com"), "U+{cp:04X}");
         }
     }
 
