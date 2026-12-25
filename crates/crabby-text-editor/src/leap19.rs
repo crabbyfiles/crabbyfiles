@@ -1196,6 +1196,16 @@ impl<'a> CborReader<'a> {
                             let len = usize::try_from(len)
                                 .map_err(|_| err("cbor string length overflow"))?;
                             let piece = self.take(len)?;
+                            // Each text chunk is itself a text
+                            // string and must be valid UTF-8
+                            // alone (proof28: a scalar split
+                            // across chunks was accepted).
+                            if is_text && std::str::from_utf8(piece).is_err() {
+                                return Err(Leap19Error::at(
+                                    chunk_head_pos,
+                                    "cbor text chunk is not utf-8",
+                                ));
+                            }
                             if chunks.len().checked_add(piece.len()).is_none()
                                 || chunks.len() + piece.len() > MAX_LEAP19_BYTES
                             {
@@ -1572,16 +1582,18 @@ fn encode_cbor_into(value: &CborValue, out: &mut Vec<u8>, depth: usize) -> Res<(
             Ok(())
         }
         CborValue::Map(pairs) => {
-            // Canonical: keys sorted by their encoded form
-            // (bytewise, shorter-first per RFC 8949 §4.2.1
-            // core deterministic ordering), duplicates refused.
+            // Canonical: keys sorted by their encoded form,
+            // bytewise lexicographic per RFC 8949 §4.2.1
+            // core deterministic ordering (proof28:
+            // length-first was the RFC 7049 rule), duplicates
+            // refused.
             let mut encoded: Vec<(Vec<u8>, &CborValue)> = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
                 let mut key_bytes = Vec::new();
                 encode_cbor_into(k, &mut key_bytes, depth + 1)?;
                 encoded.push((key_bytes, v));
             }
-            encoded.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+            encoded.sort_by(|a, b| a.0.cmp(&b.0));
             for window in encoded.windows(2) {
                 if window[0].0 == window[1].0 {
                     return Err(err("duplicate cbor map key"));

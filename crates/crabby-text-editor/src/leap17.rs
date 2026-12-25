@@ -2252,6 +2252,14 @@ impl GlobMatcher {
         }
         Ok(())
     }
+    /// Segment-start is determined by position: start of
+    /// path or just after '/'. Continuations that consumed
+    /// text ending in '/' must recompute it (proof28:
+    /// extglob consuming `a/` left seg_start false, so the
+    /// following `*` ate a leading-dot segment).
+    fn seg_start_at(&self, pi: usize) -> bool {
+        pi == 0 || self.path.get(pi - 1) == Some(&'/')
+    }
     fn lit_eq(&self, a: char, b: char) -> bool {
         fold(a, self.options.case_insensitive) == fold(b, self.options.case_insensitive)
     }
@@ -2527,7 +2535,8 @@ impl GlobMatcher {
                 let mut mids = Vec::new();
                 self.extglob_ends(pi, seg_start, kind, &alts, &mut mids)?;
                 for mid in mids {
-                    self.alt_ends(alt, ti + 1, mid, false, out)?;
+                    let seg = self.seg_start_at(mid);
+                    self.alt_ends(alt, ti + 1, mid, seg, out)?;
                 }
             }
             // Slash-globstar forms inside extglob alternatives
@@ -2601,7 +2610,7 @@ impl GlobMatcher {
                     }
                     for alt in alts {
                         let mut next = Vec::new();
-                        self.alt_ends(alt, 0, pos, false, &mut next)?;
+                        self.alt_ends(alt, 0, pos, self.seg_start_at(pos), &mut next)?;
                         for end in next {
                             if end > pos && !seen.contains(&end) {
                                 frontier.push(end);
@@ -2633,6 +2642,11 @@ impl GlobMatcher {
                     if self.options.literal_separator && self.path[end] == '/' {
                         break;
                     }
+                    // Dot rule: !(...) must not consume a
+                    // segment-leading dot (proof28).
+                    if self.options.dot && self.path[end] == '.' && self.seg_start_at(end) {
+                        break;
+                    }
                     end += 1;
                     self.charge()?;
                 }
@@ -2655,7 +2669,7 @@ impl GlobMatcher {
         // Longest first finds matches sooner on greedy patterns.
         ends.sort_unstable_by(|a, b| b.cmp(a));
         for end in ends {
-            if self.matches(tokens, ti + 1, end, end == pi && seg_start)? {
+            if self.matches(tokens, ti + 1, end, self.seg_start_at(end))? {
                 return Ok(true);
             }
         }
@@ -3150,18 +3164,38 @@ fn valid_ipv6(inner: &str) -> bool {
     }
 }
 
+fn valid_ipv_future(inner: &str) -> bool {
+    // IPvFuture = "v" 1*HEXDIG "." 1*(unreserved/sub-delims/":")
+    let Some(rest) = inner.strip_prefix(['v', 'V']) else {
+        return false;
+    };
+    let Some((hex, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && !tail.is_empty()
+        && tail
+            .chars()
+            .all(|c| is_unreserved(c) || is_sub_delim(c) || c == ':')
+}
+
 fn valid_host(host: &str) -> bool {
     if host.is_empty() {
         return true; // e.g. file:/// — authority with empty host.
     }
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return valid_ipv6(inner);
+        // IP-literal is IPv6 or IPvFuture (proof28:
+        // [v1.fe] was refused).
+        return valid_ipv6(inner) || valid_ipv_future(inner);
     }
     if host.contains(['[', ']']) {
         return false;
     }
-    // Reg-name / IPv4: unreserved, sub-delims, percent-encoded.
-    component_ok(host, "") && !host.starts_with('.') && !host.contains("..")
+    // Reg-name / IPv4: unreserved, sub-delims,
+    // percent-encoded. RFC 3986 reg-name permits dots
+    // anywhere, including consecutive (proof28: a..b).
+    component_ok(host, "")
 }
 
 /// Validate a (possibly forged) URI struct before use.
@@ -3266,7 +3300,7 @@ pub fn parse_uri_reference(text: &str) -> Result<Uri, UriError> {
                     if tail.is_empty() {
                         (host.to_string(), None)
                     } else if let Some(digits) = tail.strip_prefix(':') {
-                        (host.to_string(), Some(parse_port(digits)?))
+                        (host.to_string(), parse_port(digits)?)
                     } else {
                         return Err(uerr("junk after IPv6 host"));
                     }
@@ -3277,7 +3311,7 @@ pub fn parse_uri_reference(text: &str) -> Result<Uri, UriError> {
             if host.contains(':') {
                 return Err(uerr("unbracketed IPv6 host"));
             }
-            (host.to_string(), Some(parse_port(digits)?))
+            (host.to_string(), parse_port(digits)?)
         } else {
             (hostport.to_string(), None)
         };
@@ -3302,16 +3336,20 @@ pub fn parse_uri_reference(text: &str) -> Result<Uri, UriError> {
     Ok(uri)
 }
 
-fn parse_port(digits: &str) -> Result<u16, UriError> {
+fn parse_port(digits: &str) -> Result<Option<u16>, UriError> {
+    // port = *DIGIT: an empty port is valid and means
+    // the default (proof28: example.com:/ refused).
     if digits.is_empty() {
-        return Err(uerr("empty URI port"));
+        return Ok(None);
     }
     if digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(uerr(format!("invalid URI port {digits:?}")));
     }
     // Checked: 99999 must error, not wrap.
     let value: u32 = digits.parse().map_err(|_| uerr("URI port overflow"))?;
-    u16::try_from(value).map_err(|_| uerr("URI port out of range"))
+    u16::try_from(value)
+        .map(Some)
+        .map_err(|_| uerr("URI port out of range"))
 }
 
 /// Parse an absolute URI (scheme required).

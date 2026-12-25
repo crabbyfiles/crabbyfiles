@@ -593,6 +593,20 @@ fn aggregate(values: &[String], agg: Agg) -> String {
             };
             if v.is_finite() {
                 format_number(v)
+            } else if agg == Agg::Sum {
+                // Overflowed sum: render the scaled
+                // exponent form (2e308) instead of an
+                // empty cell indistinguishable from "no
+                // numeric values" (proof28).
+                let scale = nums.iter().map(|n| n.abs()).fold(0.0f64, f64::max);
+                if scale > 0.0 && scale.is_finite() {
+                    let scaled: f64 = nums.iter().map(|n| n / scale).sum();
+                    let exp = scale.log10().floor();
+                    let mantissa = scaled * (scale / 10f64.powf(exp));
+                    format!("{mantissa}e{exp:.0}")
+                } else {
+                    String::new()
+                }
             } else {
                 String::new()
             }

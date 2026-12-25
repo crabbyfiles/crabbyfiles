@@ -355,6 +355,39 @@ impl Diff {
     /// a diff is valid). Line endings are LF; the trailing
     /// newline follows the new side.
     pub fn reconstruct_new(&self) -> String {
+        // Forged ops that skip/repeat/reorder lines do not
+        // reconstruct anything honest: return empty rather
+        // than a plausible partial text (proof28). Valid
+        // ops consume old and new lines exactly in order.
+        {
+            let (mut old_next, mut new_next) = (0usize, 0usize);
+            for op in &self.ops {
+                let ok = match op {
+                    DiffOp::Equal { old, new } => {
+                        let ok = *old == old_next && *new == new_next;
+                        old_next += 1;
+                        new_next += 1;
+                        ok
+                    }
+                    DiffOp::Delete { old } => {
+                        let ok = *old == old_next;
+                        old_next += 1;
+                        ok
+                    }
+                    DiffOp::Insert { new } => {
+                        let ok = *new == new_next;
+                        new_next += 1;
+                        ok
+                    }
+                };
+                if !ok {
+                    return String::new();
+                }
+            }
+            if old_next != self.old_lines.len() || new_next != self.new_lines.len() {
+                return String::new();
+            }
+        }
         let mut out = String::new();
         let mut first = true;
         for op in &self.ops {

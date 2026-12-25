@@ -270,6 +270,27 @@ impl<'a> BibParser<'a> {
                     .replace("\\\\", "\\");
                 let out = out.replace('\u{e000}', "{").replace('\u{e001}', "}");
                 let collapsed = collapse_ws(&out);
+                // Keep one boundary space so `#` concat
+                // honours `{ (s)}` (proof28); the final
+                // collapse in parse_value trims the ends.
+                let collapsed = if collapsed.is_empty() {
+                    collapsed
+                } else {
+                    format!(
+                        "{}{}{}",
+                        if out.starts_with(char::is_whitespace) {
+                            " "
+                        } else {
+                            ""
+                        },
+                        collapsed,
+                        if out.ends_with(char::is_whitespace) {
+                            " "
+                        } else {
+                            ""
+                        }
+                    )
+                };
                 if diagnose_truncation && collapsed.len() > MAX_FIELD_VALUE_BYTES {
                     // Silent truncation is a false-ready
                     // subset (proof16).
@@ -337,14 +358,12 @@ impl<'a> BibParser<'a> {
                 }
             };
             if !part.is_empty() {
-                let separator = usize::from(!out.is_empty());
-                let remaining = MAX_FIELD_VALUE_BYTES.saturating_sub(out.len() + separator);
+                // BibTeX # is direct concatenation (proof28:
+                // an inserted separator corrupted values).
+                let remaining = MAX_FIELD_VALUE_BYTES.saturating_sub(out.len());
                 if remaining == 0 {
                     truncated = true;
                 } else {
-                    if separator == 1 {
-                        out.push(' ');
-                    }
                     let take = truncate_to(&part, remaining);
                     if take.len() < part.len() {
                         truncated = true;

@@ -239,9 +239,55 @@ fn parse_hex(s: &str) -> Option<Rgba> {
 /// Parse a finite float, rejecting `NaN`/`inf` spellings and
 /// absurd magnitudes.
 fn parse_number(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if s.is_empty() || s.len() > 24 {
+    // No surrounding whitespace: a CSS dimension/percentage
+    // token cannot contain a space (proof28: `120 deg` and
+    // `50 %` parsed). Callers trim argument lists already.
+    if s.is_empty() || s.len() > 24 || s.trim() != s {
         return None;
+    }
+    // CSS <number> grammar: [+-]? (digits[.digits] |
+    // .digits) exponent? -- Rust also accepts `5.`.
+    {
+        let b = s.as_bytes();
+        let mut i = usize::from(matches!(b[0], b'+' | b'-'));
+        let int_digits = {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            i - start
+        };
+        let mut frac_digits = 0usize;
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            frac_digits = i - start;
+            if frac_digits == 0 {
+                return None;
+            }
+        }
+        if int_digits == 0 && frac_digits == 0 {
+            return None;
+        }
+        if i < b.len() && matches!(b[i], b'e' | b'E') {
+            i += 1;
+            if i < b.len() && matches!(b[i], b'+' | b'-') {
+                i += 1;
+            }
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+        }
+        if i != b.len() {
+            return None;
+        }
     }
     let lower = s.to_ascii_lowercase();
     if lower.contains("nan") || lower.contains("inf") {
@@ -370,7 +416,12 @@ fn parse_function(s: &str) -> Option<Rgba> {
     if !s.ends_with(')') {
         return None;
     }
-    let name = s[..open].trim().to_ascii_lowercase();
+    // No space before '(' in a CSS function token
+    // (proof28: `rgb (255, 0, 0)` parsed).
+    if s[..open].trim() != &s[..open] {
+        return None;
+    }
+    let name = s[..open].to_ascii_lowercase();
     let inner = &s[open + 1..s.len() - 1];
     let (parts, alpha) = split_args(inner)?;
     let a = match alpha {

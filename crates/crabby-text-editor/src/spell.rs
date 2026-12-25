@@ -795,7 +795,9 @@ impl UserDictionary {
     }
 
     pub fn is_ignored(&self, word: &str) -> bool {
-        let lower = word.to_lowercase();
+        // Trim like ignore() does (proof28: the same
+        // spelling that was ignored reported not-ignored).
+        let lower = word.trim().to_lowercase();
         self.ignored.contains(&lower) || self.session_ignored.contains(&lower)
     }
 

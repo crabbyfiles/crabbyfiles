@@ -163,6 +163,12 @@ fn is_extend(c: char) -> bool {
 
 const ZWJ: char = '\u{200d}';
 
+/// UAX #29 Control (GB4/GB5): break before and after,
+/// whatever ZWJ/extenders surround it (proof28).
+fn is_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn is_regional_indicator(c: char) -> bool {
     ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
 }
@@ -210,8 +216,32 @@ fn prev_in_tail(before: &str, chars: &[(usize, char)]) -> usize {
     // A lone CR/LF is its own cluster even after a ZWJ:
     // ZWJ must not join a line break (proof27), matching
     // next_grapheme.
-    if matches!(chars[i - 1].1, '\r' | '\n') {
+    if matches!(chars[i - 1].1, '\r' | '\n') || is_control(chars[i - 1].1) {
         return chars[i - 1].0;
+    }
+    // Extenders after a control are their own cluster:
+    // GB4 breaks after the control (proof28).
+    {
+        let mut j = i;
+        while j > 0 && is_extend(chars[j - 1].1) {
+            j -= 1;
+        }
+        if j < i && j > 0 && is_control(chars[j - 1].1) {
+            return chars[j].0;
+        }
+        // Regional indicator + extenders: one cluster, and
+        // a paired RI joins too (proof28 forward/backward
+        // disagreement).
+        if j < i && j > 0 && is_regional_indicator(chars[j - 1].1) {
+            let mut run = 0;
+            while run < j && is_regional_indicator(chars[j - 1 - run].1) {
+                run += 1;
+            }
+            if run % 2 == 0 && j >= 2 {
+                return chars[j - 2].0;
+            }
+            return chars[j - 1].0;
+        }
     }
     // Regional indicators pair up: an even run ending here
     // means the last two form one flag.
@@ -282,12 +312,24 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
         }
         return offset + 1;
     }
+    if is_control(first) {
+        return offset + first.len_utf8();
+    }
     if is_regional_indicator(first) {
         let mut end = offset + first.len_utf8();
         if let Some(&(j, c)) = it.peek() {
             if is_regional_indicator(c) {
                 end = offset + j + c.len_utf8();
+                it.next();
             }
+        }
+        // Extenders belong to the flag cluster (proof28).
+        while let Some(&(j, c)) = it.peek() {
+            if !is_extend(c) {
+                break;
+            }
+            end = offset + j + c.len_utf8();
+            it.next();
         }
         return end;
     }
@@ -304,7 +346,7 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
             // the CRLF cluster that follows (proof27).
             let mut lookahead = it.clone();
             lookahead.next(); // the ZWJ itself
-            if matches!(lookahead.peek(), Some(&(_, '\r' | '\n'))) {
+            if matches!(lookahead.peek(), Some(&(_, c)) if is_control(c)) {
                 end = offset + j + c.len_utf8();
                 break;
             }

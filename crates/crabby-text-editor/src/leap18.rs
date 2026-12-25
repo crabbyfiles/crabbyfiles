@@ -152,6 +152,11 @@ struct TomlParser<'a> {
     /// Paths that may not be extended: inline tables, values,
     /// static arrays and everything inside them.
     frozen: HashMap<usize, Vec<(usize, u64)>>,
+    /// Tables created as dotted-key intermediates (proof28):
+    /// sibling dotted keys may extend them and `[sub]` headers
+    /// may define sub-tables, but a header may not redefine
+    /// the dotted table itself.
+    dotted: HashMap<usize, Vec<(usize, u64)>>,
     /// Paths that are arrays of tables (`[[header]]`) in
     /// the current element context.
     table_arrays: HashMap<usize, Vec<(usize, u64)>>,
@@ -700,6 +705,7 @@ pub fn parse_toml(text: &str) -> Res<JsonValue> {
         nodes: 0,
         explicit: HashMap::new(),
         frozen: HashMap::new(),
+        dotted: HashMap::new(),
         table_arrays: HashMap::new(),
         epochs: HashMap::new(),
         member_index: HashMap::new(),
@@ -797,6 +803,11 @@ impl<'a> TomlParser<'a> {
     }
     fn frozen_valid(&self, id: usize) -> bool {
         self.frozen
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    fn dotted_valid(&self, id: usize) -> bool {
+        self.dotted
             .get(&id)
             .is_some_and(|stamp| self.stamp_current(stamp))
     }
@@ -921,10 +932,13 @@ impl<'a> TomlParser<'a> {
         array_table: bool,
     ) -> Res<()> {
         let ids = self.ids_for(header);
-        if self.is_frozen_ids(&ids) {
+        let key_id = *ids.last().expect("non-empty header");
+        // A header may define a sub-table of a dotted-key
+        // table, but may not redefine the dotted table
+        // itself, nor extend an assigned value (proof28).
+        if self.is_frozen_ids(&ids) || self.dotted_valid(key_id) {
             return Err(self.err("table was already defined by a key/value pair"));
         }
-        let key_id = *ids.last().expect("non-empty header");
         if array_table {
             if self.explicit_valid(key_id) {
                 return Err(self.err("table already defined; cannot become an array"));
@@ -1030,10 +1044,12 @@ impl<'a> TomlParser<'a> {
                 entry.stamp = stamp;
             }
         }
-        // Everything assigned by key=value is frozen: later
-        // headers/dotted keys may not extend it.
+        // The assigned value is frozen; dotted-key
+        // intermediates are only dotted-defined, so sibling
+        // dotted keys may still extend them (proof28:
+        // `a.b = 1` then `a.c = 2` is valid TOML).
         let mut parent = base_id;
-        for segment in key {
+        for (i, segment) in key.iter().enumerate() {
             parent = child_path_id(
                 &mut self.path_children,
                 &mut self.path_parents,
@@ -1041,7 +1057,11 @@ impl<'a> TomlParser<'a> {
                 segment,
             );
             let stamp = self.stamp_for(parent, false);
-            self.frozen.insert(parent, stamp);
+            if i + 1 == key.len() {
+                self.frozen.insert(parent, stamp);
+            } else {
+                self.dotted.insert(parent, stamp);
+            }
         }
         Ok(())
     }
@@ -1423,7 +1443,7 @@ impl YamlParser {
         } else {
             self.pos += 1;
             let value = self.parse_value_after_key(&content, indent, depth)?;
-            Ok(self.fold_plain_continuation(value, indent)?)
+            Ok(self.fold_plain_continuation(value, indent, yaml_scalar_is_plain(&content))?)
         }
     }
     fn parse_map(&mut self, indent: usize, depth: usize) -> Res<JsonValue> {
@@ -1447,7 +1467,7 @@ impl YamlParser {
                 self.parse_nested(indent, depth)?
             } else {
                 let v = self.parse_value_after_key(rest, indent, depth)?;
-                self.fold_plain_continuation(v, indent)?
+                self.fold_plain_continuation(v, indent, yaml_scalar_is_plain(rest))?
             };
             // Only a plain (unquoted) `<<` is a merge key
             // (proof18: a quoted "<<" emitted for a literal
@@ -1508,7 +1528,7 @@ impl YamlParser {
             } else {
                 self.pos += 1;
                 let v = self.parse_value_after_key(&item, indent, depth)?;
-                items.push(self.fold_plain_continuation(v, indent)?);
+                items.push(self.fold_plain_continuation(v, indent, yaml_scalar_is_plain(&item))?);
             }
         }
         Ok(JsonValue::Array(items))
@@ -1544,7 +1564,19 @@ impl YamlParser {
     }
     /// Plain scalars fold continuation lines that are more
     /// indented than their key/item into one space-joined value.
-    fn fold_plain_continuation(&mut self, value: JsonValue, indent: usize) -> Res<JsonValue> {
+    fn fold_plain_continuation(
+        &mut self,
+        value: JsonValue,
+        indent: usize,
+        plain: bool,
+    ) -> Res<JsonValue> {
+        // Only plain scalars fold (proof28): a completed
+        // quoted/flow/block scalar must not absorb following
+        // indented lines; they stay unconsumed and error as
+        // unexpected content.
+        if !plain {
+            return Ok(value);
+        }
         let JsonValue::String(s) = &value else {
             return Ok(value);
         };
@@ -1762,6 +1794,15 @@ fn valid_anchor_name(name: &str) -> bool {
 }
 
 /// Peel leading `&anchor` / `!tag` / `!!tag` prefixes.
+/// True when the scalar source is a plain (unquoted) scalar,
+/// the only style whose continuation lines fold.
+fn yaml_scalar_is_plain(text: &str) -> bool {
+    let (_, _, body) = split_yaml_prefixes(text);
+    !body.is_empty()
+        && !body.starts_with([
+            '"', '\'', '|', '>', '[', ']', '{', '}', ',', '&', '*', '!', '#', '%', '@', '`',
+        ])
+}
 fn split_yaml_prefixes(text: &str) -> (Option<String>, Option<String>, &str) {
     let mut anchor = None;
     let mut tag = None;
@@ -2548,17 +2589,24 @@ impl<'a> XmlParser<'a> {
             if raw.contains('<') {
                 return Err(self.err("'<' in attribute value"));
             }
-            // Attribute-value normalization: literal whitespace
-            let normalized: String = raw
-                .chars()
-                .map(|c| {
-                    if matches!(c, '\t' | '\n' | '\r') {
-                        ' '
-                    } else {
-                        c
+            // Attribute-value normalization: line endings
+            // normalise first (CRLF/CR -> LF, proof28: CRLF
+            // became two spaces), then literal whitespace
+            // becomes one space each.
+            let mut normalized = String::with_capacity(raw.len());
+            let mut chars = raw.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        normalized.push(' ');
                     }
-                })
-                .collect();
+                    '\t' | '\n' => normalized.push(' '),
+                    _ => normalized.push(c),
+                }
+            }
             let value = self.decode_entities(&normalized, value_start)?;
             self.pos += end + 1;
             attributes.push((attr_name, value));
@@ -2945,7 +2993,14 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
                     if step.matches_name(&parent.name)
                         && (!step.descendant || std::ptr::eq(parent, root))
                     {
-                        matched.push(parent);
+                        // The root's self-match is its own
+                        // predicate group (child of the
+                        // document node), not merged into the
+                        // root's children (proof28: //a[1]
+                        // dropped the first a child).
+                        let mut self_group = vec![parent];
+                        apply_predicates(&mut self_group, step);
+                        next.extend(self_group);
                     }
                 }
                 for child in &parent.children {
@@ -4580,6 +4635,7 @@ fn rrule_month_days(rule: &RRule, year: i32, month: u32, default_day: u32) -> Ve
             days.push(default_day);
         }
     }
+    let mut month_days: Vec<u32> = Vec::new();
     for &n in &rule.bymonthday {
         let day = if n > 0 {
             n as u32
@@ -4587,9 +4643,10 @@ fn rrule_month_days(rule: &RRule, year: i32, month: u32, default_day: u32) -> Ve
             (dim as i32 + n + 1).max(0) as u32
         };
         if (1..=dim).contains(&day) {
-            days.push(day);
+            month_days.push(day);
         }
     }
+    let mut weekday_days: Vec<u32> = Vec::new();
     for &(ordinal, weekday) in &rule.byday {
         let Some(first) = CivilDate::new(year, month, 1) else {
             return Vec::new();
@@ -4602,21 +4659,30 @@ fn rrule_month_days(rule: &RRule, year: i32, month: u32, default_day: u32) -> Ve
             day += 7;
         }
         match ordinal {
-            None => days.extend(occurrences),
+            None => weekday_days.extend(occurrences),
             Some(n) if n > 0 => {
                 if let Some(&d) = occurrences.get((n - 1) as usize) {
-                    days.push(d);
+                    weekday_days.push(d);
                 }
             }
             Some(n) => {
                 let idx = occurrences.len() as i32 + n;
                 if idx >= 0 {
                     if let Some(&d) = occurrences.get(idx as usize) {
-                        days.push(d);
+                        weekday_days.push(d);
                     }
                 }
             }
         }
+    }
+    // RFC 5545: BYDAY limits BYMONTHDAY when both are
+    // present (proof28: the union produced every Monday
+    // plus the 15th instead of Monday-the-15ths).
+    if !rule.bymonthday.is_empty() && !rule.byday.is_empty() {
+        days.extend(month_days.iter().filter(|d| weekday_days.contains(d)));
+    } else {
+        days.extend(month_days);
+        days.extend(weekday_days);
     }
     days.sort_unstable();
     days.dedup();
@@ -4672,7 +4738,6 @@ mod tests {
         for bad in [
             "a = 1\na = 2\n",
             "[t]\na = 1\n[t]\nb = 2\n",
-            "a.b = 1\na.c = 2\n",
             "a = {b = 1}\n[a.c]\nd = 2\n",
             "a = [1]\n[[a]]\nb = 2\n",
             "a = 01\n",
@@ -4683,6 +4748,9 @@ mod tests {
         ] {
             assert!(parse_toml(bad).is_err(), "should reject {bad:?}");
         }
+        // Sibling dotted keys are legal (proof28: this
+        // list previously asserted the false reject).
+        assert!(parse_toml("a.b = 1\na.c = 2\n").is_ok());
         // Super-table defined after sub-table is legal.
         assert!(parse_toml("[x.y.z]\na = 1\n[x]\nb = 2\n").is_ok());
         let src = "title = \"demo\"\nn = 3\n[owner]\nname = \"R\"\n[[items]]\nid = 1\n[[items]]\nid = 2\n";
