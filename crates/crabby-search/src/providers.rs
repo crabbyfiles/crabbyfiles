@@ -715,6 +715,10 @@ pub struct ClipboardProvider {
 /// Snapshot cap: a hostile or corrupted store must not make
 /// the overlay clone an unbounded history at startup.
 pub const MAX_CLIPBOARD_SNAPSHOT: usize = 1_000;
+/// Total text bytes held in one snapshot: the per-entry
+/// cap times the entry cap would otherwise clone ~250 MiB
+/// of clipboard text into memory.
+pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// Body-match scan cap per entry (chars): title/keyword
 /// fuzzy still applies past it.
 const CLIPBOARD_BODY_SCAN_CHARS: usize = 65_536;
@@ -758,7 +762,22 @@ impl ClipboardProvider {
         let mut hidden = 0;
         let mut oversized = 0;
         let mut entries = Vec::new();
-        for (i, text) in texts.into_iter().take(MAX_CLIPBOARD_SNAPSHOT).enumerate() {
+        let mut total_bytes = 0usize;
+        // Scan past the snapshot cap like the store path:
+        // sensitive/oversized strings must not crowd out
+        // valid entries behind them.
+        for (i, text) in texts
+            .into_iter()
+            .take(MAX_CLIPBOARD_SNAPSHOT_SCAN)
+            .enumerate()
+        {
+            if entries.len() >= MAX_CLIPBOARD_SNAPSHOT {
+                break;
+            }
+            if total_bytes.saturating_add(text.len()) > MAX_CLIPBOARD_SNAPSHOT_BYTES {
+                oversized += 1;
+                continue;
+            }
             if text.len() > MAX_CLIPBOARD_ENTRY_BYTES {
                 oversized += 1;
                 continue;
@@ -777,6 +796,7 @@ impl ClipboardProvider {
                 Some(mut snap) => {
                     snap.created_unix = None;
                     snap.source_label = source_label;
+                    total_bytes += snap.text.len();
                     entries.push(snap);
                 }
                 None => hidden += 1,
@@ -863,18 +883,24 @@ impl ClipboardProvider {
         let mut entries: Vec<ClipboardEntrySnapshot> = Vec::new();
         let mut hidden = sensitive_dropped;
         let mut oversized = 0usize;
+        let mut total_bytes = 0usize;
         // Bounded scan as well as bounded snapshot: entries
         // past the scan cap are neither shown nor counted.
         for entry in history.entries.iter().take(MAX_CLIPBOARD_SNAPSHOT_SCAN) {
             if entries.len() >= MAX_CLIPBOARD_SNAPSHOT {
                 break;
             }
-            if entry.text.len() > MAX_CLIPBOARD_ENTRY_BYTES {
+            if entry.text.len() > MAX_CLIPBOARD_ENTRY_BYTES
+                || total_bytes.saturating_add(entry.text.len()) > MAX_CLIPBOARD_SNAPSHOT_BYTES
+            {
                 oversized += 1;
                 continue;
             }
             match snapshot_entry(entry) {
-                Some(snap) => entries.push(snap),
+                Some(snap) => {
+                    total_bytes += snap.text.len();
+                    entries.push(snap);
+                }
                 None => hidden += 1,
             }
         }
@@ -1168,13 +1194,28 @@ impl Provider for ClipboardProvider {
             // content; title-only fuzzy would miss line 3 of
             // a multi-line clip). Sensitive entries are not
             // in the snapshot, so this is never an oracle.
-            let lower: String = entry
+            // Bounded prefix, matched without lowercasing a
+            // copy of every entry per keystroke: ASCII tokens
+            // search the raw bytes case-insensitively; only a
+            // non-ASCII token pays for a folded copy.
+            let prefix_end = entry
                 .text
-                .chars()
-                .take(CLIPBOARD_BODY_SCAN_CHARS)
-                .collect::<String>()
-                .to_lowercase();
-            let body_match = tokens.iter().all(|t| lower.contains(t.as_str()));
+                .char_indices()
+                .nth(CLIPBOARD_BODY_SCAN_CHARS)
+                .map(|(i, _)| i)
+                .unwrap_or(entry.text.len());
+            let prefix = &entry.text[..prefix_end];
+            let body_match = tokens.iter().all(|t| {
+                if t.is_ascii() {
+                    !t.is_empty()
+                        && prefix
+                            .as_bytes()
+                            .windows(t.len())
+                            .any(|w| w.eq_ignore_ascii_case(t.as_bytes()))
+                } else {
+                    prefix.to_lowercase().contains(t.as_str())
+                }
+            });
             // Judge title/keyword fuzzy on a probe item with
             // no copy payload: constructing the real item
             // (full CopyText clone + preview) for every
@@ -1238,9 +1279,23 @@ pub fn looks_sensitive(text: &str) -> bool {
         ("gho_", 16),
         ("github_pat_", 16),
         ("sk-", 16),
+        ("sk_live_", 16),
+        ("sk_test_", 16),
+        ("rk_live_", 16),
         ("akia", 12),
+        ("asia", 12),
+        ("aiza", 20),
+        ("glpat-", 16),
         ("xoxb-", 10),
         ("xoxp-", 10),
+        ("xoxa-", 10),
+        ("xoxs-", 10),
+        ("xoxr-", 10),
+        ("hf_", 20),
+        ("npm_", 20),
+        ("pypi-", 16),
+        ("dop_v1_", 32),
+        ("shpat_", 16),
     ];
     for (prefix, min_body) in PREFIXES {
         let mut from = 0;
@@ -1249,13 +1304,28 @@ pub fn looks_sensitive(text: &str) -> bool {
             let boundary = pos == 0
                 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
                     && !matches!(lower.as_bytes()[pos - 1], b'_' | b'-');
-            let body: String = t[pos + prefix.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                .collect();
-            // AKIA keys are uppercase in the original text.
-            let case_ok = *prefix != "akia" || t[pos..].starts_with("AKIA");
-            if boundary && case_ok && body.len() >= *min_body {
+            // AKIA/ASIA keys are uppercase in the original
+            // text; AIza is mixed-case with that exact head.
+            let case_ok = match *prefix {
+                "akia" => t[pos..].starts_with("AKIA"),
+                "asia" => t[pos..].starts_with("ASIA"),
+                "aiza" => t[pos..].starts_with("AIza"),
+                _ => true,
+            };
+            // Boundary/case first, and only count up to the
+            // minimum body: collecting the whole token run
+            // per occurrence is quadratic on text like
+            // "x" + "sk-" * 80_000.
+            let body_len = if boundary && case_ok {
+                t[pos + prefix.len()..]
+                    .chars()
+                    .take(*min_body)
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .count()
+            } else {
+                0
+            };
+            if boundary && case_ok && body_len >= *min_body {
                 return true;
             }
             from = pos + prefix.len();
@@ -1485,7 +1555,18 @@ fn walk(
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    // Bounded materialisation: one directory with millions
+    // of entries must not allocate/sort them all before the
+    // entry cap is consulted. Keep only as many as the
+    // remaining budget could still list (plus slack for
+    // skipped names); past that the scan is partial by cap,
+    // which the entry count already reports.
+    let remaining = max_entries.saturating_sub(out.len());
+    let keep = remaining.saturating_mul(4).saturating_add(64).min(65_536);
+    let mut children: Vec<PathBuf> = read
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .take(keep)
+        .collect();
     children.sort();
     for path in children {
         if out.len() >= max_entries {

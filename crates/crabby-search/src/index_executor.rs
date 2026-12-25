@@ -197,7 +197,11 @@ impl Manifest {
             m.skipped_lines = 1 + lines.count();
             return m;
         }
-        for line in lines {
+        // Bounded line scan: entries cap at MAX_SCAN_ENTRIES,
+        // so millions of duplicate/junk lines past a generous
+        // multiple are counted skipped, not parsed.
+        let mut lines = lines.peekable();
+        for line in lines.by_ref().take(MAX_SCAN_ENTRIES * 2) {
             let parts: Vec<&str> = line.splitn(3, '\t').collect();
             let parsed = (|| {
                 let [size, mtime, rel] = parts.as_slice() else {
@@ -225,6 +229,9 @@ impl Manifest {
                 }
                 _ => m.skipped_lines += 1,
             }
+        }
+        if lines.peek().is_some() {
+            m.skipped_lines += 1 + lines.count();
         }
         m
     }
@@ -257,11 +264,13 @@ impl Manifest {
         crate::store_paths::open_regular_file(path)?
             .take(256 * 1024 * 1024)
             .read_to_end(&mut bytes)?;
+        // Borrow, don't copy: a 256 MiB manifest must not
+        // sit in memory twice at startup.
         let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t.to_string(),
-            Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+            Ok(t) => t,
+            Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
         };
-        Ok(Manifest::from_text(&text))
+        Ok(Manifest::from_text(text))
     }
     pub fn total_bytes(&self) -> u64 {
         self.entries
@@ -308,20 +317,6 @@ impl ScanReport {
             self.truncated = true;
         }
     }
-    /// True when absence of `rel` is unproven because the
-    /// scan errored at or above it (or errored without a
-    /// recorded path, e.g. a hand-built report).
-    fn absence_unproven(&self, rel: &str) -> bool {
-        if self.truncated {
-            return true;
-        }
-        if self.error_entries > 0 && self.error_paths.is_empty() {
-            return true;
-        }
-        self.error_paths
-            .iter()
-            .any(|p| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/")))
-    }
 }
 
 /// Bounded recursive scan. Excluded paths are pruned at
@@ -340,10 +335,11 @@ impl ScanReport {
 /// ([`MAX_PENDING_SCAN_DIRS`]); hitting the cap marks
 /// the scan truncated, so absence claims stay honest.
 pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
-    scan_root_with_pending_cap(root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
+    scan_root_with_pending_cap("", root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
 }
 
 fn scan_root_with_pending_cap(
+    label: &str,
     root: &Path,
     exclusion_patterns: &[String],
     pending_cap: usize,
@@ -356,11 +352,11 @@ fn scan_root_with_pending_cap(
     // carry the excluded components, so without this check
     // the whole tree would enter the manifest. Privacy
     // patterns match any path component, root included.
-    if root_is_excluded("", root, exclusion_patterns) {
+    if root_is_excluded(label, root, exclusion_patterns) {
         report.excluded_skipped = 1;
         return report;
     }
-    let prefixes = root_context_prefixes("", root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
     let root_dir = match VerifiedDir::open_root(root) {
         Ok(d) => d,
         Err(_) => {
@@ -556,10 +552,32 @@ fn diff_manifest_in_context(
             Some(_) => {}
         }
     }
+    // Precomputed error-path set: checking each absent
+    // entry against up to 1024 error paths was quadratic.
+    let error_set: std::collections::HashSet<&str> =
+        scan.error_paths.iter().map(String::as_str).collect();
+    let absence_unproven = |rel: &str| -> bool {
+        if scan.truncated || (scan.error_entries > 0 && scan.error_paths.is_empty()) {
+            return true;
+        }
+        if error_set.contains("") {
+            return true;
+        }
+        let mut cur = rel;
+        loop {
+            if error_set.contains(cur) {
+                return true;
+            }
+            match cur.rfind('/') {
+                Some(i) => cur = &cur[..i],
+                None => return false,
+            }
+        }
+    };
     for rel in manifest.entries.keys() {
         if excluded_in_context(exclusion_patterns, prefixes, rel) {
             diff.now_excluded.push(rel.clone());
-        } else if !scanned.contains_key(rel.as_str()) && !scan.absence_unproven(rel) {
+        } else if !scanned.contains_key(rel.as_str()) && !absence_unproven(rel) {
             // A truncated or errored scan cannot prove
             // absence where it could not look: an unreadable
             // directory must not declare everything under it
@@ -703,6 +721,17 @@ pub fn root_state_from_disk(
     manifest: &Manifest,
     exclusion_patterns: &[String],
 ) -> (RootState, ScanReport, ManifestDiff) {
+    root_state_from_disk_inner(label, kind, root, manifest, exclusion_patterns, None)
+}
+
+fn root_state_from_disk_inner(
+    label: &str,
+    kind: RootKind,
+    root: &Path,
+    manifest: &Manifest,
+    exclusion_patterns: &[String],
+    manifest_path: Option<&Path>,
+) -> (RootState, ScanReport, ManifestDiff) {
     let available = root.is_dir();
     if root_is_excluded(label, root, exclusion_patterns) {
         // Do not even scan an excluded root, and every
@@ -732,11 +761,39 @@ pub fn root_state_from_disk(
         };
         return (state, ScanReport::default(), diff);
     }
-    let scan = if available {
-        scan_root(root, exclusion_patterns)
+    let mut scan = if available {
+        // Label-aware scan: an entry excluded only via the
+        // root label must never enter the scan (and thus a
+        // rebuild manifest) in the first place.
+        scan_root_with_pending_cap(label, root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
     } else {
         ScanReport::default()
     };
+    // The manifest (and its atomic-write temp siblings)
+    // inside its own root is host state, not content:
+    // indexing it makes the root permanently changed.
+    if let Some(mp) = manifest_path {
+        let rel_of = |base: &Path| {
+            mp.strip_prefix(base)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        };
+        let manifest_rel =
+            rel_of(root).or_else(|| std::fs::canonicalize(root).ok().and_then(|c| rel_of(&c)));
+        if let Some(mrel) = manifest_rel {
+            let temp_prefix = match mrel.rfind('/') {
+                Some(i) => format!("{}/.{}", &mrel[..i], &mrel[i + 1..]),
+                None => format!(".{mrel}"),
+            };
+            scan.entries.retain(|e| {
+                e.rel_path != mrel
+                    && !e
+                        .rel_path
+                        .strip_prefix(&temp_prefix)
+                        .is_some_and(|rest| rest.starts_with(".tmp-"))
+            });
+        }
+    }
     let prefixes = root_context_prefixes(label, root, exclusion_patterns);
     let diff = diff_manifest_in_context(manifest, &scan, exclusion_patterns, &prefixes);
     let state = RootState {
@@ -917,16 +974,52 @@ pub fn run_maintenance(
     policy: &MaintenancePolicy,
     conditions: MaintenanceConditions,
 ) -> (MaintenancePlan, ExecutionReport) {
-    // Measure every root first so the planner sees real stats.
+    // Measure roots the planner will consider (first
+    // MAX_ROOTS, first of each truncated label) so the
+    // planner sees real stats; scanning roots it will
+    // ignore is pure waste. Ignored roots get a cheap
+    // state so planner warnings/counts stay honest.
     let mut measured = Vec::with_capacity(roots.len());
-    for r in roots.iter() {
-        measured.push(root_state_from_disk(
-            &r.label,
-            r.kind,
-            &r.root,
-            &r.manifest,
-            &policy.exclusion_patterns,
-        ));
+    let mut seen_labels: std::collections::BTreeSet<String> = Default::default();
+    for (i, r) in roots.iter().enumerate() {
+        let label_key = r
+            .label
+            .chars()
+            .take(crate::index_maintenance::MAX_LABEL_CHARS)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let eligible = i < crate::index_maintenance::MAX_ROOTS && seen_labels.insert(label_key);
+        if eligible {
+            measured.push(root_state_from_disk_inner(
+                &r.label,
+                r.kind,
+                &r.root,
+                &r.manifest,
+                &policy.exclusion_patterns,
+                Some(&r.manifest_path),
+            ));
+        } else {
+            measured.push((
+                RootState {
+                    label: r.label.clone(),
+                    kind: r.kind,
+                    indexed_files: r.manifest.entries.len() as u64,
+                    changed_files: 0,
+                    error_files: 0,
+                    excluded_indexed_files: 0,
+                    last_indexed_at: if r.manifest.built_at_unix > 0 {
+                        Some(r.manifest.built_at_unix)
+                    } else {
+                        None
+                    },
+                    schema_version: r.manifest.schema_version,
+                    recent_query_hits: 0,
+                    available: r.root.is_dir(),
+                },
+                ScanReport::default(),
+                ManifestDiff::default(),
+            ));
+        }
     }
     // Two roots sharing one manifest path would overwrite
     // each other's index on every save. Detect it up front
@@ -1028,11 +1121,14 @@ pub fn run_maintenance(
                     // instead, retaining prior entries except
                     // now-excluded ones (privacy still wins),
                     // and say the index is partial.
-                    for rel in &diff.now_excluded {
-                        root.manifest.entries.remove(rel);
-                    }
                     for e in &scan.entries {
                         root.manifest.entries.insert(e.rel_path.clone(), e.clone());
+                    }
+                    // Remove after inserting scanned entries:
+                    // a now-excluded entry must not survive
+                    // via the scan side of the merge.
+                    for rel in &diff.now_excluded {
+                        root.manifest.entries.remove(rel);
                     }
                     // Manifest cap: retained + scanned must
                     // not exceed what a save/load round-trip
@@ -1058,7 +1154,11 @@ pub fn run_maintenance(
                         }
                     );
                 }
-                exec.purged = diff.now_excluded.len();
+                exec.purged = diff
+                    .now_excluded
+                    .iter()
+                    .filter(|rel| !root.manifest.entries.contains_key(*rel))
+                    .count();
                 true
             }
             RootAction::PurgeExcluded => {
@@ -1076,19 +1176,36 @@ pub fn run_maintenance(
             // advancing it after a partial scan would label
             // a partial index fresh and defer the retry that
             // would complete it until the stale threshold.
+            // A failed/refused save must not advance
+            // freshness either: the next run would diff
+            // against the in-memory manifest, call it fresh,
+            // and never rewrite the disk manifest.
+            let prev_built = root.manifest.built_at_unix;
+            let prev_schema = root.manifest.schema_version;
+            let prev_label = root.manifest.root_label.clone();
             if scan.is_complete() {
                 root.manifest.built_at_unix = conditions.now;
             }
             root.manifest.schema_version = MANIFEST_VERSION;
             root.manifest.root_label = root.label.clone();
-            if shared_manifest_paths.contains(&canonical_path_key(&root.manifest_path)) {
-                exec.note = format!(
-                    "{} (manifest not saved: {} is shared by multiple roots)",
-                    exec.note,
-                    root.manifest_path.display()
-                );
-            } else if let Err(e) = root.manifest.save(&root.manifest_path) {
-                exec.note = format!("{} (manifest save failed: {e})", exec.note);
+            let save_failed =
+                if shared_manifest_paths.contains(&canonical_path_key(&root.manifest_path)) {
+                    exec.note = format!(
+                        "{} (manifest not saved: {} is shared by multiple roots)",
+                        exec.note,
+                        root.manifest_path.display()
+                    );
+                    true
+                } else if let Err(e) = root.manifest.save(&root.manifest_path) {
+                    exec.note = format!("{} (manifest save failed: {e})", exec.note);
+                    true
+                } else {
+                    false
+                };
+            if save_failed {
+                root.manifest.built_at_unix = prev_built;
+                root.manifest.schema_version = prev_schema;
+                root.manifest.root_label = prev_label;
             }
         }
         exec.indexed_after = root.manifest.entries.len();
@@ -1291,6 +1408,14 @@ pub const MIN_REARM_SECS: i64 = 60;
 /// scheduled stale run's size+mtime diff, not the watcher,
 /// and the label says so.
 pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
+    root_signature_excluding("", root, &[])
+}
+
+fn root_signature_excluding(
+    label: &str,
+    root: &Path,
+    exclusion_patterns: &[String],
+) -> Vec<(String, i64)> {
     use crate::store_paths::{fs_identity, VerifiedDir};
     fn mtime_of(meta: &std::fs::Metadata) -> i64 {
         meta.modified()
@@ -1309,6 +1434,7 @@ pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
             return vec![(String::new(), mtime)];
         }
     };
+    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
     let mut out: Vec<(String, i64)> = Vec::new();
     // Pending stack is capped like the scan's: signature
     // polling runs on a timer and must not allocate for a
@@ -1370,6 +1496,12 @@ pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
             } else {
                 format!("{rel}/{name}")
             };
+            // Excluded subtrees are not even polled: their
+            // names/mtimes stay out of the signature and
+            // writes there do not dirty the host.
+            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+                continue;
+            }
             stack.push((
                 dir.path().join(&name_os),
                 child_rel,
@@ -1406,17 +1538,26 @@ pub fn collect_watch_dirs(
     exclusion_patterns: &[String],
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
+    collect_watch_dirs_labeled("", root, exclusion_patterns, budget)
+}
+
+fn collect_watch_dirs_labeled(
+    label: &str,
+    root: &Path,
+    exclusion_patterns: &[String],
+    budget: usize,
+) -> (Vec<PathBuf>, bool) {
     use crate::store_paths::{fs_identity, VerifiedDir};
     // An excluded root — including a symlink alias into an
     // excluded tree, or a root that *is* a multi-component
     // pattern's directory — is not even watched.
-    if root_is_excluded("", root, exclusion_patterns) {
+    if root_is_excluded(label, root, exclusion_patterns) {
         return (Vec::new(), false);
     }
     if budget == 0 {
         return (Vec::new(), root.is_dir());
     }
-    let prefixes = root_context_prefixes("", root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
     let root_dir = match VerifiedDir::open_root(root) {
         Ok(d) => d,
         Err(_) => return (Vec::new(), false),
@@ -1711,8 +1852,12 @@ impl IndexHost {
         let mut partial = false;
         for root in &self.roots {
             let budget = MAX_WATCH_DIRS.saturating_sub(dirs.len());
-            let (found, truncated) =
-                collect_watch_dirs(&root.root, &self.policy.exclusion_patterns, budget);
+            let (found, truncated) = collect_watch_dirs_labeled(
+                &root.label,
+                &root.root,
+                &self.policy.exclusion_patterns,
+                budget,
+            );
             // Truncation (budget, depth, enumeration cap,
             // swapped/unreadable dirs) is partial native
             // coverage, labelled as such with the stale
@@ -2009,7 +2154,7 @@ impl IndexHost {
                 if root_is_excluded(&r.label, &r.root, exclusion_patterns) {
                     Vec::new()
                 } else {
-                    root_signature(&r.root)
+                    root_signature_excluding(&r.label, &r.root, exclusion_patterns)
                 }
             })
             .collect()
@@ -2035,6 +2180,17 @@ impl IndexHost {
                 if self.watcher.is_some() {
                     changed |= self.drain_watcher();
                 }
+            }
+        }
+        if self.watcher.is_none() {
+            // Degraded or roots missing at startup: retry
+            // arming after each maintenance run so native
+            // coverage recovers when roots appear, instead
+            // of polling forever. Polling-strategy backends
+            // simply stay polling.
+            self.arm_watcher();
+            if self.watcher.is_some() {
+                changed |= self.drain_watcher();
             }
         }
         if changed {
@@ -3169,7 +3325,7 @@ mod hardening_tests {
         for i in 0..12 {
             write(&dir, &format!("d{i}/f.txt"), "x");
         }
-        let scan = scan_root_with_pending_cap(&dir, &[], 2);
+        let scan = scan_root_with_pending_cap("", &dir, &[], 2);
         assert!(scan.truncated, "pending cap must mark truncated");
         assert!(scan.entries.len() < 12, "{scan:?}");
         assert!(!scan.is_complete());

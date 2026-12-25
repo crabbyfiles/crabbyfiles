@@ -810,24 +810,29 @@ pub fn evaluate_smart_folder(
     }
     let prepared: Vec<Prepared> = folder.criteria.iter().map(prepare).collect();
     let labels_all: Vec<String> = folder.criteria.iter().map(|c| c.label()).collect();
-    let mut matched: Vec<(&FileEntry, Vec<String>)> = Vec::new();
+    // Record which criteria matched as a bitmask, not
+    // cloned label strings: cloning every label for every
+    // match before the limit retained hundreds of MiB on a
+    // hostile-but-valid definition. Labels are built only
+    // for the retained results below.
+    let mut matched: Vec<(&FileEntry, u64)> = Vec::new();
     for e in entries {
         if !entry_is_valid(e) {
             result.invalid_entries += 1;
             continue;
         }
-        let labels: Vec<String> = prepared
-            .iter()
-            .zip(&labels_all)
-            .filter(|(c, _)| prepared_matches(c, e, now))
-            .map(|(_, label)| label.clone())
-            .collect();
+        let mut mask: u64 = 0;
+        for (i, c) in prepared.iter().enumerate() {
+            if prepared_matches(c, e, now) {
+                mask |= 1u64 << i;
+            }
+        }
         let ok = match folder.match_mode {
-            MatchMode::All => labels.len() == folder.criteria.len(),
-            MatchMode::Any => !labels.is_empty(),
+            MatchMode::All => mask.count_ones() as usize == folder.criteria.len(),
+            MatchMode::Any => mask != 0,
         };
         if ok {
-            matched.push((e, labels));
+            matched.push((e, mask));
         }
     }
     result.matched_total = matched.len();
@@ -861,13 +866,18 @@ pub fn evaluate_smart_folder(
     result.matches = matched
         .into_iter()
         .take(folder.limit)
-        .map(|(e, labels)| SmartMatch {
+        .map(|(e, mask)| SmartMatch {
             path: e.path.chars().take(MAX_PATH_CHARS).collect(),
             name: e.name.chars().take(MAX_NAME_CHARS * 4).collect(),
             kind: e.kind,
             size_bytes: e.size_bytes,
             modified_unix: e.modified_unix,
-            matched: labels,
+            matched: labels_all
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1u64 << i) != 0)
+                .map(|(_, label)| label.clone())
+                .collect(),
         })
         .collect();
     result

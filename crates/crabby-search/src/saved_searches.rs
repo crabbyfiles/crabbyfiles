@@ -74,6 +74,10 @@ struct StoreStamp {
     len: u64,
     modified: Option<SystemTime>,
     identity: u128,
+    /// Permission bits (Unix): a chmod repair changes
+    /// neither len/mtime/identity, but must count as a
+    /// change or an unreadable store stays stale forever.
+    mode: u32,
 }
 
 fn store_stamp(path: &Path) -> Option<StoreStamp> {
@@ -93,10 +97,18 @@ fn store_stamp(path: &Path) -> Option<StoreStamp> {
     };
     #[cfg(not(any(unix, windows)))]
     let identity = 0u128;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.mode()
+    };
+    #[cfg(not(unix))]
+    let mode = 0u32;
     Some(StoreStamp {
         len: meta.len(),
         modified: meta.modified().ok(),
         identity,
+        mode,
     })
 }
 
@@ -108,6 +120,9 @@ enum LoadOutcome {
     Loaded(SavedSearchStore),
     /// Non-empty file without the store header: not ours.
     Foreign,
+    /// Real header but content past the read cap / invalid
+    /// tail: partial entries, mutations refuse.
+    Truncated(SavedSearchStore),
     /// Exists but could not be read.
     Unreadable,
 }
@@ -120,21 +135,37 @@ fn load_store(path: &Path) -> LoadOutcome {
     match crate::store_paths::open_regular_file(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
-            if file.take(MAX_STORE_BYTES).read_to_end(&mut bytes).is_err() {
+            if file
+                .take(MAX_STORE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
                 return LoadOutcome::Unreadable;
             }
+            let oversized = bytes.len() as u64 > MAX_STORE_BYTES;
+            bytes.truncate(MAX_STORE_BYTES as usize);
             if bytes.is_empty() {
                 return LoadOutcome::Loaded(SavedSearchStore::default());
             }
             // Valid-prefix decode, like the store loader: a
             // hostile UTF-8 tail must not lose valid entries,
             // and replacement-char lines are never accepted.
-            let text = match std::str::from_utf8(&bytes) {
-                Ok(t) => t.to_string(),
-                Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+            let (text, invalid_tail) = match std::str::from_utf8(&bytes) {
+                Ok(t) => (t.to_string(), false),
+                Err(e) => (
+                    String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+                    true,
+                ),
             };
             if text.split('\n').next() != Some(STORE_HEADER) {
                 return LoadOutcome::Foreign;
+            }
+            if oversized || invalid_tail {
+                // Partial copy: entries may show, but every
+                // mutation must refuse rather than overwrite
+                // the unloaded tail. Foreign handling is
+                // exactly that refusal.
+                return LoadOutcome::Truncated(SavedSearchStore::deserialize(&text));
             }
             LoadOutcome::Loaded(SavedSearchStore::deserialize(&text))
         }
@@ -157,6 +188,7 @@ struct Inner {
     /// unreadable file keeps the last loaded entries.
     loaded_once: bool,
     foreign: bool,
+    truncated: bool,
     refresh_failed: bool,
     /// Successful reloads after construction (diagnostic,
     /// carries no entry data).
@@ -170,7 +202,7 @@ impl Inner {
             return;
         };
         let stamp = store_stamp(&path);
-        if stamp == self.stamp && self.loaded_once {
+        if stamp == self.stamp && self.loaded_once && !self.refresh_failed {
             return;
         }
         // Record the attempt stamp first: an unchanged
@@ -183,6 +215,7 @@ impl Inner {
                 }
                 self.store = SavedSearchStore::default();
                 self.foreign = false;
+                self.truncated = false;
                 self.refresh_failed = false;
                 self.loaded_once = true;
             }
@@ -190,8 +223,16 @@ impl Inner {
                 if self.loaded_once && store != self.store {
                     self.refreshes += 1;
                 }
+                self.truncated = store.is_truncated();
                 self.store = store;
                 self.foreign = false;
+                self.refresh_failed = false;
+                self.loaded_once = true;
+            }
+            LoadOutcome::Truncated(store) => {
+                self.store = store;
+                self.foreign = false;
+                self.truncated = true;
                 self.refresh_failed = false;
                 self.loaded_once = true;
             }
@@ -201,6 +242,7 @@ impl Inner {
                 // behind a file that is no longer ours.
                 self.store = SavedSearchStore::default();
                 self.foreign = true;
+                self.truncated = false;
                 self.refresh_failed = false;
                 self.loaded_once = true;
             }
@@ -229,6 +271,10 @@ impl Inner {
             _ if self.foreign => "Saved-searches file is not a Crabby saved-searches file; \
                  showing none and refusing to overwrite it"
                 .into(),
+            _ if self.truncated => format!(
+                "Live saved searches ({} entries shown); store file is oversized or damaged past the read cap, refusing to overwrite it",
+                self.store.len()
+            ),
             _ if self.refresh_failed => format!(
                 "Live saved searches ({} entries); store unreadable, showing last loaded entries",
                 self.store.len()
@@ -272,6 +318,12 @@ impl Inner {
         if self.foreign {
             return Err(
                 "saved-searches file is not a Crabby saved-searches file; refusing to overwrite it"
+                    .into(),
+            );
+        }
+        if self.truncated {
+            return Err(
+                "saved-searches file is oversized or damaged past the read cap; refusing to overwrite the unloaded tail"
                     .into(),
             );
         }
@@ -319,6 +371,7 @@ impl SavedSearches {
                 stamp: None,
                 loaded_once: false,
                 foreign: false,
+                truncated: false,
                 refresh_failed: false,
                 refreshes: 0,
                 now_unix,
@@ -348,6 +401,7 @@ impl SavedSearches {
                 stamp: None,
                 loaded_once: true,
                 foreign: false,
+                truncated: false,
                 refresh_failed: false,
                 refreshes: 0,
                 now_unix,
@@ -365,6 +419,7 @@ impl SavedSearches {
                 stamp: None,
                 loaded_once: true,
                 foreign: false,
+                truncated: false,
                 refresh_failed: false,
                 refreshes: 0,
                 now_unix,
@@ -491,6 +546,16 @@ impl SavedSearches {
                 query: entry.query,
                 recorded: false,
                 warning: Some("saved-searches file is not a Crabby file; run not recorded".into()),
+            });
+        }
+        if inner.truncated {
+            return Ok(AppliedSavedSearch {
+                name: entry.name,
+                query: entry.query,
+                recorded: false,
+                warning: Some(
+                    "saved-searches file is oversized or damaged; run not recorded".into(),
+                ),
             });
         }
         let before = inner.store.clone();
