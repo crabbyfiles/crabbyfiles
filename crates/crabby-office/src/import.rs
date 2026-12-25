@@ -8349,7 +8349,10 @@ mod tests {
             let document = format!(
                 r#"<?xml version="1.0"?><w:document xmlns:w="urn:x"><w:body>{tables}</w:body></w:document>"#
             );
-            zip(&[("[Content_Types].xml", DOCX_TYPES), ("word/document.xml", &document)])
+            zip(&[
+                ("[Content_Types].xml", DOCX_TYPES),
+                ("word/document.xml", &document),
+            ])
         };
         let bytes = wrap(table.repeat(24));
         match import_docx_bytes(&bytes) {

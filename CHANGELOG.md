@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 16:41 EST: correctness fixes
+
+- Core: Windows-normalized parent spellings
+  (dot/space-only components) are traversal in
+  checksum manifests and resolve in cleanup
+  protected-path checks, matching archive handling.
+- Browser: `Content-Length` validation is shared
+  between response-completion and the header parser,
+  so malformed/space-before-colon lengths no longer
+  disagree on whether a response is complete.
+- Mail (#912): duplicated `Content-Type` or
+  `Content-Transfer-Encoding` quarantines the part
+  instead of silently defaulting. #912 stays open.
+- Office: DOCX table cells are charged against the
+  import byte budget before materialising.
+- Shell: an explicit per-app offline-storage zero
+  row in a hand-edited settings store is refused on
+  load — zero means no stored row.
+
 ### Chief cycle 2026-12-25 15:41 EST: correctness fixes
 
 - Core: Windows-normalized parent spellings are
