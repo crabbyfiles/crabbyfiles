@@ -478,7 +478,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut permissions: Vec<AppPermission> = Vec::new();
     let mut focus = FocusMode::Off;
     let mut quiet = QuietHours::default();
-    let mut schedules = ScheduleSet::new();
+    let mut schedule_rows: Vec<FocusSchedule> = Vec::new();
     let mut seen_focus = false;
     let mut digest_policy = DigestPolicy::default();
     let mut seen_digestcfg = false;
@@ -554,7 +554,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     }
                 }
             }
-            Some("schedule") if f.len() == 7 && schedules.len() < 16 => {
+            Some("schedule") if f.len() == 7 => {
                 // Invalid rows (bad mode/days/times, duplicate
                 // name, over cap) are skipped, never fatal,
                 // like every other malformed line.
@@ -580,7 +580,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     Some(schedule)
                 })();
                 if let Some(schedule) = parsed {
-                    let _ = schedules.add(schedule);
+                    schedule_rows.push(schedule);
                 }
             }
             Some("digestcfg") if f.len() == 5 && !seen_digestcfg => {
@@ -609,7 +609,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     digest_policy = policy;
                 }
             }
-            Some("digest") if f.len() == 7 && digest_entries.len() < MAX_DIGEST_ENTRIES => {
+            Some("digest") if f.len() == 7 => {
                 let parsed = (|| {
                     let id: u64 = parse_canon(f[1])?;
                     if id == 0
@@ -643,7 +643,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     digest_entries.push(entry);
                 }
             }
-            Some("digestoptout") if f.len() == 2 && digest_optouts.len() < MAX_PERMISSIONS => {
+            Some("digestoptout") if f.len() == 2 => {
                 // Applied to existing permission rows only,
                 // after the whole file is read (line order is
                 // not trusted): a crafted opt-out for an app
@@ -656,7 +656,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     }
                 }
             }
-            Some("soundoff") if f.len() == 2 && sound_offs.len() < MAX_PERMISSIONS => {
+            Some("soundoff") if f.len() == 2 => {
                 // Same rules as digestoptout: existing rows
                 // only, duplicates collapse, restrictive only
                 // (a forged row can only silence an app).
@@ -666,7 +666,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     }
                 }
             }
-            Some("itemsound") if f.len() == 5 && item_sounds.len() < DEFAULT_MAX_ITEMS => {
+            Some("itemsound") if f.len() == 5 => {
                 // Applied to existing live items only, first
                 // row per id wins; malformed rows are skipped
                 // and the item keeps the honest unrecorded
@@ -723,7 +723,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     existing.banners &= banners;
                     existing.allow_in_focus &= allow_in_focus;
                     existing.keep_history &= keep_history;
-                } else if permissions.len() < MAX_PERMISSIONS {
+                } else {
                     permissions.push(AppPermission {
                         app_id,
                         app_name,
@@ -736,7 +736,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     });
                 }
             }
-            Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
+            Some("item") if f.len() == 15 => {
                 // Actions judged whole: a malformed, duplicate,
                 // foreign-escape or over-cap action list poisons
                 // the item rather than loading a silently
@@ -834,7 +834,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     });
                 }
             }
-            Some("hist") if f.len() == 11 && history.len() < DEFAULT_MAX_HISTORY => {
+            Some("hist") if f.len() == 11 => {
                 if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
@@ -905,6 +905,31 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             item.sound_name = name.clone();
         }
     }
+    // Schedule selection after scanning every row: junk or
+    // disabled rows ahead of a genuine DND schedule must not
+    // fill the cap and drop it. Enabled first, DND before
+    // Focus, file order within each class; duplicate names
+    // merge to the more restrictive row.
+    let mut schedules = ScheduleSet::new();
+    let mut deduped_schedules: Vec<FocusSchedule> = Vec::new();
+    for row in schedule_rows {
+        if let Some(existing) = deduped_schedules.iter_mut().find(|e| {
+            crate::schedule::schedule_name_key(&e.name)
+                == crate::schedule::schedule_name_key(&row.name)
+        }) {
+            // Restrictive merge: enabled wins, DND wins.
+            existing.enabled |= row.enabled;
+            if row.mode == FocusMode::DoNotDisturb {
+                existing.mode = FocusMode::DoNotDisturb;
+            }
+        } else {
+            deduped_schedules.push(row);
+        }
+    }
+    deduped_schedules.sort_by_key(|r| (!r.enabled, r.mode != FocusMode::DoNotDisturb));
+    for row in deduped_schedules {
+        let _ = schedules.add(row);
+    }
     let mut center = Center::default();
     center.restore(items, history, permissions, focus, quiet);
     center.schedules = schedules;
@@ -924,6 +949,24 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
 /// Every existing component of `parent` must be a plain
 /// directory (macOS canonical /tmp, /var, /etc links exempt),
 /// so temp+rename cannot be redirected through a symlink.
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+pub(crate) fn effective_gid() -> u32 {
+    extern "C" {
+        fn getegid() -> u32;
+    }
+    // SAFETY: getegid takes no arguments and cannot fail.
+    unsafe { getegid() }
+}
+
 pub(crate) fn check_parent_components(parent: &Path) -> Result<(), String> {
     let mut cur = std::path::PathBuf::new();
     for comp in parent.components() {
@@ -960,11 +1003,27 @@ pub(crate) fn check_parent_components(parent: &Path) -> Result<(), String> {
         // files. Sticky dirs (/tmp) keep rename protection.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let mode = md.permissions().mode();
-            if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            // Group/other-writable (non-sticky) components let
+            // another local user plant/replace the store, and
+            // a component owned by someone else (not root, not
+            // us) is theirs to swap regardless of mode.
+            // Group-writable is the umask-002 default for
+            // user-private groups; only refuse when the group
+            // is not our own (a genuinely shared directory).
+            if mode & 0o1000 == 0
+                && (mode & 0o002 != 0 || (mode & 0o020 != 0 && md.gid() != effective_gid()))
+            {
                 return Err(format!(
-                    "store directory component is other-writable: {}",
+                    "store directory component is group/other-writable: {}",
+                    cur.display()
+                ));
+            }
+            let uid = md.uid();
+            if uid != 0 && uid != effective_uid() {
+                return Err(format!(
+                    "store directory component is owned by another user: {}",
                     cur.display()
                 ));
             }
@@ -1067,10 +1126,10 @@ pub fn acquire_store_lock_with_timeout(
             .map_err(|e| format!("stat store lock {}: {e}", lock_path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o022 != 0 {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.permissions().mode() & 0o077 != 0 || meta.uid() != effective_uid() {
                 return Err(format!(
-                    "store lock {} is group/other-writable; refusing",
+                    "store lock {} is group/other-accessible or foreign-owned; refusing",
                     lock_path.display()
                 ));
             }
@@ -1151,6 +1210,49 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     save_locked(center, path)
 }
 
+/// Rows `load` would silently drop must refuse the save
+/// instead: success must imply round-trip.
+fn validate_saveable(center: &Center) -> Result<(), String> {
+    use crate::model::{sanitize_text, MAX_NOTIFICATION_ID};
+    let mut ids = std::collections::HashSet::new();
+    for n in center.items() {
+        if n.id == 0 || n.id > MAX_NOTIFICATION_ID || !ids.insert(n.id) {
+            return Err("center has invalid/duplicate item ids; refusing to save".into());
+        }
+        if sanitize_text(&n.app_id, 128, false).is_empty()
+            || sanitize_text(&n.app_name, 60, false).is_empty()
+            || sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false).is_empty()
+            || n.expires_unix.is_some_and(|exp| exp < n.created_unix)
+        {
+            return Err("center has an item load would drop; refusing to save".into());
+        }
+        let mut action_ids = std::collections::HashSet::new();
+        if n.actions.iter().any(|a| !action_ids.insert(&a.id)) {
+            return Err("center has duplicate action ids; refusing to save".into());
+        }
+    }
+    for h in center.history() {
+        if h.id == 0 || h.id > MAX_NOTIFICATION_ID || ids.contains(&h.id) {
+            return Err("center has invalid/duplicate history ids; refusing to save".into());
+        }
+        if sanitize_text(&h.app_id, 128, false).is_empty()
+            || sanitize_text(&h.app_name, 60, false).is_empty()
+            || sanitize_text(&h.title, crate::model::MAX_TITLE_CHARS, false).is_empty()
+            || h.closed_unix < h.created_unix
+        {
+            return Err("center has a history row load would drop; refusing to save".into());
+        }
+    }
+    for perm in &center.permissions {
+        if sanitize_text(&perm.app_id, 128, false).is_empty()
+            || sanitize_text(&perm.app_name, 60, false).is_empty()
+        {
+            return Err("center has a permission row load would drop; refusing to save".into());
+        }
+    }
+    Ok(())
+}
+
 /// [`save`] with the store lock already held by the caller.
 pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     use std::io::Write;
@@ -1166,6 +1268,7 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
             "center exceeds store format caps; refusing to save with silent truncation".into(),
         );
     }
+    validate_saveable(center)?;
     let text = serialize(center);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
@@ -1194,13 +1297,26 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     // Sweep crash residue: a killed writer leaves a full copy
     // of the store in its temp file. Callers hold the store
     // lock, so no cooperating writer owns these names now.
-    if let Some(dir) = parent {
+    {
+        // Bounded sweep (a store in a huge directory must not
+        // make every save O(dir size) under the lock), exact
+        // temp shape only (`.{hash}.tmp-{pid}-{nonce}-{n}`),
+        // and relative stores sweep the cwd too.
+        let dir = parent.unwrap_or_else(|| Path::new("."));
         if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
+            for entry in entries.flatten().take(4096) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(&format!(".{stem_hash:016x}.tmp-"))
-                    || name.starts_with(&format!(".{stem}.tmp-"))
-                {
+                let is_ours = name
+                    .strip_prefix(&format!(".{stem_hash:016x}.tmp-"))
+                    .or_else(|| name.strip_prefix(&format!(".{stem}.tmp-")))
+                    .is_some_and(|rest| {
+                        let parts: Vec<&str> = rest.split('-').collect();
+                        parts.len() == 3
+                            && parts
+                                .iter()
+                                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    });
+                if is_ours {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -1307,10 +1423,20 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
     // edited by another local user; writer output is 0600.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o022 != 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Writer output is 0600 and ours: a group/other-
+        // readable store leaks bodies, a foreign-owned one
+        // was planted. Refuse both instead of loading (and
+        // later persisting) crafted state.
+        if meta.permissions().mode() & 0o077 != 0 {
             return Err(StoreOpenError::Other(format!(
-                "{} is group/other-writable; refusing",
+                "{} is group/other-accessible; refusing",
+                path.display()
+            )));
+        }
+        if meta.uid() != effective_uid() {
+            return Err(StoreOpenError::Other(format!(
+                "{} is owned by another user; refusing",
                 path.display()
             )));
         }
@@ -1329,6 +1455,22 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
 /// and would call a dangling symlink absent.
 pub fn store_entry_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Load if present: `Ok(None)` only for a genuinely absent
+/// store. Callers must use this instead of re-statting after
+/// a load error, which misread symlinked/unsearchable
+/// parents as "absent, start empty" and raced deletions.
+pub fn load_if_present(path: &Path) -> Result<Option<Center>, String> {
+    match load(path) {
+        Ok(center) => Ok(Some(center)),
+        Err(_) if store_absent(path) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn store_absent(path: &Path) -> bool {
+    matches!(open_store_file(path), Err(StoreOpenError::Absent))
 }
 
 pub fn load(path: &Path) -> Result<Center, String> {

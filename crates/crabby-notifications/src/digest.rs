@@ -179,10 +179,16 @@ impl DigestSummary {
     }
 
     pub fn body(&self) -> String {
+        // Layout within the body cap instead of truncating
+        // after the fact: group blocks are added while they
+        // fit, and whatever did not fit is named in a final
+        // omitted line that always survives.
         let mut lines: Vec<String> = Vec::new();
-        for group in self.groups.iter().take(MAX_DIGEST_GROUPS_SHOWN) {
-            // app_name is hand-buildable: single-line sanitize
-            // so it cannot forge extra summary lines.
+        let mut used = 0usize;
+        let mut omitted_groups = 0usize;
+        let mut omitted_count = 0usize;
+        let mut omitted_critical = 0usize;
+        for (idx, group) in self.groups.iter().enumerate() {
             let app_name = sanitize_text(&group.app_name, 60, false);
             let mut line = format!("{app_name} ({})", group.count);
             if group.critical > 0 {
@@ -205,18 +211,24 @@ impl DigestSummary {
             if group.count > shown {
                 line.push_str(&format!("\n  +{} more", group.count - shown));
             }
-            lines.push(line);
+            // Reserve room for the omitted line.
+            let fits = idx < MAX_DIGEST_GROUPS_SHOWN
+                && used + line.chars().count() + 64 <= MAX_DIGEST_BODY_CHARS;
+            if fits {
+                used += line.chars().count() + 1;
+                lines.push(line);
+            } else {
+                omitted_groups += 1;
+                omitted_count = omitted_count.saturating_add(group.count);
+                omitted_critical = omitted_critical.saturating_add(group.critical);
+            }
         }
-        if self.groups.len() > MAX_DIGEST_GROUPS_SHOWN {
-            let rest: usize = self.groups[MAX_DIGEST_GROUPS_SHOWN..]
-                .iter()
-                .map(|g| g.count)
-                .fold(0usize, usize::saturating_add);
-            lines.push(format!(
-                "+{} more from {} other apps",
-                rest,
-                self.groups.len() - MAX_DIGEST_GROUPS_SHOWN
-            ));
+        if omitted_groups > 0 {
+            let mut tail = format!("+{omitted_count} more from {omitted_groups} other apps");
+            if omitted_critical > 0 {
+                tail.push_str(&format!(" ({omitted_critical} critical)"));
+            }
+            lines.push(tail);
         }
         sanitize_text(&lines.join("\n"), MAX_DIGEST_BODY_CHARS, true)
     }
@@ -342,26 +354,19 @@ impl DigestQueue {
     pub fn restore(&mut self, entries: Vec<DigestEntry>, now_unix: i64) {
         let mut restored: Vec<DigestEntry> = Vec::new();
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut per_app: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for entry in entries.into_iter().take(MAX_DIGEST_ENTRIES * 4) {
-            if restored.len() >= MAX_DIGEST_ENTRIES {
-                break;
-            }
+        // Scan every row (input is already allocated and
+        // persist bounds lines): stopping at the cap let
+        // junk/normal rows ahead of critical ones starve
+        // them. enforce_caps then evicts per-app oldest
+        // non-critical first, so flooding apps evict
+        // themselves and critical entries survive.
+        for entry in entries {
             let Some(entry) = entry.sanitized(now_unix) else {
                 continue;
             };
             if !seen.insert(entry.notification_id) {
                 continue;
             }
-            // Per-app cap during collection: one flooding app
-            // must not consume the whole restore budget and
-            // starve later apps before enforce_caps runs.
-            let count = per_app.entry(entry.app_id.clone()).or_insert(0);
-            if *count >= MAX_DIGEST_PER_APP {
-                continue;
-            }
-            *count += 1;
             restored.push(entry);
         }
         restored.sort_by(|a, b| {
@@ -369,7 +374,35 @@ impl DigestQueue {
                 .cmp(&b.queued_unix)
                 .then_with(|| a.notification_id.cmp(&b.notification_id))
         });
-        self.entries = restored;
+        // Select within caps: critical first, then oldest,
+        // per-app capped — junk ahead of a critical row
+        // cannot starve it, and the oldest genuine rows are
+        // not evicted by a later flood either.
+        let mut selected: Vec<DigestEntry> = Vec::new();
+        let mut per_app: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for pass_critical in [true, false] {
+            for entry in restored
+                .iter()
+                .filter(|e| (e.urgency == Urgency::Critical) == pass_critical)
+            {
+                if selected.len() >= MAX_DIGEST_ENTRIES {
+                    break;
+                }
+                let count = per_app.entry(entry.app_id.clone()).or_insert(0);
+                if *count >= MAX_DIGEST_PER_APP {
+                    continue;
+                }
+                *count += 1;
+                selected.push(entry.clone());
+            }
+        }
+        selected.sort_by(|a, b| {
+            a.queued_unix
+                .cmp(&b.queued_unix)
+                .then_with(|| a.notification_id.cmp(&b.notification_id))
+        });
+        self.entries = selected;
         self.enforce_caps();
     }
 
@@ -431,6 +464,12 @@ impl DigestQueue {
         self.entries
             .retain(|e| e.notification_id != notification_id);
         self.entries.len() != before
+    }
+
+    /// Keep only entries whose id is in `ids` (status
+    /// revalidation on a copy).
+    pub fn retain_ids(&mut self, ids: &std::collections::HashSet<u64>) {
+        self.entries.retain(|e| ids.contains(&e.notification_id));
     }
 
     pub fn remove_app(&mut self, app_id: &str) -> usize {
@@ -835,8 +874,10 @@ mod tests {
         }
         q.restore(entries, 2_000);
         assert!(q.len() <= MAX_DIGEST_ENTRIES);
-        assert_eq!(q.entries()[0].app_id, "mail");
-        assert_eq!(q.entries()[0].title, "First");
+        assert!(q
+            .entries()
+            .iter()
+            .any(|e| e.notification_id == 1 && e.app_id == "mail" && e.title == "First"));
     }
 
     #[test]

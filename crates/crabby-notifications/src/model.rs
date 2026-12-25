@@ -947,6 +947,23 @@ impl Center {
             if item.expires_unix.is_some_and(|exp| exp < item.created_unix) {
                 continue;
             }
+            // Blocked / history-off apps stay gone: undo must
+            // not resurrect content the user purged or blocked
+            // after the snapshot was taken.
+            if self
+                .permission(&item.app_id)
+                .is_some_and(|perm| !perm.allowed || !perm.keep_history)
+            {
+                continue;
+            }
+            // A restored item must not carry a live Play sound
+            // decision or an unbounded snooze pin.
+            item.sound = SoundDecision::Silent("restored from history".into());
+            item.sound_name = None;
+            if let Some(until) = item.snoozed_until_unix {
+                item.snoozed_until_unix =
+                    Some(until.min(item.created_unix.saturating_add(7 * 24 * 3600)));
+            }
             // Undo moves the item back out of history: one
             // shared id space, so the closed copy must go or
             // the id would duplicate when it closes again.
@@ -956,6 +973,12 @@ impl Center {
             // history id with different content is not an
             // undo, though: refuse it rather than resurrect a
             // forged item under a closed id.
+            if item.transient && self.history.iter().any(|h| h.id == item.id) {
+                // Transient items never enter history; a
+                // transient snapshot reusing a history id is a
+                // stale/forged version, not an undo.
+                continue;
+            }
             if let Some(closed) = self.history.iter().find(|h| h.id == item.id) {
                 if closed.app_id != item.app_id
                     || closed.app_name != item.app_name
@@ -1374,10 +1397,22 @@ impl Center {
         // itself (the only non-critical in a critical-full
         // inbox) while still reporting Banner + a live id.
         while self.items.len() >= self.item_cap() {
+            // Fairness: a flooding app evicts its own oldest
+            // items before anyone else's unread mail.
             let idx = self
                 .items
                 .iter()
-                .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                .rposition(|n| n.app_id == app_id && n.read && n.urgency != Urgency::Critical)
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.app_id == app_id && n.urgency != Urgency::Critical)
+                })
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                })
                 .or_else(|| {
                     self.items
                         .iter()
@@ -1386,7 +1421,12 @@ impl Center {
                 .or_else(|| {
                     // All-critical inbox: only a new critical may
                     // displace the oldest critical.
-                    (new.urgency == Urgency::Critical).then(|| self.items.len().saturating_sub(1))
+                    (new.urgency == Urgency::Critical).then(|| {
+                        self.items
+                            .iter()
+                            .rposition(|n| n.app_id == app_id)
+                            .unwrap_or_else(|| self.items.len().saturating_sub(1))
+                    })
                 });
             match idx {
                 Some(idx) => {
@@ -1506,6 +1546,10 @@ impl Center {
     /// GUI timer, CLI and agent use; this stays for callers
     /// that render the summary themselves.
     pub fn take_due_digest(&mut self, now_unix: i64, force: bool) -> Option<DigestSummary> {
+        // Same revalidation as the deliver path: blocked /
+        // opted-out / read / transient titles must not be
+        // summarized through this door either.
+        self.prune_digest_to_live();
         self.digest.take_due(now_unix, force)
     }
 
@@ -1515,8 +1559,37 @@ impl Center {
     /// Stale entries past the policy max age are excluded
     /// from the counts without mutating the queue.
     pub fn digest_status(&self, now_unix: i64) -> DigestStatus {
+        // Count only entries a flush would actually deliver:
+        // state-stale rows (blocked/opted-out/read/gone) must
+        // not report queued/due. Judged on a filtered copy;
+        // the queue itself is not mutated by a status read.
+        let mut filtered = self.digest.clone();
+        filtered.retain_ids(&self.live_digest_ids());
+        filtered.status(now_unix, self.effective_focus() != FocusMode::Off)
+    }
+
+    fn live_digest_ids(&self) -> std::collections::HashSet<u64> {
         self.digest
-            .status(now_unix, self.effective_focus() != FocusMode::Off)
+            .entries()
+            .iter()
+            .filter(|e| {
+                self.items
+                    .iter()
+                    .find(|n| n.id == e.notification_id)
+                    .is_some_and(|item| {
+                        !item.read
+                            && !item.transient
+                            && item.snoozed_until_unix.is_none()
+                            && item.app_id != DIGEST_APP_ID
+                            && !self
+                                .permission(&item.app_id)
+                                .is_some_and(|p| !p.digest || !p.allowed || !p.keep_history)
+                            && !(self.permission(&item.app_id).is_none()
+                                && self.permissions.len() >= MAX_PERMISSIONS)
+                    })
+            })
+            .map(|e| e.notification_id)
+            .collect()
     }
 
     /// Replace the digest policy, storing the clamped
@@ -1804,10 +1877,32 @@ impl Center {
         while self.items.len() > self.item_cap() {
             // Drop oldest read non-critical first, then oldest
             // non-critical, then oldest overall (never the newest).
+            // Fairness: evict from the most-represented app
+            // first, so a flood displaces itself.
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for n in &self.items {
+                *counts.entry(n.app_id.as_str()).or_insert(0) += 1;
+            }
+            let flood_app = counts
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(a, _)| (*a).to_string())
+                .unwrap_or_default();
             let idx = self
                 .items
                 .iter()
-                .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                .rposition(|n| n.app_id == flood_app && n.read && n.urgency != Urgency::Critical)
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.app_id == flood_app && n.urgency != Urgency::Critical)
+                })
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                })
                 .or_else(|| {
                     self.items
                         .iter()
@@ -1839,7 +1934,7 @@ impl Center {
             body: n.body,
             urgency: n.urgency,
             created_unix: n.created_unix,
-            closed_unix: now_unix,
+            closed_unix: now_unix.max(n.created_unix),
             reason,
             source: n.source,
         });
@@ -1848,6 +1943,17 @@ impl Center {
     fn push_history(&mut self, mut entry: HistoryEntry) {
         entry.created_unix = clamp_timestamp(entry.created_unix);
         entry.closed_unix = clamp_timestamp(entry.closed_unix);
+        // Fairness at cap: a flooding (e.g. blocked) app drops
+        // its own oldest history before truncating other
+        // apps' closed notifications.
+        while self.history.len() >= self.history_cap() {
+            match self.history.iter().rposition(|h| h.app_id == entry.app_id) {
+                Some(idx) => {
+                    self.history.remove(idx);
+                }
+                None => break,
+            }
+        }
         self.history.insert(0, entry);
         self.history.truncate(self.history_cap());
     }
@@ -1882,7 +1988,7 @@ impl Center {
                 body: n.body,
                 urgency: n.urgency,
                 created_unix: clamp_timestamp(n.created_unix),
-                closed_unix: clamp_timestamp(now_unix),
+                closed_unix: clamp_timestamp(now_unix).max(clamp_timestamp(n.created_unix)),
                 reason: reason.clone(),
                 source: n.source,
             });
@@ -1972,6 +2078,37 @@ impl Center {
         let n = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         n
+    }
+
+    /// Clear only the named live ids (GUI confirmation
+    /// snapshot: items that arrived after the dialog opened
+    /// are not cleared unseen).
+    pub fn clear_ids(&mut self, ids: &[u64], now_unix: i64, include_critical: bool) -> usize {
+        let want: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let mut closed: Vec<Notification> = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if want.contains(&self.items[i].id)
+                && (include_critical || self.items[i].urgency != Urgency::Critical)
+            {
+                let n = self.items.remove(i);
+                self.digest.remove(n.id);
+                closed.push(n);
+            } else {
+                i += 1;
+            }
+        }
+        let cleared = closed.len();
+        self.record_closed_block(closed, now_unix, CloseReason::Cleared);
+        cleared
+    }
+
+    /// Clear only the named history ids (confirmation snapshot).
+    pub fn clear_history_ids(&mut self, ids: &[u64]) -> usize {
+        let want: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let before = self.history.len();
+        self.history.retain(|h| !want.contains(&h.id));
+        before - self.history.len()
     }
 
     pub fn clear_history(&mut self) -> usize {
@@ -2148,7 +2285,6 @@ impl Center {
         let mut seen_ids = std::collections::HashSet::new();
         let mut items: Vec<Notification> = items
             .into_iter()
-            .take(self.item_cap().saturating_mul(4))
             .filter(|n| n.id >= 1 && n.id <= MAX_NOTIFICATION_ID && seen_ids.insert(n.id))
             .collect();
         for n in &mut items {
@@ -2178,11 +2314,28 @@ impl Center {
                 && !n.title.is_empty()
                 && n.expires_unix.is_none_or(|exp| exp >= n.created_unix)
         });
-        items.truncate(self.item_cap());
+        if items.len() > self.item_cap() {
+            // Critical rows survive cap-fill: junk normal rows
+            // ahead of a critical one must not evict it.
+            let cap = self.item_cap();
+            let mut kept: Vec<Notification> = Vec::with_capacity(cap);
+            for n in items.iter().filter(|n| n.urgency == Urgency::Critical) {
+                if kept.len() >= cap {
+                    break;
+                }
+                kept.push(n.clone());
+            }
+            for n in items.into_iter().filter(|n| n.urgency != Urgency::Critical) {
+                if kept.len() >= cap {
+                    break;
+                }
+                kept.push(n);
+            }
+            items = kept;
+        }
         let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
-            .take(self.history_cap().saturating_mul(4))
             .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID && seen_hist.insert(h.id))
             .collect();
         for h in &mut history {
@@ -2218,14 +2371,33 @@ impl Center {
                 }
                 && !live_ids.contains(&h.id)
         });
-        history.truncate(self.history_cap());
+        if history.len() > self.history_cap() {
+            let cap = self.history_cap();
+            let mut kept: Vec<HistoryEntry> = Vec::with_capacity(cap);
+            for h in history.iter().filter(|h| h.urgency == Urgency::Critical) {
+                if kept.len() >= cap {
+                    break;
+                }
+                kept.push(h.clone());
+            }
+            for h in history
+                .into_iter()
+                .filter(|h| h.urgency != Urgency::Critical)
+            {
+                if kept.len() >= cap {
+                    break;
+                }
+                kept.push(h);
+            }
+            history = kept;
+        }
         let mut deduped: Vec<AppPermission> = Vec::new();
         // Dedupe before capping (bounded scan): duplicate or
         // empty rows must not consume slots and push a real
         // (possibly blocked) row past the cap. Duplicates merge
         // restrictively (AND every grant): first-row-wins let
         // row order silently unblock an app.
-        for mut p in permissions.into_iter().take(MAX_PERMISSIONS * 4) {
+        for mut p in permissions {
             p.app_id = sanitize_text(&p.app_id, 128, false);
             p.app_name = sanitize_text(&p.app_name, 60, false);
             if p.app_id.is_empty() || p.app_name.is_empty() {

@@ -211,16 +211,6 @@ impl AgentApi {
         if let Some(item) = &item {
             self.register_issued(std::slice::from_ref(item));
         }
-        self.log(
-            now,
-            "get",
-            format!(
-                "id {id}: {}",
-                if item.is_some() { "found" } else { "not found" }
-            ),
-            true,
-            "read only",
-        );
         Ok(item)
     }
 
@@ -230,13 +220,6 @@ impl AgentApi {
         self.gate_read("snapshot_items", now)?;
         let items = self.center.items().to_vec();
         self.register_issued(&items);
-        self.log(
-            now,
-            "snapshot_items",
-            format!("{} live", items.len()),
-            true,
-            "read only",
-        );
         Ok(items)
     }
 
@@ -252,13 +235,6 @@ impl AgentApi {
             now,
         )?;
         let mode = self.center.focus;
-        self.log(
-            now,
-            "focus_mode",
-            format!("focus = {}", mode.label()),
-            true,
-            "read only",
-        );
         Ok(mode)
     }
 
@@ -295,16 +271,6 @@ impl AgentApi {
             }
         };
         let row = self.center.permission(&app_id).cloned();
-        self.log(
-            now,
-            "app_permission",
-            format!(
-                "{app_id}: {}",
-                if row.is_some() { "found" } else { "no row" }
-            ),
-            true,
-            "read only",
-        );
         Ok(row)
     }
 
@@ -331,7 +297,7 @@ impl AgentApi {
         // this facade ever issued cannot all carry provenance,
         // and an unbounded snapshot would make the exact-match
         // scan below quadratic work for a guaranteed refusal.
-        if snapshot.len() > self.issued_snapshots.len() {
+        if snapshot.len() > self.issued_snapshots.len() + self.center.items().len() {
             self.log(
                 now,
                 "restore_items",
@@ -345,6 +311,40 @@ impl AgentApi {
         // facade issued via get/snapshot_items. Anything else
         // is fabricated content and the whole restore refuses
         // (no partial injection), consuming no provenance.
+        // Items already live exactly as snapshotted (a partial
+        // restore being retried after making room) need no
+        // provenance: their provenance was consumed when they
+        // came back, and refusing the whole retry would strand
+        // the remainder. They are skipped, not re-restored.
+        let snapshot: Vec<Notification> = snapshot
+            .into_iter()
+            .filter(|item| {
+                !self.center.get(item.id).is_some_and(|live| {
+                    live.app_id == item.app_id
+                        && live.title == item.title
+                        && live.body == item.body
+                        && live.created_unix == item.created_unix
+                })
+            })
+            .collect();
+        // A snapshot taken before the app was blocked or its
+        // history purged must not resurrect the content:
+        // provenance proves it was once issued, not that it is
+        // still permitted.
+        if snapshot.iter().any(|item| {
+            self.center
+                .permission(&item.app_id)
+                .is_some_and(|perm| !perm.allowed || !perm.keep_history)
+        }) {
+            self.log(
+                now,
+                "restore_items",
+                "refused: app blocked or history off".into(),
+                false,
+                "no state changed",
+            );
+            return Err("restore refused: app is blocked or history is off".into());
+        }
         let mut remaining = self.issued_snapshots.clone();
         for item in &snapshot {
             match remaining.iter().position(|issued| issued == item) {
@@ -410,11 +410,14 @@ impl AgentApi {
             false,
             now,
         )?;
+        let now = Self::effective_now(now);
         // Same horizon as the snooze verb (7 days): an
         // arbitrary far-future deadline would hide an item
         // indefinitely under a snooze-only grant.
         if let Some(until) = until {
-            let limit = crate::model::clamp_timestamp(now).saturating_add(10_080 * 60);
+            let limit = crate::model::clamp_timestamp(now)
+                .saturating_add(10_080 * 60)
+                .min(Self::wall_now().saturating_add(300 + 10_080 * 60));
             if until > limit {
                 self.log(
                     now,
@@ -437,7 +440,29 @@ impl AgentApi {
         Ok(ok)
     }
 
-    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+    /// Caller clock clamped to a window around wall time, as
+    /// `post` already did: a snooze-only holder passing a
+    /// far-future `now` must not mint a deadline in 2100, a
+    /// backdated dismiss must not write closed<created
+    /// history, and audit timestamps must not be forgeable.
+    fn wall_now() -> i64 {
+        crate::model::clamp_timestamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        )
+    }
+
+    fn effective_now(now: i64) -> i64 {
+        // Upper bound only: a far-future caller clock cannot
+        // mint far-future deadlines or age-prune the digest,
+        // while a host replaying at a historical `now` (undo)
+        // still works. `post` additionally lower-bounds.
+        crate::model::clamp_timestamp(now).min(Self::wall_now().saturating_add(300))
+    }
+
+    fn log(&mut self, _now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         // Bounded audit ring; details are sanitized/capped here
         // so no caller can smuggle control/bidi text or a
         // megabyte string into the audit surface. Callers must
@@ -463,7 +488,7 @@ impl AgentApi {
             }
         }
         self.audit.push(AuditEntry {
-            at_unix: crate::model::clamp_timestamp(now),
+            at_unix: Self::wall_now(),
             action: sanitize_text(action, 64, false),
             detail: sanitize_text(&detail, 240, false),
             ok,
@@ -521,8 +546,6 @@ impl AgentApi {
 
     pub fn list(&mut self, now: i64) -> Result<&[Notification], String> {
         self.gate_read("list", now)?;
-        let n = self.center.items().len();
-        self.log(now, "list", format!("{n} live"), true, "read only");
         Ok(self.center.items())
     }
 
@@ -541,7 +564,6 @@ impl AgentApi {
             );
             return Err("search query is empty".into());
         }
-        self.log(now, "search", "search".into(), true, "read only");
         let mut results = self.center.search(&query);
         results.truncate(MAX_SEARCH_RESULTS);
         Ok(results)
@@ -552,8 +574,6 @@ impl AgentApi {
     /// snooze) without reading message content.
     pub fn list_redacted(&mut self, now: i64) -> Result<Vec<RedactedNotification>, String> {
         self.gate_read("list_redacted", now)?;
-        let n = self.center.items().len();
-        self.log(now, "list_redacted", format!("{n} live"), true, "read only");
         Ok(self
             .center
             .items()
@@ -573,14 +593,11 @@ impl AgentApi {
 
     pub fn history(&mut self, now: i64) -> Result<&[HistoryEntry], String> {
         self.gate_read("history", now)?;
-        let n = self.center.history().len();
-        self.log(now, "history", format!("{n} entries"), true, "read only");
         Ok(self.center.history())
     }
 
     pub fn summary(&mut self, now: i64) -> Result<Summary, String> {
         self.gate_read("summary", now)?;
-        self.log(now, "summary", "counts".into(), true, "read only");
         Ok(Summary {
             live: self.center.items().len(),
             unread: self.center.unread(now),
@@ -619,13 +636,7 @@ impl AgentApi {
         // `now` — backdated, fast-forwarded in synthetic
         // steps, or rewound — can age accepted posts out of
         // the rolling minute; only real elapsed time does.
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(now);
-        let wall = crate::model::clamp_timestamp(wall);
-        let now = crate::model::clamp_timestamp(now)
-            .clamp(wall.saturating_sub(60), wall.saturating_add(300));
+        let now = Self::effective_now(now).max(Self::wall_now().saturating_sub(60));
         let mono = std::time::Instant::now();
         self.post_times
             .retain(|t| mono.duration_since(*t) < std::time::Duration::from_secs(60));
@@ -699,6 +710,7 @@ impl AgentApi {
     }
 
     pub fn dismiss(&mut self, id: u64, now: i64) -> Result<bool, String> {
+        let now = Self::effective_now(now);
         self.gate(
             "dismiss",
             self.permissions.can_dismiss,
@@ -719,6 +731,7 @@ impl AgentApi {
     }
 
     pub fn snooze(&mut self, id: u64, minutes: i64, now: i64) -> Result<i64, String> {
+        let now = Self::effective_now(now);
         self.gate(
             "snooze",
             self.permissions.can_snooze,
@@ -762,6 +775,7 @@ impl AgentApi {
             confirmed,
             now,
         )?;
+        let now = Self::effective_now(now);
         match self.center.invoke_action(id, action_id, now) {
             Ok(action) => {
                 self.log(
@@ -794,6 +808,7 @@ impl AgentApi {
             confirmed,
             now,
         )?;
+        let now = Self::effective_now(now);
         let n = self.center.clear_all(now, include_critical);
         self.log(
             now,
@@ -805,20 +820,34 @@ impl AgentApi {
         Ok(n)
     }
 
-    pub fn set_focus(&mut self, mode: FocusMode, now: i64) -> Result<(), String> {
+    pub fn set_focus(&mut self, mode: FocusMode, confirmed: bool, now: i64) -> Result<(), String> {
+        // Weakening focus (toward Off, or DND -> Focus) is
+        // destructive-class: it lets banners through a mode
+        // the user set. Strengthening is not.
+        let rank = |m: FocusMode| match m {
+            FocusMode::Off => 0,
+            FocusMode::Focus => 1,
+            FocusMode::DoNotDisturb => 2,
+        };
+        let weakening = rank(mode) < rank(self.center.focus)
+            || rank(mode) < rank(self.center.effective_focus());
         self.gate(
             "set_focus",
             self.permissions.can_manage_focus,
             "change focus mode for",
-            false,
-            false,
+            weakening,
+            confirmed,
             now,
         )?;
         self.center.focus = mode;
         self.log(
             now,
             "set_focus",
-            format!("focus = {}", mode.label()),
+            format!(
+                "focus = {} (effective {})",
+                mode.label(),
+                self.center.effective_focus().label()
+            ),
             true,
             "set focus back to Off",
         );
@@ -829,27 +858,44 @@ impl AgentApi {
     /// the user's routine, e.g. work hours).
     pub fn list_schedules(&mut self, now: i64) -> Result<&[FocusSchedule], String> {
         self.gate_read("list_schedules", now)?;
-        let n = self.center.schedules.len();
-        self.log(
-            now,
-            "list_schedules",
-            format!("{n} schedules"),
-            true,
-            "read only",
-        );
         Ok(self.center.schedules.schedules())
     }
 
     /// Add or replace a focus schedule by name. Same gate as
     /// `set_focus` (not destructive-class: it only silences
     /// future banners and is trivially reversible), audited.
-    pub fn upsert_schedule(&mut self, schedule: FocusSchedule, now: i64) -> Result<(), String> {
+    pub fn upsert_schedule(
+        &mut self,
+        schedule: FocusSchedule,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        // Replacing an existing schedule can weaken it
+        // (disable, narrower window, DND -> Focus): that is
+        // destructive-class, not "only silences".
+        let weakening = self
+            .center
+            .schedules
+            .schedules()
+            .iter()
+            .find(|s| {
+                crate::schedule::schedule_name_key(&s.name)
+                    == crate::schedule::schedule_name_key(&schedule.name)
+            })
+            .is_some_and(|old| {
+                old.enabled
+                    && (!schedule.enabled
+                        || schedule.mode != old.mode
+                        || schedule.days & old.days != old.days
+                        || schedule.start_min != old.start_min
+                        || schedule.end_min != old.end_min)
+            });
         self.gate(
             "upsert_schedule",
             self.permissions.can_manage_focus,
             "change focus mode for",
-            false,
-            false,
+            weakening,
+            confirmed,
             now,
         )?;
         let label = schedule.label();
@@ -865,13 +911,23 @@ impl AgentApi {
         }
     }
 
-    pub fn remove_schedule(&mut self, name: &str, now: i64) -> Result<bool, String> {
+    pub fn remove_schedule(
+        &mut self,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        let weakening = self.center.schedules.schedules().iter().any(|s| {
+            s.enabled
+                && crate::schedule::schedule_name_key(&s.name)
+                    == crate::schedule::schedule_name_key(name)
+        });
         self.gate(
             "remove_schedule",
             self.permissions.can_manage_focus,
             "change focus mode for",
-            false,
-            false,
+            weakening,
+            confirmed,
             now,
         )?;
         let removed = self.center.schedules.remove(name);
@@ -998,8 +1054,12 @@ impl AgentApi {
             // history bodies ("off means gone").
             if field == "allowed" && !value {
                 dropped = self.center.digest.remove_app(&app_id);
+                // Undo snapshots of a blocked app must not
+                // resurrect its items later.
+                self.issued_snapshots.retain(|n| n.app_id != app_id);
             }
             if field == "keep_history" && !value {
+                self.issued_snapshots.retain(|n| n.app_id != app_id);
                 self.center.purge_history_for_app(&app_id);
                 // The queued digest titles are retained copies
                 // too: drop them with the history bodies.
@@ -1022,15 +1082,7 @@ impl AgentApi {
     /// must not become a content oracle.
     pub fn digest_status(&mut self, now: i64) -> Result<DigestStatus, String> {
         self.gate_read("digest_status", now)?;
-        let status = self.center.digest_status(now);
-        self.log(
-            now,
-            "digest_status",
-            format!("{} queued", status.queued),
-            true,
-            "read only",
-        );
-        Ok(status)
+        Ok(self.center.digest_status(now))
     }
 
     /// Replace the digest policy. Permission-management
@@ -1097,6 +1149,7 @@ impl AgentApi {
             confirmed,
             now,
         )?;
+        let now = Self::effective_now(now);
         let outcome = self.center.deliver_due_digest(now, true);
         // Honest counts in every branch: a blocked/suppressed
         // flush still holds entries, and reporting 0 would
@@ -1248,7 +1301,7 @@ impl AgentApi {
                 name: "set_focus",
                 description: "Set focus mode: off, do not disturb, or focus",
                 allowed: p.can_manage_focus,
-                requires_confirmation: false,
+                requires_confirmation: p.require_confirmation,
                 reason: reason(p.can_manage_focus, "change focus mode"),
             },
             ActionInfo {
@@ -1262,14 +1315,14 @@ impl AgentApi {
                 name: "upsert_schedule",
                 description: "Add/replace a weekday focus schedule (work hours, weeknights)",
                 allowed: p.can_manage_focus,
-                requires_confirmation: false,
+                requires_confirmation: p.require_confirmation,
                 reason: reason(p.can_manage_focus, "change focus mode"),
             },
             ActionInfo {
                 name: "remove_schedule",
                 description: "Remove a focus schedule by name",
                 allowed: p.can_manage_focus,
-                requires_confirmation: false,
+                requires_confirmation: p.require_confirmation,
                 reason: reason(p.can_manage_focus, "change focus mode"),
             },
             ActionInfo {
@@ -1368,12 +1421,12 @@ mod tests {
         assert!(api.snooze(1, 15, NOW).is_err());
         assert!(api.invoke_action(1, "open", true, NOW).is_err());
         assert!(api.clear_all(true, true, NOW).is_err());
-        assert!(api.set_focus(FocusMode::DoNotDisturb, NOW).is_err());
+        assert!(api.set_focus(FocusMode::DoNotDisturb, true, NOW).is_err());
         assert!(api.list_schedules(NOW).is_err());
         assert!(api
-            .upsert_schedule(crate::schedule::FocusSchedule::work_focus(), NOW)
+            .upsert_schedule(crate::schedule::FocusSchedule::work_focus(), true, NOW)
             .is_err());
-        assert!(api.remove_schedule("Work", NOW).is_err());
+        assert!(api.remove_schedule("Work", true, NOW).is_err());
         assert!(api
             .set_app_permission("mail", "Mail", "allowed", false, true, NOW)
             .is_err());
@@ -1537,15 +1590,15 @@ mod tests {
         };
         let mut api = seeded(perms);
         assert!(api.list_schedules(NOW).unwrap().is_empty());
-        api.upsert_schedule(crate::schedule::FocusSchedule::work_focus(), NOW)
+        api.upsert_schedule(crate::schedule::FocusSchedule::work_focus(), true, NOW)
             .unwrap();
         assert_eq!(api.list_schedules(NOW).unwrap().len(), 1);
         // Invalid schedule is refused and audited, state intact.
         let mut bad = crate::schedule::FocusSchedule::work_focus();
         bad.mode = FocusMode::Off;
-        assert!(api.upsert_schedule(bad, NOW).is_err());
+        assert!(api.upsert_schedule(bad, true, NOW).is_err());
         assert_eq!(api.list_schedules(NOW).unwrap().len(), 1);
-        assert!(api.remove_schedule("work", NOW).unwrap());
+        assert!(api.remove_schedule("work", true, NOW).unwrap());
         assert!(api.list_schedules(NOW).unwrap().is_empty());
         assert!(api
             .actions()
@@ -1561,7 +1614,7 @@ mod tests {
             ..AgentPermissions::default()
         };
         let mut api = seeded(perms);
-        api.set_focus(FocusMode::DoNotDisturb, NOW).unwrap();
+        api.set_focus(FocusMode::DoNotDisturb, true, NOW).unwrap();
         assert_eq!(api.center.focus, FocusMode::DoNotDisturb);
         assert!(api
             .set_app_permission("crabby-mail", "Crabby Mail", "bogus", true, true, NOW)
@@ -1634,11 +1687,13 @@ mod tests {
 
     #[test]
     fn depth_successful_reads_are_audited_and_rate_clock_cannot_rewind() {
+        // Successful reads are not audited: a read-only flood
+        // must not evict mutation/refusal records from the
+        // bounded ring. Refusals still are (below).
         let mut api = seeded(AgentPermissions::read_only());
         assert!(api.list(NOW).is_ok());
         assert!(api.summary(NOW).is_ok());
-        assert_eq!(api.audit().len(), 2);
-        assert!(api.audit().iter().all(|a| a.ok));
+        assert!(api.audit().is_empty());
         assert!(api.actions().iter().any(|a| a.name == "search"));
         let perms = AgentPermissions {
             can_post: true,
@@ -1912,8 +1967,11 @@ mod third_pass_tests {
         let mut center = Center::default();
         crate::model::seed_demo(&mut center, NOW);
         let mut api = AgentApi::new(center, perms);
-        assert!(api.list(NOW).is_ok());
-        assert!(api.summary(NOW).is_ok());
+        // A granted mutation success is the record that must
+        // survive; read successes are not logged at all.
+        api.permissions.can_dismiss = true;
+        assert!(api.dismiss(1, NOW).unwrap());
+        api.permissions.can_dismiss = false;
         // No dismiss grant: flood refusals past the ring cap.
         for _ in 0..(MAX_AUDIT_ENTRIES + 500) {
             assert!(api.dismiss(1, NOW).is_err());
@@ -1925,11 +1983,12 @@ mod third_pass_tests {
             .filter(|e| e.ok)
             .map(|e| e.action.as_str())
             .collect();
-        assert_eq!(successes, vec!["list", "summary"], "successes survive");
+        assert_eq!(successes, vec!["dismiss"], "successes survive");
         // A later granted success still records (evicting a
         // refusal, not a success).
-        assert!(api.list(NOW).is_ok());
-        assert_eq!(api.audit.iter().filter(|e| e.ok).count(), 3);
+        api.permissions.can_dismiss = true;
+        assert!(api.dismiss(2, NOW).unwrap());
+        assert_eq!(api.audit.iter().filter(|e| e.ok).count(), 2);
         assert_eq!(api.audit.len(), MAX_AUDIT_ENTRIES);
     }
 
@@ -2010,5 +2069,171 @@ mod third_pass_tests {
         assert_eq!(report.critical, 1);
         assert!(report.summary_id.is_none());
         assert_eq!(api.center.digest.len(), 1, "held, not drained");
+    }
+}
+
+#[cfg(test)]
+mod fifth_pass_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+
+    fn api_with(perms: AgentPermissions) -> AgentApi {
+        let mut center = Center::default();
+        center
+            .post(NewNotification::new("mail", "Mail", "Hi", "body"), NOW)
+            .unwrap();
+        center
+            .post(NewNotification::new("chat", "Chat", "Yo", ""), NOW)
+            .unwrap();
+        AgentApi::new(center, perms)
+    }
+
+    #[test]
+    fn future_clock_cannot_mint_far_snooze_and_audit_is_wall() {
+        let perms = AgentPermissions {
+            can_snooze: true,
+            can_read: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = api_with(perms);
+        assert!(api
+            .set_snoozed_until(1, Some(4_102_444_800), 4_102_444_800)
+            .is_err());
+        let until = api.snooze(1, 10_080, i64::MAX).unwrap();
+        assert!(until < NOW + 30 * 24 * 3600, "until {until}");
+        assert!(api.audit().iter().all(|a| a.at_unix > NOW));
+    }
+
+    #[test]
+    fn restore_after_block_refused_and_partial_retry_works() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = api_with(perms);
+        let snap = api.snapshot_items(NOW).unwrap();
+        assert!(api.dismiss(1, NOW).unwrap());
+        api.set_app_permission("mail", "Mail", "allowed", false, true, NOW)
+            .unwrap();
+        assert!(api.restore_items(snap.clone(), true, NOW).is_err());
+        assert!(api.center.get(1).is_none());
+        // Partial restore retry: room for one, then retry whole.
+        let mut api = api_with(perms);
+        api.center.max_items = 2;
+        let snap = api.snapshot_items(NOW).unwrap();
+        assert!(api.dismiss(1, NOW).unwrap());
+        assert!(api.dismiss(2, NOW).unwrap());
+        api.center
+            .post(NewNotification::new("x", "X", "Filler", ""), NOW)
+            .unwrap();
+        assert_eq!(api.restore_items(snap.clone(), true, NOW).unwrap(), 1);
+        let filler = api
+            .center
+            .items()
+            .iter()
+            .find(|n| n.app_id == "x")
+            .unwrap()
+            .id;
+        assert!(api.dismiss(filler, NOW).unwrap());
+        assert_eq!(api.restore_items(snap, true, NOW).unwrap(), 1);
+        assert_eq!(api.center.items().len(), 2);
+    }
+
+    #[test]
+    fn focus_weakening_needs_confirmation_read_flood_keeps_audit() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_manage_focus: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = api_with(perms);
+        api.set_focus(FocusMode::DoNotDisturb, false, NOW).unwrap();
+        assert!(api.set_focus(FocusMode::Focus, false, NOW).is_err());
+        assert!(api.set_focus(FocusMode::Off, false, NOW).is_err());
+        assert!(api.set_focus(FocusMode::Off, true, NOW).is_ok());
+        let before = api.audit().len();
+        for _ in 0..2000 {
+            let _ = api.summary(NOW);
+            let _ = api.list(NOW);
+        }
+        assert_eq!(api.audit().len(), before);
+    }
+
+    #[test]
+    fn schedule_lookalikes_are_one_identity() {
+        let mut set = crate::schedule::ScheduleSet::new();
+        let mk = |name: &str| {
+            crate::schedule::FocusSchedule::new(name, FocusMode::DoNotDisturb, 0x7f, 60, 120)
+                .unwrap()
+        };
+        set.add(mk("Work Hours")).unwrap();
+        assert!(set.add(mk("WORK HOURS")).is_err());
+        assert!(crate::schedule::FocusSchedule::new(
+            "Work\u{a0}Hours",
+            FocusMode::DoNotDisturb,
+            0x7f,
+            60,
+            120
+        )
+        .is_err());
+        assert!(set.remove("work hours"));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn digest_body_names_omitted_groups() {
+        let groups: Vec<crate::digest::DigestGroup> = (0..8)
+            .map(|i| crate::digest::DigestGroup {
+                app_id: format!("app{i}"),
+                app_name: format!("App{i}"),
+                count: 3,
+                critical: 1,
+                latest_unix: NOW,
+                titles: (0..3)
+                    .map(|j| (format!("{}-{j}", "t".repeat(118)), 1))
+                    .collect(),
+            })
+            .collect();
+        let summary = crate::digest::DigestSummary {
+            generated_unix: NOW,
+            total: 24,
+            critical: 8,
+            oldest_unix: NOW,
+            newest_unix: NOW,
+            groups,
+        };
+        let body = summary.body();
+        assert!(body.chars().count() <= 1000, "{}", body.chars().count());
+        assert!(body.contains("more from"), "{body}");
+        assert!(body.contains("critical"), "{body}");
+    }
+
+    #[test]
+    fn deserialize_cap_fill_keeps_restrictive_rows() {
+        let mut text = String::from("crabby-notifications-store-v1\n");
+        // Discover the real header from serialize output.
+        text = crate::persist::serialize(&Center::default());
+        for i in 0..600 {
+            text.push_str(&format!("app\tjunk{i}\tJunk{i}\t1\t1\t1\t1\n"));
+        }
+        text.push_str("app\tbank\tBank\t0\t0\t0\t0\n");
+        for i in 0..20 {
+            text.push_str(&format!(
+                "schedule\tJunk{i}\tfocus\tmon,tue,wed,thu,fri,sat,sun\t60\t120\t0\n"
+            ));
+        }
+        text.push_str("schedule\tNight\tdnd\tmon,tue,wed,thu,fri,sat,sun\t60\t120\t1\n");
+        let center = crate::persist::deserialize(&text).unwrap();
+        let bank = center
+            .permission("bank")
+            .expect("bank row survives cap-fill");
+        assert!(!bank.allowed);
+        assert!(center
+            .schedules
+            .schedules()
+            .iter()
+            .any(|s| s.name == "Night" && s.enabled));
     }
 }

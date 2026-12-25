@@ -586,6 +586,9 @@ pub struct NotificationServer {
     /// advertise the `sound` capability; `--serve-dbus`
     /// attaches one unless `--no-sound`.
     sound: Option<crate::sound::SoundEngine>,
+    /// Per-sender Notify timestamps (monotonic) for the
+    /// flood cap; bounded senders, pruned on use.
+    notify_times: HashMap<String, VecDeque<std::time::Instant>>,
 }
 
 impl Default for NotificationServer {
@@ -599,6 +602,7 @@ impl Default for NotificationServer {
             credentials: HashMap::new(),
             event_log: Vec::new(),
             sound: None,
+            notify_times: HashMap::new(),
         }
     }
 }
@@ -829,6 +833,29 @@ impl NotificationServer {
         now_unix: i64,
         credentials: Option<&SenderCredentials>,
     ) -> Reply {
+        // Per-sender flood cap: valid Notify floods evict the
+        // inbox and force persist+fsync per call in the
+        // caller. 120/minute is far above human/app rates.
+        {
+            let now = std::time::Instant::now();
+            if self.notify_times.len() > 256 && !self.notify_times.contains_key(sender) {
+                self.notify_times.clear();
+            }
+            let times = self.notify_times.entry(sender.to_string()).or_default();
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= std::time::Duration::from_secs(60))
+            {
+                times.pop_front();
+            }
+            if times.len() >= 120 {
+                return Reply::Error {
+                    name: "org.freedesktop.DBus.Error.LimitsExceeded",
+                    message: "Notify rate limit exceeded for this sender".into(),
+                };
+            }
+            times.push_back(now);
+        }
         if args.len() != 8 {
             return invalid_args(format!("Notify takes 8 arguments, got {}", args.len()));
         }
@@ -1380,7 +1407,23 @@ pub mod transport {
                 // binary under the old one's verification.
                 // Resolution failure is fail-closed unverified,
                 // not a serve error.
-                let credentials = if msg.fields.interface.as_deref() == Some(DBUS_INTERFACE)
+                // Validate path/body shape before the credential
+                // round-trip: invalid Notify floods must not
+                // stall the serve loop on bus calls.
+                let notify_plausible = msg.fields.path.as_deref() == Some(DBUS_OBJECT_PATH)
+                    && msg.body_values().is_ok_and(|args| {
+                        args.len() == 8
+                            && as_str(&args[0]).is_some()
+                            && matches!(args[1], Value::UInt32(_))
+                            && as_str(&args[2]).is_some()
+                            && as_str(&args[3]).is_some()
+                            && as_str(&args[4]).is_some()
+                            && matches!(&args[5], Value::Array { .. })
+                            && matches!(&args[6], Value::Array { items, .. } if items.len() <= MAX_NOTIFY_HINTS)
+                            && matches!(args[7], Value::Int32(v) if v >= -1)
+                    });
+                let credentials = if notify_plausible
+                    && msg.fields.interface.as_deref() == Some(DBUS_INTERFACE)
                     && msg.fields.member.as_deref() == Some("Notify")
                 {
                     match msg.fields.sender.as_deref() {
@@ -1812,7 +1855,7 @@ mod tests {
         assert!(server
             .event_log
             .iter()
-            .any(|l| l.contains("sound played (chime via paplay)")));
+            .any(|l| l.contains("sound started (chime via paplay)")));
 
         // suppress-sound never reaches the player.
         let reply = server.handle_message(

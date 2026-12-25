@@ -40,8 +40,8 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 enum Dialog {
     None,
     Details(u64),
-    ClearAll,
-    ClearHistory,
+    ClearAll(Vec<u64>),
+    ClearHistory(Vec<u64>),
 }
 
 /// Hit-id component encoding: app/action ids may contain
@@ -277,10 +277,11 @@ impl App {
     /// snooze wake-ups. The merge is three-way, so unsaved
     /// local edits (read flags, focus override) survive an
     /// external write instead of being reloaded away.
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         if self.demo {
-            return;
+            return false;
         }
+        let mut changed = false;
         let mut was_reload_failed = false;
         if let Some(path) = self.store_path.clone() {
             let stat = store_stat_of(&path);
@@ -296,6 +297,7 @@ impl App {
                             was_reload_failed = self.store_reload_failed;
                             self.store_reload_failed = false;
                             if merged {
+                                changed = true;
                                 self.status = "Merged shared notification store changes.".into();
                                 self.prune_selection();
                             }
@@ -320,6 +322,7 @@ impl App {
         let expired = self.center.expire_due(now);
         let woken = self.center.wake_due(now);
         if expired > 0 || !woken.is_empty() {
+            changed = true;
             if let Some(id) = woken.first() {
                 self.toast = Some(*id);
                 self.status = "A snoozed notification is back.".into();
@@ -357,9 +360,11 @@ impl App {
             || digest_delivered
             || self.center.digest.len() != digest_before
         {
+            changed = true;
             self.persist();
         }
         let _ = self.start;
+        changed
     }
 
     fn click(&mut self, pt: Point) {
@@ -487,18 +492,29 @@ impl App {
                 self.status = format!("Marked {n} as read.");
                 self.persist();
             }
-            "clear-all" => self.dialog = Dialog::ClearAll,
-            "clear-history" => self.dialog = Dialog::ClearHistory,
+            "clear-all" => {
+                self.dialog = Dialog::ClearAll(self.center.items().iter().map(|n| n.id).collect())
+            }
+            "clear-history" => {
+                self.dialog =
+                    Dialog::ClearHistory(self.center.history().iter().map(|h| h.id).collect())
+            }
             "dialog-close" => self.dialog = Dialog::None,
             "confirm-clear-nocrit" => {
-                let n = self.center.clear_all(now, false);
+                let Dialog::ClearAll(ids) = &self.dialog else {
+                    return;
+                };
+                let n = self.center.clear_ids(&ids.clone(), now, false);
                 self.dialog = Dialog::None;
                 self.toast = None;
                 self.status = format!("Cleared {n}; critical items kept. See History.");
                 self.persist();
             }
             "confirm-clear-all" => {
-                let n = self.center.clear_all(now, true);
+                let Dialog::ClearAll(ids) = &self.dialog else {
+                    return;
+                };
+                let n = self.center.clear_ids(&ids.clone(), now, true);
                 self.dialog = Dialog::None;
                 self.toast = None;
                 self.selected = None;
@@ -506,7 +522,10 @@ impl App {
                 self.persist();
             }
             "confirm-clear-history" => {
-                let n = self.center.clear_history();
+                let Dialog::ClearHistory(ids) = &self.dialog else {
+                    return;
+                };
+                let n = self.center.clear_history_ids(&ids.clone());
                 self.dialog = Dialog::None;
                 self.status = format!("History cleared ({n} entries).");
                 self.persist();
@@ -784,6 +803,25 @@ fn avatar(text: &Text, p: &mut Painter, app_id: &str, app_name: &str, cx: f32, c
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let pal = chrome::palette(app.kind);
+    if w < 720.0 || h < 520.0 {
+        // Below this, dialog buttons/toggles clip or overlap
+        // and hits would be confirmable blind. Draw only an
+        // honest resize message, register no hits.
+        app.hits.clear();
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        chrome::draw_background(&mut p, w, h, app.kind, &pal);
+        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, pal.ink);
+        text.draw(
+            &mut p,
+            "Resize to at least 720x520 to use Crabby Notifications.",
+            24.0,
+            76.0,
+            13.0,
+            pal.muted,
+        );
+        return;
+    }
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
@@ -2030,9 +2068,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             );
             app.hits.push(close_r, "dialog-close");
         }
-        Dialog::ClearAll => {
-            let critical = app.center.critical_count();
-            let total = app.center.items().len();
+        Dialog::ClearAll(ids) => {
+            let critical = app
+                .center
+                .items()
+                .iter()
+                .filter(|n| ids.contains(&n.id) && n.urgency == Urgency::Critical)
+                .count();
+            let total = app
+                .center
+                .items()
+                .iter()
+                .filter(|n| ids.contains(&n.id))
+                .count();
             confirm_dialog(
                 app,
                 text,
@@ -2052,8 +2100,13 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 ],
             );
         }
-        Dialog::ClearHistory => {
-            let total = app.center.history().len();
+        Dialog::ClearHistory(ids) => {
+            let total = app
+                .center
+                .history()
+                .iter()
+                .filter(|h| ids.contains(&h.id))
+                .count();
             confirm_dialog(
                 app,
                 text,
@@ -2740,6 +2793,34 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--demo cannot be combined with --serve-dbus/--post/--summary/--dump-a11y".into(),
         );
     }
+    // GUI-only modifiers must not be silently ignored by
+    // headless modes.
+    let gui_modifiers =
+        a.tab.is_some() || a.dialog.is_some() || a.theme.is_some() || a.locale.is_some();
+    let non_gui = a.serve_dbus
+        || a.post.is_some()
+        || a.summary
+        || a.dump_a11y
+        || digest_mode
+        || a.digest_daemon
+        || a.digest_once
+        || a.sound_opt.is_some()
+        || a.sound_test.is_some();
+    if gui_modifiers && non_gui {
+        return Err(
+            "--tab/--dialog/--theme/--locale are GUI modifiers and cannot be combined with headless modes"
+                .into(),
+        );
+    }
+    if a.focus.is_some()
+        && (digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.sound_test.is_some()
+            || a.sound_opt.is_some())
+    {
+        return Err("--focus cannot be combined with --digest/--sound modes".into());
+    }
     if a.tz_name.is_some() && a.offset_min.is_some() {
         return Err("--tz and --offset-min are mutually exclusive".into());
     }
@@ -2819,7 +2900,7 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     ));
                 }
             }
-            Err(_) => break,
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -3156,7 +3237,6 @@ fn run_serve_dbus(
         }
         let now = crabby_notifications::now_unix();
         server.center.set_clock(now, &clock);
-        let seq_before = server.mutation_sequence();
         match transport::serve_once(
             &mut server,
             &mut conn,
@@ -3376,12 +3456,30 @@ fn main() {
     // Consult env render/theme/render-state before any mode
     // dispatches, so env render exclusivity and invalid env
     // values fail before a headless mode can act.
-    let resolved = match resolve_env(
-        &args,
-        std::env::var("CRABBY_NOTIFICATIONS_THEME").ok(),
-        std::env::var("CRABBY_NOTIFICATIONS_RENDER").ok(),
-        std::env::var("CRABBY_NOTIFICATIONS_RENDER_STATE").ok(),
-    ) {
+    fn env_utf8(name: &str) -> Result<Option<String>, String> {
+        match std::env::var(name) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{name} is not valid UTF-8; refusing to ignore it"))
+            }
+        }
+    }
+    let env_values = (|| {
+        Ok::<_, String>((
+            env_utf8("CRABBY_NOTIFICATIONS_THEME")?,
+            env_utf8("CRABBY_NOTIFICATIONS_RENDER")?,
+            env_utf8("CRABBY_NOTIFICATIONS_RENDER_STATE")?,
+        ))
+    })();
+    let (env_theme, env_render, env_render_state) = match env_values {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
+    let resolved = match resolve_env(&args, env_theme, env_render, env_render_state) {
         Ok(resolved) => resolved,
         Err(e) => {
             eprintln!("crabby-notifications: {e}");
@@ -3398,34 +3496,37 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Explicit --store/env wins everywhere, serve included.
+    let explicit_store: Option<PathBuf> = args.store.clone().or_else(|| {
+        std::env::var_os("CRABBY_NOTIFICATIONS_STORE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    });
     if args.serve_dbus {
         std::process::exit(run_serve_dbus(
-            args.store.clone(),
+            explicit_store.clone(),
             clock,
             args.no_sound,
             sound_settings(&args),
         ));
     }
-    // Explicit --store/env wins; otherwise the absolute-XDG
-    // default, or None (session-only GUI; --post/--summary
-    // then require --store rather than writing into the cwd).
-    let shared_store: Option<PathBuf> = args
-        .store
-        .clone()
-        .or_else(|| {
-            std::env::var_os("CRABBY_NOTIFICATIONS_STORE")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-        })
-        .or_else(
-            || match crabby_notifications::default_store_path_checked() {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("crabby-notifications: {e}");
-                    std::process::exit(2);
-                }
-            },
-        );
+    // Otherwise the absolute-XDG default, or None
+    // (session-only GUI). Demo/render/sound-test never touch
+    // the store, so a bad default-store env must not block
+    // them: only resolve the default when a mode needs it.
+    let needs_store = !(args.demo || resolved.render.is_some() || args.sound_test.is_some());
+    let shared_store: Option<PathBuf> = explicit_store.or_else(|| {
+        if !needs_store {
+            return None;
+        }
+        match crabby_notifications::default_store_path_checked() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(2);
+            }
+        }
+    });
     let require_store = |shared: &Option<PathBuf>| -> PathBuf {
         match shared {
             Some(p) => p.clone(),
@@ -3670,14 +3771,15 @@ fn main() {
     }
     if args.dump_a11y {
         let shared_store = require_store(&shared_store);
-        let center = match crabby_notifications::load(&shared_store) {
-            Ok(center) => center,
-            Err(e) if crabby_notifications::store_entry_exists(&shared_store) => {
+        let mut center = match crabby_notifications::load_if_present(&shared_store) {
+            Ok(center) => center.unwrap_or_default(),
+            Err(e) => {
                 eprintln!("crabby-notifications: {e}");
                 std::process::exit(1);
             }
-            Err(_) => Center::default(),
         };
+        center.set_clock(crabby_notifications::now_unix(), &clock);
+        center.expire_due(crabby_notifications::now_unix());
         for line in crabby_notifications::inbox_lines(
             &center,
             crabby_notifications::now_unix(),
@@ -3718,7 +3820,7 @@ fn main() {
                 .or_else(|| app.center.items().first())
                 .map(|n| Dialog::Details(n.id))
                 .unwrap_or(Dialog::None),
-            _ => Dialog::ClearAll,
+            _ => Dialog::ClearAll(app.center.items().iter().map(|n| n.id).collect()),
         };
         app.toast = None;
     }
@@ -3820,7 +3922,9 @@ fn main() {
             }
             _ => {}
         }
-        app.tick();
+        if app.tick() {
+            dirty = true;
+        }
         if dirty {
             let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
             let mut fb = Framebuffer::new(pw, ph);
@@ -4405,5 +4509,68 @@ mod resume_main_tests {
             assert!(u64::from(pw) * u64::from(ph) <= 64 * 1024 * 1024);
             assert!(scale.is_finite() && scale > 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod fifth_pass_tests {
+    use super::*;
+
+    #[test]
+    fn gui_modifiers_refused_with_headless_modes() {
+        for argv in [
+            vec!["--digest", "flush", "--focus", "dnd"],
+            vec!["--summary", "--tab", "history"],
+            vec!["--sound-test", "critical", "--dialog", "clear"],
+            vec!["--post", "--app-id", "x", "--title", "t", "--theme", "dark"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            assert!(parse_args(argv).is_err());
+        }
+    }
+
+    #[test]
+    fn confirm_clear_only_clears_snapshot_ids() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
+        let before = app.center.items().len();
+        app.activate("clear-all");
+        // A new arrival after the dialog opened is not cleared.
+        app.center
+            .post(
+                NewNotification::new("late", "Late", "Unseen", ""),
+                app.now(),
+            )
+            .unwrap();
+        app.activate("confirm-clear-all");
+        assert_eq!(app.center.items().len(), 1);
+        assert_eq!(app.center.items()[0].app_id, "late");
+        assert!(before > 1);
+        // Confirm with no matching dialog does nothing.
+        app.activate("confirm-clear-all");
+        assert_eq!(app.center.items().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_refuses_symlinked_ancestor_of_missing_dir() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-notify-render5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let dest = base.join("link/new/out.png");
+        assert!(write_render_png(dest.to_str().unwrap(), b"png").is_err());
+        assert!(
+            !base.join("real/new").exists(),
+            "no dir created through link"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

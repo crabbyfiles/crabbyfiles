@@ -1098,10 +1098,27 @@ pub fn discover_local_clock(
         // fixed-offset paths apply, at construction.
         return Ok(LocalClock::FixedOffsetMin(min.clamp(-14 * 60, 14 * 60)));
     }
-    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Some(min) = crate::schedule::parse_env_offset_secs(&v) {
-            return Ok(LocalClock::FixedOffsetMin(min));
+    match std::env::var("CRABBY_TZ_OFFSET_SECS") {
+        Ok(v) => {
+            return crate::schedule::parse_env_offset_secs(&v)
+                .map(LocalClock::FixedOffsetMin)
+                .ok_or_else(|| format!("invalid CRABBY_TZ_OFFSET_SECS {v:?}; refusing to guess"));
         }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("CRABBY_TZ_OFFSET_SECS is not valid UTF-8".into());
+        }
+        Err(std::env::VarError::NotPresent) => {}
+    }
+    match std::env::var("TZ") {
+        Ok(tz) => {
+            return zone_from_tz_value(&tz, &zoneinfo_roots())
+                .map(LocalClock::Zone)
+                .ok_or_else(|| format!("invalid TZ {tz:?}; refusing to guess"));
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("TZ is not valid UTF-8".into());
+        }
+        Err(std::env::VarError::NotPresent) => {}
     }
     if let Some(zone) = discover_local_zone() {
         return Ok(LocalClock::Zone(zone));

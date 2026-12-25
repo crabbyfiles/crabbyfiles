@@ -54,6 +54,23 @@ pub struct FocusSchedule {
     pub enabled: bool,
 }
 
+/// Identity key for schedule names: Unicode case-folded with
+/// every Unicode space folded to ASCII space, so look-alikes
+/// (`Work\u{a0}Hours`, `Wor\u{212a}`, `Équipe`/`équipe`) are
+/// the same schedule for add/upsert/remove/toggle instead of
+/// coexisting twins removal cannot reach.
+pub fn schedule_name_key(name: &str) -> String {
+    name.chars()
+        .flat_map(|c| {
+            if c.is_whitespace() {
+                vec![' ']
+            } else {
+                c.to_lowercase().collect()
+            }
+        })
+        .collect()
+}
+
 impl FocusSchedule {
     pub fn new(
         name: impl Into<String>,
@@ -91,7 +108,7 @@ impl FocusSchedule {
             return Err("schedule name has leading/trailing whitespace".into());
         }
         if self.name.chars().any(|c| {
-            c.is_control() || (c as u32 & 0xffff) >= 0xfffe
+            c.is_control() || (c.is_whitespace() && c != ' ') || (c as u32 & 0xffff) >= 0xfffe
                 || matches!(
                     c,
                     '\u{00ad}'
@@ -438,7 +455,7 @@ impl ScheduleSet {
         if self
             .schedules
             .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&schedule.name))
+            .any(|s| schedule_name_key(&s.name) == schedule_name_key(&schedule.name))
         {
             return Err(format!(
                 "a schedule named {:?} already exists",
@@ -458,7 +475,7 @@ impl ScheduleSet {
         if let Some(existing) = self
             .schedules
             .iter_mut()
-            .find(|s| s.name.eq_ignore_ascii_case(&schedule.name))
+            .find(|s| schedule_name_key(&s.name) == schedule_name_key(&schedule.name))
         {
             *existing = schedule;
             return Ok(());
@@ -472,7 +489,7 @@ impl ScheduleSet {
         }
         let before = self.schedules.len();
         self.schedules
-            .retain(|s| !s.name.eq_ignore_ascii_case(name));
+            .retain(|s| schedule_name_key(&s.name) != schedule_name_key(name));
         self.schedules.len() != before
     }
 
@@ -483,7 +500,7 @@ impl ScheduleSet {
         match self
             .schedules
             .iter_mut()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .find(|s| schedule_name_key(&s.name) == schedule_name_key(name))
         {
             Some(s) => {
                 s.enabled = enabled;
