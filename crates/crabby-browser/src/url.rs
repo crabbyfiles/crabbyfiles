@@ -420,6 +420,10 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// 21..=50 at U+3251..=U+325F and U+32B1..=U+32BF,
 /// segmented digits U+1FBF0..=U+1FBF9, circled letters
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
+/// squared/enclosed Latin abbreviations
+/// (U+1F12B..=U+1F12E, U+1F14A..=U+1F14F,
+/// U+1F16A..=U+1F16C, U+1F190) and the partnership sign
+/// U+3250, expanding to one-to-three ASCII letters,
 /// superscript/subscript digits and the ASCII letters of
 /// that block), and the mathematical alphanumeric
 /// letters/digits (U+1D400..=U+1D7FF bold/italic/script/
@@ -494,9 +498,11 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             }
             '\u{24ea}' => mapped.push('0'),
             // Circled numbers 21..=35 and 36..=50, in
-            // their two later blocks (the neighbours
-            // U+3250 partnership sign and U+32C0 month
-            // sign map to non-digits and stay unmapped).
+            // their two later blocks (the neighbour
+            // U+3250 partnership sign maps to `pte`,
+            // letters, handled with the squared
+            // abbreviations below; U+32C0 month sign
+            // maps to no ASCII and stays unmapped).
             '\u{3251}'..='\u{325f}' => {
                 mapped.push_str(&(c as u32 - 0x3251 + 21).to_string());
             }
@@ -519,6 +525,28 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{1f130}'..='\u{1f149}' => {
                 mapped.push(char::from_u32(c as u32 - 0x1f130 + 'A' as u32).unwrap_or(c))
             }
+            // Squared/enclosed Latin abbreviations and
+            // the partnership sign: each expands to its
+            // ASCII letter sequence (neighbours U+324F,
+            // U+32C0, U+1F12A, U+1F12F, U+1F150,
+            // U+1F169, U+1F16D, U+1F18F, U+1F191 map to
+            // no ASCII and stay unmapped; parenthesized
+            // letters and digits-with-comma map to
+            // non-alphanumeric ASCII and stay refused).
+            '\u{3250}' => mapped.push_str("pte"),
+            '\u{1f12b}' => mapped.push('c'),
+            '\u{1f12c}' => mapped.push('r'),
+            '\u{1f12d}' => mapped.push_str("cd"),
+            '\u{1f12e}' => mapped.push_str("wz"),
+            '\u{1f14a}'..='\u{1f14f}' => {
+                const SQUARED_ABBREV: [&str; 6] = ["hv", "mv", "sd", "ss", "ppv", "wc"];
+                mapped.push_str(SQUARED_ABBREV[(c as u32 - 0x1f14a) as usize]);
+            }
+            '\u{1f16a}'..='\u{1f16c}' => {
+                const SQUARED_M: [&str; 3] = ["mc", "md", "mr"];
+                mapped.push_str(SQUARED_M[(c as u32 - 0x1f16a) as usize]);
+            }
+            '\u{1f190}' => mapped.push_str("dj"),
             // Superscript digits (1/2/3 live in Latin-1).
             '\u{2070}' => mapped.push('0'),
             '\u{b9}' => mapped.push('1'),
