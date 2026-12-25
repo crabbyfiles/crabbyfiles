@@ -87,7 +87,10 @@ mod tests {
         // Plain-text grid wider than the logical screen.
         let mut grid = vec![0x21, 0x01, 12, 0, 0, 0, 0, 5, 0, 1, 0, 1, 1, 0, 1];
         grid.extend([1, b'A', 0]);
-        assert_refused("gif plaintext grid outside screen", &gif_before_image(&grid));
+        assert_refused(
+            "gif plaintext grid outside screen",
+            &gif_before_image(&grid),
+        );
         // Plain-text fg naming no GCT entry.
         let mut grid = vec![0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 7, 1];
         grid.extend([1, b'A', 0]);
