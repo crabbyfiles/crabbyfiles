@@ -1776,31 +1776,78 @@ fn plist_quoted_literal(s: &str) -> Option<(&str, &str)> {
     Some((&after[..end], &after[end + quote.len_utf8()..]))
 }
 
+/// Whether `literal` is well-formed `PubidLiteral` content:
+/// only the `PubidChar` set — alphanumerics, space/CR/LF, and
+/// `-'()+,./:=?;!*#@$_%`. Notably no `&`, `"`, tab, or
+/// non-ASCII, however the literal is quoted.
+fn plist_is_pubid_literal(literal: &str) -> bool {
+    literal.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                ' ' | '\r'
+                    | '\n'
+                    | '-'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '+'
+                    | ','
+                    | '.'
+                    | '/'
+                    | ':'
+                    | '='
+                    | '?'
+                    | ';'
+                    | '!'
+                    | '*'
+                    | '#'
+                    | '@'
+                    | '$'
+                    | '_'
+                    | '%'
+            )
+    })
+}
+
 /// Whether `def` is a complete external entity definition
 /// (`SYSTEM`/`PUBLIC` identifier, optionally with `NDATA`),
 /// ending at the declaration's `>`: an incomplete or
 /// junk-tailed spelling is no declaration at all and must not
-/// bind the name against a valid declaration after it.
+/// bind the name against a valid declaration after it, and
+/// neither is one whose identifiers are not well-formed
+/// literals — a public identifier outside the `PubidChar`
+/// set, or a system identifier holding a character that is
+/// not a legal XML `Char` (raw `&`/`<`/`%` there are legal
+/// `SystemLiteral` data and still bind).
 fn plist_is_external_entity_def(def: &str) -> bool {
     let mut rest = def;
-    let literals = if let Some(tail) = rest.strip_prefix("SYSTEM") {
+    let (public, literals) = if let Some(tail) = rest.strip_prefix("SYSTEM") {
         rest = tail;
-        1
+        (false, 1)
     } else if let Some(tail) = rest.strip_prefix("PUBLIC") {
         rest = tail;
-        2
+        (true, 2)
     } else {
         return false;
     };
-    for _ in 0..literals {
+    for i in 0..literals {
         if !rest.starts_with([' ', '\t', '\r', '\n']) {
             return false;
         }
-        let Some((_, tail)) =
+        let Some((literal, tail)) =
             plist_quoted_literal(rest.trim_start_matches([' ', '\t', '\r', '\n']))
         else {
             return false;
         };
+        let well_formed = if public && i == 0 {
+            plist_is_pubid_literal(literal)
+        } else {
+            literal.chars().all(is_xml_char)
+        };
+        if !well_formed {
+            return false;
+        }
         rest = tail;
     }
     let spaced = rest.starts_with([' ', '\t', '\r', '\n']);
@@ -1864,8 +1911,8 @@ fn plist_entity_value_is_well_formed(value: &str) -> bool {
 /// `entities` when it is a usable general internal entity.
 /// Only a complete declaration binds its name — a malformed
 /// spelling (junk after a quoted value, a value that is not
-/// a well-formed `EntityValue`, an incomplete external
-/// definition) declares nothing, so the first valid
+/// a well-formed `EntityValue`, an incomplete or ill-formed
+/// external definition) declares nothing, so the first valid
 /// declaration of the name after it still counts.
 fn parse_plist_entity_declaration(
     after: &str,
@@ -3629,6 +3676,74 @@ mod tests {
                 "/tmp/a&b%c/7.txt",
                 "/media/8.txt",
                 "/tmp/&#1;9.txt",
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_malformed_external_id_does_not_bind_name() {
+        // An external entity definition's identifiers are not
+        // free text either: a `PUBLIC` public identifier is a
+        // PubidLiteral, whose characters are only alphanumerics,
+        // space/CR/LF, and `-'()+,./:=?;!*#@$_%` — no `&`, `"`,
+        // tab, or non-ASCII — and a system identifier is a
+        // SystemLiteral of legal XML Chars, so a raw control or
+        // U+FFFE in one is malformed. Such a spelling is no
+        // declaration a conforming reader acts on, so it must
+        // not bind the name against the first valid declaration
+        // after it. Legal spellings still bind (first
+        // declaration wins, never fetched): the full PubidChar
+        // punctuation set, a system literal carrying raw
+        // `&`/`<`/`%` or the other quote, and empty literals.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY a PUBLIC \"-//EVIL//DTD & CO//EN\" \"file:///evil\">\
+                    <!ENTITY a \"/tmp\">\
+                    <!ENTITY b PUBLIC '-//EVIL//DTD \"X\"//EN' \"file:///evil\">\
+                    <!ENTITY b \"/var\">\
+                    <!ENTITY c PUBLIC \"-//EVIL//DTD\tX//EN\" \"file:///evil\">\
+                    <!ENTITY c \"/opt\">\
+                    <!ENTITY d PUBLIC \"-//EVIL//DTD é//EN\" \"file:///evil\">\
+                    <!ENTITY d \"/srv\">\
+                    <!ENTITY e SYSTEM \"file:///evil\u{1}\">\
+                    <!ENTITY e \"/home\">\
+                    <!ENTITY f PUBLIC \"-//X//EN\" \"file:///evil\u{fffe}\">\
+                    <!ENTITY f \"/mnt\">\
+                    <!ENTITY g PUBLIC \"-//X//A'B(C)D+E,F.G/H:I=J?K;L!M*N#O@P$Q_R%S//EN\" \"file:///evil\">\
+                    <!ENTITY g \"/evil-g\">\
+                    <!ENTITY h SYSTEM \"file:///tmp/a&b<c>%d\">\
+                    <!ENTITY h \"/evil-h\">\
+                    <!ENTITY i SYSTEM 'file:///tmp/a\"b'>\
+                    <!ENTITY i \"/evil-i\">\
+                    <!ENTITY j PUBLIC \"\" \"\">\
+                    <!ENTITY j \"/evil-j\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&a;/1.txt</string>\
+                    <string>&b;/2.txt</string>\
+                    <string>&c;/3.txt</string>\
+                    <string>&d;/4.txt</string>\
+                    <string>&e;/5.txt</string>\
+                    <string>&f;/6.txt</string>\
+                    <string>&g;/7.txt</string>\
+                    <string>&h;/8.txt</string>\
+                    <string>&i;/9.txt</string>\
+                    <string>&j;/10.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/1.txt",
+                "/var/2.txt",
+                "/opt/3.txt",
+                "/srv/4.txt",
+                "/home/5.txt",
+                "/mnt/6.txt",
+                "&g;/7.txt",
+                "&h;/8.txt",
+                "&i;/9.txt",
+                "&j;/10.txt",
             ]),
             "got {:?}",
             parsed.paths
