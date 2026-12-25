@@ -242,6 +242,15 @@ fn caret_decode(value: &str) -> String {
 /// RFC 6868 caret encoding, the inverse of [`caret_decode`], for
 /// parameter values we emit (CN, TZID): quotes, newlines and carets
 /// can never break out of the parameter.
+/// Bounded warning sink: hostile documents can generate a
+/// warning per empty list item; storing them all before the
+/// final truncation is memory amplification.
+fn push_warning(warnings: &mut Vec<String>, warning: String) {
+    if warnings.len() < MAX_ICS_WARNINGS {
+        warnings.push(warning);
+    }
+}
+
 fn caret_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -285,6 +294,12 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
     }
     let mut params: Vec<(String, String)> = Vec::new();
     for part in parts {
+        // Param count cap: the duplicate check is linear per
+        // param, so an uncapped 4 MB line of params is
+        // quadratic. No real property carries 64 params.
+        if params.len() >= 64 {
+            return Err(err(line, "property carries too many parameters"));
+        }
         let Some((k, v)) = part.split_once('=') else {
             return Err(err(line, format!("bad property parameter {part:?}")));
         };
@@ -966,7 +981,7 @@ fn zone_for_tzid(
         None => TimeZone::named(tzid),
     };
     if zone.kind == TzKind::NamedUnresolved {
-        warnings.push(format!(
+        push_warning(warnings, format!(
             "line {line}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table and no VTIMEZONE definition); times shown as wall time"
         ));
     }
@@ -1028,10 +1043,13 @@ fn decode_time_prop(
             // DATE values; a date is a floating calendar day, and
             // reading its midnight in the named zone would shift
             // the instant (and the day, west of UTC) silently.
-            warnings.push(format!(
+            push_warning(
+                warnings,
+                format!(
                 "line {}: {} VALUE=DATE carries TZID={tzid:?}; read as a floating calendar date",
                 prop.line, prop.name
-            ));
+            ),
+            );
             TimeZone::floating()
         } else {
             zone_for_tzid(tzid, prop.line, definitions, warnings)
@@ -1066,25 +1084,32 @@ fn build_observance(
     for name in ["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"] {
         let mut seen = props.iter().filter(|p| p.name == name);
         if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
-            warnings.push(format!(
-                "line {}: {label} observance with repeated {name}; keeping the first",
-                extra.line
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: {label} observance with repeated {name}; keeping the first",
+                    extra.line
+                ),
+            );
         }
     }
     let Some(dtstart_prop) = get("DTSTART") else {
-        warnings.push(format!(
-            "{label} observance without DTSTART; observance skipped"
-        ));
+        push_warning(
+            warnings,
+            format!("{label} observance without DTSTART; observance skipped"),
+        );
         return None;
     };
     let (dtstart, date_only, is_utc) = match parse_ics_datetime(&dtstart_prop.value) {
         Some(parsed) => parsed,
         None => {
-            warnings.push(format!(
-                "line {}: {label} observance with bad DTSTART {:?}; observance skipped",
-                dtstart_prop.line, dtstart_prop.value
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: {label} observance with bad DTSTART {:?}; observance skipped",
+                    dtstart_prop.line, dtstart_prop.value
+                ),
+            );
             return None;
         }
     };
@@ -1095,7 +1120,7 @@ fn build_observance(
             .param("VALUE")
             .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
     {
-        warnings.push(format!(
+        push_warning(warnings, format!(
             "line {}: {label} DTSTART {:?} must be local date-time (no Z, no TZID, no date-only); observance skipped",
             dtstart_prop.line, dtstart_prop.value
         ));
@@ -1106,10 +1131,13 @@ fn build_observance(
         match get(name).and_then(|p| parse_utc_offset(&p.value).map(|v| (p, v))) {
             Some((_, value)) => *slot = value,
             None => {
-                warnings.push(format!(
-                    "line {}: {label} observance without a valid {name}; observance skipped",
-                    dtstart_prop.line
-                ));
+                push_warning(
+                    warnings,
+                    format!(
+                        "line {}: {label} observance without a valid {name}; observance skipped",
+                        dtstart_prop.line
+                    ),
+                );
                 return None;
             }
         }
@@ -1118,10 +1146,10 @@ fn build_observance(
     for p in props.iter().filter(|p| p.name == "TZNAME") {
         let name = unescape_text(p.value.trim());
         if name.len() > 256 {
-            warnings.push(format!(
-                "line {}: {label} TZNAME over 256 bytes; skipped",
-                p.line
-            ));
+            push_warning(
+                warnings,
+                format!("line {}: {label} TZNAME over 256 bytes; skipped", p.line),
+            );
         } else if !name.is_empty()
             && !observance.names.contains(&name)
             && observance.names.len() < 16
@@ -1131,11 +1159,14 @@ fn build_observance(
     }
     let rrules: Vec<&Prop> = props.iter().filter(|p| p.name == "RRULE").collect();
     if rrules.len() > 1 {
-        warnings.push(format!(
-            "line {}: {label} observance with {} RRULEs; keeping the first",
-            rrules[1].line,
-            rrules.len()
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "line {}: {label} observance with {} RRULEs; keeping the first",
+                rrules[1].line,
+                rrules.len()
+            ),
+        );
     }
     if let Some(rrule) = rrules.first() {
         match parse_rrule(&rrule.value, rrule.line) {
@@ -1151,7 +1182,7 @@ fn build_observance(
                         | crate::model::Frequency::Minutely
                         | crate::model::Frequency::Hourly
                 ) {
-                    warnings.push(format!(
+                    push_warning(warnings, format!(
                         "line {}: {label} observance RRULE is sub-daily; observance keeps DTSTART/RDATE onsets only",
                         rrule.line
                     ));
@@ -1162,17 +1193,21 @@ fn build_observance(
                             .split(';')
                             .any(|part| part.trim().to_ascii_uppercase().ends_with('Z'))
                     {
-                        warnings.push(format!(
-                            "line {}: {label} RRULE UNTIL with Z read as local onset wall time",
-                            rrule.line
-                        ));
+                        push_warning(
+                            warnings,
+                            format!(
+                                "line {}: {label} RRULE UNTIL with Z read as local onset wall time",
+                                rrule.line
+                            ),
+                        );
                     }
                     observance.rrule = Some(rule);
                 }
             }
-            Err(e) => warnings.push(format!(
-                "{e}; {label} observance keeps DTSTART/RDATE onsets only"
-            )),
+            Err(e) => push_warning(
+                warnings,
+                format!("{e}; {label} observance keeps DTSTART/RDATE onsets only"),
+            ),
         }
     }
     for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
@@ -1187,7 +1222,7 @@ fn build_observance(
                 || p.param("VALUE")
                     .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
             {
-                warnings.push(format!(
+                push_warning(warnings, format!(
                     "line {}: {label} {name} with TZID or non-DATE-TIME VALUE is not a local onset list; skipped",
                     p.line
                 ));
@@ -1208,7 +1243,7 @@ fn build_observance(
                         if list.len() >= MAX_OBSERVANCE_ONSETS {
                             if !capped {
                                 capped = true;
-                                warnings.push(format!(
+                                push_warning(warnings, format!(
                                     "line {}: {label} {name} over {MAX_OBSERVANCE_ONSETS} onsets; extra onsets skipped",
                                     p.line
                                 ));
@@ -1217,10 +1252,13 @@ fn build_observance(
                             list.push(wall);
                         }
                     }
-                    _ => warnings.push(format!(
+                    _ => push_warning(
+                        warnings,
+                        format!(
                         "line {}: {label} {name} value {item:?} is not a local date-time; skipped",
                         p.line
-                    )),
+                    ),
+                    ),
                 }
             }
         }
@@ -1240,10 +1278,13 @@ fn build_vtimezone(
     for name in ["TZID", "LAST-MODIFIED"] {
         let mut seen = props.iter().filter(|p| p.name == name);
         if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
-            warnings.push(format!(
-                "line {}: VTIMEZONE with repeated {name}; keeping the first",
-                extra.line
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: VTIMEZONE with repeated {name}; keeping the first",
+                    extra.line
+                ),
+            );
         }
     }
     let tzid = props
@@ -1252,13 +1293,16 @@ fn build_vtimezone(
         .map(|p| unescape_text(p.value.trim()))
         .filter(|id| !id.is_empty() && id.len() <= 512);
     let Some(tzid) = tzid else {
-        warnings.push("VTIMEZONE without TZID skipped".into());
+        push_warning(warnings, "VTIMEZONE without TZID skipped".into());
         return None;
     };
     if observances.is_empty() {
-        warnings.push(format!(
-            "VTIMEZONE {tzid:?} has no valid STANDARD/DAYLIGHT observances; definition ignored"
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "VTIMEZONE {tzid:?} has no valid STANDARD/DAYLIGHT observances; definition ignored"
+            ),
+        );
         return None;
     }
     let mut definition = VTimeZone::new(tzid, observances);
@@ -1269,14 +1313,17 @@ fn build_vtimezone(
         // with a warning instead.
         match parse_ics_datetime(&p.value) {
             Some((dt, false, true)) => definition.last_modified = Some(dt),
-            _ => warnings.push(format!(
-                "line {}: VTIMEZONE LAST-MODIFIED {:?} is not a UTC date-time; dropped",
-                p.line, p.value
-            )),
+            _ => push_warning(
+                warnings,
+                format!(
+                    "line {}: VTIMEZONE LAST-MODIFIED {:?} is not a UTC date-time; dropped",
+                    p.line, p.value
+                ),
+            ),
         }
     }
     for problem in definition.validate() {
-        warnings.push(problem);
+        push_warning(warnings, problem);
     }
     Some(definition)
 }
@@ -1320,7 +1367,7 @@ fn scan_vtimezones(
                     .iter()
                     .any(|s| matches!(s.as_str(), "VTIMEZONE" | "STANDARD" | "DAYLIGHT")) =>
             {
-                warnings.push(format!(
+                push_warning(warnings, format!(
                     "line {line_no}: nested VTIMEZONE inside a VTIMEZONE/observance; nested definition ignored"
                 ));
                 ignored_depth = 1;
@@ -1351,7 +1398,8 @@ fn scan_vtimezones(
                 stack.pop();
                 if let Some((kind, props)) = current.take() {
                     if observances.len() >= 512 {
-                        warnings.push(
+                        push_warning(
+                            warnings,
                             "VTIMEZONE with more than 512 observances; extra observances skipped"
                                 .into(),
                         );
@@ -1368,15 +1416,18 @@ fn scan_vtimezones(
                     if let Some(existing) =
                         definitions.iter_mut().find(|d| d.tzid == definition.tzid)
                     {
-                        warnings.push(format!(
-                            "duplicate VTIMEZONE for {:?}; keeping the last definition",
-                            definition.tzid
-                        ));
+                        push_warning(
+                            warnings,
+                            format!(
+                                "duplicate VTIMEZONE for {:?}; keeping the last definition",
+                                definition.tzid
+                            ),
+                        );
                         *existing = definition;
                     } else if definitions.len() >= 512 {
                         if !definitions_capped {
                             definitions_capped = true;
-                            warnings.push(
+                            push_warning(warnings,
                                 "document with more than 512 VTIMEZONE definitions; extra definitions ignored"
                                     .into(),
                             );
@@ -1393,10 +1444,16 @@ fn scan_vtimezones(
             _ => match stack.last().map(|s| s.as_str()) {
                 Some("STANDARD") | Some("DAYLIGHT") => {
                     if let Some((_, props)) = current.as_mut() {
-                        props.push(prop);
+                        if props.len() < MAX_PROPS_PER_EVENT {
+                            props.push(prop);
+                        }
                     }
                 }
-                Some("VTIMEZONE") => tz_props.push(prop),
+                Some("VTIMEZONE") => {
+                    if tz_props.len() < MAX_PROPS_PER_EVENT {
+                        tz_props.push(prop);
+                    }
+                }
                 _ => {}
             },
         }
@@ -1517,9 +1574,10 @@ pub fn parse_ics(
                             other,
                             "STANDARD" | "DAYLIGHT" | "VAVAILABILITY" | "AVAILABLE"
                         ) {
-                            warnings.push(format!(
-                                "line {line_no}: skipped unsupported component {other}"
-                            ));
+                            push_warning(
+                                &mut warnings,
+                                format!("line {line_no}: skipped unsupported component {other}"),
+                            );
                         }
                     }
                 }
@@ -1642,7 +1700,7 @@ pub fn parse_ics(
                     };
                     keep[drop] = false;
                     seen.insert(key, kept);
-                    warnings.push(format!(
+                    push_warning(&mut warnings, format!(
                         "duplicate override {:?} for one occurrence; kept the newest SEQUENCE/DTSTAMP revision",
                         event.title
                     ));
@@ -1694,21 +1752,22 @@ pub fn parse_ics(
                             master.exdates.sort();
                         }
                     }
-                    None => warnings.push(format!(
+                    None => push_warning(&mut warnings, format!(
                         "override {title:?}: RECURRENCE-ID zone cannot be related to the series zone; occurrence may show twice"
                     )),
                 }
             }
-            None => warnings.push(format!(
-                "override {title:?} has no master series in this document; imported standalone"
-            )),
+            None => push_warning(
+                &mut warnings,
+                format!(
+                    "override {title:?} has no master series in this document; imported standalone"
+                ),
+            ),
         }
     }
-    if warnings.len() > MAX_ICS_WARNINGS {
-        let dropped = warnings.len() - MAX_ICS_WARNINGS;
-        warnings.truncate(MAX_ICS_WARNINGS);
+    if warnings.len() >= MAX_ICS_WARNINGS {
         warnings.push(format!(
-            "and {dropped} further import warnings (truncated at {MAX_ICS_WARNINGS})"
+            "further import warnings truncated at {MAX_ICS_WARNINGS}"
         ));
     }
     Ok(IcsImport {
@@ -1788,14 +1847,18 @@ fn build_event(
     ] {
         let mut occurrences = props.iter().filter(|p| p.name == name);
         if let (Some(_), Some(second)) = (occurrences.next(), occurrences.next()) {
-            warnings.push(format!(
-                "line {}: duplicate {name} in one VEVENT; keeping the first",
-                second.line
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: duplicate {name} in one VEVENT; keeping the first",
+                    second.line
+                ),
+            );
         }
     }
     if get("DTEND").is_some() && get("DURATION").is_some() {
-        warnings.push(
+        push_warning(
+            warnings,
             "VEVENT carries both DTEND and DURATION (RFC 5545 forbids this); DTEND wins".into(),
         );
     }
@@ -1811,7 +1874,7 @@ fn build_event(
             // on an all-day event, or a bare date's implied
             // midnight — cannot round-trip; say so instead of
             // silently dropping it on export.
-            warnings.push(format!(
+            push_warning(warnings, format!(
                 "line {}: DTEND type does not match DTSTART type ({} DTSTART, {} DTEND); imported as written, the mismatched part will not round-trip",
                 end_prop.line,
                 if start.date_only { "DATE" } else { "DATE-TIME" },
@@ -1835,7 +1898,7 @@ fn build_event(
             match absolute_trigger_wall(decoded.wall, &decoded.zone, &start.zone) {
                 Some(wall) => wall,
                 None => {
-                    warnings.push(format!(
+                    push_warning(warnings, format!(
                         "line {}: DTEND zone {:?} cannot be related to DTSTART zone {:?}; end imported as written wall time",
                         end_prop.line, decoded.zone.id, start.zone.id
                     ));
@@ -1847,10 +1910,13 @@ fn build_event(
         let secs = parse_ics_duration(&dur_prop.value)
             .ok_or_else(|| err(dur_prop.line, format!("bad DURATION {:?}", dur_prop.value)))?;
         if secs < 0 {
-            warnings.push(format!(
-                "line {}: negative DURATION {:?}; imported as zero duration",
-                dur_prop.line, dur_prop.value
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: negative DURATION {:?}; imported as zero duration",
+                    dur_prop.line, dur_prop.value
+                ),
+            );
             start.wall
         } else {
             start.wall.add_seconds(secs)
@@ -1890,10 +1956,13 @@ fn build_event(
         return Err(err(0, "VEVENT UID exceeds 4096 bytes"));
     }
     if end < start.wall {
-        warnings.push(format!(
-            "event {:?} ends before it starts; imported as written",
-            event.title
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "event {:?} ends before it starts; imported as written",
+                event.title
+            ),
+        );
     }
     event.all_day = start.date_only;
     event.timezone = start.zone;
@@ -1910,7 +1979,7 @@ fn build_event(
             if range.eq_ignore_ascii_case("THISANDFUTURE") {
                 event.recurrence_id_range_future = true;
             } else {
-                warnings.push(format!(
+                push_warning(warnings, format!(
                     "line {}: RECURRENCE-ID;RANGE={range} is not supported; imported as a single-occurrence override, later occurrences keep the series fields",
                     p.line
                 ));
@@ -1937,10 +2006,13 @@ fn build_event(
         event.organizer = if valid_mailto_address(value) {
             value.to_string()
         } else if value.contains('@') {
-            warnings.push(format!(
-                "line {}: ORGANIZER address {:?} is not a valid mailto address; dropped",
-                p.line, value
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: ORGANIZER address {:?} is not a valid mailto address; dropped",
+                    p.line, value
+                ),
+            );
             p.param("CN")
                 .map(|s| sanitize_imported_text(s))
                 .unwrap_or_default()
@@ -1977,7 +2049,7 @@ fn build_event(
         {
             event.url = url.to_string();
         } else {
-            warnings.push(format!(
+            push_warning(warnings, format!(
                 "line {}: URL {:?} is not an http/https/webcal/mailto URL without whitespace or format characters; dropped",
                 p.line, url
             ));
@@ -1987,19 +2059,22 @@ fn build_event(
         match p.value.trim().to_ascii_uppercase().as_str() {
             "TRANSPARENT" => event.busy = false,
             "OPAQUE" => event.busy = true,
-            other => warnings.push(format!(
-                "line {}: unknown TRANSP {other:?}; treated as OPAQUE",
-                p.line
-            )),
+            other => push_warning(
+                warnings,
+                format!(
+                    "line {}: unknown TRANSP {other:?}; treated as OPAQUE",
+                    p.line
+                ),
+            ),
         }
     }
     if let Some(p) = get("SEQUENCE") {
         match parse_rrule_int::<u32>(&p.value) {
             Some(n) => event.sequence = n,
-            None => warnings.push(format!(
-                "line {}: bad SEQUENCE {:?}; treated as 0",
-                p.line, p.value
-            )),
+            None => push_warning(
+                warnings,
+                format!("line {}: bad SEQUENCE {:?}; treated as 0", p.line, p.value),
+            ),
         }
     }
     if let Some(p) = get("DTSTAMP") {
@@ -2010,10 +2085,13 @@ fn build_event(
         // never rest on an invented instant.
         match parse_ics_datetime(&p.value) {
             Some((dt, false, true)) if p.param("TZID").is_none() => event.dtstamp = Some(dt),
-            _ => warnings.push(format!(
-                "line {}: DTSTAMP {:?} is not a UTC date-time; ignored for revision ordering",
-                p.line, p.value
-            )),
+            _ => push_warning(
+                warnings,
+                format!(
+                    "line {}: DTSTAMP {:?} is not a UTC date-time; ignored for revision ordering",
+                    p.line, p.value
+                ),
+            ),
         }
     }
     if let Some(p) = get("DESCRIPTION") {
@@ -2028,10 +2106,13 @@ fn build_event(
             "CANCELLED" => EventStatus::Cancelled,
             "CONFIRMED" => EventStatus::Confirmed,
             other => {
-                warnings.push(format!(
-                    "line {}: unknown STATUS {other:?}; treated as CONFIRMED",
-                    p.line
-                ));
+                push_warning(
+                    warnings,
+                    format!(
+                        "line {}: unknown STATUS {other:?}; treated as CONFIRMED",
+                        p.line
+                    ),
+                );
                 EventStatus::Confirmed
             }
         };
@@ -2046,10 +2127,13 @@ fn build_event(
         let who = if valid_mailto_address(&addr) {
             addr
         } else if addr.contains('@') {
-            warnings.push(format!(
-                "line {}: ATTENDEE address {:?} is not a valid mailto address; dropped",
-                p.line, addr
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: ATTENDEE address {:?} is not a valid mailto address; dropped",
+                    p.line, addr
+                ),
+            );
             p.param("CN")
                 .map(|s| sanitize_imported_text(s))
                 .unwrap_or_default()
@@ -2094,10 +2178,13 @@ fn build_event(
                 });
                 let has_until = rule.until.is_some();
                 if has_until && until_is_date != start.date_only {
-                    warnings.push(format!(
+                    push_warning(
+                        warnings,
+                        format!(
                         "line {}: RRULE UNTIL type does not match DTSTART type; read as written",
                         p.line
-                    ));
+                    ),
+                    );
                 }
                 // A UTC UNTIL (the form RFC 5545 requires with a TZID
                 // DTSTART) names an instant: compare it in the
@@ -2114,18 +2201,40 @@ fn build_event(
                 }
                 event.recurrence = Some(rule);
             }
-            Err(e) => warnings.push(format!(
-                "{e}; event {:?} imported without recurrence",
-                event.title
-            )),
+            Err(e) => push_warning(
+                warnings,
+                format!("{e}; event {:?} imported without recurrence", event.title),
+            ),
         }
     }
     for (name, target) in [("EXDATE", 0), ("RDATE", 1)] {
+        let mut capped = false;
         for p in props.iter().filter(|p| p.name == name) {
+            if capped {
+                break;
+            }
             for item in p.value.split(',') {
+                // Cap during accumulation, not after sorting a
+                // hostile multi-million-item list.
+                let current_len = if target == 0 {
+                    event.exdates.len()
+                } else {
+                    event.rdates.len()
+                };
+                if current_len >= 10_000 {
+                    push_warning(
+                        warnings,
+                        format!("event has more than 10000 {name} values; extra values dropped"),
+                    );
+                    capped = true;
+                    break;
+                }
                 let item = item.trim();
                 if item.is_empty() {
-                    warnings.push(format!("line {}: empty {name} value; skipped", p.line));
+                    push_warning(
+                        warnings,
+                        format!("line {}: empty {name} value; skipped", p.line),
+                    );
                     continue;
                 }
                 // RDATE can carry PERIOD values (start/end or
@@ -2157,14 +2266,17 @@ fn build_event(
                             }
                         };
                         if name != "RDATE" || start_parsed.is_none() || !rest_ok {
-                            warnings.push(format!(
-                                "line {}: malformed {name} period {item:?}; skipped",
-                                p.line
-                            ));
+                            push_warning(
+                                warnings,
+                                format!(
+                                    "line {}: malformed {name} period {item:?}; skipped",
+                                    p.line
+                                ),
+                            );
                             continue;
                         }
                         if period_seconds != Some(event.duration_seconds()) {
-                            warnings.push(format!(
+                            push_warning(warnings, format!(
                                 "line {}: RDATE period {item:?} end/duration is not represented; occurrence imported at its start with the event's duration",
                                 p.line
                             ));
@@ -2229,10 +2341,13 @@ fn build_event(
                 ReminderAction::from_ics_name(&p.value)
             }
             Some(p) => {
-                warnings.push(format!(
-                    "line {}: unknown VALARM ACTION {:?}; reminder skipped",
-                    p.line, p.value
-                ));
+                push_warning(
+                    warnings,
+                    format!(
+                        "line {}: unknown VALARM ACTION {:?}; reminder skipped",
+                        p.line, p.value
+                    ),
+                );
                 continue;
             }
             None => ReminderAction::Display,
@@ -2277,19 +2392,20 @@ fn parse_alarm_repeat(alarm: &[Prop], warnings: &mut Vec<String>) -> Option<Remi
             .or_else(|| durations.get(1))
             .map(|p| p.line)
             .unwrap_or(0);
-        warnings.push(format!(
-            "line {line}: duplicate VALARM REPEAT/DURATION; reminder fires once"
-        ));
+        push_warning(
+            warnings,
+            format!("line {line}: duplicate VALARM REPEAT/DURATION; reminder fires once"),
+        );
         return None;
     }
     let (Some(repeat_prop), Some(duration_prop)) = (repeats.first(), durations.first()) else {
         if let Some(p) = repeats.first() {
-            warnings.push(format!(
+            push_warning(warnings, format!(
                 "line {}: VALARM REPEAT without DURATION is invalid (RFC 5545 requires both); reminder fires once",
                 p.line
             ));
         } else if let Some(p) = durations.first() {
-            warnings.push(format!(
+            push_warning(warnings, format!(
                 "line {}: VALARM DURATION without REPEAT is invalid (RFC 5545 requires both); reminder fires once",
                 p.line
             ));
@@ -2303,7 +2419,7 @@ fn parse_alarm_repeat(alarm: &[Prop], warnings: &mut Vec<String>) -> Option<Remi
         match digits.parse::<u64>() {
             Ok(n) if n <= u64::from(MAX_REMINDER_REPEATS) => n as u32,
             _ => {
-                warnings.push(format!(
+                push_warning(warnings, format!(
                     "line {}: VALARM REPEAT {raw_count:?} exceeds the cap of {MAX_REMINDER_REPEATS}; repeats capped there",
                     repeat_prop.line
                 ));
@@ -2311,28 +2427,34 @@ fn parse_alarm_repeat(alarm: &[Prop], warnings: &mut Vec<String>) -> Option<Remi
             }
         }
     } else {
-        warnings.push(format!(
+        push_warning(warnings, format!(
             "line {}: invalid VALARM REPEAT {raw_count:?} (want a non-negative integer); reminder fires once",
             repeat_prop.line
         ));
         return None;
     };
     let Some(interval_seconds) = parse_ics_duration(&duration_prop.value) else {
-        warnings.push(format!(
-            "line {}: unparseable VALARM DURATION {:?}; reminder fires once",
-            duration_prop.line, duration_prop.value
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "line {}: unparseable VALARM DURATION {:?}; reminder fires once",
+                duration_prop.line, duration_prop.value
+            ),
+        );
         return None;
     };
     if interval_seconds <= 0 {
-        warnings.push(format!(
-            "line {}: VALARM DURATION {:?} is not a positive interval; reminder fires once",
-            duration_prop.line, duration_prop.value
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "line {}: VALARM DURATION {:?} is not a positive interval; reminder fires once",
+                duration_prop.line, duration_prop.value
+            ),
+        );
         return None;
     }
     if interval_seconds > MAX_REMINDER_REPEAT_INTERVAL_SECONDS {
-        warnings.push(format!(
+        push_warning(warnings, format!(
             "line {}: VALARM DURATION {:?} exceeds the maximum repeat interval; reminder fires once",
             duration_prop.line, duration_prop.value
         ));
@@ -2372,10 +2494,13 @@ fn parse_trigger(
     match value_kind.as_deref() {
         None | Some("DURATION") | Some("DATE-TIME") => {}
         Some(other) => {
-            warnings.push(format!(
-                "line {}: unsupported TRIGGER VALUE={other}; reminder skipped",
-                trigger.line
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: unsupported TRIGGER VALUE={other}; reminder skipped",
+                    trigger.line
+                ),
+            );
             return None;
         }
     }
@@ -2389,10 +2514,13 @@ fn parse_trigger(
                 Some(v) if v.eq_ignore_ascii_case("START") => false,
                 Some(v) if v.eq_ignore_ascii_case("END") => true,
                 Some(v) => {
-                    warnings.push(format!(
-                        "line {}: unknown TRIGGER RELATED={v:?}; reminder skipped",
-                        trigger.line
-                    ));
+                    push_warning(
+                        warnings,
+                        format!(
+                            "line {}: unknown TRIGGER RELATED={v:?}; reminder skipped",
+                            trigger.line
+                        ),
+                    );
                     return None;
                 }
             };
@@ -2407,7 +2535,7 @@ fn parse_trigger(
             };
             let minutes_before = -offset_secs / 60;
             if minutes_before.abs() > crate::model::MAX_REMINDER_LEAD_MINUTES {
-                warnings.push(format!(
+                push_warning(warnings, format!(
                     "line {}: TRIGGER lead of {minutes_before} minutes exceeds the {}-minute bound; reminder skipped",
                     trigger.line,
                     crate::model::MAX_REMINDER_LEAD_MINUTES
@@ -2419,7 +2547,7 @@ fn parse_trigger(
                 // sub-minute trigger (-PT90S) truncates toward
                 // the start; warn instead of silently moving
                 // the firing time.
-                warnings.push(format!(
+                push_warning(warnings, format!(
                     "line {}: TRIGGER {:?} has sub-minute precision the model cannot represent; truncated to {minutes_before} minutes before start",
                     trigger.line, trigger.value
                 ));
@@ -2427,33 +2555,45 @@ fn parse_trigger(
             return Some(ReminderTrigger::Relative { minutes_before });
         }
         if value_kind.as_deref() == Some("DURATION") {
-            warnings.push(format!(
-                "line {}: unparseable TRIGGER {:?}; reminder skipped",
-                trigger.line, trigger.value
-            ));
+            push_warning(
+                warnings,
+                format!(
+                    "line {}: unparseable TRIGGER {:?}; reminder skipped",
+                    trigger.line, trigger.value
+                ),
+            );
             return None;
         }
     }
     // Absolute date-time trigger: one instant, preserved as-is.
     let Some((wall, date_only, is_utc)) = parse_ics_datetime(&trigger.value) else {
-        warnings.push(format!(
-            "line {}: unparseable TRIGGER {:?}; reminder skipped",
-            trigger.line, trigger.value
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "line {}: unparseable TRIGGER {:?}; reminder skipped",
+                trigger.line, trigger.value
+            ),
+        );
         return None;
     };
     if date_only {
-        warnings.push(format!(
-            "line {}: absolute TRIGGER {:?} has no time of day; reminder skipped",
-            trigger.line, trigger.value
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "line {}: absolute TRIGGER {:?} has no time of day; reminder skipped",
+                trigger.line, trigger.value
+            ),
+        );
         return None;
     }
     if trigger.param("RELATED").is_some() {
-        warnings.push(format!(
-            "line {}: RELATED ignored for absolute TRIGGER",
-            trigger.line
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "line {}: RELATED ignored for absolute TRIGGER",
+                trigger.line
+            ),
+        );
     }
     let timezone = if is_utc {
         TimeZone::utc()
@@ -2469,12 +2609,12 @@ fn parse_trigger(
     };
     if absolute_trigger_wall(wall, &timezone, &event.timezone).is_none() {
         if timezone.kind == TzKind::NamedUnresolved {
-            warnings.push(format!(
+            push_warning(warnings, format!(
                 "line {}: absolute TRIGGER timezone {:?} is unresolved and differs from the event zone {:?}; reminder skipped",
                 trigger.line, timezone.id, event.timezone.id
             ));
         } else {
-            warnings.push(format!(
+            push_warning(warnings, format!(
                 "line {}: absolute TRIGGER cannot be related to a DTSTART in {} zone {:?}; reminder skipped",
                 trigger.line,
                 if event.timezone.kind == TzKind::Floating {

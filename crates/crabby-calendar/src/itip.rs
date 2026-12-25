@@ -372,6 +372,15 @@ fn normalize_addr(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// True when an update/cancel claims a different organizer
+/// than the local copy records (or none): not an organizer
+/// action we can trust, whatever the sender claims.
+fn organizer_mismatch(local: &Event, incoming: &Event) -> bool {
+    !local.organizer.trim().is_empty()
+        && (incoming.organizer.trim().is_empty()
+            || !same_person(&local.organizer, &incoming.organizer))
+}
+
 fn same_person(a: &str, b: &str) -> bool {
     !a.is_empty() && normalize_addr(a) == normalize_addr(b)
 }
@@ -1436,7 +1445,12 @@ pub fn extract_imip(raw: &str) -> Option<(ItipMethod, String)> {
         }
         match &found {
             None => found = Some((method, doc)),
-            Some((existing, _)) if *existing != method => return None,
+            // A second, different scheduling document is
+            // ambiguous even with the same method: first-wins
+            // would silently act on the wrong invitation.
+            Some((existing, existing_doc)) if *existing != method || *existing_doc != doc => {
+                return None
+            }
             _ => {}
         }
     }
@@ -1444,12 +1458,24 @@ pub fn extract_imip(raw: &str) -> Option<(ItipMethod, String)> {
 }
 
 /// Subject line for an iMIP message, by method.
-pub fn imip_subject(method: ItipMethod, event: &Event) -> String {
-    let title = if event.title.trim().is_empty() {
-        "(no title)"
+fn subject_title(raw: &str) -> String {
+    // A subject is a mail header: controls (CR/LF above all)
+    // collapse to spaces, never inject headers.
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        "(no title)".into()
     } else {
-        event.title.trim()
-    };
+        cleaned
+    }
+}
+
+pub fn imip_subject(method: ItipMethod, event: &Event) -> String {
+    let title_owned = subject_title(&event.title);
+    let title = title_owned.as_str();
     match method {
         ItipMethod::Request => format!("Invitation: {title}"),
         ItipMethod::Reply => format!("Re: {title}"),
@@ -1737,6 +1763,16 @@ pub fn plan_itip(
                     ));
                     continue;
                 }
+                if organizer_mismatch(local_event, incoming) {
+                    proposals.push(base(
+                        ProposalKind::NeedsReview,
+                        vec![
+                            "cancellation organizer does not match the local organizer; verify before cancelling"
+                                .into(),
+                        ],
+                    ));
+                    continue;
+                }
                 if let Some(from) = sender {
                     if !incoming.organizer.is_empty() && !same_person(from, &incoming.organizer) {
                         proposals.push(base(
@@ -1760,11 +1796,21 @@ pub fn plan_itip(
                 if incoming.status == EventStatus::Cancelled && method == ItipMethod::Request {
                     // A REQUEST carrying STATUS:CANCELLED is a
                     // cancellation in everything but method.
-                    if local.is_some() {
-                        proposals.push(base(
-                            ProposalKind::Cancel,
-                            vec!["invitation update marks the event cancelled".into()],
-                        ));
+                    if let Some(local_event) = local {
+                        if organizer_mismatch(local_event, incoming) {
+                            proposals.push(base(
+                                ProposalKind::NeedsReview,
+                                vec![
+                                    "cancelled invitation organizer does not match the local organizer; verify before cancelling"
+                                        .into(),
+                                ],
+                            ));
+                        } else {
+                            proposals.push(base(
+                                ProposalKind::Cancel,
+                                vec!["invitation update marks the event cancelled".into()],
+                            ));
+                        }
                     } else {
                         proposals.push(base(
                             ProposalKind::Duplicate,
@@ -1817,7 +1863,18 @@ pub fn plan_itip(
                         proposals.push(base(ProposalKind::Create, summary));
                     }
                     Some(local_event) => {
-                        if revision_is_stale(incoming, local_event) {
+                        if organizer_mismatch(local_event, incoming) {
+                            // Sender == incoming organizer is
+                            // attacker-satisfiable; authority is
+                            // matching the LOCAL organizer.
+                            proposals.push(base(
+                                ProposalKind::NeedsReview,
+                                vec![
+                                    "update organizer does not match the local organizer; verify before replacing"
+                                        .into(),
+                                ],
+                            ));
+                        } else if revision_is_stale(incoming, local_event) {
                             proposals.push(base(
                                 ProposalKind::Stale,
                                 vec![format!(
@@ -2673,11 +2730,7 @@ pub fn build_invite_handoffs(
     let mut invite_event = event.clone();
     invite_event.organizer = organizer.clone();
     let ics = build_request(calendar, &invite_event, dtstamp_utc);
-    let subject = if event.title.trim().is_empty() {
-        "Invitation".to_string()
-    } else {
-        format!("Invitation: {}", event.title.trim())
-    };
+    let subject = format!("Invitation: {}", subject_title(&event.title));
     let summary = format!("Invitation to {}.", event.title.trim());
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();

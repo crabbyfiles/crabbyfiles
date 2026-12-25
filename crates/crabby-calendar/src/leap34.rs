@@ -151,8 +151,8 @@ pub fn meeting_load(
             }
         }
         // Longest free gap inside work hours.
-        let work_s = day_start + work_start_hour as i64 * 3600;
-        let work_e = day_start + work_end_hour as i64 * 3600;
+        let work_s = day_start + i64::from(work_start_hour.min(24)) * 3600;
+        let work_e = day_start + i64::from(work_end_hour.min(24)) * 3600;
         let mut cursor = work_s;
         let mut longest = 0i64;
         for (s, e) in &merged {
@@ -186,7 +186,8 @@ pub fn meeting_load(
                 .map(|e| DateTime::from_epoch_seconds_utc(e).time.hhmm()),
         });
     }
-    let work_minutes = days * (work_end_hour as i64 - work_start_hour as i64).max(0) * 60;
+    let work_minutes =
+        days * (i64::from(work_end_hour.min(24)) - i64::from(work_start_hour.min(24))).max(0) * 60;
     MeetingLoad {
         days: out_days,
         total_meetings,
@@ -242,8 +243,8 @@ pub fn focus_blocks(
             continue;
         }
         let day_start = start.add_days(d).epoch_seconds_as_utc();
-        let work_s = day_start + work_start_hour as i64 * 3600;
-        let work_e = day_start + work_end_hour as i64 * 3600;
+        let work_s = day_start + i64::from(work_start_hour.min(24)) * 3600;
+        let work_e = day_start + i64::from(work_end_hour.min(24)) * 3600;
         let mut cursor = work_s;
         let mut gaps: Vec<(i64, i64)> = Vec::new();
         let mut day: Vec<(i64, i64)> = spans
@@ -454,8 +455,8 @@ pub fn conflict_alternatives(
         if matches!(day.date.weekday(), Weekday::Sat | Weekday::Sun) {
             continue;
         }
-        let work_s = day.epoch_seconds_as_utc() + work_start_hour as i64 * 3600;
-        let work_e = day.epoch_seconds_as_utc() + work_end_hour as i64 * 3600;
+        let work_s = day.epoch_seconds_as_utc() + i64::from(work_start_hour.min(24)) * 3600;
+        let work_e = day.epoch_seconds_as_utc() + i64::from(work_end_hour.min(24)) * 3600;
         let mut t = work_s;
         while t + duration * 60 <= work_e {
             let end = t + duration * 60;

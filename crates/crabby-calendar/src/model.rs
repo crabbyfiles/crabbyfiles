@@ -518,7 +518,9 @@ impl WeekdayRule {
             })
         };
         if let Some(o) = ordinal {
-            if o == 0 || o.abs() > 53 {
+            // Range check, not abs(): i8::MIN.abs() panics in
+            // debug and wraps past the check in release.
+            if !(-53..=-1).contains(&o) && !(1..=53).contains(&o) {
                 return None;
             }
         }
@@ -1013,19 +1015,21 @@ impl Event {
             {
                 problems.push("recurrence BYMONTHDAY days must be in -31..=-1 or 1..=31".into());
             }
-            if r.by_weekday
-                .iter()
-                .any(|w| w.ordinal.is_some_and(|o| o == 0 || o.abs() > 53))
-            {
+            if r.by_weekday.iter().any(|w| {
+                w.ordinal
+                    .is_some_and(|o| !(-53..=-1).contains(&o) && !(1..=53).contains(&o))
+            }) {
                 problems.push("recurrence BYDAY ordinals must be in -53..=-1 or 1..=53".into());
             }
             // RFC 5545 section 3.3.10: an ordinal BYDAY (2TU) is
             // only meaningful for MONTHLY/YEARLY; under a
             // sub-daily frequency it would silently mean
             // something else, so flag it rather than guess.
-            if r.freq.is_sub_daily() && r.by_weekday.iter().any(|w| w.ordinal.is_some()) {
+            if !matches!(r.freq, Frequency::Monthly | Frequency::Yearly)
+                && r.by_weekday.iter().any(|w| w.ordinal.is_some())
+            {
                 problems.push(
-                    "recurrence BYDAY must not carry an ordinal with a sub-daily FREQ".into(),
+                    "recurrence BYDAY ordinal is only meaningful with MONTHLY/YEARLY FREQ".into(),
                 );
             }
             if self.all_day && r.freq.is_sub_daily() {
@@ -1674,6 +1678,10 @@ impl Event {
         }
         starts
             .into_iter()
+            // Filter before cloning title/location: a dense
+            // series queried in a narrow window must not clone
+            // a huge title for every generated start.
+            .filter(|start| *start < range_end && start.add_seconds(dur) > range_start)
             .map(|start| Occurrence {
                 event_id: self.id.clone(),
                 calendar_id: self.calendar_id.clone(),
@@ -1685,7 +1693,6 @@ impl Event {
                 is_recurring: self.recurrence.is_some(),
                 status: self.status,
             })
-            .filter(|o| o.start < range_end && o.end > range_start)
             .collect()
     }
 
@@ -2325,12 +2332,18 @@ impl CalendarStore {
         range_start: DateTime,
         range_end: DateTime,
     ) -> Vec<(DateTime, DateTime)> {
+        let busy_by_id: std::collections::HashMap<&str, bool> = self
+            .events
+            .iter()
+            .map(|e| (e.id.as_str(), e.busy && e.status != EventStatus::Cancelled))
+            .collect();
         let mut spans: Vec<(DateTime, DateTime)> = self
             .occurrences_between(range_start, range_end)
             .into_iter()
             .filter(|o| {
-                self.event(&o.event_id)
-                    .map(|e| e.busy && e.status != EventStatus::Cancelled)
+                busy_by_id
+                    .get(o.event_id.as_str())
+                    .copied()
                     .unwrap_or(false)
             })
             .map(|o| (o.start.max(range_start), o.end.min(range_end)))
@@ -2371,6 +2384,13 @@ impl CalendarStore {
     ) -> std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)> {
         let mut map: std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)> =
             std::collections::BTreeMap::new();
+        // Index masters by UID once: per-override linear scans
+        // are quadratic on override-heavy stores.
+        let mut masters_by_uid: std::collections::HashMap<&str, Vec<&Event>> =
+            std::collections::HashMap::new();
+        for e in self.events.iter().filter(|e| !e.is_override()) {
+            masters_by_uid.entry(e.uid()).or_default().push(e);
+        }
         for over in self.events.iter().filter(|e| {
             e.is_override()
                 && self
@@ -2381,10 +2401,10 @@ impl CalendarStore {
             let Some(rid) = over.recurrence_id else {
                 continue;
             };
-            for master in self
-                .events
-                .iter()
-                .filter(|e| !e.is_override() && e.uid() == over.uid())
+            for master in masters_by_uid
+                .get(over.uid())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
             {
                 let Some(wall) =
                     absolute_trigger_wall(rid, &over.recurrence_id_timezone, &master.timezone)
@@ -2425,26 +2445,28 @@ impl CalendarStore {
         range_end: DateTime,
     ) -> Vec<Occurrence> {
         let suppression = self.override_suppression();
-        let mut out: Vec<Occurrence> = self
-            .events
-            .iter()
-            .filter(|e| {
-                self.calendar(&e.calendar_id)
-                    .map(|c| c.visible)
-                    .unwrap_or(true)
-            })
-            .flat_map(|e| {
-                e.occurrences_between(range_start, range_end)
-                    .into_iter()
-                    .filter(|o| {
-                        e.is_override()
-                            || !Self::occurrence_suppressed(&suppression, &e.id, o.start)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // Aggregate budget during collection, not after: many
+        // dense series must not materialise unbounded
+        // occurrences before the store cap applies.
+        let mut out: Vec<Occurrence> = Vec::new();
+        for e in self.events.iter().filter(|e| {
+            self.calendar(&e.calendar_id)
+                .map(|c| c.visible)
+                .unwrap_or(true)
+        }) {
+            if out.len() >= MAX_OCCURRENCES_PER_STORE_QUERY {
+                break;
+            }
+            for o in e.occurrences_between(range_start, range_end) {
+                if out.len() >= MAX_OCCURRENCES_PER_STORE_QUERY {
+                    break;
+                }
+                if e.is_override() || !Self::occurrence_suppressed(&suppression, &e.id, o.start) {
+                    out.push(o);
+                }
+            }
+        }
         sort_occurrences(&mut out);
-        out.truncate(MAX_OCCURRENCES_PER_STORE_QUERY);
         out
     }
 
@@ -4255,7 +4277,7 @@ mod tests {
         assert!(
             bad.validate()
                 .iter()
-                .any(|p| p.contains("ordinal with a sub-daily")),
+                .any(|p| p.contains("ordinal is only meaningful")),
             "{:?}",
             bad.validate()
         );
