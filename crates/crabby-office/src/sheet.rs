@@ -141,6 +141,18 @@ pub fn format_number(n: f64) -> String {
     s
 }
 
+/// Excel has no infinite or NaN cell value: overflow and
+/// domain errors are the `#NUM!` error value. Any computed
+/// non-finite number becomes that error, so IFERROR/ISERROR
+/// catch it and ISNUMBER refuses it, instead of the display
+/// masking a lying Number as `#NUM!`.
+fn finite_value(value: CellValue) -> CellValue {
+    match value {
+        CellValue::Number(n) if !n.is_finite() => CellValue::Error("#NUM!".into()),
+        other => other,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumFmt {
     General,
@@ -7036,7 +7048,7 @@ impl Sheet {
     }
 
     fn eval(&self, e: &Expr, visiting: &mut HashSet<CellAddr>) -> Result<CellValue, String> {
-        match e {
+        let result = match e {
             Expr::Num(n) => Ok(CellValue::Number(*n)),
             Expr::Str(s) => Ok(CellValue::Text(s.clone())),
             Expr::Bool(b) => Ok(CellValue::Bool(*b)),
@@ -7085,6 +7097,13 @@ impl Sheet {
             Expr::Lambda { .. } => Err("#CALC!".into()),
             Expr::OptParam(_) => Err("#VALUE!".into()),
             Expr::Err(e) => Ok(CellValue::Error(e.clone())),
+        };
+        // One choke point for every scalar path (literals,
+        // refs, calls): a non-finite number is #NUM!, as the
+        // binary operators and array constants already held.
+        match result {
+            Ok(CellValue::Number(n)) if !n.is_finite() => Err("#NUM!".into()),
+            other => other,
         }
     }
 
@@ -7367,6 +7386,23 @@ impl Sheet {
     /// Broadcast: a 1-wide axis stretches and a genuine size
     /// mismatch pads `#N/A` (Leap-26), as in Excel.
     fn eval_array(&self, e: &Expr, visiting: &mut HashSet<CellAddr>) -> Result<ArrayGrid, String> {
+        // Same #NUM! rule per element, so an overflowing
+        // array computation (MMULT, elementwise powers)
+        // spills error cells, never infinite/NaN ghosts.
+        let mut grid = self.eval_array_inner(e, visiting)?;
+        for row in &mut grid.rows {
+            for value in row.iter_mut() {
+                *value = finite_value(std::mem::replace(value, CellValue::Empty));
+            }
+        }
+        Ok(grid)
+    }
+
+    fn eval_array_inner(
+        &self,
+        e: &Expr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
         match e {
             Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
                 match self.resolve_range(e)? {
@@ -14642,14 +14678,24 @@ fn literal_value(input: &str) -> CellValue {
         return CellValue::Bool(false);
     }
     // Numbers, with optional leading $ or trailing %.
+    // Rust's parser also accepts the words inf/NaN and
+    // out-of-range exponents (1e999): the words are plain
+    // text as in Excel, an out-of-range numeric literal is
+    // the #NUM! error, and neither becomes a non-finite
+    // Number (see finite_value).
     let cleaned = t.strip_prefix('$').unwrap_or(t).replace(',', "");
+    let numeric = |s: &str| s.chars().any(|c| c.is_ascii_digit());
     if let Some(pct) = cleaned.strip_suffix('%') {
         if let Ok(n) = pct.parse::<f64>() {
-            return CellValue::Number(n / 100.0);
+            if numeric(pct) {
+                return finite_value(CellValue::Number(n / 100.0));
+            }
         }
     }
     if let Ok(n) = cleaned.parse::<f64>() {
-        return CellValue::Number(n);
+        if numeric(&cleaned) {
+            return finite_value(CellValue::Number(n));
+        }
     }
     CellValue::Text(input.to_string())
 }
@@ -16144,6 +16190,53 @@ mod tests {
         assert_eq!(num(&s, "A2"), 9.0);
         assert_eq!(num(&s, "A3"), 512.0);
         assert!((num(&s, "A4") - -3.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn non_finite_results_are_num_errors_not_numbers() {
+        // Excel has no infinite/NaN cell value: overflow and
+        // domain errors are the #NUM! error value, catchable
+        // by IFERROR/ISERROR and not a number to ISNUMBER.
+        // Binary operators already refuse non-finite results;
+        // function calls and numeric literals must too, or the
+        // display masks them as #NUM! while the type lies.
+        let mut s = Sheet::new("t");
+        for (addr, formula) in [
+            ("A1", "=POWER(-8,1/3)"),
+            ("A2", "=POWER(10,400)"),
+            ("A3", "=SUM(1E308,1E308)"),
+            ("A4", "=PRODUCT(1E308,10)"),
+            ("A5", "=1E999"),
+            ("B1", "=IFERROR(POWER(10,400),-1)"),
+            ("B2", "=ISERROR(POWER(-8,1/3))"),
+            ("B3", "=ISNUMBER(POWER(10,400))"),
+            ("B4", "=ISERROR(SUM(1E308,1E308))"),
+            // Array/spill path: MMULT overflow must not spill
+            // an infinite ghost value either.
+            ("D1", "=MMULT({1E308,1E308},{10;10})"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+        }
+        for addr in ["A1", "A2", "A3", "A4", "A5", "D1"] {
+            assert_eq!(val(&s, addr), CellValue::Error("#NUM!".into()), "{addr}");
+        }
+        assert_eq!(val(&s, "B1"), CellValue::Number(-1.0));
+        assert_eq!(val(&s, "B2"), CellValue::Bool(true));
+        assert_eq!(val(&s, "B3"), CellValue::Bool(false));
+        assert_eq!(val(&s, "B4"), CellValue::Bool(true));
+        // Typed literals: an out-of-range numeric literal is
+        // #NUM!, while the words inf/NaN are plain text.
+        s.set(CellAddr::parse("C1").unwrap(), "1e999");
+        s.set(CellAddr::parse("C2").unwrap(), "inf");
+        s.set(CellAddr::parse("C3").unwrap(), "NaN");
+        assert_eq!(val(&s, "C1"), CellValue::Error("#NUM!".into()));
+        assert_eq!(val(&s, "C2"), CellValue::Text("inf".into()));
+        assert_eq!(val(&s, "C3"), CellValue::Text("NaN".into()));
+        // Finite neighbours still compute.
+        s.set(CellAddr::parse("C4").unwrap(), "=POWER(10,308)");
+        s.set(CellAddr::parse("C5").unwrap(), "=SUM(1E308,-1E308)");
+        assert_eq!(val(&s, "C4"), CellValue::Number(1e308));
+        assert_eq!(val(&s, "C5"), CellValue::Number(0.0));
     }
 
     #[test]
