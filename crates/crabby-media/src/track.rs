@@ -1399,8 +1399,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// type whose set excludes it. Flash bit 5
 /// states no flash function, so such a value
 /// states no fired/return/compulsory-firing/
-/// red-eye bit, and no positive FlashEnergy
-/// stands beside it.
+/// red-eye bit; the return-light bits and a
+/// positive FlashEnergy state a fired strobe,
+/// so each agrees with bit 0.
 /// MakerNote is manufacturer-opaque UNDEFINED;
 /// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
@@ -2639,7 +2640,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // states a flash it denies: such a
                     // value is exactly 0x20 (unknown
                     // mode) or 0x30 (compulsory
-                    // suppression).
+                    // suppression). Bit 0 states whether
+                    // the flash fired: the return-light
+                    // bits state a fired strobe's return
+                    // (not detected or detected), so they
+                    // never stand beside a flash that did
+                    // not fire. The mode bits state the
+                    // setting and red-eye bit 6 the
+                    // support, so neither pins bit 0.
                     let v = short1(value);
                     flash_value = (ty == 3 && n == 1).then_some(v);
                     ty == 3
@@ -2648,6 +2656,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         && (v >> 1) & 3 != 1
                         && (v >> 3) & 3 != 3
                         && (v & 0x20 == 0 || matches!(v, 0x20 | 0x30))
+                        && ((v >> 1) & 3 == 0 || v & 1 != 0)
                 }
                 0x8824 => ty == 2,
                 0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
@@ -2759,8 +2768,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0xA20B | 0xA404 => {
                     // FlashEnergy: the strobe energy at
                     // capture; a positive value beside
-                    // a stated no flash function is
-                    // checked below.
+                    // a stated flash that did not fire
+                    // is checked below.
                     if tag == 0xA20B && ty == 5 && n == 1 {
                         flash_energy_positive = rats(value)[0].0 > 0;
                     }
@@ -3129,13 +3138,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
-        // Flash bit 5 states no flash function, so a
-        // positive FlashEnergy (the strobe energy at
-        // capture) beside it states a strobe the
-        // Flash value denies. Alone, beside a flash
-        // function present, and at zero it states as
-        // before.
-        if flash_value.is_some_and(|v| v & 0x20 != 0) && flash_energy_positive {
+        // A positive FlashEnergy (the strobe energy
+        // at capture) states a fired strobe, so
+        // beside a stated Flash whose bit 0 states
+        // the flash did not fire -- no flash
+        // function (bit 5) included -- it states a
+        // strobe the Flash value denies. Alone,
+        // beside a fired flash, and at zero it
+        // states as before.
+        if flash_value.is_some_and(|v| v & 1 == 0) && flash_energy_positive {
             return false;
         }
         // CellWidth/CellLength state one matrix.
@@ -42756,13 +42767,11 @@ mod proof223b_tests {
         // Flash bit 0 states whether the flash
         // fired. Bits 1-2 state the strobe return
         // light (2 not detected, 3 detected), which
-        // only a fired strobe returns, and mode 2
-        // states compulsory flash suppression, which
-        // a fired flash contradicts; a positive
-        // FlashEnergy, the strobe energy at capture
-        // (proof306), likewise states a fired
-        // strobe. Compulsory firing mode (1) states
-        // the setting, not the outcome, and bit 6
+        // only a fired strobe returns, and a
+        // positive FlashEnergy, the strobe energy
+        // at capture (proof306), likewise states a
+        // fired strobe. The mode bits state the
+        // setting, not the outcome, and bit 6
         // states red-eye support, so either beside a
         // flash that did not fire states as before,
         // as do a zero energy and either tag alone.
@@ -42838,10 +42847,7 @@ mod proof223b_tests {
         for (png, label) in [
             (exif(&[flash(0x00)]), "pin: Flash not fired"),
             (exif(&[flash(0x01)]), "pin: Flash fired"),
-            (
-                exif(&[flash(0x05)]),
-                "pin: Flash fired return not detected",
-            ),
+            (exif(&[flash(0x05)]), "pin: Flash fired return not detected"),
             (exif(&[flash(0x07)]), "pin: Flash fired return detected"),
             (
                 exif(&[flash(0x08)]),
@@ -42880,8 +42886,6 @@ mod proof223b_tests {
                 exif(&[flash(0x44)]),
                 "Flash red-eye return not detected not fired",
             ),
-            (exif(&[flash(0x11)]), "Flash suppression fired"),
-            (exif(&[flash(0x51)]), "Flash suppression fired red-eye"),
             (
                 exif(&[flash(0x00), energy(5)]),
                 "Flash not fired positive energy",
