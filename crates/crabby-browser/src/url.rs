@@ -438,8 +438,13 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// abbreviations (U+32CC..=U+32CF, U+3371..=U+337A;
 /// the dm2/dm3 forms expand to letters plus a digit),
 /// expanding to one-to-three ASCII letters,
-/// superscript/subscript digits and the ASCII letters of
-/// that block), and the mathematical alphanumeric
+/// superscript/subscript digits, the ASCII letters of
+/// that block, and superscript/subscript plus/equals
+/// U+207A/U+207C/U+208A/U+208C to `+`/`=` (their
+/// minus neighbours map to U+2212, not ASCII, and
+/// their parenthesis neighbours are not valid label
+/// characters here; all stay refused), and the
+/// mathematical alphanumeric
 /// letters/digits (U+1D400..=U+1D7FF bold/italic/script/
 /// fraktur/double-struck/sans/monospace, plus the
 /// letterlike symbols filling those alphabets' holes),
@@ -469,9 +474,10 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// (enclosed/script
 /// loopback included),
 /// never a distinct origin. Other forms UTS46 maps to
-/// non-alphanumeric ASCII (parenthesized letters to
-/// `(a)`, superscript plus to `+`) are not mapped here
-/// and stay refused by the label rules. `None` on a
+/// non-alphanumeric ASCII that is not a valid label
+/// character here (parenthesized letters to `(a)`,
+/// superscript parentheses to `(`/`)`) are not mapped
+/// here and stay refused by the label rules. `None` on a
 /// malformed escape, non-UTF-8, or a decoded/mapped
 /// character that would conjure authority structure (`/`,
 /// `@`, `:`, brackets, space, controls) -- decoding must
@@ -629,6 +635,15 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{209a}' => mapped.push('p'),
             '\u{209b}' => mapped.push('s'),
             '\u{209c}' => mapped.push('t'),
+            // Superscript/subscript plus and equals map
+            // to `+`/`=`, valid label characters like
+            // their small/fullwidth forms above (the
+            // minus neighbours U+207B/U+208B map to
+            // U+2212, not `-`, and the parenthesis
+            // neighbours are not valid label characters
+            // here; all stay unmapped/refused).
+            '\u{207a}' | '\u{208a}' => mapped.push('+'),
+            '\u{207c}' | '\u{208c}' => mapped.push('='),
             // Roman numerals, capital and small: each
             // expands to its ASCII letter sequence
             // (I..XII, then L/C/D/M; case kept, callers
@@ -2979,11 +2994,14 @@ mod tests {
             "https://example.\u{24ea}x\u{2466}f/a",
             "https://example.\u{2469}/a",
             // Parenthesized letters map to "(a)" in UTS46,
-            // not plain ASCII, and superscript plus to
-            // "+": both stay refused by the label rules,
-            // never stored as a distinct host.
+            // not plain ASCII, and parentheses are not
+            // valid label characters here, so they stay
+            // refused by the label rules, never stored
+            // as a distinct host. (Superscript plus maps
+            // to the valid label character `+` and
+            // canonicalizes; see
+            // superscript_subscript_plus_equals_host_spellings_canonicalize.)
             "https://\u{249c}.example.com/a",
-            "https://\u{207a}x.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
@@ -3428,6 +3446,57 @@ mod tests {
             "https://a\u{fe68}b.example.com/a",
             "https://a\u{fe6a}b.example.com/a",
             "https://a\u{fe6b}b.example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn superscript_subscript_plus_equals_host_spellings_canonicalize() {
+        // U+207A/U+208A superscript/subscript plus and
+        // U+207C/U+208C superscript/subscript equals map
+        // to `+`/`=` under UTS46 domain-to-ASCII, like
+        // the superscript/subscript digits and letters
+        // already mapped and the small/fullwidth plus
+        // and equals above; neither ASCII form is a
+        // WHATWG forbidden host code point, so each
+        // spelling is the same host as its ASCII form,
+        // never a distinct origin. (Verified against
+        // Node v24.22.1's WHATWG URL parser: internal,
+        // leading, trailing, sole label, in the TLD,
+        // and percent-encoded UTF-8 all canonicalize
+        // as below. Neighbours U+207B/U+208B map to
+        // U+2212 minus, not ASCII `-`, and
+        // U+207D/U+207E/U+208D/U+208E map to
+        // parentheses, which are not valid label
+        // characters here, so all six stay refused.)
+        for (raw, host) in [
+            ("https://a\u{207a}b.example.com/a", "a+b.example.com"),
+            ("https://a\u{208a}b.example.com/a", "a+b.example.com"),
+            ("https://a\u{207c}b.example.com/a", "a=b.example.com"),
+            ("https://a\u{208c}b.example.com/a", "a=b.example.com"),
+            ("https://\u{207a}a.example.com/a", "+a.example.com"),
+            ("https://a\u{208c}.example.com/a", "a=.example.com"),
+            ("https://\u{208a}.example.com/a", "+.example.com"),
+            ("https://example.c\u{207c}om/a", "example.c=om"),
+            // Percent-encoded UTF-8 decodes, then maps.
+            ("https://a%e2%81%bab.example.com/a", "a+b.example.com"),
+            ("https://a%e2%81%bcb.example.com/a", "a=b.example.com"),
+            ("https://a%e2%82%8ab.example.com/a", "a+b.example.com"),
+            ("https://a%e2%82%8cb.example.com/a", "a=b.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Minus/paren neighbours stay refused.
+        for bad in [
+            "https://a\u{207b}b.example.com/a",
+            "https://a\u{208b}b.example.com/a",
+            "https://a\u{207d}b.example.com/a",
+            "https://a\u{207e}b.example.com/a",
+            "https://a\u{208d}b.example.com/a",
+            "https://a\u{208e}b.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
