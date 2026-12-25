@@ -441,12 +441,16 @@ pub fn compare_rel_has_non_utf8(rel: &str) -> bool {
 
 /// Decode a relative compare path back to the exact relative
 /// OS path (chief1511), or `None` when it is unsafe: empty,
-/// absolute, `.`/`..` (literal or escape-decoded), a decoded
-/// separator or NUL, a literal backslash/colon (Windows
-/// separator/drive syntax), or — on non-Unix hosts — a decoded
-/// name that is not valid UTF-8 or carries a separator. A bare
-/// `%` not followed by two hex digits stays literal, so
-/// pre-encoding plans naming a literal `%` file still resolve.
+/// absolute, `.`/`..` (literal or escape-decoded), a component
+/// spelled with only dots and spaces (`.. `, `. `, ` ` — Win32
+/// strips trailing dots/spaces, so these resolve there as the
+/// parent, the current directory, or nothing, never as a name
+/// inside the root), a decoded separator or NUL, a literal
+/// backslash/colon (Windows separator/drive syntax), or — on
+/// non-Unix hosts — a decoded name that is not valid UTF-8 or
+/// carries a separator. A bare `%` not followed by two hex
+/// digits stays literal, so pre-encoding plans naming a literal
+/// `%` file still resolve.
 pub fn decode_compare_rel(rel: &str) -> Option<PathBuf> {
     if rel.is_empty() {
         return None;
@@ -488,6 +492,17 @@ fn decode_compare_component(part: &str) -> Option<std::ffi::OsString> {
     if decoded.is_empty()
         || decoded == b"."
         || decoded == b".."
+        // All dots/spaces (`.. `, `.. .`, `. `, ` `): Win32
+        // strips trailing dots/spaces from each component, so
+        // these spell the parent/current directory (or strip to
+        // nothing, i.e. the root itself) there rather than a
+        // name inside the root — the same rule the icon-path
+        // and trashinfo readers apply. A sync plan is data and
+        // its copy/delete actions join under a root, so refuse
+        // every such spelling, literal or percent-decoded.
+        // Ordinary names that merely contain dots or end in one
+        // (`..hidden`, `my folder.`) are unaffected.
+        || decoded.iter().all(|b| matches!(b, b'.' | b' '))
         || decoded.contains(&b'/')
         || decoded.contains(&0)
     {
@@ -4197,6 +4212,41 @@ mod chief1511_tests {
                 .as_bytes(),
             b"a\\b:c"
         );
+    }
+
+    #[test]
+    fn chief1411_windows_normalized_parent_cannot_escape_sync_root() {
+        // Win32 strips trailing dots/spaces from each path
+        // component, so a component spelled with only dots and
+        // spaces resolves there as the parent (`.. `, `.. .`),
+        // the current directory (`. `), or nothing (` `, the
+        // root itself) even though it is not spelled `..`/`.`.
+        // A sync plan is data: its copy/delete actions join
+        // these components under a root, so every such spelling
+        // — literal or percent-decoded — must refuse, exactly
+        // like the literal `..` above.
+        for rel in [
+            ".. /evil",
+            ".. ./evil",
+            "a/.. /.. /evil",
+            ".../evil",
+            "..%20/evil",
+            "%2E%2E%20/evil",
+            "%2E%2E%20./evil",
+            ".. ",
+            ". ",
+            " ",
+            "a/. /evil",
+        ] {
+            assert!(decode_compare_rel(rel).is_none(), "{rel:?} must refuse");
+            assert!(join_rel(Path::new("/root"), rel).is_none(), "{rel:?}");
+        }
+        // Ordinary names that merely contain dots or end in one
+        // stay valid plan components.
+        for rel in ["..hidden/evil", "a..b/evil", "my folder./evil", ".hidden"] {
+            assert!(decode_compare_rel(rel).is_some(), "{rel:?} must stay valid");
+            assert!(join_rel(Path::new("/root"), rel).is_some(), "{rel:?}");
+        }
     }
 
     #[test]
