@@ -119,6 +119,9 @@ impl Category {
         }
     }
     pub fn parse(s: &str) -> Option<Category> {
+        if s.len() > 64 {
+            return None;
+        }
         let s = s.to_ascii_lowercase();
         Category::all().into_iter().find(|c| {
             c.short_label().to_ascii_lowercase() == s || c.label().to_ascii_lowercase() == s
@@ -223,39 +226,44 @@ impl Device {
         // Search must not be a secret-confirmation oracle: the win
         // serial segment and sensitive property values (which JSON
         // redacts) are excluded from the haystack.
-        let redacted_id = crate::inventory::redact_win_field(&self.id, &self.id);
-        let redacted_name =
-            crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(&self.name, 512));
-        for field in [
-            redacted_id.as_str(),
-            redacted_name.as_str(),
-            self.category.label(),
-            self.status.label(),
-            self.manufacturer.as_deref().unwrap_or(""),
-            self.driver.as_deref().unwrap_or(""),
-            self.bus.as_str(),
-            self.location.as_str(),
-        ] {
+        // Every field is serial-redacted, not just id/name: a
+        // manufacturer/location/property quoting the serial must
+        // not confirm it either.
+        let redact =
+            |f: &str| crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(f, 512));
+        let fields = [
+            redact(&self.id),
+            redact(&self.name),
+            self.category.label().to_string(),
+            self.status.label().to_string(),
+            redact(self.manufacturer.as_deref().unwrap_or("")),
+            redact(self.driver.as_deref().unwrap_or("")),
+            redact(&self.bus),
+            redact(&self.location),
+        ];
+        for field in &fields {
             push_capped(&mut hay, field);
         }
         for (k, v) in self.properties.iter().take(64) {
             if hay.len() >= 8192 {
                 break;
             }
-            push_capped(&mut hay, k);
+            push_capped(&mut hay, &redact(k));
             if !is_sensitive_property(k) {
-                push_capped(&mut hay, v);
+                push_capped(&mut hay, &redact(v));
             }
         }
         q.split_whitespace().all(|tok| hay.contains(tok))
     }
     pub fn summary(&self) -> String {
+        let clean =
+            |f: &str| crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(f, 512));
         format!(
             "{} [{}] {} — driver: {}",
-            self.name,
+            clean(&self.name),
             self.category.short_label(),
             self.status.label(),
-            self.driver.as_deref().unwrap_or("none")
+            clean(self.driver.as_deref().unwrap_or("none"))
         )
     }
 }
@@ -291,15 +299,13 @@ pub fn category_counts(devices: &[Device]) -> Vec<(Category, usize)> {
 }
 
 fn sort_devices(devices: &mut [Device]) {
-    devices.sort_by(|a, b| {
-        a.category
-            .cmp(&b.category)
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-            .then_with(|| a.id.cmp(&b.id))
+    // Precompute capped lowercase keys once, not per comparison.
+    devices.sort_by_cached_key(|d| {
+        (
+            d.category,
+            sanitize_untrusted(&d.name, 256).to_ascii_lowercase(),
+            sanitize_untrusted(&d.id, 256),
+        )
     });
 }
 
@@ -669,6 +675,11 @@ fn list_sorted(dir: &Path) -> Vec<String> {
 
 fn driver_of(device_dir: &Path) -> Option<String> {
     let target = std::fs::read_link(device_dir.join("driver")).ok()?;
+    // A driver symlink must point into a drivers tree; any other
+    // target basename is not evidence a driver is bound.
+    if !target.components().any(|c| c.as_os_str() == "drivers") {
+        return None;
+    }
     // Refuse non-UTF8 / sanitize-changing names: a lossy name
     // reused as a module path attributes another module's version.
     let name = target.file_name()?.to_str()?;
@@ -856,8 +867,12 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
             Status::Unknown
         } else if enabled.as_deref() == Some("0") && driver.is_some() {
             Status::Disabled
-        } else if driver.is_some() {
+        } else if driver.is_some() && enabled.as_deref() == Some("1") {
             Status::Working
+        } else if driver.is_some() {
+            // Driver bound but enable missing/garbage: not proof
+            // the device is working.
+            Status::Unknown
         } else {
             Status::NoDriver
         };
@@ -1362,9 +1377,13 @@ impl Action {
         }
     }
     pub fn needs_confirmation(self) -> bool {
+        // Enable is weakening (it silently reverses a confirmed
+        // Disable of e.g. a camera/NIC), so it confirms too.
+        // Rescan confirms conditionally: see
+        // `DeviceManager::rescan_needs_confirmation`.
         matches!(
             self,
-            Action::Disable | Action::Uninstall | Action::UpdateDriver
+            Action::Enable | Action::Disable | Action::Uninstall | Action::UpdateDriver
         )
     }
     pub fn inverse(self) -> Option<Action> {
@@ -1416,6 +1435,28 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
             "uninstall is only supported for PCI/USB devices, not {} devices",
             sanitize_untrusted(&device.bus, 64)
         )),
+        Action::Enable
+            if matches!(
+                device.category,
+                Category::Processors | Category::Firmware | Category::System
+            ) =>
+        {
+            Err(format!(
+                "{} devices cannot be enabled from Device Manager",
+                device.category.short_label()
+            ))
+        }
+        Action::UpdateDriver
+            if matches!(
+                device.category,
+                Category::Processors | Category::Firmware | Category::System
+            ) =>
+        {
+            Err(format!(
+                "{} devices have no loadable driver to update",
+                device.category.short_label()
+            ))
+        }
         Action::Rescan => Err("rescan is a global action, not a per-device action".into()),
         _ => Ok(()),
     }
@@ -1741,7 +1782,11 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
     sysfs_write(
         &base.join(file),
         value,
-        &format!("{} {}", action.label(), device.name),
+        &format!(
+            "{} {}",
+            action.label(),
+            sanitize_untrusted(&device.name, 256)
+        ),
     )
 }
 
@@ -1916,10 +1961,22 @@ impl DeviceManager {
                     &cap_audit_field(n),
                 ))
             }),
+            // The result text embeds attempted ids/names; redact
+            // it like the id/name fields beside it.
             result: result
                 .clone()
-                .map(|m| cap_audit_field(&m))
-                .map_err(|e| cap_audit_field(&e.to_string())),
+                .map(|m| {
+                    cap_audit_field(&crate::inventory::redact_win_field(
+                        device_id.unwrap_or(""),
+                        &m,
+                    ))
+                })
+                .map_err(|e| {
+                    cap_audit_field(&crate::inventory::redact_win_field(
+                        device_id.unwrap_or(""),
+                        &e.to_string(),
+                    ))
+                }),
         });
         if self.audit.len() > AUDIT_CAP {
             let excess = self.audit.len() - AUDIT_CAP;
@@ -1938,6 +1995,44 @@ impl DeviceManager {
         action: Action,
         confirmed: bool,
     ) -> Result<ActionOutcome, ActionError> {
+        // Permission and confirmation are checked before any
+        // device lookup: a denied actor must not learn whether a
+        // guessed id/serial exists from the error kind.
+        let needed = if action == Action::Rescan && self.rescan_needs_confirmation() {
+            Permission::Admin
+        } else {
+            action.required_permission()
+        };
+        if permission < needed {
+            let err = ActionError::PermissionDenied {
+                needed,
+                have: permission,
+            };
+            self.record_attempt(
+                actor,
+                permission,
+                action,
+                device_id,
+                None,
+                &Err(err.clone()),
+            );
+            return Err(err);
+        }
+        if (action.needs_confirmation()
+            || (action == Action::Rescan && self.rescan_needs_confirmation()))
+            && !confirmed
+        {
+            let err = ActionError::ConfirmationRequired(action);
+            self.record_attempt(
+                actor,
+                permission,
+                action,
+                device_id,
+                None,
+                &Err(err.clone()),
+            );
+            return Err(err);
+        }
         if action == Action::Rescan && device_id.is_some() {
             let err = ActionError::NotApplicable(
                 "rescan is a global action, not a per-device action".into(),
@@ -1988,6 +2083,17 @@ impl DeviceManager {
                 .map(|o| o.message.clone())
                 .map_err(|e| e.clone()),
         );
+        if result.is_ok() && action == Action::Rescan {
+            // A direct rescan that reverses a recorded uninstall
+            // consumes that undo record.
+            if let Some(pos) = self
+                .undo_stack
+                .iter()
+                .rposition(|r| r.inverse == Action::Rescan)
+            {
+                self.undo_stack.remove(pos);
+            }
+        }
         if result.is_ok() {
             // Keep the cached snapshot consistent with the action just
             // performed (callers may also refresh() for ground truth).
@@ -2000,7 +2106,12 @@ impl DeviceManager {
                     }
                     Action::Enable => {
                         if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
-                            d.status = if d.driver.is_some() {
+                            d.status = if d.driver.as_deref().is_some_and(|v| {
+                                let v = v.trim();
+                                !v.is_empty()
+                                    && !v.eq_ignore_ascii_case("unknown")
+                                    && !v.eq_ignore_ascii_case("none")
+                            }) {
                                 Status::Working
                             } else {
                                 Status::NoDriver
@@ -2021,13 +2132,16 @@ impl DeviceManager {
                         original_permission: action.required_permission(),
                         identity: device.as_ref().map(device_identity),
                         device_name: device.as_ref().map(|d| d.name.clone()),
-                        description: cap_audit_field(&format!(
-                            "undo {} {}",
-                            action.label(),
-                            device
-                                .as_ref()
-                                .map(|d| d.name.as_str())
-                                .unwrap_or("(global)")
+                        description: cap_audit_field(&crate::inventory::redact_win_field(
+                            device_id.unwrap_or(""),
+                            &format!(
+                                "undo {} {}",
+                                action.label(),
+                                device
+                                    .as_ref()
+                                    .map(|d| sanitize_untrusted(&d.name, 256))
+                                    .unwrap_or_else(|| "(global)".into())
+                            ),
                         )),
                     });
                 }
@@ -2043,14 +2157,21 @@ impl DeviceManager {
         action: Action,
         confirmed: bool,
     ) -> Result<ActionOutcome, ActionError> {
-        let needed = action.required_permission();
+        let needed = if action == Action::Rescan && self.rescan_needs_confirmation() {
+            Permission::Admin
+        } else {
+            action.required_permission()
+        };
         if permission < needed {
             return Err(ActionError::PermissionDenied {
                 needed,
                 have: permission,
             });
         }
-        if action.needs_confirmation() && !confirmed {
+        if (action.needs_confirmation()
+            || (action == Action::Rescan && self.rescan_needs_confirmation()))
+            && !confirmed
+        {
             return Err(ActionError::ConfirmationRequired(action));
         }
         match (action, device) {
@@ -2064,6 +2185,10 @@ impl DeviceManager {
             }
         }
         let message = self.executor.execute(device, action)?;
+        let message = cap_audit_field(&crate::inventory::redact_win_field(
+            device.map(|d| d.id.as_str()).unwrap_or(""),
+            &message,
+        ));
         Ok(ActionOutcome {
             action,
             device_id: device.map(|d| d.id.clone()),
@@ -2072,6 +2197,12 @@ impl DeviceManager {
         })
     }
 
+    /// A direct Rescan that would reverse a recorded Admin
+    /// uninstall needs Admin + confirmation, like the undo path;
+    /// an ordinary rescan needs neither beyond Operator.
+    pub fn rescan_needs_confirmation(&self) -> bool {
+        self.undo_stack.iter().any(|r| r.inverse == Action::Rescan)
+    }
     /// Whether undoing would perform a confirmation-requiring
     /// inverse (enable->disable); UIs must confirm first.
     pub fn undo_needs_confirmation(&self) -> bool {
@@ -2217,10 +2348,38 @@ fn json_opt(v: &Option<String>) -> String {
 /// cannot slip past, while "PCI address" (a public bus address)
 /// stays visible — only an exact "address" key is sensitive.
 pub fn is_sensitive_property(key: &str) -> bool {
-    // Bounded scan; fold fullwidth and common Cyrillic/Greek
-    // homoglyphs so "Ｓｅｒｉａｌ" / "Serіal" cannot slip past.
-    let mut norm = String::new();
-    for c in key.chars().take(256) {
+    // Streaming scan of the whole key (no 256-char prefix cap a
+    // padded key could hide behind): fold fullwidth and common
+    // Cyrillic/Greek homoglyphs, strip format chars, and check
+    // the alphanumeric stream against sensitive patterns with a
+    // bounded suffix window.
+    const PATTERNS: &[&str] = &[
+        "serial",
+        "macaddress",
+        "bluetoothmac",
+        "devicemac",
+        "ethernetaddress",
+        "uniqueid",
+        "uuid",
+        "guid",
+        "provisioningudid",
+        "udid",
+        "bluetoothaddress",
+        "assettag",
+        "servicetag",
+        "instancepath",
+        "instanceid",
+        "hardwareid",
+        "imei",
+        "meid",
+        "eui64",
+        "bssid",
+        "wwn",
+    ];
+    let mut norm = String::new(); // capped; exact-match forms only
+    let mut flat_tail = String::new();
+    let mut flat_len = 0usize;
+    for c in key.chars() {
         if is_untrusted_format_char(c) {
             continue;
         }
@@ -2241,46 +2400,45 @@ pub fn is_sensitive_property(key: &str) -> bool {
             other => other,
         };
         if c.is_ascii_alphanumeric() {
-            norm.push(c.to_ascii_lowercase());
-        } else if !norm.ends_with(' ') && !norm.is_empty() {
+            let lc = c.to_ascii_lowercase();
+            if norm.len() < 64 {
+                norm.push(lc);
+            }
+            flat_tail.push(lc);
+            if flat_tail.len() > 32 {
+                flat_tail.drain(..flat_tail.len() - 32);
+            }
+            flat_len += 1;
+            if PATTERNS.iter().any(|p| flat_tail.ends_with(p)) {
+                return true;
+            }
+        } else if norm.len() < 64 && !norm.ends_with(' ') && !norm.is_empty() {
             norm.push(' ');
         }
     }
     let norm = norm.trim();
-    if matches!(
-        norm,
-        "address"
-            | "physical path"
-            | "instance id"
-            | "mac"
-            | "uuid"
-            | "guid"
-            | "s n"
-            | "asset tag"
-            | "service tag"
-            | "wwn"
-            | "imei"
-            | "eui 64"
-            | "bssid"
-    ) {
-        return true;
-    }
-    let flat: String = norm.chars().filter(|c| *c != ' ').collect();
-    flat.contains("serial")
-        || flat.contains("macaddress")
-        || flat.contains("uniqueid")
-        || flat.contains("uuid")
-        || flat.contains("guid")
-        || flat.contains("provisioningudid")
-        || flat.contains("bluetoothaddress")
-        || flat.contains("assettag")
-        || flat.contains("servicetag")
-        || flat.contains("instancepath")
-        || flat.contains("hardwareid")
-        || flat == "physicalpath"
-        || flat == "sn"
+    // Exact forms only when the whole key fit the norm cap.
+    flat_len <= 64
+        && matches!(
+            norm,
+            "address"
+                | "physical path"
+                | "instance id"
+                | "device instance id"
+                | "mac"
+                | "uuid"
+                | "guid"
+                | "s n"
+                | "sn"
+                | "asset tag"
+                | "service tag"
+                | "wwn"
+                | "imei"
+                | "meid"
+                | "eui 64"
+                | "bssid"
+        )
 }
-
 pub fn device_to_json(d: &Device) -> String {
     // Duplicate keys: first wins (matching Device::property), never
     // last-wins ambiguity for JSON consumers. Serials redacted.
@@ -2294,7 +2452,7 @@ pub fn device_to_json(d: &Device) -> String {
         .filter_map(|(k, v)| {
             // Sensitivity is judged on the full key, before capping.
             let sensitive = is_sensitive_property(k);
-            let k = sanitize_untrusted(k, 256);
+            let k = crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(k, 256));
             if !seen.insert(k.clone()) {
                 return None;
             }
@@ -2330,7 +2488,10 @@ pub fn device_to_json(d: &Device) -> String {
                 .as_deref()
                 .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
         ),
-        json_escape(&sanitize_untrusted(&d.bus, 64)),
+        json_escape(&crate::inventory::redact_win_field(
+            &d.id,
+            &sanitize_untrusted(&d.bus, 64),
+        )),
         json_escape(&crate::inventory::redact_win_field(
             &d.id,
             &sanitize_untrusted(&d.location, 512),
@@ -2414,7 +2575,10 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     ));
                 }
             }
-            Err(_) => break,
+            // Missing component: keep walking up — a symlinked
+            // ancestor above it must still refuse before
+            // create_dir_all creates directories through it.
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -2655,8 +2819,20 @@ pub fn read_contained_text(
         opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
     }
     let mut f = opts.open(&canon).ok()?;
-    if !f.metadata().ok()?.is_file() {
+    let md = f.metadata().ok()?;
+    if !md.is_file() {
         return None;
+    }
+    // The opened file must be the canonicalized one (an
+    // intermediate swap after canonicalize must not redirect),
+    // and a hardlink must not smuggle an outside inode in.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let canon_md = std::fs::metadata(&canon).ok()?;
+        if md.dev() != canon_md.dev() || md.ino() != canon_md.ino() || md.nlink() > 1 {
+            return None;
+        }
     }
     let mut buf = Vec::new();
     f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
@@ -2923,6 +3099,9 @@ pub struct Args {
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    if s.len() > 64 {
+        return None;
+    }
     match s.to_ascii_lowercase().as_str() {
         "light" => Some(ThemeChoice::Light),
         "dark" => Some(ThemeChoice::Dark),
@@ -3072,7 +3251,7 @@ Usage: crabby-devmgr [--theme light|dark|glass] [--render out.png]
 In the window: type to search, click a category to filter, Up/Down to
 select, F5 refreshes. Enable/Disable/Uninstall ask first; uninstall
 needs administrator permission. Linux enumerates /sys + /proc live;
-Windows/macOS backends are planned and report honestly until then.
+Windows uses SetupAPI and macOS system_profiler (both unverified\non real hardware; macOS actions are read-only).
 ";
 
 // ---------- PNG writer (stored zlib blocks, no dependencies) ----------
@@ -4034,7 +4213,7 @@ mod devmgr3_tests {
             Permission::Operator,
             Some("pci:1"),
             Action::Enable,
-            false,
+            true,
         )
         .unwrap();
         let before = mgr.audit_log().len();
@@ -4270,5 +4449,217 @@ mod devmgr4_tests {
         let cpus = parse_cpuinfo("model name: X\n\nprocessor: 0\nmodel name: Y\n");
         assert_eq!(cpus.len(), 1);
         assert_eq!(cpus[0].model, "Y");
+    }
+}
+
+#[cfg(test)]
+mod devmgr5_tests {
+    use super::*;
+
+    struct Fake;
+    impl ActionExecutor for Fake {
+        fn execute(&mut self, _d: Option<&Device>, a: Action) -> Result<String, ActionError> {
+            Ok(format!("did {}", a.label()))
+        }
+    }
+    fn dev(id: &str, status: Status) -> Device {
+        Device {
+            id: id.into(),
+            name: "Widget".into(),
+            category: Category::Usb,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn permission_checked_before_lookup_no_serial_oracle() {
+        let mut mgr = DeviceManager::with_devices(
+            vec![dev("win:USB\\VID_1\\SECRET123", Status::Working)],
+            Box::new(Fake),
+        );
+        // Existing and non-existing ids both deny identically.
+        for id in ["win:USB\\VID_1\\SECRET123", "win:USB\\VID_1\\WRONG999"] {
+            assert!(matches!(
+                mgr.perform_action("a", Permission::ReadOnly, Some(id), Action::Disable, true),
+                Err(ActionError::PermissionDenied { .. })
+            ));
+        }
+        // Audit result must not retain the serial.
+        for e in mgr.audit_log() {
+            assert!(!format!("{e:?}").contains("SECRET123"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn enable_confirms_and_rescan_after_uninstall_needs_admin() {
+        let mut mgr =
+            DeviceManager::with_devices(vec![dev("pci:1", Status::Disabled)], Box::new(Fake));
+        assert!(matches!(
+            mgr.perform_action(
+                "a",
+                Permission::Operator,
+                Some("pci:1"),
+                Action::Enable,
+                false
+            ),
+            Err(ActionError::ConfirmationRequired(Action::Enable))
+        ));
+        mgr.perform_action(
+            "a",
+            Permission::Operator,
+            Some("pci:1"),
+            Action::Enable,
+            true,
+        )
+        .unwrap();
+
+        let mut mgr =
+            DeviceManager::with_devices(vec![dev("pci:2", Status::Working)], Box::new(Fake));
+        mgr.perform_action(
+            "a",
+            Permission::Admin,
+            Some("pci:2"),
+            Action::Uninstall,
+            true,
+        )
+        .unwrap();
+        assert!(mgr.rescan_needs_confirmation());
+        assert!(matches!(
+            mgr.perform_action("a", Permission::Operator, None, Action::Rescan, true),
+            Err(ActionError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            mgr.perform_action("a", Permission::Admin, None, Action::Rescan, false),
+            Err(ActionError::ConfirmationRequired(Action::Rescan))
+        ));
+        mgr.perform_action("a", Permission::Admin, None, Action::Rescan, true)
+            .unwrap();
+        assert!(!mgr.rescan_needs_confirmation());
+    }
+
+    #[test]
+    fn sensitive_property_long_and_variant_keys() {
+        assert!(is_sensitive_property(&format!("{}Serial", "x".repeat(300))));
+        assert!(is_sensitive_property(&format!(
+            "{}Serial",
+            "\u{200b}".repeat(300)
+        )));
+        for k in [
+            "InstanceID",
+            "IMEI number",
+            "EUI64",
+            "Ethernet address",
+            "Device instance ID",
+            "Bluetooth MAC",
+            "S/N",
+            "MEID",
+            "Unique ID",
+        ] {
+            assert!(is_sensitive_property(k), "{k}");
+        }
+        assert!(!is_sensitive_property("PCI address"));
+        assert!(!is_sensitive_property("Vendor ID"));
+    }
+
+    #[test]
+    fn matches_and_surfaces_do_not_leak_respelled_serial() {
+        let mut d = dev("win:USB\\VID_1\\SECRET123", Status::Working);
+        d.manufacturer = Some("SECRET 123".into());
+        d.location = "SECRET\u{200b}123".into();
+        d.properties = vec![("Notes".into(), "SECRET-123".into())];
+        assert!(!d.matches("secret123"));
+        assert!(!d.summary().contains("SECRET"));
+        let j = device_to_json(&d);
+        assert!(!j.to_ascii_lowercase().contains("secret"), "{j}");
+        // Case-variant prefix still redacts.
+        let d2 = dev("WIN:USB\\VID_1\\SECRET123", Status::Working);
+        assert!(!crate::inventory::export_inventory_csv(&[d2]).contains("SECRET123"));
+        // Short punctuated serial as a token.
+        let d3 = dev("win:USB\\VID_1\\A-1", Status::Working);
+        let mut d3 = d3;
+        d3.location = "Port A-1 here".into();
+        assert!(!crate::inventory::export_inventory_csv(&[d3]).contains("A-1"));
+    }
+
+    #[test]
+    fn diagnosis_ambiguous_code_and_next_steps_honest() {
+        let mut d = dev("pci:1", Status::Working);
+        d.properties = vec![
+            ("Problem code".into(), "43".into()),
+            ("Error code".into(), "0".into()),
+        ];
+        let diag = crate::diagnosis::diagnose(&d);
+        assert_eq!(diag.severity, crate::diagnosis::Severity::Warning);
+        assert!(!diag.next_steps.iter().any(|s| s == "No action needed."));
+        let mut d = dev("pci:1", Status::Working);
+        d.properties = vec![("Problem code".into(), "43".into())];
+        let diag = crate::diagnosis::diagnose(&d);
+        assert!(!diag.next_steps.iter().any(|s| s == "No action needed."));
+        // Health attention ids redacted.
+        let mut d = dev("win:USB\\VID_1\\SECRET123", Status::NoDriver);
+        d.driver = None;
+        let h = crate::diagnosis::health_summary(&[d]);
+        assert!(!format!("{:?}", h.attention_ids).contains("SECRET123"));
+    }
+
+    #[test]
+    fn assess_code_zero_and_unsigned_not_ok() {
+        let mut d = dev("pci:1", Status::Working);
+        d.properties = vec![
+            ("Problem code".into(), "0".into()),
+            ("Signature".into(), "unsigned".into()),
+        ];
+        assert_eq!(
+            crate::problem::assess_device(&d).severity,
+            crate::diagnosis::Severity::Warning
+        );
+        let mut d = dev("pci:1", Status::Working);
+        d.driver = Some("  ".into());
+        assert_eq!(
+            crate::problem::assess_device(&d).severity,
+            crate::diagnosis::Severity::Info
+        );
+    }
+
+    #[test]
+    fn duplicates_and_remediation_count_raw_identity() {
+        let mut a = dev("win:USB\\VID_1\\SECRET111", Status::NoDriver);
+        let mut b = dev("win:USB\\VID_1\\SECRET222", Status::NoDriver);
+        a.driver = None;
+        b.driver = None;
+        a.sysfs_path = Some("/sys/devices/x".into());
+        b.sysfs_path = Some("/sys/devices/x".into());
+        let groups = crate::inventory::find_duplicates(&[a.clone(), b.clone()]);
+        assert!(!groups.is_empty(), "distinct serials still duplicate path");
+        assert!(!format!("{groups:?}").contains("SECRET"));
+        let plan = crate::problem::remediation_plan(&[a, b]);
+        assert_eq!(plan.counts.affected_devices, 2, "{plan:?}");
+        assert!(!format!("{plan:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn mac_status_and_sensitive_respellings() {
+        let text = "Bluetooth:\n\n    Headphones:\n\n      Bluetooth MAC: aa:bb:cc:dd:ee:ff\n      Manufacturer: AA-BB-CC-DD-EE-FF\n     Connected: No\n";
+        let devs = crate::winmac::parse_system_profiler(text);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].status, Status::Unknown);
+        assert!(!format!("{:?}", devs[0])
+            .to_ascii_lowercase()
+            .contains("aa:bb"));
+        assert!(!format!("{:?}", devs[0]).contains("AA-BB"));
+        let text = "USB:\n\n    Keyboard:\n\n      Connected:No\n";
+        let devs = crate::winmac::parse_system_profiler(text);
+        assert_eq!(devs[0].status, Status::Unknown);
+        // Tab-indented section header invalidates the section.
+        let text = "USB:\n\n    Keyboard:\n\n\tNetwork:\n\n    Mouse:\n";
+        let devs = crate::winmac::parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].name, "Keyboard");
     }
 }
