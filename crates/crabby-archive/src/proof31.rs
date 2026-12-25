@@ -553,18 +553,29 @@ fn supp31(data: &mut [u8], sectors: u32, pt_size: u32, pt_loc: u32, root_extent:
 fn joliet_pt31(data: &mut [u8]) {
     // Path table at sector 20: root record, then a
     // UCS-2BE "A" directory record; 20 bytes total,
-    // deliberately unlike the primary table's 10.
+    // deliberately unlike the primary table's 10. The
+    // Joliet tree agrees: root at sector 21 holding the
+    // "A" directory at sector 22 (round 34 judges
+    // table-only directories, so the fixture carries the
+    // agreeing tree it claimed).
     let pt = 20 * 2048;
     data[pt] = 1;
-    data[pt + 2..pt + 6].copy_from_slice(&18u32.to_le_bytes());
+    data[pt + 2..pt + 6].copy_from_slice(&21u32.to_le_bytes());
     data[pt + 6..pt + 8].copy_from_slice(&1u16.to_le_bytes());
     data[pt + 8] = 0;
     let second = pt + 10;
     data[second] = 2;
-    data[second + 2..second + 6].copy_from_slice(&18u32.to_le_bytes());
+    data[second + 2..second + 6].copy_from_slice(&22u32.to_le_bytes());
     data[second + 6..second + 8].copy_from_slice(&1u16.to_le_bytes());
     data[second + 8] = 0;
     data[second + 9] = b'A';
+    let mut at = 21 * 2048;
+    at += iso_record31(data, at, 21, 2048, 2, &[0]);
+    at += iso_record31(data, at, 21, 2048, 2, &[1]);
+    iso_record31(data, at, 22, 2048, 2, &[0, b'A']);
+    let mut at = 22 * 2048;
+    at += iso_record31(data, at, 22, 2048, 2, &[0]);
+    iso_record31(data, at, 21, 2048, 2, &[1]);
 }
 
 #[test]
@@ -573,7 +584,7 @@ fn proof31_iso_joliet_path_table_walk() {
     // from the primary table (UCS-2 names); that alone is
     // not a disagreement.
     let data = iso31(24, &|data, _at| {
-        supp31(data, 24, 20, 20, 18);
+        supp31(data, 24, 20, 20, 21);
         joliet_pt31(data);
     });
     assert!(
@@ -593,7 +604,7 @@ fn proof31_iso_joliet_path_table_walk() {
         &(|data: &mut [u8]| data[20 * 2048 + 10] = 3),
     ] {
         let data = iso31(24, &|data, _at| {
-            supp31(data, 24, 20, 20, 18);
+            supp31(data, 24, 20, 20, 21);
             joliet_pt31(data);
             mutate(data);
         });
@@ -605,7 +616,7 @@ fn proof31_iso_joliet_path_table_walk() {
     }
     // A declared size cutting a record in half.
     let data = iso31(24, &|data, _at| {
-        supp31(data, 24, 19, 20, 18);
+        supp31(data, 24, 19, 20, 21);
         joliet_pt31(data);
     });
     assert!(
