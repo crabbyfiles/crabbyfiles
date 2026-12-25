@@ -42239,4 +42239,127 @@ mod proof223b_tests {
             .collect();
         assert!(bad.is_empty(), "PNG eXIf ink sample cases wrong: {bad:?}");
     }
+
+    #[test]
+    fn proof304_png_exif_cfa_pattern_sensing_method() {
+        // CFAPattern states the colour filter array
+        // geometric pattern of the image sensor when
+        // a one-chip colour area sensor is used; it
+        // does not apply to all sensing methods.
+        // SensingMethod 2 states that one-chip
+        // sensor, and 1 states not defined, so
+        // neither denies the pattern. Beside a
+        // stated two-chip (3), three-chip (4),
+        // colour-sequential area (5), trilinear (7),
+        // or colour-sequential linear (8) sensor it
+        // states a pattern for a sensor the other
+        // tag denies. Alone, and either tag alone,
+        // they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (SensingMethod, then CFAPattern), external
+        // values past the Exif IFD.
+        let exif = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = if *ty == 3 { 2 } else { 1 };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sensing = |v: u16| (0xA217u16, 3u16, v.to_le_bytes().to_vec());
+        // A 2x2 pattern: rows, columns, then the
+        // red/green/green/blue colour codes.
+        let cfa = || {
+            let mut bytes = 2u16.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            bytes.extend_from_slice(&[0, 1, 1, 2]);
+            (0xA302u16, 7u16, bytes)
+        };
+        for (png, label) in [
+            (exif(&[cfa()]), "pin: CFAPattern alone"),
+            (exif(&[sensing(2), cfa()]), "pin: CFAPattern one-chip"),
+            (exif(&[sensing(1), cfa()]), "pin: CFAPattern sensing not defined"),
+            (exif(&[sensing(3)]), "pin: SensingMethod two-chip alone"),
+            (exif(&[sensing(7)]), "pin: SensingMethod trilinear alone"),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(&[sensing(3), cfa()]), "CFAPattern two-chip"),
+            (exif(&[sensing(4), cfa()]), "CFAPattern three-chip"),
+            (exif(&[sensing(5), cfa()]), "CFAPattern colour-sequential area"),
+            (exif(&[sensing(7), cfa()]), "CFAPattern trilinear"),
+            (
+                exif(&[sensing(8), cfa()]),
+                "CFAPattern colour-sequential linear",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf CFAPattern sensing cases wrong: {bad:?}"
+        );
+    }
 }
