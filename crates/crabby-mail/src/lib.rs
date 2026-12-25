@@ -769,7 +769,8 @@ pub fn is_valid_email(email: &str) -> bool {
 /// way, but only once it is known never to close: a separator
 /// inside a closed
 /// comment/quote is data, never a resync point. A separator
-/// inside a display tag after a complete entry is likewise
+/// inside a display tag after a complete entry (including a
+/// bare mailbox inside a tag opened before it) is likewise
 /// tag data if the tag closes; only a tag that never closes
 /// resyncs at that separator.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
@@ -818,7 +819,8 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     let mut tag_after_mailbox = false;
     // Entry text and tail at the first ','/';' inside a
     // display tag that follows a complete entry (closed
-    // angle-addr or bare mailbox). Like the comment/quote
+    // angle-addr, bare mailbox, or a bare mailbox inside a
+    // tag opened before it). Like the comment/quote
     // resync below, it cannot fire at the separator itself:
     // the tag may still close, making the separator tag
     // data. The recording is only used at end of field if a
@@ -1001,6 +1003,18 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         {
             return true;
         }
+        // A quoted local part at the end of the entry
+        // (`[EXTERNAL "a b"@example.com`) is a complete
+        // mailbox even though neither the whole entry nor
+        // its last whitespace token parses: the suffix from
+        // the opening quote does.
+        if stripped
+            .char_indices()
+            .filter(|(_, ch)| *ch == '"')
+            .any(|(i, _)| Address::parse(&stripped[i..]).is_some())
+        {
+            return true;
+        }
         // A complete mailbox after '<' whose '>' has not
         // arrived yet (`Maya <maya@example.com`, also with a
         // closed trailing tag stripped above) is complete
@@ -1180,7 +1194,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 }
             }
             // Separator inside a display tag after a complete
-            // entry: record the first one as a deferred
+            // entry (including a bare mailbox inside a tag
+            // opened before it, where neither flag is set):
+            // record the first one as a deferred
             // resync point and keep reading the tag whole.
             // If the tag closes, the separator was tag data
             // (cleared in the ']' arm); if it never closes,
@@ -1194,7 +1210,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     && depth <= 0
                     && !bracket_stack.is_empty()
                     && !bracket_stack.contains(&true)
-                    && (angle_closed || tag_after_mailbox) =>
+                    && (angle_closed
+                        || tag_after_mailbox
+                        || (tag_resync.is_none() && entry_is_complete(&cur, angle_closed))) =>
             {
                 if tag_resync.is_none() {
                     tag_resync = Some((cur.clone(), String::new()));
