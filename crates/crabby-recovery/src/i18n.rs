@@ -43,23 +43,84 @@ impl Locale {
         }) {
             return None;
         }
-        let (lang, region) = match base.split_once(['-', '_']) {
-            Some((l, r)) => (l, Some(r)),
-            None => (base, None),
+        // Subtags after the language, BCP 47 order with POSIX
+        // "_" separators allowed: [script] [region] [variant...]
+        // [extension...] [x-private...]. A script subtag
+        // ("fr-Latn-FR", "de_Latn_DE") names the same language;
+        // treating "Latn" as a malformed region silently fell
+        // back to English. The glibc variant spelling
+        // ("en_US_POSIX", "ca_ES_valencia") is a variant here.
+        let mut subtags = base.split(['-', '_']);
+        let lang = subtags.next().unwrap_or("");
+        let rest: Vec<&str> = subtags.collect();
+        let alnum = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric());
+        let is_script = |t: &str| t.len() == 4 && t.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_region = |t: &str| {
+            (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit()))
         };
-        // Region, plus an optional glibc variant ("en_US_POSIX").
-        let region_ok = |r: &str| {
-            let (region, variant) = match r.split_once(['-', '_']) {
-                Some((region, variant)) => (region, Some(variant)),
-                None => (r, None),
-            };
-            ((region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit())))
-                && variant.is_none_or(|v| {
-                    (2..=8).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphabetic())
-                })
+        let is_variant = |t: &str| {
+            alnum(t)
+                && ((5..=8).contains(&t.len())
+                    || (t.len() == 4
+                        && t.as_bytes()[0].is_ascii_digit()
+                        && t[1..].bytes().all(|b| b.is_ascii_alphanumeric())))
         };
-        if region.is_some_and(|r| !region_ok(r)) {
+        let mut i = 0;
+        if rest.get(i).is_some_and(|t| is_script(t)) {
+            i += 1;
+        }
+        let mut region_seen = false;
+        if rest.get(i).is_some_and(|t| is_region(t)) {
+            region_seen = true;
+            i += 1;
+        }
+        // Variants: BCP 47 spellings, plus the short alphabetic
+        // glibc variant ("en_US_POSIX" is 5, "ca_ES_valencia" 8;
+        // a 2..=4 alpha tail after a region is the legacy form).
+        let mut seen_variant = false;
+        while let Some(t) = rest.get(i) {
+            let glibc_variant = region_seen
+                && (2..=8).contains(&t.len())
+                && t.bytes().all(|b| b.is_ascii_alphabetic());
+            if is_variant(t) || (glibc_variant && !seen_variant) {
+                seen_variant = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // Extensions: a singleton (not "x") plus 2..=8-char
+        // subtags ("en-Latn-US-u-ca-gregory"); then optional
+        // private use ("x-..."). Anything else is trailing junk.
+        while let Some(t) = rest.get(i) {
+            if t.eq_ignore_ascii_case("x") {
+                i += 1;
+                let start = i;
+                while rest.get(i).is_some_and(|t| alnum(t) && t.len() <= 8) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                break;
+            }
+            if t.len() != 1 || !alnum(t) {
+                return None;
+            }
+            i += 1;
+            let start = i;
+            while rest
+                .get(i)
+                .is_some_and(|t| (2..=8).contains(&t.len()) && alnum(t))
+            {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+        }
+        if i != rest.len() {
             return None;
         }
         match lang.to_ascii_lowercase().as_str() {
@@ -332,5 +393,35 @@ mod proof144_tests {
         }
         assert_eq!(Locale::parse("es_ES.UTF-8@valencia"), Some(Locale::Es));
         assert_eq!(Locale::parse("de-DE"), Some(Locale::De));
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn script_subtag_locales_parse() {
+        // BCP 47 lang-script-region (and the POSIX "_" spelling)
+        // names the language; "Latn" is not a malformed region.
+        assert_eq!(Locale::parse("fr-Latn-FR"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("de_Latn_DE.UTF-8"), Some(Locale::De));
+        assert_eq!(Locale::parse("es-Latn-419"), Some(Locale::Es));
+        assert_eq!(Locale::parse("en-Latn-US"), Some(Locale::En));
+        assert_eq!(Locale::parse("fr-Latn"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("en-Latn-US-u-ca-gregory"), Some(Locale::En));
+        assert_eq!(Locale::parse("de-DE-1996"), Some(Locale::De));
+        assert_eq!(Locale::parse("en_US_POSIX"), Some(Locale::En));
+        for bad in [
+            "fr-Latn-FRA",
+            "fr--FR",
+            "fr-Latn-Latn",
+            "fr-TOOLONGSUBTAG",
+            "fr-abc",
+            "fr-Latn-FR-u",
+            "fr-Latn-FR-x",
+        ] {
+            assert_eq!(Locale::parse(bad), None, "{bad}");
+        }
     }
 }

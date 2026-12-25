@@ -7,11 +7,15 @@ use std::path::PathBuf;
 use crate::i18n::Locale;
 use crate::{Section, ThemeChoice};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub section: Section,
     pub locale: Locale,
+    /// Unknown `key=value` lines from a newer/other writer,
+    /// preserved verbatim (bounded, safe spelling only) so a
+    /// save by this build never silently drops them.
+    pub extra: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -20,6 +24,7 @@ impl Default for Prefs {
             theme: ThemeChoice::Glass,
             section: Section::Points,
             locale: Locale::En,
+            extra: Vec::new(),
         }
     }
 }
@@ -105,7 +110,30 @@ impl Prefs {
                     },
                     Locale::En,
                 ),
-                _ => {}
+                _ => {
+                    // Preserve unknown keys for round-trip, but
+                    // only a bounded, plainly-spelled line: a
+                    // hostile prefs file must not make save()
+                    // write back control/format characters,
+                    // unbounded lines, or a malformed spelling
+                    // of a known key (those stay ignored).
+                    let safe_key = !k.is_empty()
+                        && k.len() <= 64
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                        && !matches!(k, "theme" | "section" | "locale");
+                    let safe_value = v.len() <= 512
+                        && v.chars()
+                            .all(|c| !c.is_control() && !crate::is_format_char(c));
+                    if safe_key
+                        && safe_value
+                        && p.extra.len() < 64
+                        && p.extra.iter().map(|l| l.len()).sum::<usize>() < 16 * 1024
+                        && !p.extra.iter().any(|l| l == line)
+                    {
+                        p.extra.push(line.to_string());
+                    }
+                }
             }
         }
         p
@@ -124,10 +152,31 @@ impl Prefs {
             Section::Reset => "reset",
             Section::Drive => "drive",
         };
-        format!(
+        let mut out = format!(
             "theme={theme}\nsection={section}\nlocale={}\n",
             self.locale.code()
-        )
+        );
+        // Re-validate extras at write time: a programmatically
+        // built Prefs must not inject extra lines (in
+        // particular a second theme=/section=/locale= line).
+        for line in self.extra.iter().take(64) {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            if !k.is_empty()
+                && k.len() <= 64
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && !matches!(k, "theme" | "section" | "locale")
+                && v.len() <= 512
+                && v.chars()
+                    .all(|c| !c.is_control() && !crate::is_format_char(c))
+            {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -152,7 +201,12 @@ impl Prefs {
         // (and alias past the symlink-component check).
         let usable = |p: &PathBuf| {
             p.is_absolute()
-                && !p.components().any(|c| c == std::path::Component::ParentDir)
+                && !p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
                 && !p
                     .to_string_lossy()
                     .chars()
@@ -165,7 +219,31 @@ impl Prefs {
             // name a prefs.txt file: save rename-replaces its
             // target, so an env pointing at a config/autostart
             // file would overwrite it on window close.
-            let named_prefs = p.file_name().map(|n| n == "prefs.txt").unwrap_or(false);
+            // Exact suffix, as the final component: not
+            // `notprefs.txt`, `prefs.txt.bak`, `PREFS.TXT`, a
+            // trailing `/.` (CurDir, refused by usable: it
+            // would make save create a prefs.txt *directory*
+            // and write inside it), or a bare `/prefs.txt` in
+            // the root directory.
+            // Raw spelling too: components() normalizes `.`
+            // away, so `/x/prefs.txt/.` would otherwise pass.
+            let raw_ok = p
+                .to_str()
+                .map(|s| {
+                    (s.ends_with("/prefs.txt") || s.ends_with("\\prefs.txt"))
+                        && !s.contains("/./")
+                        && !s.contains("\\.\\")
+                })
+                .unwrap_or(false);
+            let named_prefs = raw_ok
+                && p.file_name().map(|n| n == "prefs.txt").unwrap_or(false)
+                && p.parent()
+                    .map(|parent| {
+                        parent
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::Normal(_)))
+                    })
+                    .unwrap_or(false);
             return if usable(&p) && named_prefs {
                 Some(p)
             } else {
@@ -219,8 +297,8 @@ impl Prefs {
         // Bounded load: an oversized or non-UTF8 prefs file is
         // ignored (defaults), never read whole into memory. A
         // symlinked prefs file is not read through (save
-        // replaces it by rename, so load must not trust a
-        // target save would never write), and a fifo at the
+        // refuses it too, so load must not trust a target
+        // save would never write), and a fifo at the
         // prefs path refuses instead of blocking on open.
         // Defaults cover every refusal.
         let mut options = std::fs::OpenOptions::new();
@@ -236,11 +314,32 @@ impl Prefs {
             let flags = 0x0100 | 0x0004;
             options.custom_flags(flags);
         }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            // Final parent dir: ours and not group/world
+            // writable, or another local user controls what
+            // we read. (Ancestors like /tmp are not ours to
+            // judge; the fd path pins them against swaps.)
+            match std::fs::metadata(parent) {
+                Ok(m) if m.is_dir() && owner_mode_ok(&m) => {}
+                _ => return Prefs::default(),
+            }
+        }
         let Ok(file) = options.open(path) else {
             return Prefs::default();
         };
-        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        let Ok(meta) = file.metadata() else {
             return Prefs::default();
+        };
+        if !meta.is_file() {
+            return Prefs::default();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 || !owner_mode_ok(&meta) {
+                return Prefs::default();
+            }
         }
         let mut buf = Vec::new();
         if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
@@ -253,14 +352,30 @@ impl Prefs {
 
     /// Best-effort save; failure is reported, never fatal.
     /// Atomic: unique create_new temp (0600 on Unix) + fsync +
-    /// rename, so a symlink at the prefs path is replaced, never
-    /// followed, and a crash cannot leave a torn file. A
+    /// rename, so a crash cannot leave a torn file. An
+    /// existing destination that is not a plain, singly-linked,
+    /// own, non-world-writable regular file (symlink,
+    /// fifo, directory, hardlink, foreign-owned) refuses
+    /// outright instead of being rename-replaced. A
     /// symlinked or non-directory component of the parent path
     /// refuses before anything is created: rename would
     /// otherwise land the prefs inside the link target.
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or("no state directory available")?;
         self.save_to(&path)
+    }
+
+    /// Unknown keys already on disk survive a save even when
+    /// this Prefs was built fresh (not loaded): merge the
+    /// existing file's preserved lines into what is written.
+    fn with_existing_extras(&self, path: &std::path::Path) -> Prefs {
+        let mut merged = self.clone();
+        for line in Self::load_from(path).extra {
+            if !merged.extra.contains(&line) && merged.extra.len() < 64 {
+                merged.extra.push(line);
+            }
+        }
+        merged
     }
 
     #[allow(unreachable_code, unused_variables)]
@@ -278,9 +393,10 @@ impl Prefs {
         // inside the pinned parent directory (renameat), so a
         // parent component swapped after a check cannot
         // redirect the write into a link target.
+        let merged = self.with_existing_extras(path);
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
-            return fdio::save(path, &self.serialize());
+            return fdio::save(path, &merged.serialize());
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         check_parent_components(parent)?;
@@ -289,6 +405,34 @@ impl Prefs {
         // symlink between the preflight and mkdir must not
         // redirect the temp+rename either.
         check_parent_components(parent)?;
+        #[cfg(unix)]
+        {
+            let dir_meta = std::fs::metadata(parent).map_err(|e| e.to_string())?;
+            if !dir_meta.is_dir() || !owner_mode_ok(&dir_meta) {
+                return Err("prefs directory is foreign-owned or world-writable".to_string());
+            }
+        }
+        // Refuse a non-regular / foreign destination before
+        // creating anything; rename must not replace it.
+        match std::fs::symlink_metadata(path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    return Err("refusing non-regular prefs destination".to_string());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if md.nlink() != 1 || !owner_mode_ok(&md) {
+                        return Err(
+                            "refusing hard-linked, foreign-owned or world-writable prefs destination"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect prefs destination: {e}")),
+        }
         let mut attempt = 0u32;
         let (tmp, mut file) = loop {
             let cand = parent.join(format!(".prefs.txt.tmp-{}-{attempt}", std::process::id()));
@@ -308,7 +452,7 @@ impl Prefs {
             }
         };
         let result = (|| -> Result<(), String> {
-            file.write_all(self.serialize().as_bytes())
+            file.write_all(merged.serialize().as_bytes())
                 .map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
@@ -326,6 +470,23 @@ impl Prefs {
         }
         result
     }
+}
+
+/// Owner/mode gate for the prefs file and its final parent
+/// directory: owned by our effective uid and not world-writable.
+/// (Group-writable is a common umask-002 default and
+/// readable-by-others is tolerated for compatibility;
+/// world-writable is an integrity hole
+/// another local user could use to steer this app. New files
+/// are still created 0600, new dirs 0700.)
+#[cfg(unix)]
+fn owner_mode_ok(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    meta.uid() == unsafe { geteuid() } && meta.mode() & 0o002 == 0
 }
 
 /// Fd-relative prefs IO (house pattern from crabby-lock):
@@ -475,6 +636,11 @@ mod fdio {
         let Ok(dir) = open_parent(parent, false) else {
             return Prefs::default();
         };
+        // Final parent dir owner/mode, judged on the pinned fd.
+        match dir.metadata() {
+            Ok(m) if m.is_dir() && super::owner_mode_ok(&m) => {}
+            _ => return Prefs::default(),
+        }
         let Ok(handle) = open_at(
             &dir,
             file,
@@ -486,7 +652,7 @@ mod fdio {
         let Ok(meta) = handle.metadata() else {
             return Prefs::default();
         };
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || meta.nlink() != 1 || !super::owner_mode_ok(&meta) {
             return Prefs::default();
         }
         let mut buf = Vec::new();
@@ -507,6 +673,42 @@ mod fdio {
             _ => return Err("prefs path has no file name".into()),
         };
         let dir = open_parent(parent, true).map_err(|e| e.to_string())?;
+        match dir.metadata() {
+            Ok(m) if m.is_dir() && super::owner_mode_ok(&m) => {}
+            _ => return Err("prefs directory is foreign-owned or world-writable".into()),
+        }
+        // Refuse a non-regular / foreign destination before
+        // creating the temp: rename must not replace a
+        // symlink, fifo, directory, hardlink or another
+        // user's file. O_NOFOLLOW makes a symlink fail the
+        // open; O_NONBLOCK keeps a fifo from hanging it.
+        // (A swap between this check and renameat can still
+        // be replaced, never followed: named residual race.)
+        match open_at(
+            &dir,
+            file,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) {
+            Ok(handle) => {
+                let meta = handle.metadata().map_err(|e| e.to_string())?;
+                if !meta.is_file() {
+                    return Err("refusing non-regular prefs destination".into());
+                }
+                if meta.nlink() != 1 || !super::owner_mode_ok(&meta) {
+                    return Err(
+                        "refusing hard-linked, foreign-owned or world-writable prefs destination"
+                            .into(),
+                    );
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "refusing non-regular or unreadable prefs destination: {e}"
+                ))
+            }
+        }
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
@@ -622,6 +824,7 @@ mod tests {
             theme: ThemeChoice::Dark,
             section: Section::Drive,
             locale: Locale::Fr,
+            extra: vec!["future=1".to_string()],
         };
         assert_eq!(Prefs::parse(&p.serialize()), p);
         let messy = "theme=dark\ngarbage line\nsection=nope\nlocale=de\nfuture=1\n";
@@ -688,16 +891,23 @@ mod tests {
             std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
             "keep"
         );
-        // A plain parent saves fine, and a symlinked prefs file
-        // itself is replaced, never followed.
+        // A symlinked prefs file itself refuses on save: it
+        // is neither followed nor rename-replaced.
         let plain = base.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         std::os::unix::fs::symlink(victim.join("keep.txt"), plain.join("prefs.txt")).unwrap();
-        p.save_to(&plain.join("prefs.txt")).unwrap();
+        assert!(p.save_to(&plain.join("prefs.txt")).is_err());
         assert_eq!(
             std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
             "keep"
         );
+        assert!(std::fs::symlink_metadata(plain.join("prefs.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // A plain destination in a plain parent saves fine.
+        std::fs::remove_file(plain.join("prefs.txt")).unwrap();
+        p.save_to(&plain.join("prefs.txt")).unwrap();
         assert_eq!(
             Prefs::parse(&std::fs::read_to_string(plain.join("prefs.txt")).unwrap()),
             p
@@ -863,5 +1073,87 @@ mod proof158_tests {
             Prefs::parse("locale=fr\nlocale=fr_FR.UTF-8\n").locale,
             Locale::En
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_keys_preserved_known_injection_refused() {
+        let p = Prefs::parse(
+            "theme=dark\nfuture=1\nother.key=hello world\nfuture=1\nbad key=x\nevil=\u{1b}[31m\n",
+        );
+        assert_eq!(p.extra, vec!["future=1", "other.key=hello world"]);
+        let round = Prefs::parse(&p.serialize());
+        assert_eq!(round, p);
+        // Programmatic extras cannot inject a known key.
+        let mut q = Prefs::default();
+        q.extra = vec!["theme=dark".into(), "ok=1".into(), "x=y\ntheme=dark".into()];
+        let parsed = Prefs::parse(&q.serialize());
+        assert_eq!(parsed.theme, ThemeChoice::Glass);
+        assert_eq!(parsed.extra, vec!["ok=1"]);
+    }
+
+    #[test]
+    fn env_override_exact_prefs_txt_suffix() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        #[cfg(not(windows))]
+        {
+            assert!(Prefs::resolve_path(os("/abs/dir/prefs.txt"), None, None).is_some());
+            for bad in [
+                "/abs/dir/notprefs.txt",
+                "/abs/dir/prefs.txt.bak",
+                "/abs/dir/PREFS.TXT",
+                "/abs/dir/prefs.txt/.",
+                "/abs/./prefs.txt",
+                "/prefs.txt",
+                "/abs/dir/prefs",
+            ] {
+                assert_eq!(Prefs::resolve_path(os(bad), None, None), None, "{bad}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_mode_and_nonregular_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-recovery-prefs-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join("prefs.txt");
+        // Unknown keys on disk survive a fresh-Prefs save.
+        std::fs::write(&dest, "theme=dark\nfuture=keepme\n").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut p = Prefs::default();
+        p.theme = ThemeChoice::Light;
+        p.save_to(&dest).unwrap();
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("theme=light"), "{text}");
+        assert!(text.contains("future=keepme"), "{text}");
+        // Group/world-writable prefs: load defaults, save refuses.
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(Prefs::load_from(&dest), Prefs::default());
+        assert!(p.save_to(&dest).is_err());
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Hard-linked destination refuses; alias untouched.
+        let alias = base.join("alias.txt");
+        std::fs::hard_link(&dest, &alias).unwrap();
+        assert!(p.save_to(&dest).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        // Directory destination refuses.
+        let dir_dest = base.join("dirprefs.txt");
+        std::fs::create_dir(&dir_dest).unwrap();
+        assert!(p.save_to(&dir_dest).is_err());
+        assert!(dir_dest.is_dir());
+        // World-writable final parent: load defaults, save refuses.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(Prefs::load_from(&dest), Prefs::default());
+        assert!(p.save_to(&dest).is_err());
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

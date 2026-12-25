@@ -104,6 +104,22 @@ impl ProviderKind {
     }
 }
 
+/// Which providers can exist on which platform. A state naming
+/// e.g. Time Machine on Linux (or Timeshift on Windows) is
+/// fabricated/mismatched evidence: it must not score readiness
+/// or ground a create plan, however "Available" it claims.
+fn provider_belongs_on_platform(kind: ProviderKind, platform: PlatformKind) -> bool {
+    match platform {
+        PlatformKind::Linux => matches!(
+            kind,
+            ProviderKind::Timeshift | ProviderKind::Snapper | ProviderKind::Btrfs
+        ),
+        PlatformKind::Windows => kind == ProviderKind::WindowsRestore,
+        PlatformKind::MacOs => kind == ProviderKind::TimeMachine,
+        PlatformKind::Other => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderStatus {
     Available,
@@ -290,17 +306,31 @@ impl RecoveryState {
         self.points.iter().find(|p| p.id == id)
     }
     pub fn usable_providers(&self) -> usize {
-        self.providers
-            .iter()
-            .filter(|p| p.status.is_usable())
-            .count()
+        // Distinct provider kinds only, and only when the kind
+        // belongs on this platform: duplicate rows (or a
+        // Windows-Restore row inside a Linux state) are one
+        // provider at most, never several "available" ones.
+        let mut seen: Vec<ProviderKind> = Vec::new();
+        for p in &self.providers {
+            if p.status.is_usable()
+                && provider_belongs_on_platform(p.kind, self.platform)
+                && !seen.contains(&p.kind)
+            {
+                seen.push(p.kind);
+            }
+        }
+        seen.len()
     }
     pub fn latest_point(&self) -> Option<&RestorePoint> {
+        // Latest *sane* point only: a future-dated or pre-2000
+        // timestamp must not win "latest", and an undated first
+        // point is not a fallback answer. `None` when no point
+        // carries a sane date.
+        let now = now_unix();
         self.points
             .iter()
-            .filter(|p| p.created_unix.is_some())
+            .filter(|p| p.created_unix.is_some_and(|t| sane_point_time(t, now)))
             .max_by_key(|p| p.created_unix.unwrap())
-            .or_else(|| self.points.first())
     }
     pub fn points_for(&self, provider_id: &str) -> usize {
         self.points
@@ -329,16 +359,41 @@ impl RecoveryState {
         // Only verified points score: an unverified date-named
         // directory (or sample data) is listed, never counted as
         // protection. Freshness likewise needs a verified, sane,
-        // non-future point.
-        let verified_points = self.points.iter().filter(|p| p.verified).count();
-        let unverified_points = self.points.len() - verified_points;
-        let latest = self
-            .points
-            .iter()
-            .filter(|p| p.verified)
-            .filter_map(|p| p.created_unix)
-            .filter(|t| sane_point_time(*t, now_unix))
-            .max();
+        // non-future point. Points are deduped by (provider, id)
+        // and must belong to a usable provider for this
+        // platform: duplicate rows, or verified rows naming a
+        // provider that is absent/unusable/off-platform, prove
+        // no coverage and must not inflate the count.
+        let usable_kinds: Vec<ProviderKind> = {
+            let mut kinds: Vec<ProviderKind> = Vec::new();
+            for p in &self.providers {
+                if p.status.is_usable()
+                    && provider_belongs_on_platform(p.kind, self.platform)
+                    && !kinds.contains(&p.kind)
+                {
+                    kinds.push(p.kind);
+                }
+            }
+            kinds
+        };
+        let mut seen_points: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut verified_points = 0usize;
+        let mut unverified_points = 0usize;
+        let mut latest: Option<i64> = None;
+        for p in &self.points {
+            if !seen_points.insert((p.provider_id.as_str(), p.id.as_str())) {
+                continue;
+            }
+            let bound = usable_kinds.iter().any(|k| k.id() == p.provider_id);
+            if p.verified && bound {
+                verified_points += 1;
+                if let Some(t) = p.created_unix.filter(|t| sane_point_time(*t, now_unix)) {
+                    latest = Some(latest.map_or(t, |l: i64| l.max(t)));
+                }
+            } else {
+                unverified_points += 1;
+            }
+        }
         if verified_points > 0 {
             score += 30;
             reasons.push(format!("{verified_points} verified restore point(s) found"));
@@ -377,7 +432,12 @@ impl RecoveryState {
         let fresh_verified = latest
             .map(|t| now_unix.saturating_sub(t) <= 7 * 86_400)
             .unwrap_or(false);
-        if fresh_verified && self.backups.iter().any(|b| b.state == BackupState::Healthy) {
+        if fresh_verified
+            && self.backups.iter().any(|b| {
+                b.state == BackupState::Healthy
+                    && usable_kinds.iter().any(|k| k.id() == b.provider_id)
+            })
+        {
             score += 15;
             reasons.push("A backup is up to date".into());
         } else {
@@ -1336,7 +1396,10 @@ const MAX_STORE_ENTRIES_SCANNED: usize = 8192;
 const MAX_STORE_SUBDIRS: usize = 1024;
 const MAX_SNAPPER_CONFIGS: usize = 256;
 
-fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+/// `(subdirs, truncated)`: `truncated` is true when a cap cut
+/// the listing short, so callers must not present the result
+/// as the store's complete contents.
+fn list_subdirs(path: &Path) -> Result<(Vec<PathBuf>, bool), std::io::Error> {
     list_subdirs_capped(path, MAX_STORE_ENTRIES_SCANNED, MAX_STORE_SUBDIRS)
 }
 
@@ -1344,53 +1407,76 @@ fn list_subdirs_capped(
     path: &Path,
     max_scanned: usize,
     max_collected: usize,
-) -> Result<Vec<PathBuf>, std::io::Error> {
+) -> Result<(Vec<PathBuf>, bool), std::io::Error> {
     let mut out = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+    let mut rd = std::fs::read_dir(path)?;
     // Cap during iteration, not after collecting: collecting
     // first is exactly the unbounded allocation being refused.
-    for entry in std::fs::read_dir(path)?.take(max_scanned) {
+    loop {
+        if scanned >= max_scanned {
+            truncated = rd.next().is_some();
+            break;
+        }
+        let Some(entry) = rd.next() else { break };
+        scanned += 1;
         // One unreadable entry must not hide every other point.
         let Ok(entry) = entry else { continue };
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             out.push(entry.path());
             if out.len() >= max_collected {
+                truncated = rd.next().is_some();
                 break;
             }
         }
     }
     out.sort();
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// Snapper config names, bounded the same way: only the first
 /// `MAX_SNAPPER_CONFIGS` names are kept for the status detail.
-fn snapper_config_names(dir: &Path) -> Vec<String> {
+/// The bool flags a listing cut short by either cap.
+fn snapper_config_names(dir: &Path) -> (Vec<String>, bool) {
     if has_symlink_component(dir) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.take(MAX_STORE_ENTRIES_SCANNED)
-                .filter_map(|e| e.ok())
-                // Regular files only: a directory or symlink in
-                // the configs dir is not a snapper config.
-                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                // Config names are joined into the provider detail:
-                // a planted name carrying control/format chars (or
-                // path punctuation) must not spoof that detail.
-                // Snapper config names are plain identifiers.
-                .filter(|n| {
-                    !n.is_empty()
-                        && n.len() <= 64
-                        && n.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                        && !n.starts_with('.')
-                })
-                .take(MAX_SNAPPER_CONFIGS)
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(mut rd) = std::fs::read_dir(dir) else {
+        return (Vec::new(), false);
+    };
+    let mut names = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+    loop {
+        if scanned >= MAX_STORE_ENTRIES_SCANNED || names.len() >= MAX_SNAPPER_CONFIGS {
+            truncated = rd.next().is_some();
+            break;
+        }
+        let Some(entry) = rd.next() else { break };
+        scanned += 1;
+        let Ok(entry) = entry else { continue };
+        // Regular files only: a directory or symlink in
+        // the configs dir is not a snapper config.
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Config names are joined into the provider detail:
+        // a planted name carrying control/format chars (or
+        // path punctuation) must not spoof that detail.
+        // Snapper config names are plain identifiers.
+        if !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            && !name.starts_with('.')
+        {
+            names.push(name);
+        }
+    }
+    (names, truncated)
 }
 
 /// Minimal timeshift.json validity: a JSON object carrying a
@@ -1671,19 +1757,27 @@ fn has_symlink_component(path: &Path) -> bool {
 }
 
 /// A snapshot directory holding only metadata is a planted
-/// shell, not a restore point: verified additionally requires a
-/// payload entry besides the info file (timeshift: `localhost/`
-/// tree; snapper: `snapshot/` subvolume). Bounded, no following
-/// symlinks: a symlinked payload entry proves nothing.
-fn has_snapshot_payload(dir: &Path, info_name: &str) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+/// shell, not a restore point: verified additionally requires
+/// the provider's exact payload entry — Timeshift's
+/// `localhost/` tree, Snapper's `snapshot/` subvolume — as a
+/// real (non-symlink) directory holding at least one real
+/// (non-symlink) entry. Any other file beside the info file
+/// (a planted `payload.txt`, an empty `localhost/`, a symlinked
+/// `snapshot -> /etc`) proves nothing. Bounded: only the named
+/// entry and its first entries are probed.
+fn has_snapshot_payload(dir: &Path, payload_name: &str) -> bool {
+    let payload = dir.join(payload_name);
+    // symlink_metadata, not metadata: a symlinked payload dir
+    // must not be followed into whatever it points at.
+    match std::fs::symlink_metadata(&payload) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return false,
+    }
+    let Ok(rd) = std::fs::read_dir(&payload) else {
         return false;
     };
     for entry in rd.take(64) {
         let Ok(entry) = entry else { continue };
-        if entry.file_name().to_string_lossy() == info_name {
-            continue;
-        }
         if entry
             .file_type()
             .map(|t| t.is_dir() || t.is_file())
@@ -1703,6 +1797,12 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
     ];
     let mut store_found: Option<PathBuf> = None;
     let mut denied = false;
+    let mut truncated = false;
+    // Both stores are checked: the root-device store and the
+    // mounted backup-device store can each hold points the
+    // other lacks, so stopping at the first readable one hid
+    // real points (and let an empty first store mask them).
+    // Same-id points across stores are listed once.
     for store in stores {
         let p = Path::new(store);
         // A symlinked store root points outside the expected
@@ -1711,29 +1811,39 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
             continue;
         }
         match list_subdirs(p) {
-            Ok(dirs) => {
-                store_found = Some(p.to_path_buf());
+            Ok((dirs, cut)) => {
+                truncated |= cut;
+                if store_found.is_none() {
+                    store_found = Some(p.to_path_buf());
+                }
                 for dir in dirs {
                     let name = dir
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
+                    if points.iter().any(|pt| pt.id == format!("timeshift:{name}")) {
+                        continue;
+                    }
                     let info = read_snapshot_info(&dir.join("info.json"));
                     if let Some(mut point) = timeshift_point(&name, &info, now_unix()) {
-                        if point.verified && !has_snapshot_payload(&dir, "info.json") {
+                        if point.verified && !has_snapshot_payload(&dir, "localhost") {
                             point.verified = false;
-                            point.description = "Directory in the Timeshift store with parseable info.json but no snapshot payload beside it: unverified, not a proven restore point.".into();
+                            point.description = "Directory in the Timeshift store with parseable info.json but no non-empty localhost/ payload tree: unverified, not a proven restore point.".into();
                         }
                         points.push(point);
                     }
                 }
-                break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
             Err(_) => {}
         }
     }
+    let truncated_note = if truncated {
+        " Listing was truncated at the scan cap: more points may exist than are listed."
+    } else {
+        ""
+    };
     let config = timeshift_config_valid(&read_snapshot_info(Path::new(
         "/etc/timeshift/timeshift.json",
     )));
@@ -1748,13 +1858,16 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
         if (config && exe.is_some()) || verified_points > 0 {
             (
                 ProviderStatus::Available,
-                format!("Snapshot store readable at {}.", store.display()),
+                format!(
+                    "Snapshot store readable at {}.{truncated_note}",
+                    store.display()
+                ),
             )
         } else {
             (
                 ProviderStatus::NotConfigured,
                 format!(
-                    "Snapshot store at {} is readable but holds no verified point and Timeshift is not fully configured (valid config + binary required).",
+                    "Snapshot store at {} is readable but holds no verified point and Timeshift is not fully configured (valid config + binary required).{truncated_note}",
                     store.display()
                 ),
             )
@@ -1786,14 +1899,16 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
 
 fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
     let exe = find_in_path("snapper");
-    let config_names = snapper_config_names(Path::new("/etc/snapper/configs"));
+    let (config_names, configs_truncated) = snapper_config_names(Path::new("/etc/snapper/configs"));
     let store = Path::new("/.snapshots");
     let mut denied = false;
     let mut readable = false;
+    let mut truncated = configs_truncated;
     if store.is_dir() && !has_symlink_component(store) {
         match list_subdirs(store) {
-            Ok(dirs) => {
+            Ok((dirs, cut)) => {
                 readable = true;
+                truncated |= cut;
                 for dir in dirs {
                     let num = dir
                         .file_name()
@@ -1802,9 +1917,9 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
                         .to_string();
                     let info = read_snapshot_info(&dir.join("info.xml"));
                     if let Some(mut point) = snapper_point(&num, &info, now_unix()) {
-                        if point.verified && !has_snapshot_payload(&dir, "info.xml") {
+                        if point.verified && !has_snapshot_payload(&dir, "snapshot") {
                             point.verified = false;
-                            point.description = "Directory in /.snapshots with parseable info.xml but no snapshot payload beside it: unverified, not a proven restore point.".into();
+                            point.description = "Directory in /.snapshots with parseable info.xml but no non-empty snapshot/ payload subvolume: unverified, not a proven restore point.".into();
                         }
                         points.push(point);
                     }
@@ -1818,12 +1933,17 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
         .iter()
         .filter(|pt| pt.provider_id == "snapper" && pt.verified)
         .count();
+    let truncated_note = if truncated {
+        " Listing was truncated at the scan cap: more points/configs may exist than are listed."
+    } else {
+        ""
+    };
     let (status, detail) = if readable {
         if (!config_names.is_empty() && exe.is_some()) || verified_points > 0 {
             (
                 ProviderStatus::Available,
                 format!(
-                    "/.snapshots is readable{}.",
+                    "/.snapshots is readable{}.{truncated_note}",
                     if config_names.is_empty() {
                         String::new()
                     } else {
@@ -1834,7 +1954,7 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
         } else {
             (
                 ProviderStatus::NotConfigured,
-                "/.snapshots is readable but holds no verified point and snapper is not fully configured (config + binary required).".into(),
+                format!("/.snapshots is readable but holds no verified point and snapper is not fully configured (config + binary required).{truncated_note}"),
             )
         }
     } else if denied {
@@ -2021,6 +2141,12 @@ pub fn scan_system() -> RecoveryState {
     let mut notes = vec![
         "Read-only scan: no snapshot commands were run and no privileges were requested.".into(),
     ];
+    if providers.iter().any(|p| p.detail.contains("truncated")) {
+        notes.push(
+            "A snapshot-store listing hit the scan cap and was truncated: the point list may be incomplete."
+                .into(),
+        );
+    }
     match platform {
         PlatformKind::Windows => notes.push(
             "Windows enumeration reads vssadmin/reagentc (unverified on hardware); applying a restore point stays in WinRE.".into(),
@@ -2243,7 +2369,9 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     if label.is_empty() {
         return Err("Label must not be empty.".into());
     }
-    if label.chars().count() > 80 {
+    // Cap before counting/scanning: a multi-MB label is
+    // refused from its first 81 chars, not walked whole.
+    if label.chars().take(81).count() > 80 {
         return Err("Label must be 80 characters or fewer.".into());
     }
     if label.chars().any(has_format_or_control) {
@@ -2298,12 +2426,73 @@ pub fn shell_quote_powershell(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// How old a scan may be and still ground a create plan. The
+/// preview is pasted into an admin terminal, so it must rest
+/// on current evidence (provider still installed/trusted),
+/// not a state captured hours ago or fabricated with a stale
+/// `scanned_unix`.
+pub const MAX_SCAN_AGE_SECS: i64 = 3600;
+
+/// Re-validate a provider executable string from state before
+/// naming it in an admin-terminal preview. State is just data:
+/// a fabricated or stale `executable` must not pass on shape
+/// alone. The path must be absolute, free of `.`/`..`
+/// components, already canonical (canonicalizing it changes
+/// nothing, so no symlink hop is hidden), named for the
+/// expected tool, and trusted *now* (canonical target in a
+/// system directory, root-owned, not group/world-writable —
+/// see `is_executable_file`).
+fn revalidate_executable(exe: &str, expected_name: &str) -> bool {
+    if exe.len() > 512
+        || !exe.starts_with('/')
+        || exe
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c) || c == '\'')
+    {
+        return false;
+    }
+    let path = Path::new(exe);
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) || path.file_name().map(|n| n != expected_name).unwrap_or(true)
+    {
+        return false;
+    }
+    match std::fs::canonicalize(path) {
+        Ok(canon) => canon == path && is_executable_file(path),
+        Err(_) => false,
+    }
+}
+
 pub fn plan_create_point(
     state: &RecoveryState,
     provider_id: &str,
     label: &str,
     admin_acknowledged: bool,
     typed_phrase: Option<&str>,
+) -> CreatePlan {
+    plan_create_point_inner(
+        state,
+        provider_id,
+        label,
+        admin_acknowledged,
+        typed_phrase,
+        now_unix(),
+        &revalidate_executable,
+    )
+}
+
+fn plan_create_point_inner(
+    state: &RecoveryState,
+    provider_id: &str,
+    label: &str,
+    admin_acknowledged: bool,
+    typed_phrase: Option<&str>,
+    now: i64,
+    exe_trusted: &dyn Fn(&str, &str) -> bool,
 ) -> CreatePlan {
     let mut checks = Vec::new();
     let label_ok = validate_label(label);
@@ -2316,13 +2505,21 @@ pub fn plan_create_point(
         },
     });
     let provider = state.provider(provider_id);
+    // Cap before counting: duplicate detection only needs two.
     let provider_dup = state
         .providers
         .iter()
         .filter(|p| p.id() == provider_id)
+        .take(2)
         .count()
         > 1;
-    let provider_ok = !provider_dup && provider.map(|p| p.status.is_usable()).unwrap_or(false);
+    // Provider-platform binding: a Time Machine row inside a
+    // Linux state (or Timeshift inside a Windows one) is
+    // mismatched evidence and grounds no plan.
+    let provider_ok = !provider_dup
+        && provider
+            .map(|p| p.status.is_usable() && provider_belongs_on_platform(p.kind, state.platform))
+            .unwrap_or(false);
     checks.push(GateCheck {
         name: "Provider available".into(),
         passed: provider_ok,
@@ -2330,6 +2527,11 @@ pub fn plan_create_point(
             Some(_) if provider_dup => {
                 "Ambiguous provider: duplicate ids, refusing to pick one.".into()
             }
+            Some(p) if !provider_belongs_on_platform(p.kind, state.platform) => format!(
+                "{} does not belong on {}: mismatched provider/platform evidence.",
+                p.name(),
+                state.platform.label()
+            ),
             Some(p) => format!("{}: {}", p.name(), p.status.label()),
             None => format!(
                 "Unknown provider \"{}\"",
@@ -2365,21 +2567,30 @@ pub fn plan_create_point(
     // the binary that was scanned; a hardcoded `-c root` with
     // only a `home` config snapshots the wrong config.
     let exe = provider.and_then(|p| p.executable.as_deref());
+    // Revalidate against the live filesystem, not the shape
+    // recorded at scan time: canonical, in a trusted directory,
+    // root-owned and non-writable, no `..`, named for the tool.
+    let expected_exe = match provider_id {
+        "timeshift" => "timeshift",
+        "snapper" => "snapper",
+        "time-machine" => "tmutil",
+        _ => "",
+    };
     let exe_ok = exe
-        .map(|e| {
-            e.starts_with('/')
-                && e.len() <= 512
-                && !e
-                    .chars()
-                    .any(|c| c.is_control() || is_format_char(c) || c == '\'')
-        })
+        .map(|e| !expected_exe.is_empty() && exe_trusted(e, expected_exe))
         .unwrap_or(false);
     let snapper_config: Option<String> = if provider_id == "snapper" {
         provider.and_then(|p| {
+            // Cap before splitting/collecting config names out
+            // of provider detail text.
+            if p.detail.len() > 4096 {
+                return None;
+            }
             let list = p.detail.split("config(s): ").nth(1)?;
             let names: Vec<&str> = list
                 .trim_end_matches('.')
                 .split(", ")
+                .take(MAX_SNAPPER_CONFIGS)
                 .filter(|n| {
                     !n.is_empty()
                         && n.len() <= 64
@@ -2402,9 +2613,18 @@ pub fn plan_create_point(
     let identity_ok = match provider_id {
         "timeshift" | "time-machine" => exe_ok,
         "snapper" => exe_ok && snapper_config.is_some(),
-        // Checkpoint-Computer is a PowerShell cmdlet, not a
-        // PATH-resolved binary; no executable binding applies.
-        "windows-restore" => true,
+        // Windows: the preview names the fully module-qualified
+        // cmdlet (a bare Checkpoint-Computer can be shadowed by
+        // a profile function/alias in the admin shell), and the
+        // scanned evidence must be exactly the System32
+        // vssadmin the detector records — any other executable
+        // string is fabricated state, not a scan result.
+        "windows-restore" => {
+            state.platform == PlatformKind::Windows
+                && exe
+                    .map(|e| e.eq_ignore_ascii_case(r"C:\Windows\System32\vssadmin.exe"))
+                    .unwrap_or(false)
+        }
         _ => false,
     };
     checks.push(GateCheck {
@@ -2417,7 +2637,7 @@ pub fn plan_create_point(
                     snapper_config.as_deref().unwrap_or_default()
                 ),
                 "windows-restore" => {
-                    "Checkpoint-Computer is a PowerShell cmdlet (no PATH resolution).".into()
+                    "Preview names the fully qualified Microsoft.PowerShell.Management\\Checkpoint-Computer cmdlet, bound to the scanned System32 vssadmin evidence.".into()
                 }
                 _ => format!("Preview names the detected executable {}.", exe.unwrap_or_default()),
             }
@@ -2436,13 +2656,41 @@ pub fn plan_create_point(
             "Live scan.".into()
         },
     });
-    // Cap retained label/provider text: a rejected multi-MB label
-    // is still copied into the plan and preview otherwise.
-    let label: String = label_ok
-        .unwrap_or_else(|_| label.trim().to_string())
-        .chars()
-        .take(128)
-        .collect();
+    // Scan-age cap: provider/executable evidence older than
+    // MAX_SCAN_AGE_SECS (or dated in the future beyond clock
+    // skew) no longer grounds an admin-terminal preview.
+    let scan_age = now.saturating_sub(state.scanned_unix);
+    let scan_fresh = (-300..=MAX_SCAN_AGE_SECS).contains(&scan_age);
+    checks.push(GateCheck {
+        name: "Scan is current".into(),
+        passed: scan_fresh,
+        detail: if scan_fresh {
+            format!("Scanned {scan_age} second(s) ago.")
+        } else if scan_age < 0 {
+            "Scan timestamp is in the future; rescan before planning.".into()
+        } else {
+            format!(
+                "Scan is {scan_age} seconds old (limit {MAX_SCAN_AGE_SECS}); rescan before planning."
+            )
+        },
+    });
+    // Label honesty: `tmutil snapshot` takes no label, so a
+    // Time Machine plan must not pretend the caller's label
+    // will be attached to the snapshot it previews.
+    if provider_id == "time-machine" {
+        checks.push(GateCheck {
+            name: "Label applied".into(),
+            passed: false,
+            detail: "tmutil snapshot cannot attach a label; refusing to preview a labelled Time Machine point that would be created unlabelled. Run tmutil snapshot in Terminal if an unlabelled local snapshot is acceptable.".into(),
+        });
+    }
+    // Cap retained label/provider text before cloning: a
+    // rejected multi-MB label must not be copied whole into
+    // the plan only to be truncated afterwards.
+    let label: String = match label_ok {
+        Ok(l) => l,
+        Err(_) => label.trim().chars().take(128).collect(),
+    };
     let provider_id_owned: String = provider_id.chars().take(128).collect();
     let provider_id = provider_id_owned.as_str();
     let all_passed = checks.iter().all(|c| c.passed);
@@ -2468,7 +2716,7 @@ pub fn plan_create_point(
                 shell_quote_posix(&label)
             ),
             "windows-restore" => format!(
-                "Checkpoint-Computer -Description {}",
+                "Microsoft.PowerShell.Management\\Checkpoint-Computer -Description {}",
                 shell_quote_powershell(&label)
             ),
             "time-machine" => format!("{} snapshot", shell_quote_posix(exe.unwrap_or_default())),
@@ -2490,7 +2738,14 @@ pub fn plan_create_point(
 }
 
 pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String> {
-    if state.points.iter().filter(|p| p.id == point_id).count() > 1 {
+    if state
+        .points
+        .iter()
+        .filter(|p| p.id == point_id)
+        .take(2)
+        .count()
+        > 1
+    {
         return Err(format!(
             "Ambiguous restore point \"{}\": duplicate ids, refusing to pick one.",
             sanitize_text(&point_id.chars().take(128).collect::<String>())
@@ -2510,6 +2765,7 @@ pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
         .reset_options
         .iter()
         .filter(|r| r.id == reset_id)
+        .take(2)
         .count()
         > 1
     {
@@ -2576,26 +2832,44 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
         blockers
             .push("Target has no label; refusing to plan against an unidentified device.".into());
     }
-    if candidate.label.chars().count() > 128 || candidate.label.chars().any(has_format_or_control) {
+    // Cap before counting: only the first 129 chars matter.
+    if candidate.label.chars().take(129).count() > 128
+        || candidate.label.chars().take(129).any(has_format_or_control)
+    {
         blockers.push(
             "Target label is oversized or contains control/format characters; refusing to plan against an unidentified device."
                 .into(),
         );
     }
+    if candidate.filesystem.trim().is_empty() {
+        blockers.push(
+            "Target filesystem is unknown; the candidate was not identified by a device scan."
+                .into(),
+        );
+    }
+    // Honest unsupported: this build has no recovery image, no
+    // bootloader payload and no privileged device writer, so
+    // there is no partition/copy/verify sequence to plan. The
+    // candidate checks above are validation only; presenting
+    // invented GPT/FAT32 steps (or a "ready" verdict) would
+    // claim a capability that does not exist.
+    blockers.push(
+        "Recovery-drive creation is unsupported in this build: no recovery image or privileged device writer exists yet."
+            .into(),
+    );
     RecoveryDrivePlan {
         candidate_label: candidate.label.chars().take(128).collect(),
         required_bytes: RECOVERY_DRIVE_MIN_BYTES,
-        target_filesystem: "FAT32 (UEFI-bootable)".into(),
+        target_filesystem: "Not determined (unsupported: no recovery image in this build)".into(),
         steps: vec![
-            "Verify the target device identity and that its contents are disposable.".into(),
-            "Partition as GPT with a FAT32 EFI system partition.".into(),
-            "Copy the recovery environment and bootloader; mark the partition bootable.".into(),
-            "Verify checksums, then test-boot the drive before relying on it.".into(),
+            "Use the OS vendor recovery-media tool, or a verified live-USB image from your distribution.".into(),
+            "Verify the target device identity in that tool before writing; its contents will be erased.".into(),
+            "Test-boot the finished drive before relying on it.".into(),
         ],
-        ready: blockers.is_empty(),
+        ready: false,
         blockers,
         writable: false,
-        blocked_reason: "Writing a recovery drive is disabled in this build: raw device writes need a privileged helper with device-identity checks that does not exist yet. This plan is for review only.".into(),
+        blocked_reason: "Writing a recovery drive is unsupported in this build: raw device writes need a privileged helper with device-identity checks, and a recovery image to write, neither of which exists yet. Candidate validation above is for review only.".into(),
     }
 }
 
@@ -2703,14 +2977,15 @@ impl AuditLog {
         let seq = self.next_seq;
         // Cap stored fields: a hostile caller must not pin
         // unbounded strings in the log (or its hash input).
+        // Cap before counting/cloning: only 513 chars are ever
+        // walked or copied, however large the input field is.
         let cap = |v: &str| -> String {
-            if v.chars().count() > 512 {
-                let mut t: String = v.chars().take(512).collect();
+            let mut it = v.chars();
+            let mut t: String = it.by_ref().take(512).collect();
+            if it.next().is_some() {
                 t.push_str("...[truncated]");
-                t
-            } else {
-                v.to_string()
             }
+            t
         };
         let mut entry = AuditEntry {
             seq,
@@ -2872,11 +3147,24 @@ pub fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20
-                || (0x7f..=0x9f).contains(&(c as u32))
-                || matches!(c, '\u{2028}' | '\u{2029}') =>
-            {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+            // Bidi/format characters are escaped too: raw
+            // U+202E & friends in JSON output spoof the
+            // identity a human/agent reading it sees, exactly
+            // as in plain text (sanitize_text parity).
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) || is_format_char(c) => {
+                if (c as u32) <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                } else {
+                    // JSON \u is BMP-only: astral format chars
+                    // need a surrogate pair, not a 5+-digit
+                    // escape no parser accepts.
+                    let v = c as u32 - 0x1_0000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                }
             }
             c => out.push(c),
         }
@@ -2913,34 +3201,45 @@ pub struct AgentResponse {
     pub data: Json,
 }
 
+/// Cap a state string before cloning it into agent JSON.
+fn capped_json_str(s: &str) -> Json {
+    Json::Str(s.chars().take(1024).collect())
+}
+
 fn provider_json(p: &Provider) -> Json {
     Json::obj(vec![
         ("id", Json::str(&format!("provider:{}", p.id()))),
         ("name", Json::str(p.name())),
         ("status", Json::str(p.status.label())),
         ("usable", Json::Bool(p.status.is_usable())),
-        ("detail", Json::str(&p.detail)),
+        ("detail", capped_json_str(&p.detail)),
         (
             "executable",
-            p.executable.as_deref().map(Json::str).unwrap_or(Json::Null),
+            p.executable
+                .as_deref()
+                .map(capped_json_str)
+                .unwrap_or(Json::Null),
         ),
         (
             "store_path",
-            p.store_path.as_deref().map(Json::str).unwrap_or(Json::Null),
+            p.store_path
+                .as_deref()
+                .map(capped_json_str)
+                .unwrap_or(Json::Null),
         ),
     ])
 }
 
 fn point_json(p: &RestorePoint) -> Json {
     Json::obj(vec![
-        ("id", Json::str(&p.id)),
-        ("provider_id", Json::str(&p.provider_id)),
-        ("label", Json::str(&p.label)),
+        ("id", capped_json_str(&p.id)),
+        ("provider_id", capped_json_str(&p.provider_id)),
+        ("label", capped_json_str(&p.label)),
         (
             "created_unix",
             p.created_unix.map(Json::num).unwrap_or(Json::Null),
         ),
-        ("created_label", Json::str(&p.created_label)),
+        ("created_label", capped_json_str(&p.created_label)),
         ("kind", Json::str(p.kind.label())),
         (
             "size_bytes",
@@ -2949,7 +3248,7 @@ fn point_json(p: &RestorePoint) -> Json {
         ("verified", Json::Bool(p.verified)),
         (
             "tags",
-            Json::Arr(p.tags.iter().map(|t| Json::str(t)).collect()),
+            Json::Arr(p.tags.iter().take(64).map(|t| capped_json_str(t)).collect()),
         ),
     ])
 }
@@ -2970,7 +3269,14 @@ fn summary_json(state: &RecoveryState) -> Json {
         ),
         (
             "providers",
-            Json::Arr(state.providers.iter().map(provider_json).collect()),
+            Json::Arr(
+                state
+                    .providers
+                    .iter()
+                    .take(1024)
+                    .map(provider_json)
+                    .collect(),
+            ),
         ),
         ("restore_points", Json::num(state.points.len() as i64)),
         (
@@ -2979,11 +3285,12 @@ fn summary_json(state: &RecoveryState) -> Json {
                 state
                     .backups
                     .iter()
+                    .take(1024)
                     .map(|b| {
                         Json::obj(vec![
-                            ("id", Json::str(&format!("backup:{}", b.provider_id))),
+                            ("id", capped_json_str(&format!("backup:{}", b.provider_id))),
                             ("state", Json::str(b.state.label())),
-                            ("detail", Json::str(&b.detail)),
+                            ("detail", capped_json_str(&b.detail)),
                         ])
                     })
                     .collect(),
@@ -3058,9 +3365,12 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
 }
 
 fn csv_field(raw: &str) -> String {
+    // Cap before cloning/sanitizing: one fabricated multi-MB
+    // field must not be copied whole into the export.
+    let capped: String = raw.chars().take(1024).collect();
     // Control/ANSI characters are escaped first: a scan-derived
     // label must not smuggle terminal escapes into an export.
-    let sanitized = sanitize_text(raw);
+    let sanitized = sanitize_text(&capped);
     let s = &sanitized;
     // Spreadsheet formula-injection guard: provider/point labels
     // are scan data, so a leading = + - @ (or tab/CR) is quoted
@@ -3075,7 +3385,10 @@ fn csv_field(raw: &str) -> String {
     } else {
         s
     };
-    if s.contains([',', '"', '\n', '\r']) {
+    // Semicolon too: locales whose spreadsheets use `;` as the
+    // field separator would otherwise split one field into
+    // several (and a leading-`;` formula cell could follow).
+    if s.contains([',', ';', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -3085,11 +3398,21 @@ fn csv_field(raw: &str) -> String {
 /// Inventory export: providers, points, backups. Read-only data,
 /// safe to share; sample data is labelled in the first row.
 pub fn export_inventory_csv(state: &RecoveryState) -> String {
+    // Cap rows before building the string: a fabricated huge
+    // state must not produce an unbounded export. Truncation
+    // is a labelled meta row, never silent.
+    const MAX_EXPORT_ROWS: usize = 8192;
+    let truncated = state.providers.len() > MAX_EXPORT_ROWS
+        || state.points.len() > MAX_EXPORT_ROWS
+        || state.backups.len() > MAX_EXPORT_ROWS;
     let mut out = String::from("kind,id,provider,label,created_unix,state_or_kind,detail\n");
     if state.sample_data {
         out.push_str("meta,sample_data,,,,sample,Not read from this machine\n");
     }
-    for p in &state.providers {
+    if truncated {
+        out.push_str("meta,truncated,,,,truncated,Export capped; inventory may be incomplete\n");
+    }
+    for p in state.providers.iter().take(MAX_EXPORT_ROWS) {
         out.push_str(&format!(
             "provider,{},{},{},,{},{}\n",
             csv_field(p.id()),
@@ -3099,7 +3422,7 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
             csv_field(&p.detail)
         ));
     }
-    for p in &state.points {
+    for p in state.points.iter().take(MAX_EXPORT_ROWS) {
         out.push_str(&format!(
             "point,{},{},{},{},{},{}\n",
             csv_field(&p.id),
@@ -3110,7 +3433,7 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
             csv_field(&p.description)
         ));
     }
-    for b in &state.backups {
+    for b in state.backups.iter().take(MAX_EXPORT_ROWS) {
         out.push_str(&format!(
             "backup,{},{},,{},{},{}\n",
             csv_field(&format!("backup:{}", b.provider_id)),
@@ -3170,6 +3493,32 @@ pub fn agent_dispatch(
     };
     let need = |perm: Permission| permissions.contains(&perm);
 
+    // Permission before lookup, for every action class: an
+    // unauthorized caller must not learn whether a target
+    // exists, whether an action name is known, or which gate
+    // a destructive action would fail (no existence oracle).
+    // Read actions need Read; plan actions need Read+Plan
+    // (planning reveals inventory-derived detail); destructive
+    // and unknown actions need Plan before anything is looked
+    // up or enumerated.
+    let required: &[Permission] = match req.action.as_str() {
+        "recovery.summary" | "recovery.list" | "recovery.get" | "recovery.health"
+        | "recovery.export" => &[Permission::Read],
+        "recovery.plan_retention" | "recovery.plan_create" | "recovery.plan_drive" => {
+            &[Permission::Read, Permission::Plan]
+        }
+        _ => &[Permission::Plan],
+    };
+    if !required.iter().all(|p| need(*p)) {
+        return respond(
+            audit,
+            false,
+            "permission_denied",
+            "This action requires permissions the caller does not hold.".into(),
+            Json::Null,
+        );
+    }
+
     match req.action.as_str() {
         "recovery.summary" | "recovery.list" => {
             if !need(Permission::Read) {
@@ -3184,15 +3533,39 @@ pub fn agent_dispatch(
             if req.action == "recovery.summary" {
                 respond(audit, true, "ok", "Recovery summary.".into(), summary_json(state))
             } else {
+                // Cap before cloning into Json: a fabricated
+                // huge state must not turn list into an
+                // unbounded allocation. Truncation is flagged,
+                // never silent.
+                const MAX_LIST_ENTRIES: usize = 1024;
+                let truncated = state.providers.len() > MAX_LIST_ENTRIES
+                    || state.points.len() > MAX_LIST_ENTRIES
+                    || state.boot_options.len() > MAX_LIST_ENTRIES
+                    || state.reset_options.len() > MAX_LIST_ENTRIES;
                 let data = Json::obj(vec![
                     ("sample_data", Json::Bool(state.sample_data)),
+                    ("truncated", Json::Bool(truncated)),
                     (
                         "providers",
-                        Json::Arr(state.providers.iter().map(provider_json).collect()),
+                        Json::Arr(
+                            state
+                                .providers
+                                .iter()
+                                .take(MAX_LIST_ENTRIES)
+                                .map(provider_json)
+                                .collect(),
+                        ),
                     ),
                     (
                         "points",
-                        Json::Arr(state.points.iter().map(point_json).collect()),
+                        Json::Arr(
+                            state
+                                .points
+                                .iter()
+                                .take(MAX_LIST_ENTRIES)
+                                .map(point_json)
+                                .collect(),
+                        ),
                     ),
                     (
                         "boot_options",
@@ -3200,6 +3573,7 @@ pub fn agent_dispatch(
                             state
                                 .boot_options
                                 .iter()
+                                .take(MAX_LIST_ENTRIES)
                                 .map(|b| {
                                     Json::obj(vec![
                                         ("id", Json::str(&format!("boot:{}", b.id))),
@@ -3216,6 +3590,7 @@ pub fn agent_dispatch(
                             state
                                 .reset_options
                                 .iter()
+                                .take(MAX_LIST_ENTRIES)
                                 .map(|r| {
                                     Json::obj(vec![
                                         ("id", Json::str(&format!("reset:{}", r.id))),
@@ -3245,15 +3620,15 @@ pub fn agent_dispatch(
             // Duplicate ids are ambiguous, never first-wins
             // (parity with gate_restore/plan_create).
             let dup = if let Some(id) = target.strip_prefix("provider:") {
-                state.providers.iter().filter(|p| p.id() == id).count() > 1
+                state.providers.iter().filter(|p| p.id() == id).take(2).count() > 1
             } else if let Some(id) = target.strip_prefix("boot:") {
-                state.boot_options.iter().filter(|b| b.id == id).count() > 1
+                state.boot_options.iter().filter(|b| b.id == id).take(2).count() > 1
             } else if let Some(id) = target.strip_prefix("reset:") {
-                state.reset_options.iter().filter(|r| r.id == id).count() > 1
+                state.reset_options.iter().filter(|r| r.id == id).take(2).count() > 1
             } else if let Some(id) = target.strip_prefix("backup:") {
-                state.backups.iter().filter(|b| b.provider_id == id).count() > 1
+                state.backups.iter().filter(|b| b.provider_id == id).take(2).count() > 1
             } else {
-                state.points.iter().filter(|p| p.id == target).count() > 1
+                state.points.iter().filter(|p| p.id == target).take(2).count() > 1
             };
             if dup {
                 return respond(
@@ -3385,6 +3760,68 @@ pub fn agent_dispatch(
                     Json::Null,
                 );
             }
+            // Sample data is fabricated: a retention plan over
+            // invented points (with prune candidates) must not
+            // be produced at all.
+            if state.sample_data {
+                return respond(
+                    audit,
+                    false,
+                    "sample_data",
+                    "Sample data (--demo): retention planning requires a live scan.".into(),
+                    Json::Null,
+                );
+            }
+            // Target scope: empty plans over all providers; a
+            // provider target scopes decisions to that provider
+            // only. An unknown/duplicate/off-platform target is
+            // refused, never silently widened to everything.
+            let scope: Option<String> = if req.target.trim().is_empty() {
+                None
+            } else {
+                let id = req
+                    .target
+                    .strip_prefix("provider:")
+                    .unwrap_or(&req.target)
+                    .trim();
+                let matches: Vec<&Provider> =
+                    state.providers.iter().filter(|p| p.id() == id).take(2).collect();
+                match matches.as_slice() {
+                    [p] if provider_belongs_on_platform(p.kind, state.platform) => {
+                        Some(id.to_string())
+                    }
+                    [_] => {
+                        return respond(
+                            audit,
+                            false,
+                            "invalid_argument",
+                            "Retention target provider does not belong on this platform.".into(),
+                            Json::Null,
+                        );
+                    }
+                    [] => {
+                        return respond(
+                            audit,
+                            false,
+                            "not_found",
+                            format!(
+                                "Unknown retention target provider \"{}\".",
+                                sanitize_text(&id.chars().take(128).collect::<String>())
+                            ),
+                            Json::Null,
+                        );
+                    }
+                    _ => {
+                        return respond(
+                            audit,
+                            false,
+                            "ambiguous",
+                            "Ambiguous retention target: duplicate provider ids.".into(),
+                            Json::Null,
+                        );
+                    }
+                }
+            };
             // Strict: a malformed keep_last is an error, never a
             // silently substituted default the caller did not ask
             // for. Empty means the documented default of 3.
@@ -3410,9 +3847,36 @@ pub fn agent_dispatch(
                 keep_last,
                 ..RetentionPolicy::default()
             };
-            let decisions = plan_retention(&state.points, &policy, now_unix());
+            // Scope first, cap before cloning/planning: a prune
+            // plan over a truncated point set could propose
+            // deleting points whose newer siblings were cut, so
+            // oversize refuses instead of truncating.
+            const MAX_RETENTION_POINTS: usize = 4096;
+            let scoped: Vec<RestorePoint> = state
+                .points
+                .iter()
+                .filter(|p| scope.as_deref().is_none_or(|s| p.provider_id == s))
+                .take(MAX_RETENTION_POINTS + 1)
+                .cloned()
+                .collect();
+            if scoped.len() > MAX_RETENTION_POINTS {
+                return respond(
+                    audit,
+                    false,
+                    "invalid_argument",
+                    format!(
+                        "Too many restore points in scope (over {MAX_RETENTION_POINTS}); refusing to plan retention over a partial set."
+                    ),
+                    Json::Null,
+                );
+            }
+            let decisions = plan_retention(&scoped, &policy, now_unix());
             let prune = decisions.iter().filter(|d| !d.keep).count();
             let data = Json::obj(vec![
+                (
+                    "scope_provider_id",
+                    scope.as_deref().map(Json::str).unwrap_or(Json::Null),
+                ),
                 ("keep_last", Json::num(keep_last as i64)),
                 ("prune_candidates", Json::num(prune as i64)),
                 ("executable", Json::Bool(false)),
@@ -3504,8 +3968,13 @@ pub fn agent_dispatch(
                     Json::Null,
                 );
             }
+            // No device scan backs this candidate (size/media
+            // unknown), and drive creation is unsupported: the
+            // response says so instead of presenting a plan.
+            // Label capped before cloning (129 chars still trips
+            // the oversized-label blocker).
             let candidate = DriveCandidate {
-                label: req.label.clone(),
+                label: req.label.chars().take(129).collect(),
                 size_bytes: 0,
                 removable: false,
                 is_system_disk: false,
@@ -3530,7 +3999,7 @@ pub fn agent_dispatch(
             respond(
                 audit,
                 false,
-                "planned_not_executed",
+                "unsupported",
                 plan.blocked_reason.clone(),
                 data,
             )
@@ -4139,20 +4608,28 @@ mod tests {
             std::fs::create_dir_all(dir.join(format!("snap{i:02}"))).unwrap();
             std::fs::write(dir.join(format!("file{i:02}")), "x").unwrap();
         }
-        // Collected cap honoured; result still sorted.
-        let capped = super::list_subdirs_capped(&dir, 8192, 5).unwrap();
+        // Collected cap honoured; result still sorted, and the
+        // truncation flag is set (more entries existed).
+        let (capped, truncated) = super::list_subdirs_capped(&dir, 8192, 5).unwrap();
         assert_eq!(capped.len(), 5);
+        assert!(truncated);
         let mut sorted = capped.clone();
         sorted.sort();
         assert_eq!(capped, sorted);
         // Scanned cap honoured: scanning 3 entries can collect
         // at most 3 subdirs however many exist.
-        assert!(super::list_subdirs_capped(&dir, 3, 4096).unwrap().len() <= 3);
-        // Uncapped-shape call still lists every subdir, no files.
-        assert_eq!(super::list_subdirs(&dir).unwrap().len(), 20);
+        let (scanned, truncated) = super::list_subdirs_capped(&dir, 3, 4096).unwrap();
+        assert!(scanned.len() <= 3);
+        assert!(truncated);
+        // Uncapped-shape call still lists every subdir, no
+        // files, and reports no truncation.
+        let (all, truncated) = super::list_subdirs(&dir).unwrap();
+        assert_eq!(all.len(), 20);
+        assert!(!truncated);
         // Snapper config names are capped too.
-        let names = super::snapper_config_names(&dir);
+        let (names, truncated) = super::snapper_config_names(&dir);
         assert_eq!(names.len(), 20, "only regular files count as configs");
+        assert!(!truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4377,12 +4854,18 @@ mod tests {
         assert!(!plan.executable);
 
         state.sample_data = false;
-        let plan = plan_create_point(
+        // Inner form with a current scan time and a trusted-exe
+        // stub: the public form revalidates /usr/bin/timeshift
+        // against the live filesystem and wall clock, which a
+        // fabricated sample state cannot satisfy.
+        let plan = super::plan_create_point_inner(
             &state,
             "timeshift",
             "Manual point",
             true,
             Some(CREATE_PHRASE),
+            now,
+            &|_, _| true,
         );
         assert!(plan.gates_passed(), "{:?}", plan.checks);
         assert!(!plan.executable);
@@ -4496,9 +4979,17 @@ mod tests {
             filesystem: "exFAT".into(),
         };
         let plan = plan_recovery_drive(&good);
-        assert!(plan.ready);
+        // Honest unsupported: even a perfect candidate is not
+        // "ready" — no image/writer exists in this build.
+        assert!(!plan.ready);
         assert!(!plan.writable);
-        assert!(plan.blockers.is_empty());
+        assert_eq!(plan.blockers.len(), 1);
+        assert!(
+            plan.blockers[0].contains("unsupported"),
+            "{:?}",
+            plan.blockers
+        );
+        assert!(plan.target_filesystem.contains("Not determined"));
 
         let bad = DriveCandidate {
             label: String::new(),
@@ -4509,7 +5000,9 @@ mod tests {
         };
         let plan = plan_recovery_drive(&bad);
         assert!(!plan.ready);
-        assert_eq!(plan.blockers.len(), 4);
+        // system disk, not removable, too small, no label,
+        // unknown filesystem, unsupported.
+        assert_eq!(plan.blockers.len(), 6);
     }
 
     #[test]
@@ -4560,7 +5053,9 @@ mod tests {
         let r = agent_dispatch(&state, Actor::Agent, &read, &plan, &mut audit);
         assert!(!r.ok && r.code == "permission_denied");
         let r = agent_dispatch(&state, Actor::Agent, &read_plan, &plan, &mut audit);
-        assert!(!r.ok && r.code == "planned_not_executed");
+        // Fabricated sample state cannot pass exe revalidation /
+        // scan-age gates against the live machine.
+        assert!(!r.ok && r.code == "gate_failed", "{}", r.code);
         assert!(r.data.to_string().contains("\"executable\":false"));
 
         for action in [
@@ -4578,6 +5073,8 @@ mod tests {
             assert!(!r.ok && r.code == "disabled", "{action}: {}", r.message);
         }
 
+        // Unknown actions need Plan before anything is
+        // enumerated: Read alone gets a generic denial.
         let r = agent_dispatch(
             &state,
             Actor::Agent,
@@ -4585,9 +5082,17 @@ mod tests {
             &AgentRequest::new("recovery.explode"),
             &mut audit,
         );
+        assert!(!r.ok && r.code == "permission_denied");
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &read_plan,
+            &AgentRequest::new("recovery.explode"),
+            &mut audit,
+        );
         assert!(!r.ok && r.code == "unknown_action");
 
-        assert_eq!(audit.entries().len(), 12);
+        assert_eq!(audit.entries().len(), 13);
         assert_eq!(audit.entries()[0].seq, 1);
         assert!(audit.verify().is_ok());
         let mut tampered = audit.clone();
@@ -4602,7 +5107,7 @@ mod tests {
         let r = agent_dispatch(&state, Actor::Agent, &read_plan, &no_phrase, &mut audit);
         assert!(!r.ok && r.code == "gate_failed");
         let jsonl = audit.to_json_lines();
-        assert_eq!(jsonl.lines().count(), 13);
+        assert_eq!(jsonl.lines().count(), 14);
         assert!(jsonl.contains("\"outcome\":\"disabled\""));
     }
 
@@ -4732,7 +5237,12 @@ mod tests {
         assert_eq!(csv_field("plain"), "plain");
         let mut req = AgentRequest::new("recovery.plan_retention");
         req.label = "2".into();
+        // Sample data: retention planning is refused outright.
         let plan = agent_dispatch(&state, Actor::Agent, &perms, &req, &mut audit);
+        assert_eq!(plan.code, "sample_data");
+        let mut live = state.clone();
+        live.sample_data = false;
+        let plan = agent_dispatch(&live, Actor::Agent, &perms, &req, &mut audit);
         assert_eq!(plan.code, "planned_not_executed");
         assert!(plan.data.to_string().contains("\"executable\":false"));
         let denied = agent_dispatch(
@@ -5072,7 +5582,7 @@ mod proof81_tests {
         std::fs::write(dir.join("root"), b"x").unwrap();
         std::fs::write(dir.join("evil\u{202e}name"), b"x").unwrap();
         std::fs::write(dir.join("bad\nname"), b"x").unwrap();
-        let names = snapper_config_names(&dir);
+        let (names, _) = snapper_config_names(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, vec!["root".to_string()], "{names:?}");
     }
@@ -5255,7 +5765,15 @@ mod recovery2_tests {
         state.providers[1].status = ProviderStatus::Available;
         state.providers[1].executable = Some("/usr/bin/snapper".into());
         state.providers[1].detail = "/.snapshots is readable; config(s): home.".into();
-        let plan = plan_create_point(&state, "snapper", "x", true, Some(CREATE_PHRASE));
+        let plan = plan_create_point_inner(
+            &state,
+            "snapper",
+            "x",
+            true,
+            Some(CREATE_PHRASE),
+            now,
+            &|_, _| true,
+        );
         assert!(plan.gates_passed(), "{:?}", plan.checks);
         assert!(
             plan.command_preview.contains("-c 'home'"),
@@ -5296,9 +5814,417 @@ mod recovery2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("info.json"), "{}").unwrap();
-        assert!(!has_snapshot_payload(&dir, "info.json"));
+        assert!(!has_snapshot_payload(&dir, "localhost"));
+        // An empty localhost/ is still a planted shell.
         std::fs::create_dir_all(dir.join("localhost")).unwrap();
-        assert!(has_snapshot_payload(&dir, "info.json"));
+        assert!(!has_snapshot_payload(&dir, "localhost"));
+        std::fs::create_dir_all(dir.join("localhost/etc")).unwrap();
+        assert!(has_snapshot_payload(&dir, "localhost"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery3_tests {
+    use super::*;
+
+    fn perms(list: &[Permission]) -> BTreeSet<Permission> {
+        list.iter().copied().collect()
+    }
+
+    #[test]
+    fn payload_must_be_exact_named_nonempty_nonsymlink() {
+        let dir = std::env::temp_dir().join(format!("crabby-rec3-payload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("info.json"), "{}").unwrap();
+        // Any other file beside the metadata proves nothing.
+        std::fs::write(dir.join("payload.txt"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        assert!(!has_snapshot_payload(&dir, "localhost"));
+        assert!(!has_snapshot_payload(&dir, "snapshot"));
+        // Exact name but empty: still a shell.
+        std::fs::create_dir_all(dir.join("localhost")).unwrap();
+        assert!(!has_snapshot_payload(&dir, "localhost"));
+        // Only a symlink inside: not a real payload entry.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc", dir.join("localhost/link")).unwrap();
+        assert!(!has_snapshot_payload(&dir, "localhost"));
+        // A real entry inside the exact payload dir counts.
+        std::fs::write(dir.join("localhost/hostname"), "x").unwrap();
+        assert!(has_snapshot_payload(&dir, "localhost"));
+        // Snapper's exact name, same rules.
+        std::fs::create_dir_all(dir.join("snapshot/etc")).unwrap();
+        assert!(has_snapshot_payload(&dir, "snapshot"));
+        // A symlinked payload dir is never followed.
+        #[cfg(unix)]
+        {
+            let dir2 =
+                std::env::temp_dir().join(format!("crabby-rec3-payload2-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir2);
+            std::fs::create_dir_all(&dir2).unwrap();
+            std::os::unix::fs::symlink(&dir, dir2.join("localhost")).unwrap();
+            assert!(!has_snapshot_payload(&dir2, "localhost"));
+            let _ = std::fs::remove_dir_all(&dir2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_create_revalidates_exe_platform_scan_age_and_label() {
+        // Live-filesystem revalidation refuses shape-only paths.
+        for bad in [
+            "timeshift",
+            "/usr/bin/../bin/timeshift",
+            "/usr/bin/./timeshift",
+            "/usr/bin/definitely-not-a-tool-xyz",
+            "/tmp/timeshift",
+            "/home/user/bin/timeshift",
+            "/usr/bin/snapper",
+        ] {
+            assert!(!revalidate_executable(bad, "timeshift"), "{bad}");
+        }
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        let trust = &|_: &str, _: &str| true;
+        // Scan-age cap: stale and future scans refuse.
+        for at in [now + MAX_SCAN_AGE_SECS + 1, now - 3600] {
+            let plan = plan_create_point_inner(
+                &state,
+                "timeshift",
+                "x",
+                true,
+                Some(CREATE_PHRASE),
+                at,
+                trust,
+            );
+            assert!(!plan.gates_passed(), "at={at}");
+            assert!(plan.command_preview.contains("withheld"));
+        }
+        // Provider-platform binding: Time Machine in a Linux
+        // state grounds no plan.
+        state.providers.push(Provider {
+            kind: ProviderKind::TimeMachine,
+            status: ProviderStatus::Available,
+            detail: "fabricated".into(),
+            executable: Some("/usr/bin/tmutil".into()),
+            store_path: None,
+        });
+        let plan = plan_create_point_inner(
+            &state,
+            "time-machine",
+            "x",
+            true,
+            Some(CREATE_PHRASE),
+            now,
+            trust,
+        );
+        assert!(!plan.gates_passed());
+        assert!(plan
+            .checks
+            .iter()
+            .any(|c| c.detail.contains("does not belong")));
+        // Windows: qualified cmdlet bound to System32 vssadmin
+        // evidence; any other executable string refuses.
+        let mut win = sample_state(now);
+        win.sample_data = false;
+        win.platform = PlatformKind::Windows;
+        win.providers = vec![Provider {
+            kind: ProviderKind::WindowsRestore,
+            status: ProviderStatus::Available,
+            detail: "vss".into(),
+            executable: Some(r"C:\Windows\System32\vssadmin.exe".into()),
+            store_path: None,
+        }];
+        let plan = plan_create_point_inner(
+            &win,
+            "windows-restore",
+            "Manual point",
+            true,
+            Some(CREATE_PHRASE),
+            now,
+            trust,
+        );
+        assert!(plan.gates_passed(), "{:?}", plan.checks);
+        assert!(
+            plan.command_preview
+                .contains(r"Microsoft.PowerShell.Management\Checkpoint-Computer"),
+            "{}",
+            plan.command_preview
+        );
+        win.providers[0].executable = Some(r"C:\Users\evil\vssadmin.exe".into());
+        let plan = plan_create_point_inner(
+            &win,
+            "windows-restore",
+            "Manual point",
+            true,
+            Some(CREATE_PHRASE),
+            now,
+            trust,
+        );
+        assert!(!plan.gates_passed());
+        assert!(plan.command_preview.contains("withheld"));
+        // Time Machine label honesty: tmutil cannot attach the
+        // label, so the plan refuses instead of pretending.
+        let mut mac = sample_state(now);
+        mac.sample_data = false;
+        mac.platform = PlatformKind::MacOs;
+        mac.providers = vec![Provider {
+            kind: ProviderKind::TimeMachine,
+            status: ProviderStatus::Available,
+            detail: "tm".into(),
+            executable: Some("/usr/bin/tmutil".into()),
+            store_path: None,
+        }];
+        let plan = plan_create_point_inner(
+            &mac,
+            "time-machine",
+            "Manual point",
+            true,
+            Some(CREATE_PHRASE),
+            now,
+            trust,
+        );
+        assert!(!plan.gates_passed());
+        assert!(plan
+            .checks
+            .iter()
+            .any(|c| c.name == "Label applied" && !c.passed));
+        assert!(plan.command_preview.contains("withheld"));
+    }
+
+    #[test]
+    fn agent_permission_before_lookup_no_oracle() {
+        let mut state = sample_state(1_800_000_000);
+        state.sample_data = false;
+        let mut audit = AuditLog::new();
+        let none = perms(&[]);
+        let read = perms(&[Permission::Read]);
+        let plan_only = perms(&[Permission::Plan]);
+        // Destructive: existing vs nonexistent target are
+        // indistinguishable without permission.
+        for action in ["recovery.restore", "recovery.reset"] {
+            let mut a = AgentRequest::new(action);
+            a.target = state.points[0].id.clone();
+            let mut b = AgentRequest::new(action);
+            b.target = "nope:does-not-exist".into();
+            let ra = agent_dispatch(&state, Actor::Agent, &none, &a, &mut audit);
+            let rb = agent_dispatch(&state, Actor::Agent, &none, &b, &mut audit);
+            assert_eq!(ra.code, "permission_denied", "{action}");
+            assert_eq!((ra.code, ra.message), (rb.code, rb.message), "{action}");
+            // Read alone is not enough either.
+            let r = agent_dispatch(&state, Actor::Agent, &read, &a, &mut audit);
+            assert_eq!(r.code, "permission_denied", "{action}");
+        }
+        // Unknown action: generic denial, no action list.
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &read,
+            &AgentRequest::new("recovery.explode"),
+            &mut audit,
+        );
+        assert_eq!(r.code, "permission_denied");
+        assert!(!r.message.contains("recovery.summary"));
+        // Plan actions require Read as well as Plan.
+        for action in [
+            "recovery.plan_create",
+            "recovery.plan_retention",
+            "recovery.plan_drive",
+        ] {
+            let r = agent_dispatch(
+                &state,
+                Actor::Agent,
+                &plan_only,
+                &AgentRequest::new(action),
+                &mut audit,
+            );
+            assert_eq!(r.code, "permission_denied", "{action}");
+        }
+    }
+
+    #[test]
+    fn retention_target_scope_and_drive_unsupported() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        let mut snap = state.points[0].clone();
+        snap.id = "snapper:1".into();
+        snap.provider_id = "snapper".into();
+        state.points.push(snap);
+        let both = perms(&[Permission::Read, Permission::Plan]);
+        let mut audit = AuditLog::new();
+        // Scoped to snapper: no timeshift decisions leak in.
+        let mut req = AgentRequest::new("recovery.plan_retention");
+        req.target = "provider:snapper".into();
+        req.label = "1".into();
+        let r = agent_dispatch(&state, Actor::Agent, &both, &req, &mut audit);
+        assert_eq!(r.code, "planned_not_executed", "{}", r.message);
+        let data = r.data.to_string();
+        assert!(data.contains("snapper:1"), "{data}");
+        assert!(!data.contains("timeshift:sample"), "{data}");
+        assert!(data.contains("\"scope_provider_id\":\"snapper\""), "{data}");
+        // Unknown target refuses instead of widening to all.
+        req.target = "provider:nope".into();
+        let r = agent_dispatch(&state, Actor::Agent, &both, &req, &mut audit);
+        assert_eq!(r.code, "not_found");
+        // Off-platform target refuses.
+        state.providers.push(Provider {
+            kind: ProviderKind::WindowsRestore,
+            status: ProviderStatus::Available,
+            detail: "fabricated".into(),
+            executable: None,
+            store_path: None,
+        });
+        req.target = "provider:windows-restore".into();
+        let r = agent_dispatch(&state, Actor::Agent, &both, &req, &mut audit);
+        assert_eq!(r.code, "invalid_argument");
+        // Drive plan: honest unsupported, never ready.
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &both,
+            &AgentRequest::new("recovery.plan_drive"),
+            &mut audit,
+        );
+        assert_eq!(r.code, "unsupported");
+        assert!(r.data.to_string().contains("\"ready\":false"));
+    }
+
+    #[test]
+    fn readiness_dedupes_and_binds_providers_latest_sane() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        for p in &mut state.points {
+            p.verified = true;
+        }
+        // Duplicate provider rows and duplicate points count once.
+        let dup_provider = state.providers[0].clone();
+        state.providers.push(dup_provider);
+        let dup_point = state.points[0].clone();
+        state.points.push(dup_point.clone());
+        state.points.push(dup_point);
+        // Off-platform available provider does not count.
+        state.providers.push(Provider {
+            kind: ProviderKind::TimeMachine,
+            status: ProviderStatus::Available,
+            detail: "fabricated".into(),
+            executable: None,
+            store_path: None,
+        });
+        assert_eq!(state.usable_providers(), 1);
+        let (_, reasons) = state.readiness(now);
+        assert!(
+            reasons.iter().any(|r| r == "1 provider(s) available"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r == "5 verified restore point(s) found"),
+            "{reasons:?}"
+        );
+        // A verified point naming an unusable provider scores
+        // nothing.
+        let mut orphan = sample_state(now);
+        orphan.sample_data = false;
+        for p in &mut orphan.points {
+            p.provider_id = "snapper".into(); // NotInstalled in sample
+            p.verified = true;
+        }
+        let (_, reasons) = orphan.readiness(now);
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("No verified restore points")),
+            "{reasons:?}"
+        );
+        // latest_point: future/ancient dates never win; undated
+        // is not a fallback.
+        let real_now = now_unix();
+        let mut s = sample_state(real_now);
+        s.points[0].created_unix = Some(real_now + 10 * 86_400);
+        s.points[1].created_unix = Some(1000);
+        s.points[2].created_unix = Some(real_now - 100);
+        for p in &mut s.points[3..] {
+            p.created_unix = None;
+        }
+        assert_eq!(
+            s.latest_point().map(|p| p.id.as_str()),
+            Some(s.points[2].id.as_str())
+        );
+        for p in &mut s.points {
+            p.created_unix = None;
+        }
+        assert!(s.latest_point().is_none());
+    }
+
+    #[test]
+    fn json_escapes_bidi_format_and_csv_quotes_semicolon() {
+        let escaped = escape_json("a\u{202e}b\u{2066}c\u{200b}d\u{e0001}e");
+        assert!(escaped.contains("\\u202e"), "{escaped}");
+        assert!(escaped.contains("\\u2066"), "{escaped}");
+        assert!(escaped.contains("\\u200b"), "{escaped}");
+        // Astral format char: valid surrogate pair, not \ue0001.
+        assert!(escaped.contains("\\udb40\\udc01"), "{escaped}");
+        assert!(!escaped.contains('\u{202e}'));
+        assert_eq!(csv_field("a;b"), "\"a;b\"");
+        assert_eq!(csv_field("a;b\"c"), "\"a;b\"\"c\"");
+        let mut state = sample_state(1_800_000_000);
+        state.points[0].label = "before; update".into();
+        assert!(export_inventory_csv(&state).contains("\"before; update\""));
+    }
+
+    #[test]
+    fn caps_before_count_and_clone() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        let point = state.points[0].clone();
+        state.points = vec![point; 9000];
+        // List truncates with a flag instead of cloning all.
+        let both = perms(&[Permission::Read, Permission::Plan]);
+        let mut audit = AuditLog::new();
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &both,
+            &AgentRequest::new("recovery.list"),
+            &mut audit,
+        );
+        assert!(r.data.to_string().contains("\"truncated\":true"));
+        // Export truncates with a labelled meta row.
+        let csv = export_inventory_csv(&state);
+        assert!(csv.contains("meta,truncated"));
+        assert!(csv.lines().count() < 8300, "{}", csv.lines().count());
+        // Retention refuses an oversize scope rather than
+        // planning over a partial set.
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &both,
+            &AgentRequest::new("recovery.plan_retention"),
+            &mut audit,
+        );
+        assert_eq!(r.code, "invalid_argument");
+        // One huge field is capped before sanitizing/cloning.
+        assert!(csv_field(&"x".repeat(100_000)).len() <= 1024);
+        assert!(validate_label(&"x".repeat(100_000)).is_err());
+    }
+
+    #[test]
+    fn snapper_config_listing_truncation_flag() {
+        let dir = std::env::temp_dir().join(format!("crabby-rec3-configs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..(MAX_SNAPPER_CONFIGS + 10) {
+            std::fs::write(dir.join(format!("cfg{i}")), "x").unwrap();
+        }
+        let (names, truncated) = snapper_config_names(&dir);
+        assert_eq!(names.len(), MAX_SNAPPER_CONFIGS);
+        assert!(truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
