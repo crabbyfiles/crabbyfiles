@@ -250,6 +250,12 @@ pub fn fuzzy_rank(query: &str, candidates: &[String], limit: usize) -> Vec<(usiz
         if cand_chars > MAX_CANDIDATE_CHARS || query_chars > MAX_QUERY_CHARS {
             continue;
         }
+        // Shorter than the query: fuzzy_match refuses before
+        // any DP, so charging cells starved later candidates
+        // for work never done (proof32, cf. proof26).
+        if cand_chars < query_chars {
+            continue;
+        }
         cells = cells.saturating_add(query_chars.saturating_mul(cand_chars));
         if cells > MAX_RANK_DP_CELLS {
             break;

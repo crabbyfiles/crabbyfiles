@@ -550,8 +550,20 @@ pub fn scan_annotations(text: &str, options: &AnnotationOptions) -> AnnotationRe
                 i += 1;
             }
             // Whole word on the left too: `_TODO` / `1TODO`
-            // tokenise starting at the T but are glued.
-            if start > 0 && is_word_byte(bytes[start - 1]) {
+            // tokenise starting at the T but are glued. The
+            // neighbour checks are char-based: byte checks
+            // treated the UTF-8 bytes of `é` as a boundary,
+            // so `éTODO` / `TODOé` counted as whole words
+            // (proof32).
+            let glued_left = line[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let glued_right = line[i..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if glued_left || glued_right {
                 continue;
             }
             let word = &line[start..i];

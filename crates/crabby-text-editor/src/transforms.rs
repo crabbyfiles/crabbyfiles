@@ -726,7 +726,18 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
             return false;
         }
         let prev = text[..i].chars().next_back().unwrap_or(' ');
-        prev.is_alphanumeric() || prev == '_' || prev == '.'
+        if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+            return true;
+        }
+        // Exponent digits: in `1e-5` the `5` follows '-', but
+        // it is part of a scientific-notation literal, not a
+        // standalone token (proof32). (`a-1` still adjusts:
+        // no digit before the e/E there.)
+        if matches!(prev, '-' | '+') && i >= 3 {
+            let b = text.as_bytes();
+            return matches!(b[i - 2], b'e' | b'E') && b[i - 3].is_ascii_digit();
+        }
+        false
     };
     let mut tokens = Vec::new();
     let mut i = 0usize;

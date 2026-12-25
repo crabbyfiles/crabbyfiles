@@ -406,7 +406,14 @@ pub fn parse_headings(text: &str) -> Vec<Heading> {
                     && matches!(trimmed[digits..].chars().next(), Some('.' | ')'))
                     && trimmed[digits + 1..].starts_with([' ', '\t'])
             };
+        // An underline/thematic-break line itself is never a
+        // setext title: "---" after a blank line followed by
+        // "===" became a heading titled "---" (proof32).
+        let thematic = trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '*') || trimmed.chars().all(|c| c == '_'));
         prev_was_text = !trimmed.is_empty()
+            && setext_level.is_none()
+            && !thematic
             && line.len() - line.trim_start_matches(' ').len() <= 3
             && !list_item
             && !trimmed.starts_with(['>', '|']);
@@ -791,10 +798,13 @@ pub fn shift_section_level(
     heading_line: usize,
     delta: isize,
 ) -> Option<(String, usize)> {
+    // Validate the target even for delta == 0: a no-op shift
+    // of a heading that does not exist is not a success
+    // (proof32).
+    let (start, end) = section_range(text, heading_line)?;
     if delta == 0 {
         return Some((text.to_string(), 0));
     }
-    let (start, end) = section_range(text, heading_line)?;
     let headings = parse_headings(text);
     let in_section: Vec<&Heading> = headings
         .iter()

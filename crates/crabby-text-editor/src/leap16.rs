@@ -2415,7 +2415,24 @@ pub fn parse_range(input: &str) -> Result<VersionRange, String> {
                 });
             }
         } else {
-            for token in branch.split_whitespace() {
+            // node-semver allows whitespace between an
+            // operator and its version (`>= 1.2.3`, proof32):
+            // merge a lone operator token with the next one.
+            let raw_tokens: Vec<&str> = branch.split_whitespace().collect();
+            let mut tokens: Vec<String> = Vec::new();
+            let mut ti = 0usize;
+            while ti < raw_tokens.len() {
+                if matches!(raw_tokens[ti], ">=" | "<=" | ">" | "<" | "=" | "~" | "^")
+                    && ti + 1 < raw_tokens.len()
+                {
+                    tokens.push(format!("{}{}", raw_tokens[ti], raw_tokens[ti + 1]));
+                    ti += 2;
+                } else {
+                    tokens.push(raw_tokens[ti].to_string());
+                    ti += 1;
+                }
+            }
+            for token in &tokens {
                 set.extend(expand_comparator(token)?);
                 if set.len() > MAX_RANGE_COMPARATORS {
                     return Err("too many comparators in range".to_string());

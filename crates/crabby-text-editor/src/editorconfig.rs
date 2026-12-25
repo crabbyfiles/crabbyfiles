@@ -540,7 +540,12 @@ pub fn resolve_editorconfig(
     for (dir, text) in files_nearest_first {
         let dir = dir.replace('\\', "/");
         let dir = dir.trim_end_matches('/');
-        let rel = if dir.is_empty() {
+        let rel = if dir == "." {
+            // "." (or "./", trimmed above) is the project
+            // root for a relative target; it was skipped
+            // entirely (proof32).
+            Some(target.trim_start_matches("./").to_string())
+        } else if dir.is_empty() {
             // A config in "/" (trimmed to "") anchors its
             // patterns at the root: the relative path of
             // "/src/main.rs" is "src/main.rs", not the

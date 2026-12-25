@@ -250,7 +250,15 @@ impl ColumnSelection {
                     line
                 };
                 let start = offset + byte_at_visual_col(content, rect.left, self.tab_width, false);
-                let end = offset + byte_at_visual_col(content, rect.right, self.tab_width, true);
+                // A caret block (left == right) inside a wide
+                // char/tab snapped left to the scalar start
+                // and right to its end, extracting/deleting
+                // it (proof32): zero width means empty range.
+                let end = if rect.left == rect.right {
+                    start
+                } else {
+                    offset + byte_at_visual_col(content, rect.right, self.tab_width, true)
+                };
                 out.push((i, start, end.max(start)));
             }
             offset += line.len() + 1;

@@ -3232,6 +3232,12 @@ pub fn validate_uri(uri: &Uri) -> Result<(), UriError> {
     if !component_ok(&uri.path, ":@/") {
         return Err(uerr("invalid characters in URI path"));
     }
+    // Without an authority a path may not start with "//":
+    // serialising it would emit "//host/..." which reparses
+    // with an authority the struct never had (proof32).
+    if uri.authority.is_none() && uri.path.starts_with("//") {
+        return Err(uerr("URI path starting with '//' requires an authority"));
+    }
     // A relative path's first segment may not contain ':'.
     if uri.scheme.is_none() && uri.authority.is_none() {
         let first = uri.path.split('/').next().unwrap_or("");

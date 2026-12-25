@@ -757,7 +757,7 @@ pub fn check_schema(schema: &JsonValue) -> Vec<SchemaIssue> {
             if kind == "X" {
                 for pair in "minLength:maxLength minItems:maxItems minProperties:maxProperties minContains:maxContains minimum:maximum".split_whitespace() {
                     let (lo, hi) = pair.split_once(':').unwrap_or((pair, pair));
-                    let bounds = (get(lo).and_then(|v| v.as_f64()), get(hi).and_then(|v| v.as_f64()));
+                    let bounds = (get(lo).and_then(num_ext), get(hi).and_then(num_ext));
                     if let (Some(a), Some(b)) = bounds {
                         when!(a > b, flag(lo, "minimum exceeds maximum"));
                     }
@@ -777,8 +777,12 @@ pub fn check_schema(schema: &JsonValue) -> Vec<SchemaIssue> {
                 "E" => as_arr(v).is_none_or(|a| a.is_empty()),
                 "R" => strs(v).is_none_or(|names| names.iter().enumerate().any(|(i, n)| names[..i].contains(n))),
                 "U" => uint(v).is_none(),
-                "M" => v.as_f64().is_none_or(|d| d <= 0.0),
-                "N" => v.as_f64().is_none() && !(k.starts_with("exclusive") && matches!(v, V::Bool(_))),
+                // num_ext, not as_f64: a huge finite bound
+                // (1e999) is a valid number the validator
+                // enforces; as_f64 filtered it to None and
+                // check_schema called it malformed (proof32).
+                "M" => num_ext(v).is_none_or(|d| d <= 0.0),
+                "N" => num_ext(v).is_none() && !(k.starts_with("exclusive") && matches!(v, V::Bool(_))),
                 "P" => v.as_str().is_none_or(|p| Regex::new(p).is_err()),
                 "F" => v.as_str().is_none_or(|f| !listed(FORMATS, f)),
                 "L" => v.as_str().is_none_or(|r| resolve(schema, r).is_err()),

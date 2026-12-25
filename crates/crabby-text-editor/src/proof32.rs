@@ -59,7 +59,11 @@ mod tests {
         // back through the mismatch path).
         let text = format!("([)]{}{}", "(".repeat(4096), "]".repeat(500_000));
         let t = Instant::now();
-        let _ = repair(&text, &DiagnoseOptions::default(), RepairStrategy::InsertClosers);
+        let _ = repair(
+            &text,
+            &DiagnoseOptions::default(),
+            RepairStrategy::InsertClosers,
+        );
         assert_fast(t, "brackets repair mismatch flood");
     }
 
@@ -340,13 +344,25 @@ mod tests {
         // order and rejected the crate's own canonical output.
         let bytes = [0xa2, 0x19, 0x03, 0xe8, 0x02, 0x61, 0x61, 0x01];
         assert!(
-            cbor_decode_with(&bytes, CborOptions { strict_canonical: true }).is_ok(),
+            cbor_decode_with(
+                &bytes,
+                CborOptions {
+                    strict_canonical: true
+                }
+            )
+            .is_ok(),
             "canonical bytewise order rejected"
         );
         // Guard: the reverse (non-canonical) order is refused.
         let bytes = [0xa2, 0x61, 0x61, 0x01, 0x19, 0x03, 0xe8, 0x02];
         assert!(
-            cbor_decode_with(&bytes, CborOptions { strict_canonical: true }).is_err(),
+            cbor_decode_with(
+                &bytes,
+                CborOptions {
+                    strict_canonical: true
+                }
+            )
+            .is_err(),
             "non-canonical order accepted"
         );
     }

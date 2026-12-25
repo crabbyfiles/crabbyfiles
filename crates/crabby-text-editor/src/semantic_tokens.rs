@@ -662,16 +662,34 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
         // Numbers.
         if b.is_ascii_digit() {
             let mut j = i;
+            // Radix literals have no exponent sign to absorb.
+            let radix = bytes[i] == b'0'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| matches!(c, b'x' | b'X' | b'b' | b'B' | b'o' | b'O'));
             while j < bytes.len()
                 && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_'))
             {
                 if bytes[j] == b'.'
                     && bytes
                         .get(j + 1)
-                        .map(|c| c.is_ascii_alphabetic() || *c == b'_')
+                        .map(|c| c.is_ascii_alphabetic() || *c == b'_' || *c == b'.')
                         .unwrap_or(false)
                 {
+                    // `1.foo()` method call and `1..2` range:
+                    // the dot is not part of the number
+                    // (proof32).
                     break;
+                }
+                // Exponent sign: `1e-5` is one number token,
+                // not number/operator/number (proof32).
+                if !radix
+                    && matches!(bytes[j], b'e' | b'E')
+                    && bytes.get(j + 1).is_some_and(|c| matches!(c, b'-' | b'+'))
+                    && bytes.get(j + 2).is_some_and(u8::is_ascii_digit)
+                {
+                    j += 2;
+                    continue;
                 }
                 j += 1;
             }

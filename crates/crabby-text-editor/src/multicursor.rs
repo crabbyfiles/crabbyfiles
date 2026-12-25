@@ -329,10 +329,20 @@ impl MultiCursor {
         } else {
             Selection::caret(doc.offset_of(target, col))
         };
+        let before = self.sels.len();
+        let prev_primary = self.primary;
         self.sels.push(sel);
         self.goal_cols.push(Some(col));
         self.primary = self.sels.len() - 1;
         self.normalize(doc);
+        if self.sels.len() == before {
+            // The spawn landed inside an existing selection
+            // and was absorbed: reporting success was a
+            // false-ready (proof32).
+            self.primary = prev_primary.min(self.sels.len().saturating_sub(1));
+            self.sync(doc);
+            return false;
+        }
         doc.break_coalesce();
         self.sync(doc);
         true
