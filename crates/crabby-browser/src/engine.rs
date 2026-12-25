@@ -18163,6 +18163,82 @@ fn is_interim_status(status: u16) -> bool {
     (100..200).contains(&status) && status != 101
 }
 
+/// How a response's Transfer-Encoding fields frame its body.
+enum TransferFraming {
+    /// No transfer coding: Content-Length or EOF frames it.
+    Absent,
+    /// The sole coding is `chunked`: chunked framing, and any
+    /// Content-Length is ignored (RFC 9112 section 6.3).
+    Chunked,
+    /// A coding this client cannot undo, with the reason.
+    Unsupported(String),
+}
+
+/// Classify Transfer-Encoding field values as one combined
+/// list (RFC 9112 section 6.1: repeated fields combine in
+/// order, exactly as one comma list). Each element must be a
+/// bare transfer-coding token: this client advertises no
+/// transfer codings and implements only `chunked`, so an
+/// unknown coding (`chunked2`, `gzip`), `chunked` anywhere
+/// but alone (`chunked, gzip` is not chunked-framed on the
+/// wire; `gzip, chunked` would still be gzip-encoded after
+/// dechunking), a parameterised coding, or a non-token
+/// element is rejected outright. Rejecting beats the
+/// alternatives: EOF framing would deliver still-encoded
+/// bytes as the body, and guessing at framing an intermediary
+/// might read differently is the response-smuggling shape.
+/// Empty list elements are ignored (RFC 9110 section 5.6.1),
+/// so an all-empty field list frames like no field at all.
+fn transfer_framing<'a>(values: impl Iterator<Item = &'a str>) -> TransferFraming {
+    let mut codings: Vec<String> = Vec::new();
+    for value in values {
+        for element in value.split(',') {
+            let coding = element.trim_ascii().to_ascii_lowercase();
+            if !coding.is_empty() {
+                codings.push(coding);
+            }
+        }
+    }
+    if codings.is_empty() {
+        return TransferFraming::Absent;
+    }
+    // transfer-coding is a token (RFC 9110 section 5.6.2);
+    // anything else (spaces, parameters, separators) is not a
+    // coding to interpret leniently.
+    let is_token = |coding: &str| {
+        coding.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    };
+    if codings == ["chunked"] {
+        TransferFraming::Chunked
+    } else if let Some(bad) = codings.iter().find(|coding| !is_token(coding)) {
+        TransferFraming::Unsupported(format!("invalid Transfer-Encoding coding: {bad:?}"))
+    } else {
+        TransferFraming::Unsupported(format!(
+            "unsupported Transfer-Encoding: {}",
+            codings.join(", ")
+        ))
+    }
+}
+
 /// Is `raw` a complete HTTP response (headers plus a body that
 /// satisfies Content-Length or the chunked terminator)?
 fn response_complete(raw: &[u8]) -> bool {
@@ -18190,12 +18266,30 @@ fn response_complete(raw: &[u8]) -> bool {
         return true;
     }
     let body_len = raw.len() - (split + 4);
-    if head.contains("transfer-encoding:") && head.contains("chunked") {
-        // Terminal chunk, with or without trailers.
-        let body = &raw[split + 4..];
-        return body.ends_with(b"\r\n0\r\n\r\n")
-            || body.starts_with(b"0\r\n\r\n")
-            || body.windows(5).any(|w| w == b"\r\n0\r\n") && body.ends_with(b"\r\n\r\n");
+    // Same token classification as `parse_http_response`,
+    // over the actual Transfer-Encoding fields: "chunked"
+    // inside some other field's value is not framing, and a
+    // lookalike coding (`chunked2`) is not chunked either.
+    let framing = transfer_framing(head.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim_ascii()
+            .eq_ignore_ascii_case("transfer-encoding")
+            .then_some(value)
+    }));
+    match framing {
+        TransferFraming::Chunked => {
+            // Terminal chunk, with or without trailers.
+            let body = &raw[split + 4..];
+            return body.ends_with(b"\r\n0\r\n\r\n")
+                || body.starts_with(b"0\r\n\r\n")
+                || body.windows(5).any(|w| w == b"\r\n0\r\n") && body.ends_with(b"\r\n\r\n");
+        }
+        // The head alone decides this response is rejected;
+        // stop reading so the parser can say so instead of
+        // waiting for EOF or a terminator that means nothing
+        // under an unsupported coding.
+        TransferFraming::Unsupported(_) => return true,
+        TransferFraming::Absent => {}
     }
     for line in head.lines() {
         if let Some(value) = line.strip_prefix("content-length:") {
@@ -18269,12 +18363,6 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
         })
         .collect();
     let mut body = raw[split + 4..].to_vec();
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
-    };
     // Content-Length is 1*DIGIT (RFC 9110 section 8.6), and a
     // response carrying conflicting values -- separate fields
     // or one comma list -- is invalid framing a recipient must
@@ -18316,15 +18404,30 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
     if status == 101 || status == 204 || status == 304 {
         // Bodyless final statuses (RFC 9112 section 6.3):
         // framing headers do not describe wire bytes here, and
-        // anything after the head is not this response's body.
+        // anything after the head is not this response's body,
+        // so Transfer-Encoding is not consulted at all.
         body.clear();
-    } else if header("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false)
-    {
-        body = decode_chunked(&body)?;
-    } else if let Some(len) = content_length {
-        body.truncate(len);
+    } else {
+        // All Transfer-Encoding fields combined as one token
+        // list (see `transfer_framing`): only a sole final
+        // `chunked` coding is chunked framing; anything else
+        // is rejected rather than framed by Content-Length or
+        // EOF, which would deliver still-encoded bytes.
+        let framing = transfer_framing(headers.iter().filter_map(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                .then_some(value.as_str())
+        }));
+        match framing {
+            TransferFraming::Chunked => body = decode_chunked(&body)?,
+            TransferFraming::Unsupported(reason) => {
+                return Err(FetchError::Io(reason));
+            }
+            TransferFraming::Absent => {
+                if let Some(len) = content_length {
+                    body.truncate(len);
+                }
+            }
+        }
     }
     Ok(HttpResponse {
         status,
@@ -19463,6 +19566,97 @@ mod tests {
             decode_chunked(b"5; ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(),
             b"hello"
         );
+    }
+
+    #[test]
+    fn http_response_transfer_encoding_token_parsing() {
+        // Transfer-Encoding is a list of transfer-coding tokens
+        // (RFC 9112 sections 6.1/6.3), not a substring to search
+        // for: "chunked2" and "xchunked" are unknown codings,
+        // not chunked framing, and a coding this client cannot
+        // decode (unknown, non-final chunked, or a pre-coding
+        // before a final chunked) must be rejected rather than
+        // delivered still-encoded or framed by guessing.
+        for head in [
+            "Transfer-Encoding: chunked2",
+            "Transfer-Encoding: xchunked",
+            "Transfer-Encoding: chunked, gzip",
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked, chunked",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip",
+            "Transfer-Encoding: chunked; ext=1",
+            "Transfer-Encoding: chunked x",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            assert!(
+                parse_http_response(raw.as_bytes()).is_err(),
+                "{head:?} must be rejected"
+            );
+        }
+        // An unknown coding beside Content-Length is not "no
+        // framing" either: the CL must not rescue a body whose
+        // transfer coding we cannot undo.
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello"
+        )
+        .is_err());
+        // The one supported form, however it is spelled across
+        // fields and list elements: case-insensitive token,
+        // optional whitespace, and empty list elements ignored
+        // (RFC 9110 section 5.6.1).
+        for head in [
+            "Transfer-Encoding: chunked",
+            "Transfer-Encoding:\t Chunked \t",
+            "Transfer-Encoding: , chunked,",
+            "Transfer-Encoding:\r\nTransfer-Encoding: chunked",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            let resp = parse_http_response(raw.as_bytes()).unwrap();
+            assert_eq!(resp.body, b"hello", "{head:?}");
+        }
+        // "chunked" in some other field's value is not framing.
+        let resp = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\nContent-Length: 5\r\n\r\nhelloEXTRA",
+        )
+        .unwrap();
+        assert_eq!(resp.body, b"hello");
+    }
+
+    #[test]
+    fn response_complete_transfer_encoding_token_parsing() {
+        // The read loop must agree with the parser: only a
+        // final, exact "chunked" coding means wait for the
+        // terminal chunk. "chunked" appearing in another
+        // field's value must not switch a Content-Length body
+        // into chunked waiting.
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\nContent-Length: 5\r\n\r\nhel"
+        ));
+        // An unsupported coding is decided by the head alone:
+        // stop reading so the parser can reject it, instead of
+        // waiting for a chunk terminator or EOF on a keep-alive
+        // connection.
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nX-Note: chunked\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked2\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ));
+        // Genuine chunked still waits for the terminator, and
+        // empty list elements around it change nothing.
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked,\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        ));
     }
 
     #[test]
