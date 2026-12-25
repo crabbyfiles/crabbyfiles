@@ -31,9 +31,11 @@
 //!
 //! Hostile-input rules: line counts, recursion depth and the
 //! LCS table are capped; past a cap the region degrades to
-//! delete-all/insert-all (still a valid, reconstructable diff)
-//! and says so via [`PDiff::coarse`]. No panics, checked
-//! arithmetic, multibyte text is only ever split on `\n`.
+//! delete-all/insert-all and says so via [`PDiff::coarse`].
+//! Past the line cap only the capped prefix is stored and
+//! [`PDiff::truncated`] says the ops do not reconstruct the
+//! full texts (proof30). No panics, checked arithmetic,
+//! multibyte text is only ever split on `\n`.
 
 use std::collections::HashMap;
 
@@ -86,9 +88,19 @@ pub struct PDiff {
     pub new_lines: Vec<String>,
     /// True when some region degraded to delete/insert-all.
     pub coarse: bool,
+    /// Past [`MAX_DIFF_LINES`] the stored lines/ops cover
+    /// only the capped prefix of each side (proof30:
+    /// over-cap diffs cloned and stored every line, so
+    /// the cap bounded the algorithm but not memory);
+    /// they do not reconstruct the full texts.
+    pub truncated: bool,
     /// Anchors the algorithm committed to (unique lines for
     /// patience, rare-line anchors for histogram, 0 for LCS).
     pub anchors: usize,
+    /// Trailing-newline state per side: `a` vs `a\n` is a
+    /// real difference the line ops alone cannot show.
+    pub old_trailing_newline: bool,
+    pub new_trailing_newline: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,15 +168,42 @@ impl PDiff {
     }
 }
 
-fn split_lines(text: &str) -> Vec<String> {
+/// Split into at most [`MAX_DIFF_LINES`] lines, reporting
+/// whether more remained (proof30: cloning every line
+/// before the cap check made memory proportional to the
+/// hostile input, not the cap).
+fn split_lines(text: &str) -> (Vec<String>, bool) {
     if text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let mut lines: Vec<String> = text.split('\n').map(|s| s.to_string()).collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
+    // Normalise the CRLF terminator the way diff.rs does,
+    // so CRLF vs LF is the same content, not a rewrite
+    // (proof27). A lone CR on the final unterminated line
+    // is content and stays. The stored lines are the
+    // normalised ones, so apply_ops still reconstructs
+    // new_lines from the op stream.
+    let trailing = text.ends_with('\n');
+    let body = if trailing {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    let mut iter = body.split('\n');
+    let parts: Vec<&str> = iter.by_ref().take(MAX_DIFF_LINES).collect();
+    let truncated = iter.next().is_some();
+    let last = parts.len() - 1;
+    let lines = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if trailing || truncated || i < last {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    (lines, truncated)
 }
 
 /// Reconstruct the new lines from old lines + ops. Returns
@@ -172,7 +211,11 @@ fn split_lines(text: &str) -> Vec<String> {
 /// non-monotonic indices) — the verifier hosts can run on any
 /// diff, including one received from elsewhere.
 pub fn apply_ops(old_lines: &[String], new_lines: &[String], ops: &[POp]) -> Option<Vec<String>> {
-    if ops.len() > MAX_DIFF_LINES.saturating_mul(2).saturating_add(2) {
+    // Every op consumes an old and/or a new line, so a valid
+    // stream is at most old+new long. The old fixed cap
+    // (2*MAX_DIFF_LINES+2) rejected patience_diff's own
+    // coarse streams past the line cap (proof25).
+    if ops.len() > old_lines.len().saturating_add(new_lines.len()) {
         return None;
     }
     let mut out = Vec::new();
@@ -475,8 +518,9 @@ fn histogram_region(
 }
 
 fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
-    let old_lines = split_lines(old);
-    let new_lines = split_lines(new);
+    let (old_lines, old_truncated) = split_lines(old);
+    let (new_lines, new_truncated) = split_lines(new);
+    let truncated = old_truncated || new_truncated;
     let mut ctx = Ctx {
         old: &old_lines,
         new: &new_lines,
@@ -484,7 +528,7 @@ fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
         coarse: false,
         anchors: 0,
     };
-    if old_lines.len() > MAX_DIFF_LINES || new_lines.len() > MAX_DIFF_LINES {
+    if truncated {
         ctx.emit_coarse(0..old_lines.len(), 0..new_lines.len());
     } else {
         match algorithm {
@@ -509,7 +553,10 @@ fn run_diff(old: &str, new: &str, algorithm: DiffAlgorithm) -> PDiff {
         old_lines,
         new_lines,
         coarse,
+        truncated,
         anchors,
+        old_trailing_newline: old.ends_with('\n'),
+        new_trailing_newline: new.ends_with('\n'),
     }
 }
 
@@ -542,6 +589,12 @@ pub fn choose_algorithm(old: &str, new: &str) -> (DiffAlgorithm, String) {
     let best = &diffs[0];
     let stats = best.stats();
     if stats.deleted == 0 && stats.inserted == 0 {
+        if best.old_trailing_newline != best.new_trailing_newline {
+            return (
+                DiffAlgorithm::Patience,
+                "texts differ only in trailing newline".into(),
+            );
+        }
         return (
             DiffAlgorithm::Patience,
             "texts are identical; any algorithm agrees".into(),
@@ -572,6 +625,10 @@ pub enum COp {
 pub struct CharDiff {
     pub ops: Vec<COp>,
     pub coarse: bool,
+    /// Past [`MAX_CHAR_DIFF_CHARS`] the coarse ops cover only
+    /// the capped prefix of each side; they do not
+    /// reconstruct the full texts.
+    pub truncated: bool,
 }
 
 impl CharDiff {
@@ -626,7 +683,11 @@ pub fn char_diff(old: &str, new: &str) -> CharDiff {
         for j in 0..new.chars().count().min(MAX_CHAR_DIFF_CHARS) {
             ops.push(COp::Insert { new: j });
         }
-        return CharDiff { ops, coarse: true };
+        return CharDiff {
+            ops,
+            coarse: true,
+            truncated: true,
+        };
     }
     let (ol, nl) = (a.len(), b.len());
     let mut dp = vec![vec![0u32; nl + 1]; ol + 1];
@@ -662,7 +723,11 @@ pub fn char_diff(old: &str, new: &str) -> CharDiff {
         ops.push(COp::Insert { new: j });
         j += 1;
     }
-    CharDiff { ops, coarse: false }
+    CharDiff {
+        ops,
+        coarse: false,
+        truncated: false,
+    }
 }
 
 /// Similarity ratio 0..=100: equal lines over the larger side.
@@ -833,5 +898,15 @@ mod tests {
         assert_eq!(lis_indices(&[3, 1, 2]), vec![1, 2]);
         assert_eq!(lis_indices(&[1, 2, 3]), vec![0, 1, 2]);
         assert_eq!(lis_indices(&[3, 2, 1]).len(), 1);
+    }
+    #[test]
+    fn proof7_patience_trailing_newline_and_char_truncation() {
+        let d = patience_diff("a", "a\n");
+        assert!(!d.old_trailing_newline && d.new_trailing_newline);
+        let (_, reason) = choose_algorithm("a", "a\n");
+        assert!(!reason.contains("identical"), "{reason}");
+        let old = "x".repeat(MAX_CHAR_DIFF_CHARS + 500);
+        let cd = char_diff(&old, "y");
+        assert!(cd.coarse && cd.truncated);
     }
 }

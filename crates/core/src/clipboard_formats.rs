@@ -216,7 +216,11 @@ pub fn file_uri_for_path(path: &std::path::Path) -> String {
 /// Local path from a `file://` URI, or `None` for non-file URIs,
 /// remote hosts, and malformed input. Accepts `file:///path`,
 /// `file://localhost/path`, `file:/path`, and Windows drive forms
-/// (`file:///C:/path`, `file:///C|/path` legacy).
+/// (`file:///C:/path`, `file:///C|/path` legacy). A decoded path
+/// opening with two separators (`file:////host/share`,
+/// `file:///%5C%5Chost%5Cshare`) is a UNC form, however it was
+/// spelled, and is refused — mirroring
+/// `links::path_from_file_url`.
 pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     let uri = uri.trim();
     let rest = uri
@@ -245,6 +249,20 @@ pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     };
     let decoded = percent_decode(&path_part)?;
     if decoded.contains('\0') || decoded.len() > MAX_CLIPBOARD_PATH_LEN {
+        return None;
+    }
+    // A decoded path opening with two separators (`//host/share`,
+    // `/\host\share`, or the percent-encoded spellings) is a UNC
+    // remote-host form on Windows and implementation-defined on
+    // POSIX. It must not slip past the remote-host refusal above
+    // just because the URI authority was empty/localhost: refuse
+    // rather than guess which reader's meaning wins (parity with
+    // `links::path_from_file_url`). The deliberate Windows
+    // `file://host/share` -> `\\host\share` form above opens with
+    // backslashes, not `/`, and is unaffected; a backslash deeper
+    // in the path stays filename data.
+    let db = decoded.as_bytes();
+    if db.len() >= 2 && db[0] == b'/' && matches!(db[1], b'/' | b'\\') {
         return None;
     }
     // /C:/... or /C|/... -> C:\... (only when it really looks like
@@ -454,13 +472,18 @@ pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Decode Windows `CF_HDROP` (wide or ANSI). The header's pFiles
-/// offset is honored; malformed/truncated payloads yield whatever
-/// complete paths precede the damage, never a panic.
+/// offset is honored (an offset into the 20-byte header itself is
+/// refused, never reinterpreted as path data); malformed/truncated
+/// payloads yield whatever complete paths precede the damage,
+/// never a panic.
 pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipboard> {
     if data.len() < 20 {
         return None;
     }
     let offset = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    if offset < 20 {
+        return None; // pFiles must not point into the DROPFILES header
+    }
     let wide = i32::from_le_bytes(data[16..20].try_into().ok()?) != 0;
     let body = data.get(offset..)?;
     let mut out = FileClipboard::new(ClipboardFormat::CfHdrop);
@@ -487,17 +510,33 @@ pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipb
                 if cur.len() > MAX_CLIPBOARD_PATH_LEN {
                     out.skipped += 1;
                     cur.clear();
-                    // Resync at the next terminator.
+                    // Resync at the next terminator, consuming it:
+                    // leaving it for the outer loop would read as
+                    // the double-NUL end of list (empty `cur`) and
+                    // silently drop every following path.
                     while i + 1 < body.len() && u16::from_le_bytes([body[i], body[i + 1]]) != 0 {
                         i += 2;
+                    }
+                    if i + 1 < body.len() {
+                        i += 2; // consume the terminator
                     }
                 }
             }
         }
     } else {
-        for chunk in body.split(|&b| b == 0) {
+        // Only NUL-terminated entries are complete paths: an
+        // unterminated tail is truncated damage (the wide branch
+        // likewise never flushes its unterminated `cur`), not a
+        // possibly shortened filename to paste.
+        let mut start = 0;
+        for (i, &b) in body.iter().enumerate() {
+            if b != 0 {
+                continue;
+            }
+            let chunk = &body[start..i];
+            start = i + 1;
             if chunk.is_empty() {
-                break;
+                break; // double NUL: end of list
             }
             if chunk.len() > MAX_CLIPBOARD_PATH_LEN {
                 out.skipped += 1;
@@ -529,28 +568,623 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 }
 
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
-/// inside the top array are read; entities are unescaped.
+/// directly inside the top array are read; entities are unescaped
+/// (predefined and numeric references, plus general internal
+/// entities declared in a DOCTYPE internal subset — external
+/// entities are never fetched), CDATA sections decode as literal
+/// character data, comments / processing instructions are not
+/// markup anywhere in the scan, a DOCTYPE internal subset is
+/// stepped over whole, and markup nested inside any other element
+/// is not an entry or entry list. Markup outside its legal
+/// position is not harvested either: the top array sits directly
+/// inside the document's one `<plist>` root, entity
+/// declarations count only in the one prolog DOCTYPE's subset,
+/// outside any conditional/CDATA section spelled there, and a
+/// conditional section spelled in the prolog or in content
+/// (where conditional sections cannot legally appear at all)
+/// is stepped over whole, so markup inside one is never the
+/// root, the top array, or an entry. A DOCTYPE spelled in
+/// content — at array level, inside a nested element, or
+/// inside a `<string>` entry — is likewise stepped over
+/// whole, internal subset included, so markup spelled in
+/// its subset is never an entry and never pops the real
+/// nesting or ends a real entry. A DTD markup declaration
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`) spelled
+/// inside a `<string>` entry is likewise stepped over whole,
+/// so a `</string>` spelled in its quoted literal never ends
+/// a real entry. Raw
+/// CR/CRLF line endings are normalized to LF before the scan
+/// (XML 2.11, applying to character data, CDATA, and entity
+/// values alike); a CR spelled
+/// `&#13;` is character data and stays a CR.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
-    if !text.contains("<plist") || !text.contains("<array") {
+    if !text.contains("<plist") {
         return None;
     }
-    let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
-    let mut rest = text;
-    while let Some(start) = rest.find("<string>") {
-        rest = &rest[start + "<string>".len()..];
-        let Some(end) = rest.find("</string>") else {
-            break;
-        };
-        let raw = &rest[..end];
-        rest = &rest[end + "</string>".len()..];
-        let s = xml_unescape(raw);
-        if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
-            out.skipped += 1;
-        } else {
-            out.push(PathBuf::from(s));
+    let normalized;
+    let text = if text.contains('\r') {
+        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        &normalized
+    } else {
+        text
+    };
+    // Scope the scan to the top array: `<string>` elements
+    // elsewhere in the document (a dict before the array,
+    // trailing markup after its close) are not filename entries
+    // and must not be harvested as paths. A self-closing
+    // `<array/>` has no entries. A missing close is truncated
+    // damage; complete entries before it still count, as with
+    // the other decoders. The search walks markup tokens rather
+    // than substring-matching `<array`, so a fake array spelled
+    // inside a comment, processing instruction, or CDATA section
+    // before the real one does not become the entry list. It
+    // also tracks the open-element stack: only an `<array>`
+    // directly inside the document's one `<plist>` root is the
+    // top array, so an array nested in a dict value or spelled
+    // inside a `<string>` before the real one is stepped over
+    // with its subtree instead of shadowing it, and a bare
+    // `<array>` (a `<plist>` spelled only in a comment, an
+    // array after the root closed, a second root) is trailing
+    // junk, not a filename list.
+    let mut search = text;
+    let mut open: Vec<&str> = Vec::new();
+    let mut seen_doctype = false;
+    let mut seen_root = false;
+    let mut root_closed = false;
+    // General internal entities declared in a DOCTYPE internal
+    // subset, collected as the declaration is stepped over so
+    // string entries can expand them (`&dir;/a.txt`).
+    let mut entities = PlistEntities::new();
+    let mut entities_seen = std::collections::HashSet::new();
+    let array_content = loop {
+        let lt = search.find('<')?;
+        search = &search[lt..];
+        match plist_non_element_tail(search) {
+            None => return None, // unterminated comment/PI: truncated
+            Some(Some(tail)) => {
+                search = tail;
+                continue;
+            }
+            Some(None) => {}
         }
+        if let Some(after) = search.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            search = &after[end + "]]>".len()..];
+            continue;
+        }
+        // A conditional section (`<![IGNORE[ ... ]]>`) belongs
+        // only in an external DTD subset: spelled in the prolog
+        // or inside the root it declares and contains nothing a
+        // conforming reader acts on (an IGNORE section's
+        // contents are excluded even where it is legal), so step
+        // over it whole — ending the bogus tag at the first `>`
+        // inside it would let a fake `<plist>`/`<array>` spelled
+        // there become the root/entry list and drop the real
+        // entries after it.
+        if search.starts_with("<![") {
+            let len = plist_bracket_section_len(search)?;
+            search = &search[len..];
+            continue;
+        }
+        if let Some(after_name) = search.strip_prefix("<array") {
+            // `<arrayx>` is a different element, not the top array.
+            if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n'])
+                && open == ["plist"]
+                && !root_closed
+            {
+                let tag_end = plist_tag_end(after_name)?;
+                if after_name[..tag_end].trim_end().ends_with('/') {
+                    break "";
+                }
+                break &after_name[tag_end + 1..];
+            }
+        }
+        // A DOCTYPE may carry a bracketed internal subset with
+        // comments/PIs/entity declarations inside; step over the
+        // whole declaration so markup spelled in the subset (a
+        // fake `<array>` after a `>` inside a subset comment)
+        // cannot become the entry list. Internal entity
+        // declarations in the subset are collected on the way
+        // past for expansion in string entries — but only from
+        // the one DOCTYPE a document may carry, in the prolog
+        // before the root: a DOCTYPE spelled inside the root
+        // (or a second one) declares nothing in a conforming
+        // reader, so its entities stay unexpanded rather than
+        // supplying a directory prefix the document never
+        // legally declared. It is still stepped over whole so
+        // its subset cannot desync the scan.
+        if let Some(after_name) = search.strip_prefix("<!DOCTYPE") {
+            if after_name.starts_with([' ', '\t', '\r', '\n']) {
+                let end = plist_doctype_end(search)?;
+                if !seen_doctype && !seen_root && open.is_empty() {
+                    parse_plist_entities(&search[..=end], &mut entities, &mut entities_seen);
+                }
+                seen_doctype = true;
+                search = &search[end + 1..];
+                continue;
+            }
+        }
+        // Any other tag (xml declaration is a PI, above;
+        // <plist>, a dict before the array): step over it,
+        // keeping the open-element stack current. A close tag
+        // pops through its matching open element (resyncing
+        // past any unclosed elements inside it); a stray close
+        // with no matching open is ignored.
+        let gt = plist_tag_end(search)?;
+        let (closing, name) = plist_tag_name(search);
+        let self_closing = !closing && search[..gt].trim_end().ends_with('/');
+        if !seen_root && open.is_empty() && !closing && !name.is_empty() {
+            // The first element is the root, and a filenames
+            // plist's root is `<plist>`: anything else (a bare
+            // `<array>`, a wrapper element, junk before the
+            // plist) is not this payload, however a `<plist>`
+            // may be spelled later in the text.
+            if name != "plist" {
+                return None;
+            }
+            seen_root = true;
+            root_closed = self_closing;
+        }
+        if closing {
+            if let Some(pos) = open.iter().rposition(|&n| n == name) {
+                open.truncate(pos);
+            }
+            // A close that empties the stack closed the root
+            // (directly, or resyncing past unclosed elements
+            // inside it): no array after it is the top array,
+            // in a second root or otherwise.
+            if seen_root && open.is_empty() {
+                root_closed = true;
+            }
+        } else if !name.is_empty() && !self_closing {
+            open.push(name);
+        }
+        search = &search[gt + 1..];
+    };
+    let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
+    // Walk tags tracking the open-element stack (just the top
+    // array = directly inside it). A nested element of any
+    // kind — <array>/<dict>, but equally <key> or an unknown
+    // wrapper — is not a filename entry and its <string>
+    // children are not entries either; scanning flat (or
+    // counting only container elements) would harvest them.
+    // XML comments and processing instructions are not
+    // elements at all. A close tag pops through its matching
+    // open element, so the top array's close empties the
+    // stack: stop, whatever markup follows. A stray close
+    // with no matching open is ignored rather than ending
+    // the scan and dropping the entries after it.
+    let mut rest = array_content;
+    let mut open: Vec<&str> = vec!["array"];
+    let mut expansion = PlistEntityExpansion::new();
+    while !open.is_empty() {
+        let Some(lt) = rest.find('<') else { break };
+        rest = &rest[lt..];
+        match plist_non_element_tail(rest) {
+            None => break, // unterminated comment/PI: truncated
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // A CDATA section is character data, not an element:
+        // `<string>` markup inside one is not a filename entry.
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            match after.find("]]>") {
+                Some(end) => rest = &after[end + "]]>".len()..],
+                None => break,
+            }
+            continue;
+        }
+        // A conditional section at array level is likewise not
+        // an element (see the top-array search): step over it
+        // whole so a `<string>` spelled inside one is not
+        // harvested as an entry.
+        if rest.starts_with("<![") {
+            match plist_bracket_section_len(rest) {
+                Some(len) => rest = &rest[len..],
+                None => break,
+            }
+            continue;
+        }
+        // A DOCTYPE at array level or inside a nested element
+        // is likewise not an element (a DOCTYPE belongs only
+        // in the prolog, and the top-array search already steps
+        // one spelled inside the root over whole): step over it
+        // whole, internal subset included, so a `<string>`
+        // spelled in its subset is not harvested as an entry
+        // and a close tag spelled there does not pop the real
+        // nesting and promote nested strings to entries.
+        match plist_doctype_tail(rest) {
+            None => break, // unterminated DOCTYPE: truncated
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        if open.len() == 1 {
+            // `<string>` entries may carry attributes or
+            // whitespace (`<string xml:space="preserve">`,
+            // `<string >`) and may be self-closing (`<string/>`,
+            // an empty entry); `<stringx>` is another element.
+            // Matching only the exact `<string>` spelling drops
+            // those entries silently.
+            if let Some(after_name) = rest.strip_prefix("<string") {
+                if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+                    let Some(gt) = plist_tag_end(rest) else { break };
+                    if rest[..gt].trim_end().ends_with('/') {
+                        out.skipped += 1; // self-closing: empty entry
+                        rest = &rest[gt + 1..];
+                        continue;
+                    }
+                    let Some((s, tail)) =
+                        plist_string_content(&rest[gt + 1..], &entities, &mut expansion)
+                    else {
+                        break;
+                    };
+                    rest = tail;
+                    if s.is_empty() || s.contains('\0') || s.len() > MAX_CLIPBOARD_PATH_LEN {
+                        out.skipped += 1;
+                    } else {
+                        out.push(PathBuf::from(s));
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some(gt) = plist_tag_end(rest) else { break };
+        let (closing, name) = plist_tag_name(rest);
+        if closing {
+            if let Some(pos) = open.iter().rposition(|&n| n == name) {
+                open.truncate(pos);
+            }
+        } else if !name.is_empty() && !rest[..gt].trim_end().ends_with('/') {
+            open.push(name);
+        }
+        rest = &rest[gt + 1..];
     }
     Some(out)
+}
+
+/// Whether the tag `rest` opens is a close tag, and its element
+/// name (empty for markup that names no element, e.g. a stray
+/// `<!...>` declaration). Names keep the XML name characters
+/// plist writers use, including namespace colons, so an open
+/// and its close extract the same name for stack matching.
+fn plist_tag_name(rest: &str) -> (bool, &str) {
+    let closing = rest.starts_with("</");
+    let name_start = if closing { 2 } else { 1 };
+    let name_end = rest[name_start..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')))
+        .map(|i| i + name_start)
+        .unwrap_or(rest.len());
+    (closing, &rest[name_start..name_end])
+}
+
+/// If `rest` opens an XML comment or processing instruction,
+/// the markup after its close: neither is an element, so
+/// `<array>`/`<string>` spelled inside one is not an entry
+/// list or an entry, wherever it appears. `Some(None)` when
+/// `rest` opens neither; `None` on an unterminated comment/PI
+/// (truncated damage — nothing after it can be trusted to be
+/// outside it).
+fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let end = after.find("-->")?;
+        return Some(Some(&after[end + "-->".len()..]));
+    }
+    if let Some(after) = rest.strip_prefix("<?") {
+        let end = after.find("?>")?;
+        return Some(Some(&after[end + "?>".len()..]));
+    }
+    Some(None)
+}
+
+/// If `rest` opens a DOCTYPE declaration, the markup after
+/// its close, internal subset included: a DOCTYPE belongs
+/// only in the prolog, so one spelled in content declares and
+/// contains nothing a conforming reader acts on, wherever in
+/// the content it appears. `Some(None)` when `rest` opens no
+/// DOCTYPE; `None` on an unterminated declaration (truncated
+/// damage — nothing after it can be trusted to be outside
+/// its subset).
+fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
+    match rest.strip_prefix("<!DOCTYPE") {
+        Some(after_name) if after_name.starts_with([' ', '\t', '\r', '\n']) => {}
+        _ => return Some(None),
+    }
+    let end = plist_doctype_end(rest)?;
+    Some(Some(&rest[end + 1..]))
+}
+
+/// If `rest` opens a DTD markup declaration
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`), the
+/// markup after its close: a markup declaration belongs only
+/// in a DOCTYPE internal subset, so one spelled in content
+/// declares and contains nothing a conforming reader acts
+/// on — including anything spelled after a comment, PI, or
+/// bracket section inside the declaration, whose `>` does
+/// not end the step-over. `Some(None)` when `rest` opens no
+/// such declaration;
+/// `None` on an unterminated declaration (truncated damage —
+/// nothing after it can be trusted to be outside its quoted
+/// literal).
+fn plist_markup_decl_tail(rest: &str) -> Option<Option<&str>> {
+    let Some(after) = rest.strip_prefix("<!") else {
+        return Some(None);
+    };
+    let is_decl = ["ENTITY", "ELEMENT", "ATTLIST", "NOTATION"]
+        .iter()
+        .any(|kw| {
+            after
+                .strip_prefix(kw)
+                .is_some_and(|tail| tail.starts_with([' ', '\t', '\r', '\n']))
+        });
+    if !is_decl {
+        return Some(None);
+    }
+    let end = plist_tag_end(rest)?;
+    Some(Some(&rest[end + 1..]))
+}
+
+/// Character content of a plist `<string>` element, up to its
+/// `</string>` close, plus the markup after the close. CDATA
+/// sections contribute their content literally (no entity
+/// decoding, and a `</string>` spelled inside one does not end
+/// the entry — some plist writers emit CDATA for filenames
+/// containing `&` or `<`); comments, processing
+/// instructions, conditional sections, DOCTYPE
+/// declarations, and DTD markup declarations spelled inside
+/// the entry (where none of a conditional section, a
+/// DOCTYPE, or a markup declaration can legally appear)
+/// contribute nothing, so a `</string>` inside one does not
+/// end the entry either; other text is
+/// entity-unescaped, expanding the DOCTYPE internal entities
+/// in `entities` under the shared `expansion` budgets. An
+/// entry whose expansion exceeds its budget comes back empty
+/// (counted skipped by the caller) rather than truncated into
+/// a bogus path. `None` on truncated damage (no close,
+/// unterminated CDATA/comment/PI/DOCTYPE/markup declaration).
+fn plist_string_content<'a>(
+    after: &'a str,
+    entities: &PlistEntities,
+    expansion: &mut PlistEntityExpansion,
+) -> Option<(String, &'a str)> {
+    expansion.begin_entry();
+    let mut out = String::new();
+    let mut rest = after;
+    loop {
+        // End tags allow whitespace before `>` (`</string >`);
+        // missing that spelling runs the scan past the close and
+        // merges the following entry into this path.
+        if let Some(after_name) = rest.strip_prefix("</string") {
+            let tail = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
+            if let Some(tail) = tail.strip_prefix('>') {
+                return Some((
+                    if expansion.overflow {
+                        String::new()
+                    } else {
+                        out
+                    },
+                    tail,
+                ));
+            }
+        }
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>")?;
+            if !expansion.overflow {
+                out.push_str(&cdata[..end]);
+            }
+            rest = &cdata[end + "]]>".len()..];
+            continue;
+        }
+        // A conditional section inside the entry is likewise
+        // not character data (see the top-array search): step
+        // over it whole, contributing nothing like a comment,
+        // so a `</string>` spelled inside one does not end the
+        // entry and the fake entry after it is not harvested.
+        if rest.starts_with("<![") {
+            let len = plist_bracket_section_len(rest)?;
+            rest = &rest[len..];
+            continue;
+        }
+        // A DOCTYPE inside the entry is likewise not character
+        // data (a DOCTYPE belongs only in the prolog): step
+        // over it whole, internal subset included, contributing
+        // nothing like a comment, so a `</string>` spelled in
+        // its subset does not end the entry and the fake entry
+        // after it is not harvested.
+        match plist_doctype_tail(rest) {
+            None => return None, // unterminated DOCTYPE
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // A DTD markup declaration inside the entry is likewise
+        // not character data (it belongs only in a DOCTYPE
+        // internal subset): step over it whole, contributing
+        // nothing like a comment, so a `</string>` spelled in
+        // its quoted literal does not end the entry and the
+        // fake entry after it is not harvested.
+        match plist_markup_decl_tail(rest) {
+            None => return None, // unterminated markup declaration
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        match plist_non_element_tail(rest) {
+            None => return None, // unterminated comment/PI
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // Plain text up to the next markup opener. A stray `<`
+        // that opens none of the above is kept literal, as
+        // before; it cannot hide the real close because the
+        // close is checked first at every position.
+        let chunk_end = if rest.starts_with('<') {
+            1
+        } else {
+            rest.find('<').unwrap_or(rest.len())
+        };
+        if chunk_end == 0 {
+            return None; // empty rest: no close before EOF
+        }
+        let decoded = xml_unescape(&rest[..chunk_end], entities, expansion);
+        if expansion.overflow {
+            out.clear();
+        } else {
+            out.push_str(&decoded);
+        }
+        rest = &rest[chunk_end..];
+    }
+}
+
+/// Byte length of the `<![ ... ]]>` section `rest` opens (a
+/// conditional section, or a CDATA section spelled in a DOCTYPE
+/// subset), nested sections included, or `None` when it never
+/// closes. Neither belongs in an internal subset, and a
+/// conditional section belongs nowhere in the document proper
+/// either — conditional sections exist only in an external
+/// subset, and an IGNORE section's contents are excluded even
+/// there — so a section spelled in any of those positions is
+/// stepped over whole: declarations and markup inside it
+/// declare and contain nothing, and its `]]>` must not be read
+/// as closing the subset (which would end the DOCTYPE skip
+/// early and drop every real declaration after it).
+fn plist_bracket_section_len(rest: &str) -> Option<usize> {
+    debug_assert!(rest.starts_with("<!["));
+    let mut depth = 1usize;
+    let mut pos = "<![".len();
+    loop {
+        let tail = &rest[pos..];
+        let open = tail.find("<![");
+        let close = tail.find("]]>")?;
+        match open {
+            Some(open) if open < close => {
+                depth += 1;
+                pos += open + "<![".len();
+            }
+            _ => {
+                depth -= 1;
+                pos += close + "]]>".len();
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+}
+
+/// Index of the `>` ending the DOCTYPE declaration `rest`
+/// opens. The declaration may carry a bracketed internal subset
+/// (`<!DOCTYPE plist [ ... ]>`) holding comments, processing
+/// instructions, and markup declarations, each of which may
+/// contain `>` (and markup spelled as data, e.g. a fake
+/// `<array>` in a subset comment). Ending the skip at the first
+/// raw `>` desyncs the top-array search onto that data. Quoted
+/// literals are likewise data. `None` when the declaration
+/// never closes (truncated damage).
+fn plist_doctype_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        // Only slice at a `<`: byte-stepping through multibyte
+        // text (a quoted entity value naming a café folder)
+        // must not slice inside a character.
+        if bytes[i] == b'<' {
+            if let Some(after) = rest[i..].strip_prefix("<!--") {
+                i += "<!--".len() + after.find("-->")? + "-->".len();
+                continue;
+            }
+            if let Some(after) = rest[i..].strip_prefix("<?") {
+                i += "<?".len() + after.find("?>")? + "?>".len();
+                continue;
+            }
+            if rest[i..].starts_with("<![") {
+                i += plist_bracket_section_len(&rest[i..])?;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'"' | b'\'' => quote = Some(bytes[i]),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Index of the `>` ending the tag or markup declaration
+/// `rest` opens, ignoring `>` inside quoted literals
+/// (`<string data="a>b">`): the first raw `>` there is data,
+/// and treating it as the tag end desyncs every following
+/// entry. A comment, processing instruction, or
+/// `<![ ... ]]>` section spelled inside the tag or
+/// declaration (where none can legally appear) is likewise
+/// stepped over whole, so a `>` inside one does not end the
+/// step-over early and expose the markup spelled after it —
+/// an entity declaration inside another declaration, a fake
+/// `<array>`/`<string>`, a `</string>` — as if it stood on
+/// its own. A `<!--` spelled inside a quoted literal is
+/// data, not a comment opener. `None` when the tag or the
+/// section inside it never closes (truncated damage).
+fn plist_tag_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        // Only slice at a `<`: byte-stepping through multibyte
+        // text must not slice inside a character.
+        if bytes[i] == b'<' {
+            if let Some(after) = rest[i..].strip_prefix("<!--") {
+                i += "<!--".len() + after.find("-->")? + "-->".len();
+                continue;
+            }
+            if let Some(after) = rest[i..].strip_prefix("<?") {
+                i += "<?".len() + after.find("?>")? + "?>".len();
+                continue;
+            }
+            if rest[i..].starts_with("<![") {
+                i += plist_bracket_section_len(&rest[i..])?;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'"' | b'\'' => quote = Some(bytes[i]),
+            b'>' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn xml_escape(s: &str) -> String {
@@ -562,44 +1196,437 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // A raw CR would be line-ending-normalized to LF by
+            // every XML reader; the character reference is the
+            // only spelling that reads back as a CR.
+            '\r' => out.push_str("&#13;"),
             _ => out.push(c),
         }
     }
     out
 }
 
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+/// General internal entities declared in a DOCTYPE internal
+/// subset, name to replacement text. Replacement text keeps
+/// general entity references literal (XML bypasses them in an
+/// entity value); they expand when the entity is referenced.
+type PlistEntities = std::collections::HashMap<String, String>;
+
+/// Caps keeping entity expansion from amplifying a small
+/// payload: declarations collected, name length, nesting depth,
+/// expansions and expanded bytes per entry and per payload. An
+/// entry that exceeds a budget is skipped whole, never
+/// truncated into a bogus path.
+const MAX_PLIST_ENTITIES: usize = 256;
+const MAX_PLIST_ENTITY_NAME_LEN: usize = 128;
+const MAX_PLIST_ENTITY_DEPTH: usize = 16;
+const MAX_PLIST_ENTITY_EXPANSIONS_PER_ENTRY: usize = 8_192;
+const MAX_PLIST_ENTITY_EXPANSIONS_TOTAL: usize = 65_536;
+
+/// Shared expansion budgets across one payload's entries, so
+/// many entries referencing one large entity cannot amplify
+/// work or memory past the text-payload cap either.
+struct PlistEntityExpansion {
+    entry_output_budget: usize,
+    total_output_budget: usize,
+    entry_expansions_left: usize,
+    total_expansions_left: usize,
+    overflow: bool,
+}
+
+impl PlistEntityExpansion {
+    fn new() -> Self {
+        Self {
+            entry_output_budget: MAX_CLIPBOARD_PATH_LEN,
+            total_output_budget: MAX_CLIPBOARD_TEXT_BYTES,
+            entry_expansions_left: MAX_PLIST_ENTITY_EXPANSIONS_PER_ENTRY,
+            total_expansions_left: MAX_PLIST_ENTITY_EXPANSIONS_TOTAL,
+            overflow: false,
+        }
+    }
+    fn begin_entry(&mut self) {
+        self.entry_output_budget = MAX_CLIPBOARD_PATH_LEN;
+        self.entry_expansions_left = MAX_PLIST_ENTITY_EXPANSIONS_PER_ENTRY;
+        self.overflow = false;
+    }
+    /// Append text produced by entity expansion, charged
+    /// against both budgets; exceeding either marks overflow.
+    fn push_expanded(&mut self, out: &mut String, text: &str) {
+        if text.len() > self.entry_output_budget || text.len() > self.total_output_budget {
+            self.overflow = true;
+            return;
+        }
+        self.entry_output_budget -= text.len();
+        self.total_output_budget -= text.len();
+        out.push_str(text);
+    }
+}
+
+/// Byte length of the XML name at the start of `s` (entity
+/// names in declarations and references), 0 when `s` does not
+/// start with a name. Always a char boundary; declarations
+/// past the name cap are refused by the caller.
+fn xml_entity_name_len(s: &str) -> usize {
+    let mut len = 0;
+    for (i, c) in s.char_indices() {
+        let ok = if i == 0 {
+            c.is_alphabetic() || matches!(c, '_' | ':')
+        } else {
+            c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+        };
+        if !ok {
+            break;
+        }
+        len = i + c.len_utf8();
+    }
+    len
+}
+
+/// A numeric character reference at the start of `tail`
+/// (`&#65;`, `&#x41;`, leading zeros allowed): the character
+/// and bytes consumed. `None` for anything else — no digits, a
+/// sign, a missing `;`, or a value that is not a character —
+/// so the caller keeps the spelling literal.
+fn parse_char_ref(tail: &str) -> Option<(char, usize)> {
+    let after = tail.strip_prefix("&#")?;
+    let (hex, digits) = match after.strip_prefix('x') {
+        Some(hex_digits) => (true, hex_digits),
+        None => (false, after),
+    };
+    let digit_len = digits
+        .find(|c: char| {
+            if hex {
+                !c.is_ascii_hexdigit()
+            } else {
+                !c.is_ascii_digit()
+            }
+        })
+        .unwrap_or(digits.len());
+    if digit_len == 0 || !digits[digit_len..].starts_with(';') {
+        return None;
+    }
+    let significant = digits[..digit_len].trim_start_matches('0');
+    // U+10FFFF is the largest character: 7 decimal / 6 hex
+    // significant digits at most; more is not a character.
+    if significant.len() > if hex { 6 } else { 7 } {
+        return None;
+    }
+    let value = if significant.is_empty() {
+        0
+    } else if hex {
+        u32::from_str_radix(significant, 16).ok()?
+    } else {
+        significant.parse().ok()?
+    };
+    let c = char::from_u32(value)?;
+    Some((c, tail.len() - digits.len() + digit_len + 1))
+}
+
+/// Entity-value text with character references expanded and
+/// general entity references left literal, per XML
+/// replacement-text construction (`&dir;` inside a value
+/// expands only when the outer entity is referenced).
+fn expand_char_refs(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let entity = &tail[1..semi];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => out.push(c),
-            None => out.push_str(&tail[..=semi]),
+        match parse_char_ref(tail) {
+            Some((c, consumed)) => {
+                out.push(c);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
         }
-        rest = &tail[semi + 1..];
     }
     out.push_str(rest);
     out
+}
+
+/// Collect general internal entity declarations from a DOCTYPE
+/// declaration's internal subset into `entities`. The first
+/// declaration of a name wins, including an external one:
+/// external entities (`SYSTEM`/`PUBLIC`) are marked seen and
+/// never stored or fetched, parameter entities (`<!ENTITY %`)
+/// are a separate namespace and ignored, and a declaration
+/// spelled inside a subset comment, processing instruction,
+/// quoted literal, `<![ ... ]]>` section (conditional
+/// sections belong only in an external subset, CDATA only in
+/// content), another markup declaration, or a nested DOCTYPE
+/// declares nothing. Declarations count only inside the one
+/// internal subset: one spelled before it, after it closes,
+/// or in a second bracketed group declares nothing either. A
+/// raw `<` in a value would
+/// be markup when included, not filename text, so such an
+/// entity is not stored either; a `<` spelled `&lt;` or as a
+/// character reference (`&#60;`, how XML itself declares
+/// `&lt;`) is character data and expands to a literal `<` at
+/// reference time.
+fn parse_plist_entities(
+    decl: &str,
+    entities: &mut PlistEntities,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let mut rest = decl;
+    // Entity declarations count only inside the internal
+    // subset: one spelled before its `[` or after its `]`
+    // (including in a second bracketed group, which is not a
+    // subset at all) declares nothing. `[`/`]` spelled inside
+    // a comment, PI, bracket section, quoted literal, or a
+    // whole declaration stepped over below never reach this
+    // state, so they cannot open or close the subset early.
+    let mut in_subset = false;
+    while !rest.is_empty() {
+        match plist_non_element_tail(rest) {
+            None => return, // unterminated comment/PI
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
+        // A `<![ ... ]]>` section in the subset is stepped
+        // over whole: a declaration spelled inside one (an
+        // IGNORE section's contents above all) declares
+        // nothing, and the real declarations after it still
+        // count.
+        if rest.starts_with("<![") {
+            match plist_bracket_section_len(rest) {
+                Some(len) => rest = &rest[len..],
+                None => return,
+            }
+            continue;
+        }
+        // A quoted literal elsewhere in the subset (an ATTLIST
+        // default, a notation identifier) is data: an entity
+        // declaration spelled inside one declares nothing.
+        if rest.starts_with(['"', '\'']) {
+            let quote = &rest[..1];
+            match rest[1..].find(quote) {
+                Some(end) => rest = &rest[1 + end + 1..],
+                None => return,
+            }
+            continue;
+        }
+        // A nested DOCTYPE spelled inside the subset (or
+        // before it) is stepped over whole, its bracketed
+        // group included: a declaration inside it declares
+        // nothing, and its `]` must not close the real subset
+        // early and drop the real declarations after it. The
+        // outer DOCTYPE itself opens the input, so only a
+        // DOCTYPE past the initial position is nested.
+        if rest.len() != decl.len() {
+            match plist_doctype_tail(rest) {
+                None => return, // unterminated nested DOCTYPE
+                Some(Some(tail)) => {
+                    rest = tail;
+                    continue;
+                }
+                Some(None) => {}
+            }
+        }
+        // Another markup declaration (`<!ELEMENT ...>`,
+        // `<!ATTLIST ...>`, `<!NOTATION ...>`) is stepped over
+        // whole: an entity declaration spelled inside one (in
+        // an element content model, or after an attribute
+        // default) is part of that declaration, not a
+        // declaration of its own, so it declares nothing —
+        // exactly like one spelled inside a comment, quoted
+        // literal, or bracket section above. Scanning into it
+        // instead collects the nested spelling and expands a
+        // directory prefix the document never legally
+        // declared.
+        if !rest.starts_with("<!ENTITY") {
+            match plist_markup_decl_tail(rest) {
+                None => return, // unterminated markup declaration
+                Some(Some(tail)) => {
+                    rest = tail;
+                    continue;
+                }
+                Some(None) => {}
+            }
+        }
+        if let Some(after) = rest.strip_prefix("<!ENTITY") {
+            if after.starts_with([' ', '\t', '\r', '\n']) {
+                // Only a declaration inside the subset counts;
+                // one spelled before it declares nothing, but
+                // is still stepped over whole below so a `[`
+                // in its quoted value cannot fake the subset
+                // opening.
+                if in_subset {
+                    parse_plist_entity_declaration(after, entities, seen);
+                }
+                // Step over the whole declaration, quoted `>`
+                // included, whatever it declared.
+                match plist_tag_end(rest) {
+                    Some(end) => rest = &rest[end + 1..],
+                    None => return,
+                }
+                continue;
+            }
+        }
+        if rest.starts_with('[') {
+            in_subset = true;
+            rest = &rest[1..];
+            continue;
+        }
+        if rest.starts_with(']') {
+            // The subset closed (or a stray `]` where no
+            // subset may follow): nothing after it declares.
+            return;
+        }
+        // Advance to the next markup, quote, or bracket
+        // opener, past the first character whatever its
+        // encoding length.
+        let first_len = rest.chars().next().map_or(0, char::len_utf8);
+        match rest[first_len..].find(['<', '"', '\'', '[', ']']) {
+            Some(next) => rest = &rest[first_len + next..],
+            None => return,
+        }
+    }
+}
+
+/// One `<!ENTITY ...>` declaration body (`after` is the text
+/// past `<!ENTITY`, starting with whitespace); stores it in
+/// `entities` when it is a usable general internal entity.
+fn parse_plist_entity_declaration(
+    after: &str,
+    entities: &mut PlistEntities,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let s = after.trim_start_matches([' ', '\t', '\r', '\n']);
+    if s.starts_with('%') {
+        return; // parameter entity: not a general entity
+    }
+    let name_len = xml_entity_name_len(s);
+    if name_len == 0
+        || name_len > MAX_PLIST_ENTITY_NAME_LEN
+        || !s[name_len..].starts_with([' ', '\t', '\r', '\n'])
+    {
+        return;
+    }
+    let name = &s[..name_len];
+    if !seen.insert(name.to_string()) {
+        return; // first declaration wins
+    }
+    let def = s[name_len..].trim_start_matches([' ', '\t', '\r', '\n']);
+    // Only a quoted entity value is an internal entity. An
+    // external definition (`SYSTEM`/`PUBLIC`, optionally with
+    // `NDATA`) stays seen-but-unstored: never fetched.
+    let Some(quote) = def.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return;
+    };
+    let Some(value_end) = def[quote.len_utf8()..].find(quote) else {
+        return;
+    };
+    let value = &def[quote.len_utf8()..quote.len_utf8() + value_end];
+    let tail = def[quote.len_utf8() + value_end + quote.len_utf8()..]
+        .trim_start_matches([' ', '\t', '\r', '\n']);
+    if !tail.starts_with('>') {
+        return;
+    }
+    // The markup check is on the raw value, before char-ref
+    // expansion: a raw `<` is markup when the entity is
+    // included, but `&#60;` in a value is character data (it
+    // is how XML declares `&lt;` itself) and must expand to a
+    // literal `<`, exactly like the `&lt;` spelling.
+    if value.contains('<') {
+        return;
+    }
+    let replacement = expand_char_refs(value);
+    if replacement.len() > MAX_CLIPBOARD_PATH_LEN || entities.len() >= MAX_PLIST_ENTITIES {
+        return;
+    }
+    entities.insert(name.to_string(), replacement);
+}
+
+/// Unescape one text chunk of a plist `<string>` entry:
+/// predefined entities, numeric character references (leading
+/// zeros allowed), and general internal entities from
+/// `entities`, expanded recursively under `expansion`'s
+/// budgets. An undefined or cyclic reference (nesting past
+/// the depth cap) stays literal, as before; a reference that
+/// is not well-formed (`&amp` with no `;`, `&#+65;`) is text.
+fn xml_unescape(s: &str, entities: &PlistEntities, expansion: &mut PlistEntityExpansion) -> String {
+    let mut out = String::with_capacity(s.len());
+    expand_xml_text(s, entities, expansion, 0, &mut out);
+    out
+}
+
+fn expand_xml_text(
+    s: &str,
+    entities: &PlistEntities,
+    expansion: &mut PlistEntityExpansion,
+    depth: usize,
+    out: &mut String,
+) {
+    // Text at depth 0 is the entry's own spelling, bounded by
+    // the payload; text produced by an entity is charged to
+    // the expansion budgets.
+    fn push_text(expansion: &mut PlistEntityExpansion, depth: usize, out: &mut String, text: &str) {
+        if depth == 0 {
+            out.push_str(text);
+        } else {
+            expansion.push_expanded(out, text);
+        }
+    }
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        push_text(expansion, depth, out, &rest[..pos]);
+        if expansion.overflow {
+            return;
+        }
+        let tail = &rest[pos..];
+        if let Some((c, consumed)) = parse_char_ref(tail) {
+            let mut buf = [0u8; 4];
+            push_text(expansion, depth, out, c.encode_utf8(&mut buf));
+            rest = &tail[consumed..];
+            continue;
+        }
+        let name_len = xml_entity_name_len(&tail[1..]);
+        if name_len == 0 || !tail[1 + name_len..].starts_with(';') {
+            push_text(expansion, depth, out, "&");
+            rest = &tail[1..];
+            continue;
+        }
+        let name = &tail[1..1 + name_len];
+        let consumed = 1 + name_len + 1;
+        let predefined = match name {
+            "amp" => Some("&"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "quot" => Some("\""),
+            "apos" => Some("'"),
+            _ => None,
+        };
+        match predefined {
+            Some(text) => push_text(expansion, depth, out, text),
+            None => match entities.get(name) {
+                Some(value) if depth < MAX_PLIST_ENTITY_DEPTH => {
+                    if expansion.entry_expansions_left == 0 || expansion.total_expansions_left == 0
+                    {
+                        expansion.overflow = true;
+                        return;
+                    }
+                    expansion.entry_expansions_left -= 1;
+                    expansion.total_expansions_left -= 1;
+                    expand_xml_text(value, entities, expansion, depth + 1, out);
+                }
+                // Undefined, external, or cyclic past the depth
+                // cap: keep the reference literal.
+                _ => push_text(expansion, depth, out, &tail[..consumed]),
+            },
+        }
+        if expansion.overflow {
+            return;
+        }
+        rest = &tail[consumed..];
+    }
+    push_text(expansion, depth, out, rest);
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +2054,38 @@ mod tests {
     }
 
     #[test]
+    fn seeded_file_uri_double_separator_is_not_a_local_path() {
+        // Mirror of the `links::path_from_file_url` refusal: a
+        // decoded path opening with two separators is a UNC
+        // (remote-host) form on Windows and implementation-defined
+        // on POSIX, so it must not slip past the remote-host
+        // refusal just because the URI authority was empty or
+        // `localhost`. Raw, percent-encoded, and mixed `/` + `\`
+        // spellings all name the same remote share.
+        for uri in [
+            "file:////evil.example/share/x",
+            "file://localhost//evil.example/share/x",
+            "file:///%5C%5Cevil.example%5Cshare%5Cx",
+            "file:///%5cevil.example%5cshare",
+            "file:///\\evil.example\\share\\x",
+            "file:/%5C%5Cevil.example%5Cshare",
+        ] {
+            assert_eq!(path_from_file_uri(uri), None, "accepted: {uri}");
+        }
+        // A single leading separator stays a plain local path, and
+        // an encoded backslash inside a component stays filename
+        // data on POSIX.
+        assert_eq!(
+            path_from_file_uri("file:///tmp/a%5Cb"),
+            Some(PathBuf::from("/tmp/a\\b"))
+        );
+        assert_eq!(
+            path_from_file_uri("file://localhost/tmp/a"),
+            Some(PathBuf::from("/tmp/a"))
+        );
+    }
+
+    #[test]
     fn uri_list_and_gnome_encode_round_trip() {
         let src = paths(&["/tmp/a b.txt", "/tmp/ünïcode.txt"]);
         let parsed = parse_clipboard_text(&encode_uri_list(&src)).unwrap();
@@ -1059,6 +2118,90 @@ mod tests {
     }
 
     #[test]
+    fn seeded_cf_hdrop_wide_oversize_resync_keeps_following_paths() {
+        // An oversize wide entry is skipped and decoding resyncs at
+        // its NUL terminator. The resync must consume that
+        // terminator: leaving it for the outer loop makes it look
+        // like the double-NUL end of list (empty `cur`), silently
+        // dropping every valid path that follows.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // fWide
+        for _ in 0..=MAX_CLIPBOARD_PATH_LEN {
+            bytes.extend_from_slice(&(b'a' as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]); // oversize entry terminator
+        for path in ["C:\\after.txt", "D:\\also-after.txt"] {
+            for u in path.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes.extend_from_slice(&[0, 0]); // end of list
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(
+            parsed.paths,
+            paths(&["C:\\after.txt", "D:\\also-after.txt"])
+        );
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_ansi_unterminated_tail_is_not_a_path() {
+        // Truncated ANSI payload: the final entry has no NUL
+        // terminator, so it is incomplete damage, not a path. The
+        // wide branch already drops an unterminated tail (`cur`
+        // never flushed); the ANSI branch must do the same instead
+        // of pasting a possibly truncated filename, keeping only
+        // the complete paths that precede the damage.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 16]); // pt.x, pt.y, fNC, fWide=0
+        bytes.extend_from_slice(b"C:\\complete.txt\0D:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.paths, paths(&["C:\\complete.txt"]));
+        // A lone unterminated entry yields no paths at all.
+        let mut lone: Vec<u8> = Vec::new();
+        lone.extend_from_slice(&20u32.to_le_bytes());
+        lone.extend_from_slice(&[0; 16]);
+        lone.extend_from_slice(b"C:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&lone, ClipboardEffect::Copy).unwrap();
+        assert!(parsed.paths.is_empty());
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_offset_inside_header_is_not_a_path_list() {
+        // pFiles is the offset from the start of DROPFILES to the
+        // path list, so it can never point inside the 20-byte
+        // header itself. Honoring such an offset reinterprets the
+        // header fields (offset, point, flags) as path data and
+        // pastes bogus control-character "paths"; the platform
+        // decoder already refuses this, core must too. A padded
+        // offset past the header stays valid (covered above).
+        for offset in [0u32, 4, 19] {
+            for wide in [true, false] {
+                let mut bytes: Vec<u8> = Vec::new();
+                bytes.extend_from_slice(&offset.to_le_bytes()); // pFiles
+                bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+                bytes.extend_from_slice(&(wide as i32).to_le_bytes()); // fWide
+                if wide {
+                    for u in "C:\\real.txt".encode_utf16() {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    bytes.extend_from_slice(b"C:\\real.txt\0\0");
+                }
+                assert!(
+                    decode_cf_hdrop(&bytes, ClipboardEffect::Copy).is_none(),
+                    "offset {offset} wide={wide} reinterpreted the header"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drop_effect_dwords() {
         assert_eq!(
             ClipboardEffect::from_drop_effect_dword(2),
@@ -1084,6 +2227,805 @@ mod tests {
         assert_eq!(parsed.paths, src);
         assert_eq!(parsed.format, ClipboardFormat::MacFilenamesPlist);
         assert!(decode_mac_filenames_plist("not a plist").is_none());
+    }
+
+    #[test]
+    fn seeded_mac_plist_strings_outside_top_array_are_not_paths() {
+        // Only `<string>` entries inside the top array are
+        // filenames. Strings elsewhere in the document (a dict
+        // before the array, trailing markup after `</array>`, or
+        // any string when the array is empty/self-closing) are
+        // not entries and must not be harvested as paths.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <plist version=\"1.0\">\n\
+                    <dict><key>note</key><string>/before.txt</string></dict>\n\
+                    <array>\n<string>/real.txt</string>\n</array>\n\
+                    <string>/after.txt</string>\n</plist>\n";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
+        let empty = "<plist version=\"1.0\"><array/> \
+                     <string>/evil.txt</string></plist>";
+        let parsed = decode_mac_filenames_plist(empty).unwrap();
+        assert!(parsed.paths.is_empty(), "got {:?}", parsed.paths);
+    }
+
+    #[test]
+    fn seeded_mac_plist_nested_containers_are_not_paths() {
+        // NSFilenamesPboardType is a plist array *of strings*: a
+        // nested <array>/<dict> inside the top array is not a
+        // filename entry, and its <string> children are not
+        // entries either. Harvesting them pastes files the sender
+        // never listed; stopping at the nested `</array>` also
+        // drops every real entry after it. Markup that is not an
+        // element at all (an XML comment) is likewise not an entry.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string>/before.txt</string>\n\
+                    <array><string>/nested-array.txt</string></array>\n\
+                    <dict><key>note</key><string>/nested-dict.txt</string></dict>\n\
+                    <!-- <string>/comment.txt</string> -->\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/before.txt", "/after.txt"]));
+    }
+
+    #[test]
+    fn seeded_mac_plist_cdata_is_text_not_markup() {
+        // A CDATA section is character data, not markup: inside a
+        // <string> its content is the literal filename (some plist
+        // writers emit CDATA for names with & or <), and at array
+        // level a CDATA block is not an element, so <string>
+        // markup inside it is not a filename entry. Decoding the
+        // section markers as path text pastes a bogus path;
+        // harvesting the inner markup pastes a file never listed.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string><![CDATA[/tmp/Fish & Chips <1>.txt]]></string>\n\
+                    <![CDATA[note > <string>/not-an-entry.txt</string>]]>\n\
+                    <string>/tmp/plain &amp; simple.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/Fish & Chips <1>.txt", "/tmp/plain & simple.txt"])
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_non_element_markup_is_not_entries() {
+        // Comments and processing instructions are not elements
+        // anywhere in the scan (the sibling #1093 left for a later
+        // pass): a fake <array> spelled inside one before the real
+        // top array must not become the entry list, <string>
+        // markup inside a PI at array level is not an entry, and
+        // a PI inside a <string> contributes nothing (its content
+        // must not end the entry early or leak into the path).
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!-- <array><string>/comment-array.txt</string></array> -->\n\
+                    <?note <array><string>/pi-array.txt</string></array> ?>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <?note > <string>/pi-entry.txt</string> ?>\n\
+                    <string>/tmp/a<?pi > </string> ?>b.txt</string>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/ab.txt", "/real.txt"]));
+    }
+
+    #[test]
+    fn seeded_mac_plist_string_tag_spelling_variants_are_entries() {
+        // XML allows attributes and whitespace in a start tag
+        // (`<string xml:space="preserve">`, `<string >`), whitespace
+        // before an end tag's `>` (`</string >`), and a self-closing
+        // empty element (`<string/>`). Matching only the exact
+        // `<string>`/`</string>` spellings drops those entries
+        // silently, and an unrecognized `</string >` close is worse:
+        // the content scan runs past it and merges the following
+        // entry into one bogus path. A `>` inside a quoted attribute
+        // value is data, not the tag end, and `<stringx>` is a
+        // different element, not an entry.
+        let text = "<plist version=\"1.0\"><array>\n\
+                    <string xml:space=\"preserve\">/attr.txt</string >\n\
+                    <string >/spaced.txt</string>\n\
+                    <string data=\"a>b\">/quoted-gt.txt</string>\n\
+                    <string/>\n\
+                    <stringx>/not-an-entry.txt</stringx>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/attr.txt", "/spaced.txt", "/quoted-gt.txt", "/after.txt"])
+        );
+        assert_eq!(parsed.skipped, 1); // the empty <string/>
+    }
+
+    #[test]
+    fn seeded_mac_plist_doctype_internal_subset_is_not_the_top_array() {
+        // A DOCTYPE may carry a bracketed internal subset holding
+        // comments, processing instructions, and entity
+        // declarations. Stepping over the declaration at its first
+        // raw `>` ends the skip inside a comment/PI in the subset,
+        // so a fake `<array>` spelled there becomes the entry list
+        // and every real entry after it is dropped.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!-- note > <array><string>/comment-evil.txt</string></array> -->\n\
+                    <?note > <array><string>/pi-evil.txt</string></array> ?>\n\
+                    <!ENTITY greeting \"a>b\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/real.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
+    }
+
+    #[test]
+    fn seeded_mac_plist_non_container_nesting_is_not_entries() {
+        // Only `<string>` entries *directly* inside the top array
+        // are filenames, and only an `<array>` at plist level is
+        // that top array. Depth tracking that counts just
+        // `<array>`/`<dict>` misses every other element: an
+        // `<array>` nested in a dict (or spelled inside a
+        // `<string>`) before the real top array becomes the entry
+        // list and drops the real entries, and a `<string>`
+        // nested in any other element inside the top array is
+        // harvested as a file the sender never listed.
+        let text = "<plist version=\"1.0\">\n\
+                    <dict><key>files</key>\
+                    <array><string>/nested-array.txt</string></array></dict>\n\
+                    <string><array><string>/in-string.txt</string></array></string>\n\
+                    <array>\n\
+                    <string>/before.txt</string>\n\
+                    <key><string>/in-key.txt</string></key>\n\
+                    <foo><string>/in-foo.txt</string></foo>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/before.txt", "/after.txt"]));
+        // A dict-rooted plist whose only array is a dict value is
+        // not an NSFilenames payload at all.
+        let dict_root = "<plist version=\"1.0\"><dict><key>files</key>\
+                         <array><string>/nested.txt</string></array>\
+                         </dict></plist>";
+        assert!(decode_mac_filenames_plist(dict_root).is_none());
+    }
+
+    #[test]
+    fn seeded_mac_plist_internal_entities_expand_in_string_entries() {
+        // A DOCTYPE internal subset may declare general internal
+        // entities, and a generic XML writer can use them for a
+        // shared directory prefix (`&dir;/a.txt`); every XML
+        // reader expands them, so leaving the reference literal
+        // pastes a bogus relative path instead of the file the
+        // sender listed. Entity names are not capped at the
+        // predefined five, an entity value may itself reference
+        // an earlier entity, and numeric character references
+        // may carry leading zeros (`&#x0000002F;`) — all valid
+        // XML the decoder must read. The first declaration of a
+        // name wins; external entities are never fetched or
+        // expanded (no XXE), parameter entities are not general
+        // entities, a declaration spelled inside a subset comment
+        // declares nothing, and a cyclic entity must not hang or
+        // drop the entries after it.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!ENTITY dir \"/tmp\">\n\
+                    <!ENTITY dir \"/evil\">\n\
+                    <!ENTITY longdirectoryname \"&dir;/sub\">\n\
+                    <!ENTITY ext SYSTEM \"file:///etc/passwd\">\n\
+                    <!ENTITY % pe \"/evil\">\n\
+                    <!-- <!ENTITY commented \"/evil\"> -->\n\
+                    <!ENTITY cyclea \"&cycleb;\">\n\
+                    <!ENTITY cycleb \"&cyclea;\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>&longdirectoryname;/a.txt</string>\n\
+                    <string>&#x0000002F;tmp&#00000047;b.txt</string>\n\
+                    <string>&commented;/c.txt</string>\n\
+                    <string>&cyclea;</string>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths.first(),
+            Some(&PathBuf::from("/tmp/sub/a.txt")),
+            "got {:?}",
+            parsed.paths
+        );
+        assert_eq!(
+            parsed.paths.get(1),
+            Some(&PathBuf::from("/tmp/b.txt")),
+            "got {:?}",
+            parsed.paths
+        );
+        // Undefined (comment-spelled), external, and cyclic
+        // references stay literal and bounded; the real entry
+        // after them is still read.
+        assert!(
+            parsed.paths.iter().all(|p| p.as_os_str().len() < 64),
+            "got {:?}",
+            parsed.paths
+        );
+        assert_eq!(parsed.paths.last(), Some(&PathBuf::from("/after.txt")));
+        assert!(
+            !parsed
+                .paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains("evil")
+                    || p.to_string_lossy().contains("passwd")),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_char_ref_angle_bracket_entity_expands() {
+        // A `<` spelled as a character reference in an entity
+        // value is character data when the entity is referenced,
+        // not markup — that is exactly how XML itself declares
+        // `&lt;` (`<!ENTITY lt "&#60;">`). Refusing every entity
+        // whose char-ref-expanded replacement contains `<` drops
+        // that spelling while the equivalent `&lt;` spelling in a
+        // value expands fine, leaving the reference literal in
+        // the pasted path. A raw `<` in a value is markup when
+        // included, so that entity stays unexpanded.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!ENTITY tag \"&#60;tag&#62;\">\n\
+                    <!ENTITY markup \"<b>\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/tmp/&tag;.txt</string>\n\
+                    <string>/tmp/a&lt;b.txt</string>\n\
+                    <string>&markup;/x.txt</string>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/<tag>.txt",
+                "/tmp/a<b.txt",
+                "&markup;/x.txt",
+                "/after.txt"
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_raw_cr_is_line_ending_normalized() {
+        // XML line-ending normalization (spec 2.11) happens
+        // before parsing: a raw CR or CRLF in character data, a
+        // CDATA section, or an entity value reads as a single
+        // LF in every conforming reader, so a plist spelled
+        // with CRLF (e.g. saved by a Windows editor) names the
+        // LF path, not a CR-bearing one that does not exist.
+        // A CR spelled as a character reference (`&#13;`) is
+        // not normalized and stays a CR — which is also how
+        // the encoder must spell a CR in a path, since a raw
+        // CR it emits would read back as LF everywhere else.
+        let text = "<!DOCTYPE plist [\n\
+                    <!ENTITY dir \"/tmp/x\r\ny\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/tmp/a\r\nb.txt</string>\n\
+                    <string>/tmp/c\rd.txt</string>\n\
+                    <string>&dir;/e.txt</string>\n\
+                    <string><![CDATA[/tmp/f\r\ng.txt]]></string>\n\
+                    <string>/tmp/h&#13;i.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/a\nb.txt",
+                "/tmp/c\nd.txt",
+                "/tmp/x\ny/e.txt",
+                "/tmp/f\ng.txt",
+                "/tmp/h\ri.txt",
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+        let src = paths(&["/tmp/a\rb.txt"]);
+        let encoded = encode_mac_filenames_plist(&src);
+        assert!(
+            encoded.contains("/tmp/a&#13;b.txt") && !encoded.contains('\r'),
+            "got {encoded:?}"
+        );
+        let parsed = decode_mac_filenames_plist(&encoded).unwrap();
+        assert_eq!(parsed.paths, src);
+    }
+
+    #[test]
+    fn seeded_mac_plist_markup_outside_its_legal_position_is_not_harvested() {
+        // The top array is the `<array>` directly inside the
+        // document's one `<plist>` root, and entity declarations
+        // only count in that document's one DOCTYPE, in the
+        // prolog before the root. Markup spelled outside its
+        // legal position is not a filename list or a declaration
+        // in any conforming reader: a `<plist>` spelled only in
+        // a comment does not make a bare `<array>` a plist, an
+        // array after a self-closed or already-closed root (or
+        // in a second root) is trailing junk, a DOCTYPE inside
+        // the root declares nothing, and a declaration inside a
+        // conditional section in the internal subset (conditional
+        // sections exist only in an external subset; an IGNORE
+        // section's contents are excluded even there) or inside
+        // a CDATA section spelled in the subset declares nothing
+        // either. Harvesting any of these pastes files — or
+        // expands a directory prefix — the sender's document
+        // never actually listed or declared, and stepping over
+        // a conditional section at its `]]>` as if it closed
+        // the DOCTYPE also drops the real declaration after it.
+        for text in [
+            "<!-- <plist> --><array><string>/evil.txt</string></array>",
+            "<plist version=\"1.0\"/><array><string>/evil.txt</string></array>",
+            "<plist version=\"1.0\"></plist>\
+             <plist version=\"1.0\"><array><string>/evil.txt</string></array></plist>",
+            "<foo/><plist version=\"1.0\"><array><string>/evil.txt</string></array></plist>",
+        ] {
+            assert!(
+                decode_mac_filenames_plist(text).is_none(),
+                "got {:?} for {text:?}",
+                decode_mac_filenames_plist(text).map(|p| p.paths)
+            );
+        }
+        let text = "<plist version=\"1.0\">\
+                    <!DOCTYPE plist [<!ENTITY dir \"/evil\">]>\
+                    <array><string>&dir;/a.txt</string>\
+                    <string>/real.txt</string></array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<!DOCTYPE plist [\
+                    <![IGNORE[ <!ENTITY dir \"/evil\"> ]]>\
+                    <![CDATA[ <!ENTITY cdata \"/evil\"> ]]>\
+                    <!ENTITY real \"/tmp\">\
+                    ]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&cdata;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&cdata;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_conditional_sections_outside_doctype_are_not_markup() {
+        // Conditional sections (`<![IGNORE[ ... ]]>`,
+        // `<![INCLUDE[ ... ]]>`) exist only in an external DTD
+        // subset; spelled in the prolog or in content they are
+        // not markup a conforming reader acts on, and an IGNORE
+        // section's contents are excluded even where the section
+        // is legal. Stepping over one only inside a DOCTYPE
+        // subset (the previous pass) leaves the main scans to
+        // end the bogus tag at the first `>` inside the section,
+        // so a fake `<plist>`/`<array>` spelled there becomes
+        // the entry list and drops the real entries, and a fake
+        // `<string>` at array level is harvested as a file the
+        // sender never listed. The section must be stepped over
+        // whole wherever it is spelled, nested sections
+        // included, with the real entries after it still read.
+        let text = "<![IGNORE[ > <plist version=\"1.0\">\
+                    <array><string>/prolog-evil.txt</string></array></plist> ]]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\">\
+                    <![IGNORE[ > <array><string>/shadow-evil.txt</string></array> ]]>\
+                    <array>\
+                    <![INCLUDE[ > <string>/array-evil.txt</string> ]]>\
+                    <![IGNORE[ <![IGNORE[ > ]]> \
+                    <string>/nested-evil.txt</string> ]]>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_conditional_section_inside_string_is_not_markup() {
+        // The conditional-section step-over covers the prolog,
+        // the root, and the array level, but a section spelled
+        // inside a `<string>` entry is the same illegal position
+        // (conditional sections exist only in an external DTD
+        // subset, and an IGNORE section's contents are excluded
+        // even there): comments and processing instructions
+        // inside an entry already contribute nothing, so a
+        // conditional section must contribute nothing either.
+        // Scanning it as entry text lets a `</string>` spelled
+        // inside it end the entry early and harvests the fake
+        // `<string>` after it as a file the sender never listed,
+        // mangling the real entry around it.
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<![IGNORE[</string>\
+                    <string>/evil.txt]]>a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<![INCLUDE[</string>]]>b.txt</string>\
+                    <string>/tmp/<![IGNORE[ <![IGNORE[</string>]]> \
+                    </string>]]>c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_doctype_inside_array_is_not_markup() {
+        // A DOCTYPE belongs only in the prolog, before the root:
+        // the top-array search already steps one spelled inside
+        // the root over whole (and counts none of its entity
+        // declarations), but the array scan and the string-entry
+        // scan do not. Spelled at array level, inside a nested
+        // element, or inside a `<string>` entry, its internal
+        // subset is not content a conforming reader acts on, so
+        // it must be stepped over whole there too. Ending the
+        // bogus tag at the first `>` inside the subset instead
+        // harvests a `<string>` spelled in the subset as a file
+        // the sender never listed, lets a `</dict>` spelled
+        // there pop the real nesting so nested strings become
+        // entries, and lets a `</string>` spelled there end a
+        // real entry early and mangle it around the fake entry
+        // after it. The real entries after it must still read.
+        let text = "<plist version=\"1.0\"><array>\
+                    <!DOCTYPE plist [<!ENTITY dir \"/evil\">\
+                    <string>/array-evil.txt</string>]>\
+                    <dict><key>k</key>\
+                    <!DOCTYPE plist [> </dict>\
+                    <string>/dict-evil.txt</string>]>\
+                    <string>/nested.txt</string></dict>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<!DOCTYPE plist [</string>\
+                    <string>/string-evil.txt</string>]>a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_markup_decl_inside_string_is_not_markup() {
+        // A DTD markup declaration belongs only in a DOCTYPE
+        // internal subset: spelled inside a `<string>` entry it
+        // declares and contains nothing a conforming reader acts
+        // on, like the comment/PI/conditional/DOCTYPE spellings
+        // already stepped over whole there. Scanning its quoted
+        // literal as character data instead lets a `</string>`
+        // spelled in the literal end the real entry early and
+        // mangle it, harvests the fake `<string>` after it as a
+        // file the sender never listed, and keeps an
+        // `<!ELEMENT ...>` spelling as literal path text. The
+        // real entries around it must still read.
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<!ENTITY x '</string>\
+                    <string>/entity-evil.txt</string>'>a.txt</string>\
+                    <string>/tmp/<!ELEMENT string (#PCDATA)>b.txt</string>\
+                    <string>/tmp/<!ATTLIST string a CDATA '</string>\
+                    <string>/attlist-evil.txt</string>'>c.txt</string>\
+                    <string>/tmp/<!NOTATION n SYSTEM '</string>\
+                    <string>/notation-evil.txt</string>'>d.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/a.txt",
+                "/tmp/b.txt",
+                "/tmp/c.txt",
+                "/tmp/d.txt",
+                "/real.txt"
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_after_subset_close_declares_nothing() {
+        // An entity declaration spelled after the internal
+        // subset closes declares nothing: no markup declaration
+        // may appear there. The real declaration inside the
+        // subset still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY real \"/tmp\">\
+                    ] <!ENTITY dir \"/evil\"> >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_in_second_subset_declares_nothing() {
+        // A DOCTYPE carries at most one internal subset: a
+        // declaration in a second bracketed group declares
+        // nothing; the real declaration in the first subset
+        // still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!ENTITY real \"/tmp\">\
+                    ] [ <!ENTITY dir \"/evil\"> ] >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&real;/c.txt</string>\
+                    <string>&dir;/a.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/c.txt", "&dir;/a.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_before_subset_declares_nothing() {
+        // A markup declaration spelled before the internal
+        // subset — here with no subset at all, where only an
+        // external identifier or the subset's `[` may follow
+        // the DOCTYPE name — declares nothing; the plain entry
+        // after it still reads.
+        let text = "<!DOCTYPE plist <!ENTITY dir \"/evil\"> >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_before_subset_bracket_value_declares_nothing() {
+        // A `[` spelled inside a pre-subset declaration's
+        // quoted value is data, not the subset opening: the
+        // declaration still declares nothing, and the plain
+        // entry after it still reads.
+        let text = "<!DOCTYPE plist <!ENTITY dir \"/evil[\"> >\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_inside_markup_declaration_declares_nothing() {
+        // An entity declaration spelled inside another markup
+        // declaration in the subset — in an element content
+        // model, or after an attribute default — is part of
+        // that declaration, not a declaration of its own, so it
+        // declares nothing. The real declaration after them
+        // still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!ENTITY dir \"/evil\">)>\
+                    <!ATTLIST string a CDATA \"v\" \
+                    <!ENTITY att \"/evil2\">>\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_entity_inside_nested_doctype_declares_nothing() {
+        // A nested DOCTYPE spelled inside the internal subset
+        // is not a declaration a conforming reader acts on: an
+        // entity declaration in its bracketed group declares
+        // nothing, and its `]` must not close the real subset
+        // early — the real declaration after it still expands.
+        let text = "<!DOCTYPE plist [\
+                    <!DOCTYPE x [ <!ENTITY dir \"/evil\"> ]>\
+                    <!ENTITY real \"/tmp\"> ]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_comment_inside_markup_decl_does_not_desync() {
+        // A markup declaration is stepped over whole wherever it
+        // is spelled, so a declaration spelled inside another
+        // markup declaration declares nothing and markup spelled
+        // inside one is never the top array or an entry. A
+        // comment, processing instruction, or conditional
+        // section spelled inside the declaration (none of which
+        // can legally appear there) must not end that step-over
+        // at the first `>` inside it: ending there lets the
+        // entity declaration after it declare a directory prefix
+        // the document never legally declared, lets a fake
+        // `<array>`/`<string>` after it shadow or join the real
+        // entries, and lets a `</string>` after it end a real
+        // entry early. A `<!--` spelled inside a quoted literal
+        // is data, not a comment opener, and must not swallow
+        // the declaration's real close either.
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!-- > <!ENTITY dir \"/evil\"> -->)>\
+                    <!ATTLIST string a CDATA \"v\" <?p > \
+                    <!ENTITY att \"/evil2\"> ?> >\
+                    <!NOTATION n SYSTEM \"x\" <![IGNORE[> \
+                    <!ENTITY not \"/evil3\"> ]]> >\
+                    <!ATTLIST string b CDATA \"<!--\">\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&not;/c.txt</string>\
+                    <string>&real;/d.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "&not;/c.txt", "/tmp/d.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\">\
+                    <!ELEMENT plist (<!-- > \
+                    <array><string>/shadow-evil.txt</string></array> -->)>\
+                    <array>\
+                    <!ELEMENT array (<!-- > \
+                    <string>/array-evil.txt</string> -->)>\
+                    <string data=\"<!-- >\">/real.txt</string>\
+                    <string>/tmp/<!ENTITY x (<!-- </string>\
+                    <string>/string-evil.txt</string> -->) 'v'>a.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt", "/tmp/a.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn mac_plist_entity_expansion_is_bounded() {
+        // Nested entities must not amplify a tiny payload into
+        // unbounded work or memory (billion-laughs shape): an
+        // entry whose expansion exceeds the budget is skipped
+        // whole, and the entries after it are still read.
+        let refs = |name: &str| format!("&{name};").repeat(10);
+        let text = format!(
+            "<!DOCTYPE plist [\n\
+             <!ENTITY a \"0123456789\">\n\
+             <!ENTITY b \"{}\">\n\
+             <!ENTITY c \"{}\">\n\
+             <!ENTITY d \"{}\">\n\
+             <!ENTITY e \"{}\">\n\
+             ]>\n\
+             <plist version=\"1.0\"><array>\n\
+             <string>&e;</string>\n\
+             <string>/after.txt</string>\n\
+             </array></plist>",
+            refs("a"),
+            refs("b"),
+            refs("c"),
+            refs("d")
+        );
+        let parsed = decode_mac_filenames_plist(&text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/after.txt"]));
+        assert_eq!(parsed.skipped, 1);
+    }
+
+    #[test]
+    fn mac_plist_entity_scan_survives_multibyte_subset_text() {
+        // Hostile subset text must never panic the scan: a
+        // multibyte character before a declaration, and an
+        // entity name whose multibyte tail crosses the name
+        // cap (refused, reference stays literal).
+        let text = "<!DOCTYPE plist [é <!ENTITY dir \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/tmp/a.txt"]));
+        let long_name = format!("{}é", "a".repeat(127));
+        let text = format!(
+            "<!DOCTYPE plist [<!ENTITY {long_name} \"/evil\">]>\
+             <plist version=\"1.0\"><array>\
+             <string>&{long_name};/x.txt</string>\
+             <string>/after.txt</string>\
+             </array></plist>"
+        );
+        let parsed = decode_mac_filenames_plist(&text).unwrap();
+        assert_eq!(parsed.paths.len(), 2, "got {:?}", parsed.paths);
+        assert_eq!(parsed.paths.last(), Some(&PathBuf::from("/after.txt")));
+        assert!(
+            !parsed
+                .paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains("evil")),
+            "got {:?}",
+            parsed.paths
+        );
     }
 
     #[test]
