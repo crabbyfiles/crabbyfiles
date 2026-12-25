@@ -1497,13 +1497,22 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
                     );
                 }
                 *handle_counts.entry(key).or_insert(0) += 1;
+                // The id carries the full delete identity
+                // (family/table/chain/handle): a handle alone is
+                // only unique inside its own table+chain, and
+                // delete must never guess `inet filter`.
                 if dup > 0 {
-                    format!("nft:{chain_name}:{h}#{}", dup + 1)
+                    format!(
+                        "nft:{}/{}/{chain_name}:{h}#{}",
+                        chain.family,
+                        chain.table,
+                        dup + 1
+                    )
                 } else {
-                    format!("nft:{chain_name}:{h}")
+                    format!("nft:{}/{}/{chain_name}:{h}", chain.family, chain.table)
                 }
             }
-            None => format!("nft:{chain_name}:{idx}"),
+            None => format!("nft:{}/{}/{chain_name}:{idx}", chain.family, chain.table),
         };
         snap.rules.push(Rule {
             id,
@@ -2466,24 +2475,30 @@ pub fn is_privileged() -> bool {
 
 fn which(prog: &str) -> Option<std::path::PathBuf> {
     // A bare program name only: a slash would let a caller
-    // (or a planted PATH entry) point the privileged
-    // firewall tool at an arbitrary path.
+    // point the privileged firewall tool at an arbitrary path.
     if prog.is_empty() || prog.contains('/') || prog.contains('\\') {
         return None;
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
-    which_in(prog, &dirs).or_else(|| {
-        // Firewall tools often live in sbin, which may not be
-        // on a user PATH.
-        which_in(
-            prog,
-            &["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
-                .iter()
-                .map(std::path::PathBuf::from)
-                .collect::<Vec<_>>(),
-        )
-    })
+    // Trusted system directories only, in order. Searching the
+    // user's PATH first let a planted `~/bin/ufw` (or any writable
+    // PATH entry) shadow the system tool — and the result is then
+    // run privileged via pkexec / as root. A firewall tool that
+    // only exists in a user-writable directory is not trusted
+    // here; detection reports it as not found instead.
+    which_in(
+        prog,
+        &[
+            "/usr/sbin",
+            "/sbin",
+            "/usr/bin",
+            "/bin",
+            "/usr/local/sbin",
+            "/usr/local/bin",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect::<Vec<_>>(),
+    )
 }
 
 /// First executable `prog` in `dirs`. Relative/empty PATH
@@ -3256,32 +3271,66 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
                 .number
                 .filter(|n| *n > 0)
                 .ok_or("ufw rule number unknown; refresh before deleting")?;
-            Ok(mk(
+            // A `#n` id marks a duplicate number in the snapshot:
+            // delete-by-number would hit whichever copy ufw means,
+            // not necessarily the selected one. The id must also
+            // agree with the number it claims to delete.
+            if rule.id != format!("ufw:{n}") {
+                return Err(
+                    "ufw rule identity is ambiguous or stale; refresh before deleting".into(),
+                );
+            }
+            let mut plan = mk(
                 "ufw",
                 vec!["--force".into(), "delete".into(), n.to_string()],
-            ))
+            );
+            plan.warnings.push(
+                "ufw deletes by number: if rules changed since this snapshot, the number may now name a different rule. Refresh first if in doubt."
+                    .into(),
+            );
+            Ok(plan)
         }
         Backend::Nftables => {
             let h = rule
                 .handle
                 .filter(|h| *h > 0)
                 .ok_or("nftables handle unknown (needs `nft -a`); refresh before deleting")?;
-            let chain = match rule.direction {
-                Direction::Outbound => "output",
-                Direction::Forward => "forward",
-                Direction::Inbound => "input",
-            };
-            // The handle is only meaningful in its own chain: a
-            // custom-chain handle must not be deleted from the
-            // guessed base chain (same handle, different rule).
-            // Parsed ids are nft:<chain>:<handle>[#n].
-            let id_chain = rule
-                .id
-                .strip_prefix("nft:")
-                .and_then(|rest| rest.rsplit_once(':').map(|(c, _)| c));
-            if id_chain != Some(chain) {
+            // The handle is only meaningful in its own
+            // family/table/chain: deleting handle N from a guessed
+            // `inet filter input` can remove an unrelated rule
+            // that happens to share the handle there. Parsed ids
+            // are nft:<family>/<table>/<chain>:<handle>[#n]; a
+            // `#n` suffix marks a duplicate handle (ambiguous).
+            let parsed = rule.id.strip_prefix("nft:").and_then(|rest| {
+                let (path, handle) = rest.rsplit_once(':')?;
+                let mut parts = path.split('/');
+                let family = parts.next()?;
+                let table = parts.next()?;
+                let chain = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some((family, table, chain, handle))
+            });
+            let Some((family, table, chain, id_handle)) = parsed else {
                 return Err(
-                    "nftables rule is not in a base input/output/forward chain; refresh before deleting"
+                    "nftables rule identity is incomplete; refresh before deleting".into(),
+                );
+            };
+            let safe_token = |t: &str| {
+                !t.is_empty()
+                    && t.len() <= 64
+                    && !t.starts_with('-')
+                    && t.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            };
+            if !matches!(family, "ip" | "ip6" | "inet" | "arp" | "bridge" | "netdev")
+                || !safe_token(table)
+                || !safe_token(chain)
+                || id_handle != h.to_string()
+            {
+                return Err(
+                    "nftables rule identity is ambiguous or stale; refresh before deleting"
                         .into(),
                 );
             }
@@ -3290,8 +3339,8 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
                 vec![
                     "delete".into(),
                     "rule".into(),
-                    "inet".into(),
-                    "filter".into(),
+                    family.into(),
+                    table.into(),
                     chain.into(),
                     "handle".into(),
                     h.to_string(),
@@ -3493,11 +3542,32 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
             plan.program
         ));
     }
+    // Resolve bare names to an absolute trusted path before any
+    // privileged exec: handing pkexec (or a root shell-out) the
+    // bare name re-opens PATH shadowing at the last step.
+    let resolved: String = if plan.program.starts_with('/') {
+        plan.program.clone()
+    } else if plan.program == "netsh" && cfg!(windows) {
+        // Windows process search checks the cwd early; pin the
+        // system copy instead of trusting search order.
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!(r"{root}\System32\netsh.exe")
+    } else {
+        match which(&plan.program) {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => {
+                return Err(format!(
+                    "{} not found in trusted system directories; refusing to execute a PATH-resolved copy",
+                    plan.program
+                ))
+            }
+        }
+    };
     let (program, args): (String, Vec<String>) =
         if plan.requires_privilege && !is_privileged() && cfg!(target_os = "linux") {
             match which("pkexec") {
                 Some(pk) => {
-                    let mut a = vec![plan.program.clone()];
+                    let mut a = vec![resolved];
                     a.extend(plan.args.iter().cloned());
                     (pk.to_string_lossy().to_string(), a)
                 }
@@ -3509,7 +3579,7 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
                 }
             }
         } else {
-            (plan.program.clone(), plan.args.clone())
+            (resolved, plan.args.clone())
         };
     // pkexec may wait on an interactive auth prompt: generous
     // deadline, still bounded output and drained pipes.
@@ -3525,15 +3595,23 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
     }
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // Truncated capture must be labelled: the visible text is a
+    // prefix, and a success/failure explanation past the cap
+    // must not read as the whole story.
+    let trunc_note = if out.truncated {
+        " (output truncated at capture cap)"
+    } else {
+        ""
+    };
     if out.status.success() {
         Ok(if stdout.is_empty() {
-            format!("Done: {}", plan.summary)
+            format!("Done: {}{trunc_note}", plan.summary)
         } else {
-            stdout
+            format!("{stdout}{trunc_note}")
         })
     } else {
         Err(format!(
-            "{} failed ({}): {}",
+            "{} failed ({}): {}{trunc_note}",
             plan.display(),
             out.status,
             if stderr.is_empty() { stdout } else { stderr }
@@ -3680,6 +3758,12 @@ impl AgentSession {
         if anchor_seq == 0 && anchor_hash != "genesis" {
             return Err("audit checkpoint genesis anchor mismatch".into());
         }
+        // "genesis" is only the seq-0 anchor (bundle parity): a
+        // dropped-prefix checkpoint anchored at genesis re-roots
+        // the chain at a forged prev_hash.
+        if anchor_seq > 0 && anchor_hash == "genesis" {
+            return Err("audit checkpoint genesis anchor mismatch".into());
+        }
         if anchor_hash.is_empty()
             || anchor_hash.chars().count() > 128
             || anchor_hash
@@ -3694,6 +3778,19 @@ impl AgentSession {
             .checked_add(1)
             .ok_or("audit anchor seq overflow")?;
         for e in &entries {
+            // Restored fields obey the same caps the writer and
+            // the file parser enforce; an over-cap entry was not
+            // produced by this log even if its hash recomputes.
+            if [&e.actor, &e.action, &e.target, &e.outcome, &e.detail]
+                .iter()
+                .any(|f| f.chars().count() > AUDIT_FIELD_CAP)
+                || e.prev_hash.is_empty()
+                || e.prev_hash.chars().count() > 128
+                || e.hash.is_empty()
+                || e.hash.chars().count() > 128
+            {
+                return Err(format!("audit entry seq {} exceeds field caps", e.seq));
+            }
             if e.seq != expect {
                 return Err(format!("audit seq gap at entry {}", e.seq));
             }
@@ -3753,7 +3850,7 @@ impl AgentSession {
             for old in self.audit.drain(..excess) {
                 self.anchor_seq = old.seq;
                 self.anchor_hash = old.hash;
-                self.audit_dropped += 1;
+                self.audit_dropped = self.audit_dropped.saturating_add(1);
             }
         }
     }
@@ -4471,7 +4568,8 @@ impl BoundedOutput {
 fn drain_capped<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut truncated = false;
@@ -4494,8 +4592,9 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        (kept, truncated)
-    })
+        let _ = tx.send((kept, truncated));
+    });
+    rx
 }
 
 /// Run a tool with pinned PATH, cleared environment (small allowlist
@@ -4559,14 +4658,31 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    // Bounded join: a grandchild that inherits the pipes (daemonised
+    // helper, pkexec agent) keeps them open after the child exits,
+    // and an unbounded join would hang the caller forever despite
+    // the deadline. Past a short grace the capture is partial and
+    // must say so via `truncated`.
+    let grace = std::time::Duration::from_secs(2);
+    let mut pipe_held = false;
+    let mut collect = |rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>| match rx {
+        Some(rx) => match rx.recv_timeout(grace) {
+            Ok(v) => v,
+            Err(_) => {
+                pipe_held = true;
+                (Vec::new(), true)
+            }
+        },
+        None => (Vec::new(), false),
+    };
+    let (stdout, t1) = collect(out_thread);
+    let (stderr, t2) = collect(err_thread);
     Ok(BoundedOutput {
         stdout,
         stderr,
         status,
         timed_out,
-        truncated: t1 || t2,
+        truncated: t1 || t2 || pipe_held,
     })
 }
 
@@ -6523,6 +6639,11 @@ mod proof74_tests {
         r.handle = Some(7);
         assert!(plan_delete(&r).is_err(), "custom-chain handle guessed");
         r.id = "nft:input:7".into();
+        assert!(
+            plan_delete(&r).is_err(),
+            "chain-only id must not guess inet/filter"
+        );
+        r.id = "nft:inet/filter/input:7".into();
         assert!(plan_delete(&r).is_ok());
         // A disabled iptables rule is still deletable by spec;
         // the create-plan disabled guard must not block deletion.
@@ -6787,5 +6908,146 @@ mod proof177_tests {
             parse_ufw_status("Status: active\nDefault: Deny (incoming), Allow (outgoing)\n");
         assert_eq!(bad_default.status.default_inbound, None);
         assert_eq!(bad_default.status.default_outbound, None);
+    }
+}
+
+#[cfg(test)]
+mod resume1_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn nft_delete_uses_exact_family_table_chain_and_refuses_duplicates() {
+        let snap = parse_nft_ruleset(
+            "table ip6 mytable {\n chain input {\n  type filter hook input priority 0; policy drop;\n  tcp dport 22 accept comment \"ssh\" # handle 7\n  tcp dport 22 accept comment \"ssh2\" # handle 7\n }\n}\n",
+        );
+        assert_eq!(snap.rules.len(), 2, "{:?}", snap.warnings);
+        assert_eq!(snap.rules[0].id, "nft:ip6/mytable/input:7");
+        let plan = plan_delete(&snap.rules[0]).unwrap();
+        assert_eq!(
+            plan.args(),
+            ["delete", "rule", "ip6", "mytable", "input", "handle", "7"]
+        );
+        // Duplicate handle copy: ambiguous, never planned.
+        assert!(plan_delete(&snap.rules[1]).is_err());
+        // Tampered identity (handle/id disagreement) refused.
+        let mut r = snap.rules[0].clone();
+        r.handle = Some(8);
+        assert!(plan_delete(&r).is_err());
+        let mut r = snap.rules[0].clone();
+        r.id = "nft:ip6/-evil/input:7".into();
+        assert!(plan_delete(&r).is_err());
+    }
+
+    #[test]
+    fn ufw_delete_refuses_duplicate_or_mismatched_identity() {
+        let snap = parse_ufw_status(
+            "Status: active\n[ 1] 22/tcp ALLOW IN Anywhere\n[ 1] 80/tcp ALLOW IN Anywhere\n",
+        );
+        assert_eq!(snap.rules.len(), 2);
+        assert!(plan_delete(&snap.rules[0]).is_ok());
+        assert!(
+            plan_delete(&snap.rules[1]).is_err(),
+            "duplicate-number copy must not delete by number"
+        );
+        let mut r = snap.rules[0].clone();
+        r.number = Some(2);
+        assert!(plan_delete(&r).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_pipe_holding_grandchild_does_not_hang() {
+        // Child exits immediately; background grandchild holds
+        // stdout open. The caller must return (partial capture),
+        // not join the drain thread forever.
+        let start = std::time::Instant::now();
+        let out = run_bounded_cmd(
+            "sh",
+            &["-c", "sleep 10 & echo hi"],
+            std::time::Duration::from_secs(5),
+            4096,
+        )
+        .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+        assert!(out.truncated, "held pipe must read as partial capture");
+    }
+
+    #[test]
+    fn restore_audit_rejects_genesis_anchor_and_overcap_fields() {
+        let mut s = AgentSession::read_only("t");
+        assert!(s.restore_audit(vec![], 5, 5, "genesis".into()).is_err());
+        let mut e = AuditEntry {
+            seq: 1,
+            unix: 1,
+            actor: "x".repeat(AUDIT_FIELD_CAP + 1),
+            action: "a".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: "d".into(),
+            prev_hash: "genesis".into(),
+            hash: String::new(),
+        };
+        e.hash = audit_hash(&e);
+        assert!(s.restore_audit(vec![e], 0, 0, "genesis".into()).is_err());
+    }
+
+    #[test]
+    fn parser_mutations_never_panic() {
+        // Deterministic truncation/mutation sweep over every
+        // text parser: hostile backend/import text must produce
+        // a verdict or a refusal, never a panic.
+        let seeds: Vec<String> = vec![
+            "Status: active\nDefault: deny (incoming), allow (outgoing)\n[ 1] 22/tcp ALLOW IN Anywhere\n[ 2] 8000:8010/udp DENY OUT 10.0.0.0/8\n".into(),
+            "table inet filter {\n chain input {\n  type filter hook input priority 0; policy drop;\n  ip saddr 10.0.0.0/8 tcp dport { 80, 443 } accept comment \"web {x}\" # handle 3\n }\n}\n".into(),
+            "-P INPUT DROP\n-A INPUT -s 10.0.0.0/8 -p tcp -m tcp --dport 22 -j ACCEPT -m comment --comment \"ssh -j DROP\"\n".into(),
+            "pass in on en0 proto tcp from any to any port 22\nblock drop in all\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 80\nRemoteIP: 10.0.0.0/8\n".into(),
+            "{\"id\":\"i\",\"name\":\"x\",\"enabled\":true,\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"TCP\",\"ports\":[80,80],\"app\":null,\"remote\":null,\"profile\":\"All profiles\",\"backend\":\"ufw\"}".into(),
+            "[UFW BLOCK] IN=eth0 OUT= SRC=1.2.3.4 DST=5.6.7.8 PROTO=TCP SPT=1 DPT=22\n".into(),
+            "1\t42\ta\tfirewall.status\t-\tread\td\tgenesis\tabc".into(),
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in &seeds {
+            for cut in 0..=seed.len() {
+                if !seed.is_char_boundary(cut) {
+                    continue;
+                }
+                let text = &seed[..cut];
+                let _ = parse_ufw_status(text);
+                let _ = parse_nft_ruleset(text);
+                let _ = parse_iptables_s(text);
+                let _ = parse_pf_rules(text);
+                let _ = parse_netsh_rule(text);
+                let _ = analysis::rule_from_json(text);
+                let _ = bundle::parse_log(text);
+                let _ = bundle::audit_from_text(text);
+            }
+            for _ in 0..400 {
+                let mut bytes = seed.clone().into_bytes();
+                for _ in 0..4 {
+                    let i = (next() as usize) % bytes.len().max(1);
+                    if i < bytes.len() {
+                        bytes[i] = (next() % 128) as u8;
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let _ = parse_ufw_status(&text);
+                let _ = parse_nft_ruleset(&text);
+                let _ = parse_iptables_s(&text);
+                let _ = parse_pf_rules(&text);
+                let _ = parse_netsh_rule(&text);
+                let _ = analysis::rule_from_json(&text);
+                let _ = bundle::parse_log(&text);
+                let _ = bundle::audit_from_text(&text);
+                let _ = analysis::parse_port_list(&text);
+                let _ = analysis::parse_network(&text);
+            }
+        }
     }
 }
