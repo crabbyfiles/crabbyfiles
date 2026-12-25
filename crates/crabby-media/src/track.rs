@@ -50702,4 +50702,320 @@ mod proof223b_tests {
             "PNG eXIf ExtraSamples alpha agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof330_png_exif_jpeg_point_transform_depth_agreement() {
+        // JPEGPointTransforms states, per component,
+        // the lossless JPEG point transform: the
+        // sample is shifted right by that many bits
+        // before coding, so the transform lies below
+        // the component's precision (BitsPerSample).
+        // A transform at or past the stated depth
+        // shifts every stated bit out and states a
+        // sample the depth denies. Either alone, and
+        // a transform below the depth, state as
+        // before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = if *ty == 3 { 2 } else { 4 };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        for (entries, label) in [
+            (vec![sh(0x0102, &[8])], "pin: BitsPerSample alone"),
+            (vec![sh(0x0206, &[15])], "pin: point transform alone"),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0206, &[7])],
+                "pin: transform below an 8-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[16]), sh(0x0206, &[15])],
+                "pin: transform below a 16-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[2]), sh(0x0206, &[1])],
+                "pin: transform below a 2-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[8, 8, 8]), sh(0x0206, &[0, 7, 3])],
+                "pin: transforms below three 8-bit depths",
+            ),
+            (
+                vec![sh(0x0102, &[12, 16]), sh(0x0206, &[11, 15])],
+                "pin: transforms below differing depths",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![sh(0x0102, &[8]), sh(0x0206, &[8])],
+                "transform at an 8-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0206, &[15])],
+                "transform past an 8-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[15]), sh(0x0206, &[15])],
+                "transform at a 15-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[2]), sh(0x0206, &[2])],
+                "transform at a 2-bit depth",
+            ),
+            (
+                vec![sh(0x0102, &[8, 8, 8]), sh(0x0206, &[0, 0, 8])],
+                "third transform at its depth",
+            ),
+            (
+                vec![sh(0x0102, &[16, 8]), sh(0x0206, &[15, 8])],
+                "second transform at its shallower depth",
+            ),
+            (
+                vec![sh(0x0102, &[4, 12]), sh(0x0206, &[4, 0])],
+                "first transform at its shallower depth",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEG point transform depth agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof330_png_exif_page_number_multipage_agreement() {
+        // PageNumber states the page and the total
+        // pages (0, total unknown), and
+        // NewSubfileType bit 1 (SubfileType 3 in the
+        // deprecated form) states a single page of a
+        // multi-page image, so beside that state a
+        // stated total of one page states a
+        // multi-page image of one page. Either
+        // alone, a total past one or unknown beside
+        // the multi-page state, and a one-page total
+        // beside the reduced-resolution or mask bits
+        // or a full/reduced SubfileType state as
+        // before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = if *ty == 3 { 2 } else { 4 };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let lg = |tag: u16, value: u32| (tag, 4u16, value.to_le_bytes().to_vec());
+        for (entries, label) in [
+            (vec![sh(0x0129, &[0, 1])], "pin: one-page total alone"),
+            (vec![lg(0x00FE, 2)], "pin: multi-page bit alone"),
+            (vec![sh(0x00FF, &[3])], "pin: page SubfileType alone"),
+            (
+                vec![lg(0x00FE, 0), sh(0x0129, &[0, 1])],
+                "pin: one-page total, no subfile bits",
+            ),
+            (
+                vec![lg(0x00FE, 1), sh(0x0129, &[0, 1])],
+                "pin: one-page total, reduced-resolution bit",
+            ),
+            (
+                vec![lg(0x00FE, 4), sh(0x0129, &[0, 1])],
+                "pin: one-page total, transparency-mask bit",
+            ),
+            (
+                vec![lg(0x00FE, 2), sh(0x0129, &[0, 2])],
+                "pin: two-page total, multi-page bit",
+            ),
+            (
+                vec![lg(0x00FE, 3), sh(0x0129, &[1, 2])],
+                "pin: second of two pages, reduced multi-page",
+            ),
+            (
+                vec![lg(0x00FE, 2), sh(0x0129, &[0, 0])],
+                "pin: unknown total, multi-page bit",
+            ),
+            (
+                vec![sh(0x00FF, &[1]), sh(0x0129, &[0, 1])],
+                "pin: one-page total, full-resolution SubfileType",
+            ),
+            (
+                vec![sh(0x00FF, &[2]), sh(0x0129, &[0, 1])],
+                "pin: one-page total, reduced SubfileType",
+            ),
+            (
+                vec![sh(0x00FF, &[3]), sh(0x0129, &[2, 3])],
+                "pin: third of three pages, page SubfileType",
+            ),
+            (
+                vec![sh(0x00FF, &[3]), sh(0x0129, &[0, 0])],
+                "pin: unknown total, page SubfileType",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![lg(0x00FE, 2), sh(0x0129, &[0, 1])],
+                "one-page total, multi-page bit",
+            ),
+            (
+                vec![lg(0x00FE, 3), sh(0x0129, &[0, 1])],
+                "one-page total, reduced multi-page bits",
+            ),
+            (
+                vec![lg(0x00FE, 6), sh(0x0129, &[0, 1])],
+                "one-page total, multi-page mask bits",
+            ),
+            (
+                vec![lg(0x00FE, 7), sh(0x0129, &[0, 1])],
+                "one-page total, every subfile bit",
+            ),
+            (
+                vec![sh(0x00FF, &[3]), sh(0x0129, &[0, 1])],
+                "one-page total, page SubfileType",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf PageNumber multi-page agreement cases wrong: {bad:?}"
+        );
+    }
 }
