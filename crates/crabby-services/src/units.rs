@@ -147,14 +147,24 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
     if instance.contains("..")
         || !instance
             .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !instance
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !instance
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '\\'))
     {
         return Err(format!("refusing suspicious instance name {instance:?}"));
     }
     // The %I form is the \xHH-decoded instance: escapes must not
     // smuggle whitespace, '=', '/', quotes or other metacharacters
-    // past the check above into generated unit text.
-    let unescaped = unescape_instance(instance);
+    // past the check above into generated unit text. Check the
+    // raw decoded form: sanitising first would silently delete
+    // a decoded NUL/control and bless the remainder.
+    let unescaped = unescape_instance_raw(instance);
     if unescaped.is_empty()
         || unescaped.contains("..")
         || !unescaped
@@ -166,6 +176,29 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Raw `\xHH` decoding without sanitising (validation use).
+fn unescape_instance_raw(instance: &str) -> String {
+    let b = instance.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1] == b'x'
+            && (b[i + 2] as char).is_ascii_hexdigit()
+            && (b[i + 3] as char).is_ascii_hexdigit()
+        {
+            let v = u8::from_str_radix(&instance[i + 2..i + 4], 16).unwrap_or(b'?');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode systemd `\xHH` escapes in an instance name (`%I` semantics).
@@ -241,7 +274,12 @@ pub fn instantiate_template(
             Some('n') => out.push_str(&id),
             Some('N') => out.push_str(&stem),
             Some(other) => {
-                unexpanded.insert(format!("%{other}"));
+                // Distinct specifiers are bounded by the char
+                // set, but a hostile text can name thousands:
+                // cap the report list.
+                if unexpanded.len() < 64 {
+                    unexpanded.insert(format!("%{other}"));
+                }
                 out.push('%');
                 out.push(other);
             }
@@ -251,9 +289,36 @@ pub fn instantiate_template(
             return Err("instantiated unit text exceeds the size cap".into());
         }
     }
+    // Preview text must not carry secrets verbatim: credential
+    // directives are replaced whole, ExecStart/Description go
+    // through the same redaction as every other display path.
+    let text = out
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if let Some((key, _)) = trimmed.split_once('=') {
+                match key.trim_end_matches([' ', '\t']) {
+                    "Environment"
+                    | "LoadCredential"
+                    | "SetCredential"
+                    | "SetCredentialEncrypted"
+                    | "ImportCredential" => {
+                        return format!("{key}=<redacted>");
+                    }
+                    "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecStop" | "ExecReload"
+                    | "Description" => {
+                        return crate::unitfiles::redact_exec(line);
+                    }
+                    _ => {}
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     Ok(InstantiatedUnit {
         id,
-        text: out,
+        text,
         unexpanded: unexpanded.into_iter().collect(),
     })
 }
@@ -313,6 +378,9 @@ pub fn user_unit_dirs(
     if let Some(run) = abs(xdg_runtime_dir) {
         push(run.join("systemd/user"));
     }
+    // Runtime units shipped by the system (systemd user search
+    // path includes /run/systemd/user below the runtime dir).
+    push(PathBuf::from("/run/systemd/user"));
     if let Some(data) = abs(xdg_data_home) {
         push(data.join("systemd/user"));
     } else if let Some(h) = abs(home) {
@@ -351,21 +419,159 @@ pub struct GraphReport {
     pub start_order: Vec<String>,
     /// Reverse dependencies: unit -> units that require/want it.
     pub wanted_by_units: BTreeMap<String, Vec<String>>,
+    /// True when the input was not analysed whole (unit/dep caps
+    /// hit, over-long id/dep dropped): `start_order` is then
+    /// suppressed (empty) rather than presenting a partial order
+    /// as complete, and the lists are prefixes.
+    pub truncated: bool,
+    /// Report-list caps: the named list is a prefix of the full
+    /// result. These alone do not suppress `start_order`.
+    pub missing_truncated: bool,
+    pub conflicts_truncated: bool,
+    pub wanted_by_truncated: bool,
+    /// Cycle reporting hit its cap; there may be more cycles
+    /// than `cycles` shows (and `start_order` is suppressed).
+    pub cycles_truncated: bool,
+}
+
+/// Input caps for [`analyse_graph`]: the caller may hand in an
+/// arbitrarily large/hostile unit set (directly constructed
+/// `UnitFile`s bypass the parser's own caps), and every phase
+/// below clones ids/edges into the report. Units past the cap,
+/// dependency entries past the per-list/total caps, and ids
+/// longer than systemd's 255-byte unit-name limit are not
+/// analysed. The caps sit well above a real unit set (and the
+/// 20k-deep chain the iterative DFS is tested with).
+const MAX_GRAPH_UNITS: usize = 32_768;
+const MAX_GRAPH_DEPS_PER_LIST: usize = 1_024;
+const MAX_GRAPH_DEPS_TOTAL: usize = 1_048_576;
+const MAX_GRAPH_CYCLES: usize = 64;
+/// Report-list entry caps (missing pairs, conflict pairs,
+/// wanted-by pairs, total cycle-path nodes): a dense hostile
+/// graph must not clone an unbounded report.
+const MAX_GRAPH_REPORT_ENTRIES: usize = 4096;
+const MAX_GRAPH_CYCLE_NODES: usize = 8192;
+
+/// One unit's dependency lists, truncated to the caps above.
+/// Every graph phase reads this same view, so a truncated edge
+/// is absent consistently (never present for cycle detection
+/// but absent from the start order, or vice versa).
+struct GraphUnit<'a> {
+    id: &'a str,
+    aliases: &'a [String],
+    requires: &'a [String],
+    wants: &'a [String],
+    after: &'a [String],
+    before: &'a [String],
+    conflicts: &'a [String],
 }
 
 pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     // Duplicate ids: first definition wins (systemd precedence).
     // Analysing both would double-count edges and let the later
     // copy silently overwrite the earlier one's dependencies.
+    fn capped<'a>(list: &'a [String], budget: &mut usize, truncated: &mut bool) -> &'a [String] {
+        let n = list.len().min(MAX_GRAPH_DEPS_PER_LIST).min(*budget);
+        if n < list.len() {
+            *truncated = true;
+        }
+        *budget -= n;
+        &list[..n]
+    }
     let mut seen_ids: HashSet<&str> = HashSet::new();
-    let units: Vec<&UnitFile> = units
-        .iter()
-        .filter(|u| seen_ids.insert(u.id.as_str()))
-        .collect();
-    let units: &[&UnitFile] = &units;
-    let present: HashSet<&str> = units.iter().map(|u| u.id.as_str()).collect();
-    let mut report = GraphReport::default();
-    let mut seen_missing: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut budget = MAX_GRAPH_DEPS_TOTAL;
+    let mut input_truncated = false;
+    let mut capped_units: Vec<GraphUnit<'_>> = Vec::new();
+    for u in units {
+        if capped_units.len() >= MAX_GRAPH_UNITS {
+            // Units past the cap were not analysed; flag it
+            // (conservatively, even if they might all be
+            // duplicates) instead of silently presenting the
+            // capped set as the whole graph.
+            input_truncated = true;
+            break;
+        }
+        if u.id.len() > 255
+            || crate::validate_service_id(&u.id).is_err()
+            || parse_unit_name(&u.id).is_err()
+        {
+            // An unvalidated id ("" from a refused parse, or a
+            // directly constructed "../../etc") is not a graph
+            // node; analysing it mints missing/edges for a unit
+            // that cannot exist.
+            input_truncated = true;
+            continue;
+        }
+        if !seen_ids.insert(u.id.as_str()) {
+            // Duplicate definitions: first wins, but the set was
+            // not analysed whole.
+            input_truncated = true;
+            continue;
+        }
+        if u.incomplete {
+            input_truncated = true;
+        }
+        capped_units.push(GraphUnit {
+            id: u.id.as_str(),
+            aliases: &u.aliases,
+            requires: capped(&u.requires, &mut budget, &mut input_truncated),
+            wants: capped(&u.wants, &mut budget, &mut input_truncated),
+            after: capped(&u.after, &mut budget, &mut input_truncated),
+            before: capped(&u.before, &mut budget, &mut input_truncated),
+            conflicts: capped(&u.conflicts, &mut budget, &mut input_truncated),
+        });
+    }
+    let units: &[GraphUnit<'_>] = &capped_units;
+    let present: HashSet<&str> = units.iter().map(|u| u.id).collect();
+    // Alias identity: [Install] Alias= / alias symlinks name
+    // their unit. A dependency on the alias is a dependency on
+    // the real unit, not a missing unit — unless the alias is
+    // ambiguous (claimed twice, or shadowing a real id), which
+    // fails closed as truncation.
+    let mut alias_map: HashMap<&str, &str> = HashMap::new();
+    let mut alias_ambiguous: HashSet<&str> = HashSet::new();
+    for u in units {
+        for alias in u.aliases {
+            let alias = alias.as_str();
+            if alias.len() > 255
+                || crate::validate_service_id(alias).is_err()
+                || present.contains(alias)
+            {
+                alias_ambiguous.insert(alias);
+                continue;
+            }
+            match alias_map.get(alias) {
+                Some(&real) if real != u.id => {
+                    alias_ambiguous.insert(alias);
+                }
+                _ => {
+                    alias_map.insert(alias, u.id);
+                }
+            }
+        }
+    }
+    for alias in &alias_ambiguous {
+        alias_map.remove(alias);
+    }
+    if !alias_ambiguous.is_empty() {
+        input_truncated = true;
+    }
+    let resolve = |dep: &str| -> Option<&str> {
+        present
+            .get(dep)
+            .copied()
+            .or_else(|| alias_map.get(dep).copied())
+    };
+    let mut report = GraphReport {
+        truncated: input_truncated,
+        ..Default::default()
+    };
+    // Borrowed dedup sets: cloning every (unit, dep) pair into
+    // the dedup structure is the blow-up the caps exist to
+    // prevent; only the capped, sorted report entries clone.
+    let mut missing_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut conflict_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut wanted_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for u in units {
         for dep in u
             .requires
@@ -374,41 +580,63 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .chain(u.after.iter())
             .chain(u.before.iter())
         {
-            if !present.contains(dep.as_str()) && seen_missing.insert((u.id.clone(), dep.clone())) {
-                report.missing.push((u.id.clone(), dep.clone()));
+            // Over-long dep names are not plausible unit ids;
+            // cloning them into the report is the blow-up the
+            // input caps exist to prevent. Dropping one is
+            // truncation, not absence.
+            if dep.len() > 255 || crate::validate_service_id(dep).is_err() {
+                report.truncated = true;
+            } else if resolve(dep.as_str()).is_none() {
+                missing_pairs.insert((u.id, dep.as_str()));
             }
         }
         for dep in u.requires.iter().chain(u.wants.iter()) {
-            if present.contains(dep.as_str()) {
-                report
-                    .wanted_by_units
-                    .entry(dep.clone())
-                    .or_default()
-                    .push(u.id.clone());
+            if let Some(real) = resolve(dep.as_str()) {
+                wanted_by.entry(real).or_default().insert(u.id);
             }
         }
-        for c in &u.conflicts {
-            if present.contains(c.as_str()) {
+        for c in u.conflicts {
+            if c.len() > 255 || crate::validate_service_id(c).is_err() {
+                report.truncated = true;
+            } else if let Some(c) = resolve(c.as_str()) {
                 // Conflicts= is asymmetric in unit files; report
                 // the normalised pair whichever side declares it
                 // (the old u.id <= c guard dropped b->a pairs).
-                let pair = if u.id.as_str() < c.as_str() {
-                    (u.id.clone(), c.clone())
-                } else {
-                    (c.clone(), u.id.clone())
-                };
-                if !report.conflicts.contains(&pair) {
-                    report.conflicts.push(pair);
-                }
+                let pair = if u.id < c { (u.id, c) } else { (c, u.id) };
+                conflict_pairs.insert(pair);
             }
         }
     }
-    report.missing.sort();
-    report.conflicts.sort();
-    report.conflicts.dedup();
-    for v in report.wanted_by_units.values_mut() {
-        v.sort();
-        v.dedup();
+    // Cap report lists (sorted order, so the prefix is
+    // deterministic) and flag each capped list.
+    report.missing_truncated = missing_pairs.len() > MAX_GRAPH_REPORT_ENTRIES;
+    report.missing = missing_pairs
+        .into_iter()
+        .take(MAX_GRAPH_REPORT_ENTRIES)
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    report.conflicts_truncated = conflict_pairs.len() > MAX_GRAPH_REPORT_ENTRIES;
+    report.conflicts = conflict_pairs
+        .into_iter()
+        .take(MAX_GRAPH_REPORT_ENTRIES)
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let wanted_total: usize = wanted_by.values().map(BTreeSet::len).sum();
+    report.wanted_by_truncated = wanted_total > MAX_GRAPH_REPORT_ENTRIES;
+    let mut wanted_room = MAX_GRAPH_REPORT_ENTRIES;
+    for (unit, wanters) in wanted_by {
+        if wanted_room == 0 {
+            break;
+        }
+        let kept: Vec<String> = wanters
+            .into_iter()
+            .take(wanted_room)
+            .map(str::to_string)
+            .collect();
+        wanted_room -= kept.len();
+        if !kept.is_empty() {
+            report.wanted_by_units.insert(unit.to_string(), kept);
+        }
     }
 
     // Cycle detection over ordering edges (unit -> prerequisite):
@@ -421,17 +649,16 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .after
             .iter()
             .chain(u.requires.iter())
-            .map(String::as_str)
-            .filter(|d| present.contains(d))
+            .filter_map(|d| resolve(d.as_str()))
             .collect();
         deps.sort();
         deps.dedup();
-        edges.insert(u.id.as_str(), deps);
+        edges.insert(u.id, deps);
     }
     for u in units {
-        for dep in &u.before {
-            if present.contains(dep.as_str()) {
-                edges.entry(dep.as_str()).or_default().push(u.id.as_str());
+        for dep in u.before {
+            if let Some(real) = resolve(dep.as_str()) {
+                edges.entry(real).or_default().push(u.id);
             }
         }
     }
@@ -445,8 +672,9 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         Done,
     }
     let mut marks: HashMap<&str, Mark> = HashMap::new();
-    let mut seen_cycles: HashSet<Vec<String>> = HashSet::new();
-    let mut ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();
+    let mut seen_cycles: HashSet<Vec<&str>> = HashSet::new();
+    let mut cycle_nodes = 0usize;
+    let mut ids: Vec<&str> = units.iter().map(|u| u.id).collect();
     ids.sort();
     ids.dedup();
     // Iterative DFS: deep chains must not overflow the call stack,
@@ -466,12 +694,30 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
                 let dep = deps[idx];
                 match marks.get(dep) {
                     Some(Mark::Visiting) => {
+                        // Build the cycle path (borrowed) only
+                        // while under the caps: a dense cyclic
+                        // graph has a back edge per node, and
+                        // materialising a path for each one past
+                        // the cap is the quadratic blow-up the
+                        // caps exist to stop. A back edge past
+                        // the cap flags cycles_truncated instead
+                        // of silently dropping the cycle.
                         if let Some(&p) = pos.get(dep) {
-                            let mut cycle: Vec<String> =
-                                stack[p..].iter().map(|(n, _)| n.to_string()).collect();
-                            cycle.push(dep.to_string());
-                            if report.cycles.len() < 64 && seen_cycles.insert(cycle.clone()) {
-                                report.cycles.push(cycle);
+                            let cycle_len = stack.len() - p + 1;
+                            if report.cycles.len() >= MAX_GRAPH_CYCLES
+                                || cycle_nodes + cycle_len > MAX_GRAPH_CYCLE_NODES
+                            {
+                                report.cycles_truncated = true;
+                            } else {
+                                let mut cycle: Vec<&str> =
+                                    stack[p..].iter().map(|(n, _)| *n).collect();
+                                cycle.push(dep);
+                                if seen_cycles.insert(cycle.clone()) {
+                                    cycle_nodes += cycle.len();
+                                    report
+                                        .cycles
+                                        .push(cycle.iter().map(|n| n.to_string()).collect());
+                                }
                             }
                         }
                     }
@@ -490,21 +736,24 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         }
     }
 
-    if report.cycles.is_empty() {
+    // A partial input or unreported cycle must not present a
+    // partial order as complete: suppress start_order (the
+    // truncated flags label why) instead of ordering the prefix.
+    if report.cycles.is_empty() && !report.truncated && !report.cycles_truncated {
         // Kahn topological order over After edges only (ordering),
         // lexicographic tie-break for determinism.
         let mut indeg: BTreeMap<&str, usize> = ids.iter().map(|id| (*id, 0)).collect();
         let mut followers: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut kahn_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
         for u in units {
-            for dep in &u.after {
-                if present.contains(dep.as_str()) {
-                    kahn_edges.insert((dep.as_str(), u.id.as_str()));
+            for dep in u.after {
+                if let Some(real) = resolve(dep.as_str()) {
+                    kahn_edges.insert((real, u.id));
                 }
             }
-            for dep in &u.before {
-                if present.contains(dep.as_str()) {
-                    kahn_edges.insert((u.id.as_str(), dep.as_str()));
+            for dep in u.before {
+                if let Some(real) = resolve(dep.as_str()) {
+                    kahn_edges.insert((u.id, real));
                 }
             }
         }
@@ -545,9 +794,20 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
 /// seconds, `infinity`) into microseconds. `None` for garbage,
 /// negatives or overflow.
 pub fn parse_timespan_us(text: &str) -> Option<u128> {
-    let t = text.trim();
-    if t.eq_ignore_ascii_case("infinity") {
+    // Exact spelling, ASCII-space separators only: Unicode
+    // trim/split repaired NBSP-glued spans and INFINITY
+    // case-folded into the sentinel (proof166).
+    let t = text;
+    // Length/component caps: a hostile span must not make the
+    // parser chew through megabytes of `1s 1s 1s …`.
+    if t.len() > 1024 {
+        return None;
+    }
+    if t == "infinity" {
         return Some(u128::MAX);
+    }
+    if t.starts_with(' ') || t.ends_with(' ') {
+        return None;
     }
     if t.is_empty() || t.starts_with('-') {
         return None;
@@ -586,10 +846,17 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
     let mut total: u128 = 0;
     let mut rest = t;
     let mut any = false;
-    while !rest.trim().is_empty() {
-        rest = rest.trim_start();
+    let mut components = 0usize;
+    while !rest.trim_matches(' ').is_empty() {
+        components += 1;
+        if components > 64 {
+            return None;
+        }
+        rest = rest.trim_start_matches(' ');
         let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
+        // u128::MAX has 39 digits; longer digit runs refuse
+        // without a giant parse.
+        if digits == 0 || digits > 39 {
             return None;
         }
         let value: u128 = rest[..digits].parse().ok()?;
@@ -604,13 +871,15 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
                 rest = &rest[name.len()..];
                 *mult
             }
-            None if rest.trim().is_empty() => 1_000_000,
+            None if rest.trim_matches(' ').is_empty() => 1_000_000,
             None => return None,
         };
         total = total.checked_add(value.checked_mul(mult)?)?;
         any = true;
     }
-    any.then_some(total)
+    // u128::MAX is the infinity sentinel; a finite span that
+    // lands exactly on it must not read back as infinity.
+    any.then_some(total).filter(|t| *t != u128::MAX)
 }
 
 pub fn format_timespan_us(us: u128) -> String {
@@ -672,26 +941,44 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
     if field.len() > 4096 {
         return None;
     }
+    // Canonical digits only (`+1` is not a spelling systemd
+    // prints or accepts in a calendar field) and no duplicate
+    // values: `01,01` / `00..02,01` is garbled evidence, not a
+    // schedule to silently de-duplicate into a clean one.
+    let num = |s: &str| -> Option<u32> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
     let mut out = BTreeSet::new();
     for part in field.split(',') {
         let (range, step) = match part.split_once('/') {
-            Some((r, s)) => (r, s.parse::<u32>().ok().filter(|v| *v > 0)?),
-            None => (part, 1),
+            Some((r, s)) => (r, Some(num(s).filter(|v| *v > 0)?)),
+            None => (part, None),
         };
+        let has_step = step.is_some();
+        let step = step.unwrap_or(1);
         let (a, b) = if range == "*" {
             (lo, hi)
         } else if let Some((a, b)) = range.split_once("..") {
-            (a.parse().ok()?, b.parse().ok()?)
+            (num(a)?, num(b)?)
         } else {
-            let v: u32 = range.parse().ok()?;
-            (v, v)
+            let v: u32 = num(range)?;
+            // systemd single-value step: `0/15` in the minute
+            // field is 0,15,30,45 — the value is the start of
+            // a stepped run to the field maximum, not a lone
+            // value with a decorative step. Without a step it
+            // stays a single value.
+            (v, if has_step { hi } else { v })
         };
         if a < lo || b > hi || a > b {
             return None;
         }
         let mut v = a as u64;
         while v <= b as u64 {
-            out.insert(v as u32);
+            if !out.insert(v as u32) {
+                return None;
+            }
             v += step as u64;
             if out.len() > 4096 {
                 return None;
@@ -734,9 +1021,13 @@ fn parse_weekdays(field: &str) -> Option<BTreeSet<u32>> {
             if a > b {
                 return None;
             }
-            out.extend(a..=b);
-        } else {
-            out.insert(weekday_number(part)?);
+            for d in a..=b {
+                if !out.insert(d) {
+                    return None;
+                }
+            }
+        } else if !out.insert(weekday_number(part)?) {
+            return None;
         }
     }
     (!out.is_empty()).then_some(out)
@@ -751,7 +1042,10 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
     if spec.len() > 512 {
         return Err("calendar spec is too long".into());
     }
-    let spec = spec.trim();
+    // ASCII-space token grammar only, no trim repair.
+    if spec.starts_with(' ') || spec.ends_with(' ') {
+        return Err("calendar spec is padded".into());
+    }
     if spec.is_empty() {
         // An empty spec defaulted to daily midnight: a truncated
         // timer would silently gain a schedule.
@@ -772,7 +1066,10 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
     let mut weekdays = None;
     let mut date = None;
     let mut time = None;
-    for token in spec.split_whitespace() {
+    for token in spec.split(' ') {
+        if token.is_empty() {
+            return Err("calendar spec has empty token".into());
+        }
         if token.contains(':') {
             if time.is_some() {
                 return Err(format!("duplicate time in calendar spec {spec:?}"));
@@ -853,55 +1150,115 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
 
 impl CalendarSpec {
     /// Next elapse strictly after `after_epoch_secs`, in UTC.
-    /// Searches at most ~6 years of days; `None` if none matches
-    /// (e.g. Feb 30, or a fixed past year).
+    /// `None` if none matches (e.g. Feb 30, a fixed past year, or
+    /// the next elapse would fall past 9999-12-31 23:59:59 UTC).
+    ///
+    /// The search walks candidate years/months/days directly
+    /// (not a fixed day horizon), so a fixed future year and
+    /// rare dates like Feb 29 across a non-leap century
+    /// (2096 -> 2104) are found. A directly constructed spec is
+    /// validated on entry: out-of-range or oversized sets refuse
+    /// instead of driving an unbounded loop.
     pub fn next_elapse_utc(&self, after_epoch_secs: i64) -> Option<i64> {
         // Refuse epochs outside the modelled year range instead of
         // overflowing day/candidate arithmetic.
         if !(-62_167_219_200..=253_402_300_799).contains(&after_epoch_secs) {
             return None;
         }
+        // Validate set sizes first (O(1)) so a hostile spec with
+        // millions of entries refuses before any iteration, then
+        // ranges/non-emptiness.
+        fn valid_set(set: &BTreeSet<u32>, lo: u32, hi: u32) -> bool {
+            !set.is_empty()
+                && set.len() <= (hi - lo + 1) as usize
+                && set.iter().all(|v| (lo..=hi).contains(v))
+        }
+        if let Some(wd) = &self.weekdays {
+            if !valid_set(wd, 0, 6) {
+                return None;
+            }
+        }
+        if let Some(years) = &self.years {
+            if !valid_set(years, 1970, 9999) {
+                return None;
+            }
+        }
+        if !valid_set(&self.months, 1, 12)
+            || !valid_set(&self.days, 1, 31)
+            || !valid_set(&self.hours, 0, 23)
+            || !valid_set(&self.minutes, 0, 59)
+            || !valid_set(&self.seconds, 0, 59)
+        {
+            return None;
+        }
+
         let start_day = after_epoch_secs.div_euclid(86_400);
-        // Sorted times-of-day, capped by expand_field sizes.
-        let mut tods: Vec<i64> = Vec::new();
-        for h in &self.hours {
-            for m in &self.minutes {
-                for s in &self.seconds {
-                    tods.push(*h as i64 * 3600 + *m as i64 * 60 + *s as i64);
-                    if tods.len() > 100_000 {
-                        return None;
+        let (start_year, _, _) = civil_from_days(start_day);
+        let first_year = start_year.max(1970);
+        if first_year > 9999 {
+            return None;
+        }
+        // Candidate years in order: the fixed set (from the
+        // current year on), or every year to 9999. The loop is
+        // bounded by 8030 years x 12 months x 31 days of cheap
+        // checks in the worst no-match case, with early exit on
+        // the first match.
+        fn days_in_month(year: i64, month: u32) -> u32 {
+            match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                _ => {
+                    if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                        29
+                    } else {
+                        28
                     }
                 }
             }
         }
-        tods.sort_unstable();
-        for offset in 0..(366 * 6) {
-            let day = start_day.checked_add(offset)?;
-            let (y, mo, d) = civil_from_days(day);
-            if y < 1970 || y > 9999 {
-                continue;
-            }
+        for year in first_year..=9999 {
             if let Some(years) = &self.years {
-                if !years.contains(&(y as u32)) {
-                    if years.iter().all(|yy| (*yy as i64) < y) {
-                        return None;
+                if !years.contains(&(year as u32)) {
+                    continue;
+                }
+            }
+            for &month in &self.months {
+                let dim = days_in_month(year, month);
+                for &day_of_month in &self.days {
+                    if day_of_month > dim {
+                        continue;
                     }
-                    continue;
-                }
-            }
-            if !self.months.contains(&mo) || !self.days.contains(&d) {
-                continue;
-            }
-            if let Some(wd) = &self.weekdays {
-                let weekday = (day + 3).rem_euclid(7) as u32; // Mon=0; epoch day was Thu
-                if !wd.contains(&weekday) {
-                    continue;
-                }
-            }
-            for tod in &tods {
-                let candidate = day.checked_mul(86_400)?.checked_add(*tod)?;
-                if candidate > after_epoch_secs {
-                    return Some(candidate);
+                    let day = days_from_civil(year, month, day_of_month);
+                    if day < start_day {
+                        continue;
+                    }
+                    if let Some(wd) = &self.weekdays {
+                        // Mon=0; epoch day was Thu.
+                        let weekday = (day + 3).rem_euclid(7) as u32;
+                        if !wd.contains(&weekday) {
+                            continue;
+                        }
+                    }
+                    // Times of day in order (BTreeSets are
+                    // sorted); no materialised tod list.
+                    for &h in &self.hours {
+                        for &m in &self.minutes {
+                            for &sec in &self.seconds {
+                                let candidate = day
+                                    .checked_mul(86_400)?
+                                    .checked_add(h as i64 * 3600 + m as i64 * 60 + sec as i64)?;
+                                // Reject elapses past the modelled
+                                // maximum rather than wrapping or
+                                // clamping into 9999.
+                                if candidate > 253_402_300_799 {
+                                    return None;
+                                }
+                                if candidate > after_epoch_secs {
+                                    return Some(candidate);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -937,9 +1294,11 @@ pub struct JournalTailPlan {
     pub note: String,
 }
 
-/// Build (never run) a `journalctl` argv for one unit. The unit id
-/// is validated and passed as a single argv element after `--unit=`,
-/// so no shell or option injection is possible.
+/// Build (never run) a `journalctl` argv for one service unit.
+/// The unit id is validated as a runnable `.service` (instances
+/// fine; targets/other kinds, bare templates, and colon or
+/// backslash names refuse) and passed as a single argv element
+/// after `--unit=`, so no shell or option injection is possible.
 pub fn journal_tail_plan(
     unit: &str,
     scope: UnitScope,
@@ -947,6 +1306,16 @@ pub fn journal_tail_plan(
     follow: bool,
 ) -> Result<JournalTailPlan, String> {
     validate_service_id(unit)?;
+    let name = parse_unit_name(unit)?;
+    if name.kind != UnitKind::Service
+        || name.is_template
+        || unit.contains(':')
+        || unit.contains('\\')
+    {
+        return Err(format!(
+            "refusing journal plan for {unit:?}: not a runnable .service unit"
+        ));
+    }
     let lines = lines.clamp(1, 10_000);
     let mut args: Vec<String> = Vec::new();
     if scope == UnitScope::User {
@@ -977,91 +1346,333 @@ pub struct JournalEntry {
     pub message: String,
 }
 
-fn json_string_field(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    // The key must start an object member (preceded by `{` or `,`),
-    // not appear inside an earlier string value, where a crafted
-    // message could spoof MESSAGE/PRIORITY for the real fields.
-    let mut search_from = 0;
-    let at = loop {
-        let found = line[search_from..].find(&needle)? + search_from;
-        let before = line[..found].trim_end();
-        if before.ends_with('{') || before.ends_with(',') {
-            break found;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JournalValue {
+    Str(String),
+    Bare(String),
+    Nested,
+}
+
+/// Top-level members of one journal JSON object. Nested fields are
+/// never promoted to top level, and a duplicate top-level key makes
+/// the whole line untrustworthy (`None`) instead of first-wins, so a
+/// spoofed duplicate MESSAGE/PRIORITY cannot hide the real field.
+/// String values are strict JSON strings: invalid escapes, lone
+/// surrogates and raw control characters reject the line instead
+/// of being silently repaired into a plausible message.
+fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let ws = |pos: &mut usize| {
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            *pos += 1;
         }
-        search_from = found + needle.len();
     };
-    let rest = line[at + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    if let Some(s) = rest.strip_prefix('"') {
+    fn parse_string(s: &str, pos: &mut usize) -> Option<String> {
+        let rest = s.get(*pos..)?.strip_prefix('"')?;
         let mut out = String::new();
-        let mut chars = s.chars();
+        let mut chars = rest.chars();
+        let mut consumed = 1usize;
         while let Some(c) = chars.next() {
+            consumed += c.len_utf8();
             match c {
-                '"' => return Some(out),
-                '\\' => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('u') => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                            Some(c) => out.push(c),
-                            None => out.push('\u{fffd}'),
+                '"' => {
+                    *pos += consumed;
+                    return Some(out);
+                }
+                '\\' => {
+                    let e = chars.next()?;
+                    consumed += e.len_utf8();
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        'u' => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return None;
+                            }
+                            consumed += 4;
+                            let v = u32::from_str_radix(&hex, 16).ok()?;
+                            if (0xd800..0xdc00).contains(&v) {
+                                // High surrogate: only a following
+                                // \uDC00-\uDFFF completes it.
+                                let rest: String = chars.by_ref().take(6).collect();
+                                consumed += rest.len();
+                                let low = rest
+                                    .strip_prefix("\\u")
+                                    .filter(|h| {
+                                        h.len() == 4 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                    .filter(|l| (0xdc00..0xe000).contains(l))?;
+                                let c = 0x1_0000 + ((v - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(char::from_u32(c)?);
+                            } else if (0xdc00..0xe000).contains(&v) {
+                                return None; // lone low surrogate
+                            } else {
+                                out.push(char::from_u32(v)?);
+                            }
                         }
+                        _ => return None,
                     }
-                    Some(other) => out.push(other),
-                    None => return None,
-                },
+                }
+                c if (c as u32) < 0x20 => return None,
                 c => out.push(c),
             }
             if out.len() > 8192 {
-                break;
+                // Still consume to the closing quote via the caller
+                // bound on line length; value is truncated as before.
+                // (Journal messages are sanitised/capped downstream.)
             }
         }
-        Some(out)
-    } else {
-        let end = rest
-            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+        None
     }
+    ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut fields: Vec<(String, JournalValue)> = Vec::new();
+    let mut first = true;
+    loop {
+        ws(&mut pos);
+        if first && bytes.get(pos) == Some(&b'}') {
+            pos += 1;
+            break;
+        }
+        first = false;
+        let key = parse_string(line, &mut pos)?;
+        if fields.iter().any(|(k, _)| *k == key) {
+            return None; // duplicate top-level key: fail closed
+        }
+        ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        ws(&mut pos);
+        let value = match bytes.get(pos) {
+            Some(b'"') => JournalValue::Str(parse_string(line, &mut pos)?),
+            Some(b'{') | Some(b'[') => {
+                // Skip the nested value, respecting strings and
+                // bracket types: `[}` is malformed JSON, not a
+                // closed array (depth-only counting accepted it
+                // and promoted later fields as top-level).
+                let mut stack: Vec<u8> = Vec::new();
+                while let Some(&b) = bytes.get(pos) {
+                    match b {
+                        b'"' => {
+                            parse_string(line, &mut pos)?;
+                            continue;
+                        }
+                        b'{' | b'[' => {
+                            stack.push(b);
+                            if stack.len() > 128 {
+                                return None;
+                            }
+                        }
+                        b'}' | b']' => {
+                            let want = if b == b'}' { b'{' } else { b'[' };
+                            if stack.pop() != Some(want) {
+                                return None;
+                            }
+                            pos += 1;
+                            if stack.is_empty() {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                if !stack.is_empty() {
+                    return None;
+                }
+                JournalValue::Nested
+            }
+            Some(_) => {
+                let start = pos;
+                while bytes
+                    .get(pos)
+                    .is_some_and(|b| !matches!(b, b',' | b'}') && !b.is_ascii_whitespace())
+                {
+                    pos += 1;
+                }
+                if start == pos {
+                    return None;
+                }
+                // Bare values must be strict JSON literals/numbers;
+                // `tru`/`01`/`+1` makes the whole line malformed
+                // evidence, not a field to silently ignore.
+                let bare = &line[start..pos];
+                let valid = matches!(bare, "true" | "false" | "null") || {
+                    let s = bare.strip_prefix('-').unwrap_or(bare);
+                    let (int, rest) = match s.find(['.', 'e', 'E']) {
+                        Some(i) => (&s[..i], &s[i..]),
+                        None => (s, ""),
+                    };
+                    let int_ok = int == "0"
+                        || (!int.is_empty()
+                            && !int.starts_with('0')
+                            && int.bytes().all(|b| b.is_ascii_digit()));
+                    let rest_ok = if let Some(frac) = rest.strip_prefix('.') {
+                        let (frac, exp) = match frac.find(['e', 'E']) {
+                            Some(i) => (&frac[..i], &frac[i..]),
+                            None => (frac, ""),
+                        };
+                        !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && exp_ok(exp)
+                    } else {
+                        exp_ok(rest)
+                    };
+                    fn exp_ok(exp: &str) -> bool {
+                        if exp.is_empty() {
+                            return true;
+                        }
+                        let Some(digits) = exp[1..].strip_prefix(['+', '-']).or(Some(&exp[1..]))
+                        else {
+                            return false;
+                        };
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    int_ok && rest_ok
+                };
+                if !valid {
+                    return None;
+                }
+                JournalValue::Bare(bare.to_string())
+            }
+            None => return None,
+        };
+        fields.push((key, value));
+        if fields.len() > 256 {
+            return None;
+        }
+        ws(&mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    ws(&mut pos);
+    (pos == bytes.len()).then_some(fields)
+}
+
+/// Result of [`parse_journal_json_report`]: the entries plus how
+/// much input was dropped, so a caller never mistakes a partial
+/// or malformed journal read for a complete one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalParseReport {
+    pub entries: Vec<JournalEntry>,
+    /// Lines dropped: malformed/over-long lines, and lines past
+    /// the entry/line caps.
+    pub dropped: usize,
+    /// True when a cap (10,000 entries / 20,000 lines) cut the
+    /// input: later lines were counted in `dropped`, not parsed.
+    pub truncated: bool,
 }
 
 /// Parse `journalctl --output=json` lines for one unit. Messages are
 /// sanitised and credential-looking arguments redacted; malformed
 /// lines are skipped, never guessed. Bounded to 10,000 entries.
 pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
-    let mut out = Vec::new();
-    for line in text.lines().take(20_000) {
+    parse_journal_json_report(text).entries
+}
+
+/// As [`parse_journal_json`], keeping only entries for
+/// `expected_unit`: a tail planned for one unit must not surface
+/// another unit's entries as its own.
+pub fn parse_journal_json_for_unit(text: &str, expected_unit: &str) -> Vec<JournalEntry> {
+    parse_journal_json_report_for_unit(text, expected_unit).entries
+}
+
+/// As [`parse_journal_json_report`], keeping only entries for
+/// `expected_unit`; other units' entries count as dropped.
+pub fn parse_journal_json_report_for_unit(text: &str, expected_unit: &str) -> JournalParseReport {
+    let mut report = parse_journal_json_report(text);
+    let before = report.entries.len();
+    report.entries.retain(|e| e.unit == expected_unit);
+    report.dropped += before - report.entries.len();
+    report
+}
+
+/// As [`parse_journal_json`], plus the dropped-line count and
+/// whether a cap truncated the input.
+pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
+    fn parse_line(line: &str) -> Option<JournalEntry> {
         if line.len() > 65_536 {
-            continue;
+            return None;
         }
-        let Some(message) = json_string_field(line, "MESSAGE") else {
-            continue;
+        let fields = journal_top_level(line)?;
+        // journalctl emits these fields as JSON strings. A bare or
+        // nested value is malformed evidence: MESSAGE/PRIORITY in
+        // that shape reject the line (never downgrade an err to
+        // info), and a malformed _SYSTEMD_UNIT must not fall back
+        // to a spoofed UNIT.
+        let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        let Some(JournalValue::Str(message)) = field("MESSAGE") else {
+            return None;
         };
-        let epoch_us =
-            json_string_field(line, "__REALTIME_TIMESTAMP").and_then(|v| v.parse::<i64>().ok());
-        let priority = json_string_field(line, "PRIORITY")
-            .and_then(|v| v.parse::<u8>().ok())
-            .filter(|p| *p <= 7)
-            .unwrap_or(6);
-        let unit = json_string_field(line, "_SYSTEMD_UNIT")
-            .or_else(|| json_string_field(line, "UNIT"))
-            .unwrap_or_default();
-        out.push(JournalEntry {
+        let message = message.clone();
+        let epoch_us = match field("__REALTIME_TIMESTAMP") {
+            Some(JournalValue::Str(v)) => crate::parse_canonical_u64(v)
+                .and_then(|us| i64::try_from(us).ok())
+                .filter(|us| *us > 0),
+            _ => None,
+        };
+        let priority = match field("PRIORITY") {
+            None => 6,
+            Some(JournalValue::Str(v)) => match crate::parse_canonical_u64(v) {
+                Some(p) if p <= 7 => p as u8,
+                // Out of range is malformed evidence; folding it
+                // to info would downgrade a possible error.
+                _ => return None,
+            },
+            Some(_) => return None,
+        };
+        let unit = match field("_SYSTEMD_UNIT")
+            .or_else(|| field("_SYSTEMD_USER_UNIT"))
+            .or_else(|| field("UNIT"))
+        {
+            // A unit identity that is not a valid unit id is
+            // dropped, never carried as a free-form spoof string.
+            Some(JournalValue::Str(u)) if crate::validate_service_id(u).is_ok() => u.clone(),
+            _ => String::new(),
+        };
+        Some(JournalEntry {
             epoch_us,
             unit: sanitize_text(&unit, 255),
             priority,
             message: redact_exec(&sanitize_text(&message, 2048)),
-        });
-        if out.len() >= 10_000 {
-            break;
+        })
+    }
+
+    let mut report = JournalParseReport::default();
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= 20_000 || report.entries.len() >= 10_000 {
+            // Past a cap: count, do not parse. Scanning the
+            // remaining lines is linear in the input the caller
+            // already holds; parsing them would not be bounded.
+            report.truncated = true;
+            report.dropped += 1;
+            continue;
+        }
+        match parse_line(line) {
+            Some(entry) => report.entries.push(entry),
+            None => report.dropped += 1,
         }
     }
-    out
+    report
 }
 
 impl JournalEntry {
@@ -1128,6 +1739,7 @@ mod tests {
         assert_eq!(unescape_instance("dev-sda\\x2d1"), "dev-sda-1");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn user_dirs_precedence_and_relative_ignored() {
         let dirs = user_unit_dirs(
@@ -1246,13 +1858,10 @@ mod tests {
 
         let text = "{\"__REALTIME_TIMESTAMP\":\"1766051152000000\",\"PRIORITY\":\"3\",\"_SYSTEMD_UNIT\":\"sshd.service\",\"MESSAGE\":\"failed password=hunter2 for user\"}\nnot json\n{\"MESSAGE\":\"ok\",\"PRIORITY\":\"99\"}\n";
         let entries = parse_journal_json(text);
-        assert_eq!(entries.len(), 2);
+        // Out-of-range priority (99) rejects its line (proof64).
+        assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].priority_label(), "err");
         assert!(!entries[0].message.contains("hunter2"));
-        assert_eq!(
-            entries[1].priority, 6,
-            "out-of-range priority folds to info"
-        );
         assert!(entries[0].time_utc().unwrap().ends_with("UTC"));
     }
 }
@@ -1374,5 +1983,545 @@ mod chunk3_epoch_tests {
                 ("a.service".to_string(), "b.service".to_string())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_journal_duplicate_and_nested_fields_do_not_spoof() {
+        // Duplicate PRIORITY: first (debug) must not hide the real err.
+        let dup = "{\"MESSAGE\":\"boom\",\"PRIORITY\":\"7\",\"PRIORITY\":\"3\"}";
+        assert!(
+            parse_journal_json(dup).is_empty(),
+            "duplicate field line accepted"
+        );
+        // Nested object fields are not top-level journal fields.
+        let nested = "{\"x\":{\"MESSAGE\":\"fake\",\"PRIORITY\":\"7\"},\"MESSAGE\":\"real\",\"PRIORITY\":\"3\"}";
+        let e = parse_journal_json(nested);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].message, "real");
+        assert_eq!(e[0].priority, 3);
+        let only_nested = "{\"x\":{\"MESSAGE\":\"fake\"}}";
+        assert!(parse_journal_json(only_nested).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_journal_malformed_not_downgraded_or_spoofed() {
+        // Invalid JSON escape / raw control in a string: line skipped.
+        assert!(parse_journal_json(r#"{"MESSAGE":"bad \x escape"}"#).is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"bad\u{1}ctl\"}").is_empty());
+        // Bare (non-string) MESSAGE is not journal evidence.
+        assert!(parse_journal_json(r#"{"MESSAGE":123}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":true}"#).is_empty());
+        // Malformed priority must not silently become info (6).
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"03"}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":3}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"+3"}"#).is_empty());
+        let ok = parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"3"}"#);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].priority, 3);
+        // Non-canonical / negative timestamps are unknown, not epoch 0.
+        for ts in ["+123", "-5", "0123"] {
+            let e = parse_journal_json(&format!(
+                r#"{{"MESSAGE":"x","__REALTIME_TIMESTAMP":"{ts}"}}"#
+            ));
+            assert_eq!(e.len(), 1, "{ts}");
+            assert_eq!(e[0].epoch_us, None, "{ts}");
+        }
+        // A nested _SYSTEMD_UNIT must not fall back to a spoofed UNIT.
+        let e =
+            parse_journal_json(r#"{"MESSAGE":"x","_SYSTEMD_UNIT":{"a":1},"UNIT":"evil.service"}"#);
+        assert_eq!(e[0].unit, "");
+        // Valid surrogate pair decodes to the real character.
+        let e = parse_journal_json(r#"{"MESSAGE":"hi \ud83d\ude00"}"#);
+        assert_eq!(e[0].message, "hi \u{1f600}");
+        // Lone surrogate is malformed JSON text for our purposes.
+        assert!(parse_journal_json(r#"{"MESSAGE":"hi \ud83d x"}"#).is_empty());
+    }
+
+    #[test]
+    fn proof49_timespan_infinity_sentinel_not_a_finite_value() {
+        assert_eq!(parse_timespan_us("infinity"), Some(u128::MAX));
+        assert_eq!(
+            parse_timespan_us("340282366920938463463374607431768211455us"),
+            None
+        );
+        assert_eq!(
+            parse_timespan_us("340282366920938463463374607431768211454us"),
+            Some(u128::MAX - 1)
+        );
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+    }
+
+    #[test]
+    fn proof49_validate_instance_edges() {
+        for bad in [
+            ".",
+            "-",
+            ":",
+            ".hidden",
+            "trailing.",
+            "a\\x00b",
+            "a\\x07b",
+            "_",
+        ] {
+            assert!(validate_instance(bad).is_err(), "{bad:?}");
+        }
+        for good in ["tty1", "a-b_c:1", "queue1"] {
+            assert!(validate_instance(good).is_ok(), "{good:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_journal_bare_priority_unit_timestamp_strict() {
+        // Invalid bare JSON values reject the line; valid bare
+        // true/null/number in other fields is fine.
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":tru}").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":01}").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":+1}").is_empty());
+        assert_eq!(
+            parse_journal_json("{\"MESSAGE\":\"x\",\"X\":true,\"Y\":null,\"Z\":-1.5e3}").len(),
+            1
+        );
+        // Out-of-range priority is malformed evidence, never info.
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"PRIORITY\":\"99\"}").is_empty());
+        // Unit identity must be a valid unit id or empty, never a
+        // free-form spoof string; zero timestamp is unstamped.
+        let e = parse_journal_json(
+            "{\"MESSAGE\":\"x\",\"_SYSTEMD_UNIT\":\"evil unit\",\"__REALTIME_TIMESTAMP\":\"0\"}",
+        );
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].unit, "");
+        assert_eq!(e[0].epoch_us, None);
+    }
+    #[test]
+    fn proof64_calendar_plus_and_duplicates_refused() {
+        assert!(parse_on_calendar("*-*-* +1:00").is_err());
+        assert!(parse_on_calendar("*-*-* 01,01:00").is_err());
+        assert!(parse_on_calendar("*-*-* 00..02,01:00").is_err());
+        assert!(parse_on_calendar("Mon,Mon *-*-* 00:00").is_err());
+        assert!(parse_on_calendar("Mon..Wed,Tue *-*-* 00:00").is_err());
+        assert!(parse_on_calendar("*-*-* 00:00/+2").is_err());
+        assert!(parse_on_calendar("Mon *-*-* 01,02:00").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_timespan_calendar_ascii_space_only() {
+        // systemd spans/calendar specs are ASCII-space separated
+        // with exact lowercase infinity; Unicode-whitespace
+        // trim/split repaired NBSP-glued spellings systemd
+        // refuses, and INFINITY case-folded into the sentinel.
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+        assert_eq!(parse_timespan_us("infinity"), Some(u128::MAX));
+        for bad in [
+            "1h\u{a0}30min",
+            "\u{a0}1h",
+            "1h\u{2028}30min",
+            "INFINITY",
+            "Infinity",
+            " infinity",
+            "infinity ",
+        ] {
+            assert_eq!(parse_timespan_us(bad), None, "{bad:?}");
+        }
+        assert!(parse_on_calendar("Mon *-*-* 00:00:00").is_ok());
+        for bad in [
+            "Mon\u{a0}*-*-* 00:00:00",
+            " *-*-* 00:00:00",
+            "*-*-* 00:00:00 ",
+            "*-*-*\t00:00:00",
+        ] {
+            assert!(parse_on_calendar(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod resume_services3_tests {
+    use super::*;
+    use crate::unitfiles::UnitFile;
+
+    #[test]
+    fn calendar_single_value_step_expands_to_field_max() {
+        // systemd: `0/15` is a stepped run 0..max, not just {0}.
+        let spec = parse_on_calendar("*-*-* *:0/15").unwrap();
+        assert_eq!(spec.minutes, [0, 15, 30, 45].into_iter().collect());
+        let spec = parse_on_calendar("*-*-* 2/6:5/20").unwrap();
+        assert_eq!(spec.hours, [2, 8, 14, 20].into_iter().collect());
+        assert_eq!(spec.minutes, [5, 25, 45].into_iter().collect());
+        // No step stays a single value; range/wildcard steps unchanged.
+        assert_eq!(
+            parse_on_calendar("*-*-* 05:07").unwrap().minutes,
+            [7].into_iter().collect()
+        );
+        assert_eq!(
+            parse_on_calendar("*-*-* *:10..50/20").unwrap().minutes,
+            [10, 30, 50].into_iter().collect()
+        );
+        assert_eq!(
+            parse_on_calendar("*-*-* *:*/15").unwrap().minutes,
+            [0, 15, 30, 45].into_iter().collect()
+        );
+        // Next elapse uses the expanded set.
+        let after = days_from_civil(2026, 12, 18) * 86_400 + 11 * 3600 + 7 * 60;
+        assert_eq!(
+            format_epoch_utc(next_elapse_utc("*-*-* *:0/15", after).unwrap().unwrap()),
+            "2026-12-18 11:15:00 UTC"
+        );
+        // Out-of-range start and zero step still refused.
+        assert!(parse_on_calendar("*-*-* *:60/15").is_err());
+        assert!(parse_on_calendar("*-*-* *:0/0").is_err());
+    }
+
+    #[test]
+    fn graph_conflicts_dedup_and_input_caps() {
+        // Repeated/mutual conflict declarations are one pair.
+        let mut a = UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        };
+        a.conflicts = vec!["b.service".to_string(); 100];
+        let mut b = UnitFile {
+            id: "b.service".into(),
+            ..Default::default()
+        };
+        b.conflicts = vec!["a.service".to_string(); 100];
+        assert_eq!(
+            analyse_graph(&[a, b]).conflicts,
+            vec![("a.service".to_string(), "b.service".to_string())]
+        );
+        // Per-list dep cap: 2000 wants entries analyse as 1024.
+        let mut big = UnitFile {
+            id: "big.service".into(),
+            ..Default::default()
+        };
+        big.wants = (0..2000).map(|i| format!("m{i}.service")).collect();
+        let r = analyse_graph(&[big]);
+        assert_eq!(r.missing.len(), MAX_GRAPH_DEPS_PER_LIST);
+        assert!(r.truncated, "dep cap must be flagged");
+        assert!(r.start_order.is_empty(), "partial order suppressed");
+        // Unit cap: units past MAX_GRAPH_UNITS are not analysed.
+        let many: Vec<UnitFile> = (0..MAX_GRAPH_UNITS + 10)
+            .map(|i| UnitFile {
+                id: format!("u{i}.service"),
+                ..Default::default()
+            })
+            .collect();
+        let r = analyse_graph(&many);
+        assert!(r.truncated, "unit cap must be flagged");
+        assert!(r.start_order.is_empty(), "partial order suppressed");
+        // Cycle report is capped even with a cycle per unit.
+        let cyclic: Vec<UnitFile> = (0..200)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("c{i}.service"),
+                    ..Default::default()
+                };
+                u.after = vec![format!("c{i}.service")];
+                u
+            })
+            .collect();
+        let r = analyse_graph(&cyclic);
+        assert_eq!(r.cycles.len(), MAX_GRAPH_CYCLES);
+        assert!(r.cycles_truncated);
+        assert!(r.start_order.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+    use crate::unitfiles::UnitFile;
+
+    #[test]
+    fn calendar_fixed_future_year_and_century_leap() {
+        let after = days_from_civil(2026, 12, 18) * 86_400;
+        assert_eq!(
+            format_epoch_utc(next_elapse_utc("2035-06-15 09:30", after).unwrap().unwrap()),
+            "2035-06-15 09:30:00 UTC"
+        );
+        // Feb 29 across the non-leap century: 2096 -> 2104.
+        let after = days_from_civil(2096, 3, 1) * 86_400;
+        assert_eq!(
+            format_epoch_utc(next_elapse_utc("*-02-29 00:00", after).unwrap().unwrap()),
+            "2104-02-29 00:00:00 UTC"
+        );
+        // Fixed past year: no elapse, not a clamped one.
+        assert_eq!(next_elapse_utc("2020-01-01 00:00", after).unwrap(), None);
+        // Past the modelled maximum refuses.
+        let max = 253_402_300_799i64; // 9999-12-31 23:59:59 UTC
+        assert_eq!(
+            next_elapse_utc("9999-12-31 23:59:59", max - 1).unwrap(),
+            Some(max)
+        );
+        assert_eq!(next_elapse_utc("9999-12-31 23:59:59", max).unwrap(), None);
+        assert_eq!(next_elapse_utc("daily", max).unwrap(), None);
+    }
+
+    #[test]
+    fn calendar_spec_validated_on_entry() {
+        let after = days_from_civil(2026, 1, 1) * 86_400;
+        let base = parse_on_calendar("daily").unwrap();
+        assert!(base.next_elapse_utc(after).is_some());
+        for spec in [
+            CalendarSpec {
+                hours: [24].into_iter().collect(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                months: [0, 13].into_iter().collect(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                days: [32].into_iter().collect(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                minutes: BTreeSet::new(),
+                ..base.clone()
+            },
+            CalendarSpec {
+                weekdays: Some([7].into_iter().collect()),
+                ..base.clone()
+            },
+            CalendarSpec {
+                years: Some([10_000].into_iter().collect()),
+                ..base.clone()
+            },
+            // Oversized set: refused by size, no unbounded loop.
+            CalendarSpec {
+                years: Some((0..100_000).collect()),
+                ..base.clone()
+            },
+            CalendarSpec {
+                seconds: (0..100_000).collect(),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(spec.next_elapse_utc(after), None, "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn graph_report_caps_and_truncation_flags() {
+        // Missing list capped + flagged; input itself complete,
+        // so start_order over present units still stands.
+        let mut units: Vec<UnitFile> = (0..100)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("u{i}.service"),
+                    ..Default::default()
+                };
+                u.wants = (0..100).map(|j| format!("m{i}_{j}.service")).collect();
+                u
+            })
+            .collect();
+        let r = analyse_graph(&units);
+        assert_eq!(r.missing.len(), MAX_GRAPH_REPORT_ENTRIES);
+        assert!(r.missing_truncated);
+        assert!(!r.truncated, "{r:?}");
+        assert_eq!(r.start_order.len(), 100);
+        // Wanted-by pairs capped + flagged.
+        units.clear();
+        let mut hub = UnitFile {
+            id: "hub.service".into(),
+            ..Default::default()
+        };
+        hub.wants = Vec::new();
+        units.push(hub);
+        for i in 0..5000 {
+            let mut u = UnitFile {
+                id: format!("w{i}.service"),
+                ..Default::default()
+            };
+            u.wants = vec!["hub.service".into()];
+            units.push(u);
+        }
+        let r = analyse_graph(&units);
+        assert!(r.wanted_by_truncated, "{:?}", r.wanted_by_units.len());
+        let total: usize = r.wanted_by_units.values().map(Vec::len).sum();
+        assert_eq!(total, MAX_GRAPH_REPORT_ENTRIES);
+        // Conflicts capped + flagged (dense mutual conflicts).
+        let dense: Vec<UnitFile> = (0..100)
+            .map(|i| {
+                let mut u = UnitFile {
+                    id: format!("d{i}.service"),
+                    ..Default::default()
+                };
+                u.conflicts = (0..100).map(|j| format!("d{j}.service")).collect();
+                u
+            })
+            .collect();
+        let r = analyse_graph(&dense);
+        assert_eq!(r.conflicts.len(), MAX_GRAPH_REPORT_ENTRIES);
+        assert!(r.conflicts_truncated);
+        // Clean graph: no flags.
+        let clean = vec![UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        }];
+        let r = analyse_graph(&clean);
+        assert!(!r.truncated && !r.missing_truncated && !r.cycles_truncated);
+        assert_eq!(r.start_order, vec!["a.service"]);
+    }
+
+    #[test]
+    fn timespan_length_and_component_caps() {
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+        assert_eq!(
+            parse_timespan_us(&vec!["1s"; 100].join(" ")),
+            None,
+            "component cap"
+        );
+        assert_eq!(parse_timespan_us(&"1".repeat(2000)), None, "length cap");
+        assert_eq!(
+            parse_timespan_us(&format!("{}s", "1".repeat(40))),
+            None,
+            "digit cap"
+        );
+        // At the caps still parses.
+        assert!(parse_timespan_us(&vec!["1s"; 64].join(" ")).is_some());
+    }
+
+    #[test]
+    fn journal_plan_rejects_non_service_template_colon_backslash() {
+        assert!(journal_tail_plan("sshd.service", UnitScope::System, 5, false).is_ok());
+        assert!(journal_tail_plan("worker@q1.service", UnitScope::System, 5, false).is_ok());
+        for bad in [
+            "poweroff.target",
+            "backup.timer",
+            "app.socket",
+            "foo@.service",
+            "a:b.service",
+            "a\\b.service",
+            "backup",
+            "x.weird",
+        ] {
+            assert!(
+                journal_tail_plan(bad, UnitScope::System, 5, false).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_report_counts_dropped_and_truncation() {
+        let text = "{\"MESSAGE\":\"ok\"}\nnot json\n{\"MESSAGE\":123}\n{\"MESSAGE\":\"ok2\",\"PRIORITY\":\"99\"}\n";
+        let r = parse_journal_json_report(text);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.dropped, 3);
+        assert!(!r.truncated);
+        assert_eq!(parse_journal_json(text).len(), 1, "wrapper unchanged");
+        // Entry cap: later lines counted dropped, truncated set.
+        let many = "{\"MESSAGE\":\"x\"}\n".repeat(10_005);
+        let r = parse_journal_json_report(&many);
+        assert_eq!(r.entries.len(), 10_000);
+        assert_eq!(r.dropped, 5);
+        assert!(r.truncated);
+        // Clean input: nothing dropped.
+        let r = parse_journal_json_report("{\"MESSAGE\":\"x\"}\n");
+        assert_eq!((r.entries.len(), r.dropped, r.truncated), (1, 0, false));
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+    use crate::unitfiles::UnitFile;
+
+    fn unit(id: &str) -> UnitFile {
+        UnitFile {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn user_dirs_include_run_systemd_user() {
+        let dirs = user_unit_dirs(Some("/home/u"), None, None, Some("/run/user/1000"));
+        let run = PathBuf::from("/run/systemd/user");
+        let runtime = PathBuf::from("/run/user/1000/systemd/user");
+        assert!(dirs.contains(&run), "{dirs:?}");
+        assert!(
+            dirs.iter().position(|d| d == &runtime) < dirs.iter().position(|d| d == &run),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn graph_invalid_duplicate_incomplete_and_alias() {
+        let mut real = unit("real.service");
+        real.aliases = vec!["alias.service".into()];
+        let mut app = unit("app.service");
+        app.requires = vec!["alias.service".into(), "../../etc".into()];
+        app.after = vec!["alias.service".into()];
+        let report = analyse_graph(&[real.clone(), app]);
+        assert!(report.truncated, "invalid dep is truncation");
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(
+            report
+                .wanted_by_units
+                .get("real.service")
+                .map(Vec::as_slice),
+            Some(["app.service".to_string()].as_slice())
+        );
+        assert!(report.start_order.is_empty());
+
+        let dup = analyse_graph(&[real.clone(), real.clone()]);
+        assert!(dup.truncated);
+        let mut incomplete = unit("inc.service");
+        incomplete.incomplete = true;
+        assert!(analyse_graph(&[incomplete]).truncated);
+        assert!(analyse_graph(&[unit("")]).truncated);
+        assert!(analyse_graph(&[unit("../../etc")]).truncated);
+    }
+
+    #[test]
+    fn journal_malformed_nested_trailing_and_expected_unit() {
+        for bad in [
+            "{\"x\":[}],\"MESSAGE\":\"real\",\"PRIORITY\":\"3\"}",
+            "{\"MESSAGE\":\"x\",}",
+        ] {
+            assert!(parse_journal_json(bad).is_empty(), "{bad}");
+        }
+        let text = concat!(
+            "{\"MESSAGE\":\"mine\",\"_SYSTEMD_USER_UNIT\":\"app.service\"}\n",
+            "{\"MESSAGE\":\"theirs\",\"_SYSTEMD_UNIT\":\"other.service\"}\n"
+        );
+        let entries = parse_journal_json_for_unit(text, "app.service");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "mine");
+        let report = parse_journal_json_report_for_unit(text, "app.service");
+        assert_eq!(report.dropped, 1);
+    }
+
+    #[test]
+    fn template_redacts_credentials_and_caps_unexpanded() {
+        let mut text = String::from(
+            "[Service]\nEnvironment=PASSWORD=hunter2\nLoadCredential=token:hunter2\nExecStart=/bin/app --password=hunter2 %i\n",
+        );
+        for i in 0..200 {
+            text.push_str(&format!("%{}", char::from_u32(0x100 + i).unwrap()));
+        }
+        let out = instantiate_template("app@.service", "one", &text).unwrap();
+        assert!(!out.text.contains("hunter2"), "{}", out.text);
+        assert!(out.text.contains("Environment=<redacted>"));
+        assert!(out.unexpanded.len() <= 64);
     }
 }

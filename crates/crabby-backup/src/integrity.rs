@@ -258,7 +258,7 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
                                     ChainIssueKind::ParentDigestMismatch,
                                     format!(
                                         "recorded parent digest {}.., parent manifest now hashes {}.. (rewritten or rolled back)",
-                                        &recorded[..12.min(recorded.len())],
+                                        recorded.chars().take(12).collect::<String>(),
                                         &actual[..12]
                                     ),
                                 );
@@ -291,7 +291,7 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
                     format!(
                         "{}: hash {} recorded as both {known} and {} bytes",
                         f.rel_path,
-                        &f.sha256_hex[..12.min(f.sha256_hex.len())],
+                        f.sha256_hex.chars().take(12).collect::<String>(),
                         f.size
                     ),
                 ),
@@ -532,37 +532,94 @@ impl RepairReport {
     }
 }
 
-fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    // Parent components below the caller's root (chunk store
-    // fanout, snapshot files/) are component-checked by the
-    // caller via ensure_real_dir/ensure_rel_dirs before this
-    // runs; creating them here with create_dir_all would
-    // follow a planted symlink instead. The final component
-    // is checked here.
-    if fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
+/// Donor bytes as a stream of bounded pieces, so repairing
+/// a large file never materializes it whole: a legacy donor
+/// is read in 64 KiB blocks, a chunked donor one verified
+/// chunk at a time (chunks are at most
+/// `dedup::CHUNK_MAX_LEN` by format). `None` is EOF; `Err`
+/// is a donor that no longer verifies (stale action).
+enum DonorStream {
+    Legacy(fs::File),
+    Chunked {
+        store: PathBuf,
+        chunks: std::vec::IntoIter<ChunkRef>,
+    },
+}
+
+impl DonorStream {
+    fn open(action: &RepairAction) -> Option<DonorStream> {
+        if action.donor_chunks.is_empty() {
+            // Never follow a swapped-in symlink donor.
+            if fs::symlink_metadata(&action.donor_path)
+                .map(|m| m.file_type().is_symlink() || !m.is_file())
+                .unwrap_or(true)
+            {
+                return None;
+            }
+            fs::File::open(&action.donor_path)
+                .ok()
+                .map(DonorStream::Legacy)
+        } else {
+            Some(DonorStream::Chunked {
+                store: action.donor_path.clone(),
+                chunks: action.donor_chunks.clone().into_iter(),
+            })
+        }
+    }
+
+    fn next_piece(&mut self) -> Option<std::result::Result<Vec<u8>, ()>> {
+        use std::io::Read as _;
+        match self {
+            DonorStream::Legacy(file) => {
+                let mut buf = vec![0u8; 64 * 1024];
+                match file.read(&mut buf) {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some(Ok(buf))
+                    }
+                    Err(_) => Some(Err(())),
+                }
+            }
+            DonorStream::Chunked { store, chunks } => {
+                let chunk = chunks.next()?;
+                if chunk.len as usize > dedup::CHUNK_MAX_LEN {
+                    return Some(Err(()));
+                }
+                // Decoded and hash-verified against the name.
+                Some(dedup::read_chunk_plain(store, &chunk.sha256_hex, chunk.len).ok_or(()))
+            }
+        }
+    }
+}
+
+/// Heal one target chunk from a hash-verified slice: store
+/// it only when the store copy is missing/corrupt. Returns
+/// whether a chunk was restored.
+fn heal_chunk(store: &std::path::Path, chunk: &ChunkRef, slice: &[u8]) -> Result<bool> {
+    // Leap-29: healthy means the plain bytes decode and hash
+    // to the chunk name, plain or compressed; healing writes
+    // through the compressing store path. A corrupt file
+    // under the name is removed first so the store path can
+    // land the donor bytes (the slice already hash-verified
+    // by the caller; nothing unverified is written).
+    if dedup::read_chunk_plain(store, &chunk.sha256_hex, chunk.len).is_some() {
+        return Ok(false);
+    }
+    let path = dedup::chunk_path(store, &chunk.sha256_hex)?;
+    let fanout = path.parent().expect("chunk path has a fanout parent");
+    if let Some(store_parent) = fanout.parent() {
+        ensure_real_dir(store_parent)?;
+    }
+    ensure_real_dir(fanout)?;
+    if fs::symlink_metadata(&path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return invalid(format!(
-            "refusing to repair through symlink {}",
-            path.display()
-        ));
+        fs::remove_file(&path)?;
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let (tmp, mut f) = create_unique_temp(parent, "crabrepair")?;
-    {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    if let Err(e) = rename_replace(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    dedup::store_chunk_plain(store, slice, &chunk.sha256_hex)?;
+    Ok(true)
 }
 
 /// Execute a repair plan (Leap-16; planning was Leap-12).
@@ -571,8 +628,10 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// held, the plan is recomputed fresh under the lock, and only
 /// actions present in *both* the caller's plan and the fresh
 /// plan run — a stale or fabricated action is skipped and
-/// counted, never forced. Donor bytes are re-hashed at copy
-/// time. Legacy files are rewritten atomically (temp + rename,
+/// counted, never forced. Donor bytes are streamed and
+/// re-hashed at copy time (never buffered whole, whatever
+/// the file size). Legacy files are rewritten atomically
+/// (temp + rename,
 /// never through a symlink). A damaged *chunked* file is healed
 /// by restoring its missing/corrupt chunks into the job chunk
 /// store from the verified donor bytes (chunk boundaries are
@@ -611,110 +670,155 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
             report.skipped_stale += 1;
             continue;
         };
-        // Re-verify donor bytes at copy time (TOCTOU guard).
-        let bytes: Vec<u8> = if fresh_action.donor_chunks.is_empty() {
-            // Bounded by the recorded size: a donor replaced by
-            // a huge file must not be read whole before the
-            // size/hash check below rejects it.
-            let mut buf = Vec::new();
-            let read = fs::File::open(&fresh_action.donor_path).and_then(|f| {
-                use std::io::Read as _;
-                f.take(fresh_action.size.saturating_add(1))
-                    .read_to_end(&mut buf)
-            });
-            match read {
-                Ok(_) => buf,
-                Err(_) => {
-                    report.skipped_stale += 1;
-                    continue;
-                }
-            }
-        } else {
-            // No with_capacity(size): size is manifest-claimed
-            // and a spliced u64::MAX would panic/abort on
-            // allocation before any byte is verified. The
-            // buffer grows only by verified chunk bytes.
-            let mut buf = Vec::new();
-            match dedup::assemble_chunks(
-                &fresh_action.donor_path,
-                &fresh_action.donor_chunks,
-                Some(&mut buf),
-            ) {
-                Ok((size, hash))
-                    if size == fresh_action.size && hash == fresh_action.expected_sha256 =>
-                {
-                    buf
-                }
-                _ => {
-                    report.skipped_stale += 1;
-                    continue;
-                }
-            }
-        };
-        if bytes.len() as u64 != fresh_action.size
-            || crate::hex(&foundation::crypto::sha256(&bytes)) != fresh_action.expected_sha256
-        {
+        let Some(entry) = target.manifest.get(&fresh_action.rel_path) else {
             report.skipped_stale += 1;
             continue;
-        }
-        let entry = target.manifest.get(&fresh_action.rel_path);
-        match entry {
-            Some(e) if e.is_chunked() => {
-                // Heal the store: restore only chunks that are
-                // missing/corrupt, each hash-checked by name.
-                let mut offset = 0usize;
-                let mut restored = 0usize;
-                let mut bad = false;
-                for chunk in &e.chunks {
-                    let Some(end) = offset.checked_add(chunk.len as usize) else {
+        };
+        // Stream the donor, hashing the whole file as pieces
+        // pass: at most one piece (64 KiB legacy block or one
+        // chunk) plus one target chunk is ever in memory,
+        // whatever the file size. The whole-file size/digest
+        // must match before a legacy rewrite lands or a
+        // chunked heal is counted; individual healed chunks
+        // are name-verified before they land, so a donor
+        // that rots mid-stream can leave correct chunks
+        // behind but never wrong ones.
+        let Some(mut donor) = DonorStream::open(fresh_action) else {
+            report.skipped_stale += 1;
+            continue;
+        };
+        let mut hasher = foundation::crypto::Sha256::new();
+        let mut total: u64 = 0;
+        let mut bad = false;
+        if entry.is_chunked() {
+            // Slice the donor stream by the target manifest's
+            // chunk lengths (boundaries are deterministic, so
+            // this reproduces exactly the named chunks, even
+            // when the donor was chunked at other boundaries).
+            let mut idx = 0usize;
+            let mut buf: Vec<u8> = Vec::new();
+            let mut restored = 0usize;
+            'stream: while let Some(piece) = donor.next_piece() {
+                let Ok(piece) = piece else {
+                    bad = true;
+                    break;
+                };
+                hasher.update(&piece);
+                total = total.saturating_add(piece.len() as u64);
+                if total > fresh_action.size {
+                    bad = true;
+                    break;
+                }
+                buf.extend_from_slice(&piece);
+                while idx < entry.chunks.len() {
+                    let chunk = &entry.chunks[idx];
+                    if chunk.len as usize > dedup::CHUNK_MAX_LEN {
                         bad = true;
-                        break;
-                    };
-                    let Some(slice) = bytes.get(offset..end) else {
-                        bad = true;
-                        break;
-                    };
-                    offset = end;
-                    if crate::hex(&foundation::crypto::sha256(slice)) != chunk.sha256_hex {
-                        bad = true;
+                        break 'stream;
+                    }
+                    if buf.len() < chunk.len as usize {
                         break;
                     }
-                    let path = dedup::chunk_path(&store, &chunk.sha256_hex)?;
-                    let healthy = fs::symlink_metadata(&path)
-                        .map(|m| {
-                            m.is_file()
-                                && !m.file_type().is_symlink()
-                                && m.len() == chunk.len as u64
-                        })
-                        .unwrap_or(false)
-                        && hash_file(&path)
-                            .map(|(_, h)| h == chunk.sha256_hex)
-                            .unwrap_or(false);
-                    if !healthy {
-                        let fanout = path.parent().expect("chunk path has a fanout parent");
-                        if let Some(store_parent) = fanout.parent() {
-                            ensure_real_dir(store_parent)?;
-                        }
-                        ensure_real_dir(fanout)?;
-                        write_atomic_bytes(&path, slice)?;
+                    let slice: Vec<u8> = buf.drain(..chunk.len as usize).collect();
+                    if crate::hex(&foundation::crypto::sha256(&slice)) != chunk.sha256_hex {
+                        bad = true;
+                        break 'stream;
+                    }
+                    if heal_chunk(&store, chunk, &slice)? {
                         restored += 1;
                     }
-                }
-                if bad || offset != bytes.len() {
-                    report.skipped_stale += 1;
-                } else {
-                    report.chunks_restored += restored;
-                    report.files_repaired += 1;
+                    idx += 1;
                 }
             }
-            Some(_) => {
-                if let Some((parent_rel, _)) = fresh_action.rel_path.rsplit_once('/') {
-                    ensure_rel_dirs(&target.dir.join("files"), parent_rel)?;
+            // Trailing zero-length chunks produce no donor
+            // pieces; settle them against the empty hash.
+            while !bad && idx < entry.chunks.len() && entry.chunks[idx].len == 0 {
+                let chunk = &entry.chunks[idx];
+                if crate::hex(&foundation::crypto::sha256(&[])) != chunk.sha256_hex {
+                    bad = true;
+                    break;
                 }
-                write_atomic_bytes(&fresh_action.target_path, &bytes)?;
+                if heal_chunk(&store, chunk, &[])? {
+                    restored += 1;
+                }
+                idx += 1;
+            }
+            if !bad
+                && (idx != entry.chunks.len()
+                    || !buf.is_empty()
+                    || total != fresh_action.size
+                    || crate::hex(&hasher.finalize()) != fresh_action.expected_sha256)
+            {
+                bad = true;
+            }
+            if bad {
+                report.skipped_stale += 1;
+            } else {
+                report.chunks_restored += restored;
                 report.files_repaired += 1;
             }
-            None => report.skipped_stale += 1,
+        } else {
+            // Legacy target: stream to a staging temp in the
+            // snapshot dir, verify size/digest, only then
+            // ensure parent dirs and rename into place (never
+            // through a symlink at the target).
+            if fs::symlink_metadata(&fresh_action.target_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return invalid(format!(
+                    "refusing to repair through symlink {}",
+                    fresh_action.target_path.display()
+                ));
+            }
+            let (tmp, mut out) = create_unique_temp(&target.dir, "crabrepair")?;
+            let staged = (|| -> Result<bool> {
+                use std::io::Write as _;
+                while let Some(piece) = donor.next_piece() {
+                    let Ok(piece) = piece else {
+                        return Ok(false);
+                    };
+                    hasher.update(&piece);
+                    total = total.saturating_add(piece.len() as u64);
+                    if total > fresh_action.size {
+                        return Ok(false);
+                    }
+                    out.write_all(&piece)?;
+                }
+                if total != fresh_action.size
+                    || crate::hex(&hasher.finalize()) != fresh_action.expected_sha256
+                {
+                    return Ok(false);
+                }
+                out.sync_all()?;
+                Ok(true)
+            })();
+            match staged {
+                Ok(true) => {
+                    drop(out);
+                    if let Some((parent_rel, _)) = fresh_action.rel_path.rsplit_once('/') {
+                        if let Err(e) = ensure_rel_dirs(&target.dir.join("files"), parent_rel) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e);
+                        }
+                    }
+                    if let Err(e) = rename_replace(&tmp, &fresh_action.target_path) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    report.files_repaired += 1;
+                }
+                Ok(false) => {
+                    drop(out);
+                    let _ = fs::remove_file(&tmp);
+                    report.skipped_stale += 1;
+                }
+                Err(e) => {
+                    drop(out);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
         }
     }
     for dir in &plan.empty_dirs_to_recreate {
@@ -1147,5 +1251,125 @@ mod tests {
         let r = analyze_chain(&snaps, Some("job"));
         assert_eq!(r.logical_bytes, u64::MAX);
         assert_eq!(r.unique_content_bytes, u64::MAX);
+    }
+    fn big_content() -> Vec<u8> {
+        // ~3 MiB of incompressible-ish deterministic bytes:
+        // many chunks, many donor pieces either way.
+        let mut data = Vec::with_capacity(3 * 1024 * 1024);
+        let mut x: u32 = 0x1234_5678;
+        while data.len() < 3 * 1024 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        data
+    }
+
+    fn legacy_snapshot(job: &BackupJob, id: &str, rel: &str, data: &[u8], plain: Option<&[u8]>) {
+        let dir = job.snapshots_dir().join(id);
+        fs::create_dir_all(dir.join("files/0-docs")).unwrap();
+        if let Some(bytes) = plain {
+            fs::write(dir.join("files").join(rel), bytes).unwrap();
+        }
+        let manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: id.into(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_577_836_800,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            dirs: vec![],
+            files: vec![FileEntry {
+                rel_path: rel.into(),
+                size: data.len() as u64,
+                modified_unix: 1,
+                sha256_hex: crate::hex(&foundation::crypto::sha256(data)),
+                chunks: Vec::new(),
+                mode: None,
+                hardlink_of: None,
+            }],
+        };
+        fs::write(dir.join(crate::MANIFEST_NAME), manifest.to_text()).unwrap();
+    }
+
+    #[test]
+    fn execute_repair_streams_large_legacy_donor_into_chunk_store() {
+        // Regression: execute_repair buffered the whole donor
+        // file. A multi-chunk file healed from a legacy plain
+        // donor must stream piece by piece and still verify.
+        let tmp = TempDir::new("stream-chunked");
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        let data = big_content();
+        fs::write(src.join("big.bin"), &data).unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let snap = run_backup(&job, 1_765_000_000).unwrap();
+        legacy_snapshot(
+            &job,
+            "20200101-000000",
+            "0-docs/big.bin",
+            &data,
+            Some(&data),
+        );
+        // Delete every chunk of big.bin from the store.
+        let manifests = crate::list_snapshots(&job);
+        let entry = manifests
+            .iter()
+            .find(|s| s.id == snap.snapshot_id)
+            .unwrap()
+            .manifest
+            .get("0-docs/big.bin")
+            .unwrap()
+            .clone();
+        assert!(
+            entry.chunks.len() > 4,
+            "multi-chunk: {}",
+            entry.chunks.len()
+        );
+        for chunk in &entry.chunks {
+            let path = dedup::chunk_path(&job.chunk_store_dir(), &chunk.sha256_hex).unwrap();
+            fs::remove_file(path).unwrap();
+        }
+        let plan = plan_repair(&job, &snap.snapshot_id).unwrap();
+        assert_eq!(plan.actions.len(), 1, "{}", plan.summary());
+        let report = execute_repair(&job, &plan).unwrap();
+        assert_eq!(report.files_repaired, 1, "{}", report.summary());
+        assert_eq!(report.chunks_restored, entry.chunks.len());
+        assert!(report.is_fully_repaired(), "{}", report.summary());
+        assert!(
+            verify_snapshot(&job.snapshots_dir().join(&snap.snapshot_id))
+                .unwrap()
+                .is_healthy()
+        );
+    }
+
+    #[test]
+    fn execute_repair_streams_chunked_donor_into_legacy_file() {
+        // Other direction: legacy target file missing, donor
+        // is the chunked snapshot; assembly streams to the
+        // staging temp and lands only after digest verifies.
+        let tmp = TempDir::new("stream-legacy");
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        let data = big_content();
+        fs::write(src.join("big.bin"), &data).unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        run_backup(&job, 1_765_000_000).unwrap();
+        legacy_snapshot(&job, "20200101-000000", "0-docs/big.bin", &data, None);
+        let plan = plan_repair(&job, "20200101-000000").unwrap();
+        assert_eq!(plan.actions.len(), 1, "{}", plan.summary());
+        assert!(!plan.actions[0].donor_chunks.is_empty(), "chunked donor");
+        let report = execute_repair(&job, &plan).unwrap();
+        assert_eq!(report.files_repaired, 1, "{}", report.summary());
+        assert!(report.is_fully_repaired(), "{}", report.summary());
+        let restored = job
+            .snapshots_dir()
+            .join("20200101-000000/files/0-docs/big.bin");
+        assert_eq!(fs::read(&restored).unwrap(), data);
     }
 }

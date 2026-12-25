@@ -15,8 +15,9 @@
 //! late iCCP, iCCP beside sRGB/cICP -- shapes real
 //! encoders produce), keep decoding while the audit
 //! names them, so IRB/ICC handling is not regressed.
-//! Trailing bytes after IEND and a nonempty IEND stay
-//! tolerated at audit-warning parity (proof30).
+//! Trailing bytes after IEND and a nonempty IEND are
+//! refused by main's canonical render decoder, which
+//! superseded the original proof30 tolerance.
 
 #[cfg(test)]
 mod tests {
@@ -118,15 +119,23 @@ mod tests {
             "png unknown ancillary",
             &png(vec![chunk(b"abCD", b"xy")], vec![]),
         );
-        // Warning parity (proof30): trailing bytes and a
-        // nonempty IEND stay tolerated.
+        // Main's canonical render decoder refuses trailing
+        // bytes and a nonempty IEND, superseding the
+        // original proof30 tolerance (audit stays warning
+        // parity for trailing bytes).
         let mut trailing = png(vec![], vec![]);
         trailing.extend(b"trailing");
-        assert_decodes("png trailing after iend", &trailing);
+        assert!(
+            crate::decode_still(&trailing).is_err(),
+            "png trailing after iend: canonical render must refuse"
+        );
         let mut nonempty = png(vec![], vec![]);
         nonempty.truncate(nonempty.len() - 12);
         nonempty.extend(chunk(b"IEND", b"junk"));
-        assert_decodes("png nonempty iend", &nonempty);
+        assert!(
+            crate::decode_still(&nonempty).is_err(),
+            "png nonempty iend: canonical render must refuse"
+        );
 
         assert_refused("png duplicate ihdr", &png(vec![ihdr(1, 1, 8, 6)], vec![]));
         assert_refused(

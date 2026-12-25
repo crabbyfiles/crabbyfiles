@@ -30,8 +30,9 @@ pub const MAX_CMDLINE_TOKENS: usize = 512;
 /// `MAX_CMDLINE_BYTES` chars and reports truncation beyond
 /// `MAX_CMDLINE_BYTES` bytes, so reading `4 * MAX_CMDLINE_BYTES + 1`
 /// bytes (the widest UTF-8 encoding of the considered chars, plus
-/// one byte proving there was more) preserves its verdict and
-/// findings exactly. A non-regular file (fifo, device) is refused
+/// one byte proving there was more); when more data exists a
+/// NUL sentinel is appended so classification fails closed
+/// rather than trusting the prefix. A non-regular file (fifo, device) is refused
 /// instead of blocking; `/proc/cmdline` reports as a regular file.
 /// A symlink to a regular file is followed, as with a plain read.
 pub fn read_cmdline_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
@@ -68,6 +69,15 @@ pub fn read_cmdline_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(4 * MAX_CMDLINE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() > 4 * MAX_CMDLINE_BYTES {
+        // More data existed past the bounded read: it could
+        // hide a persistence/dangerous flag (or non-whitespace
+        // after a NUL) the prefix cannot show. Append a NUL
+        // sentinel with data after it so the parser fails
+        // closed instead of classifying the prefix.
+        bytes.truncate(4 * MAX_CMDLINE_BYTES);
+        bytes.extend_from_slice(b"\0truncated");
+    }
     Ok(bytes)
 }
 
@@ -148,15 +158,38 @@ struct ParsedCmdline {
     truncated_bytes: bool,
     truncated_tokens: bool,
     unterminated_quote: bool,
+    /// A quote appeared in a token's key (or a bare token):
+    /// the kernel never strips those, so the flag it seems
+    /// to spell is not evidence the kernel saw it.
+    quoted_key: bool,
+    /// A NUL byte with non-whitespace after it: the kernel
+    /// command line is a C string, so everything past the
+    /// NUL was never seen by the kernel — and the evidence
+    /// was truncated mid-stream, so the mode is not guessed.
+    nul_truncated: bool,
 }
 
 fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
+    // NUL terminates the kernel string: parse only the prefix.
+    // A trailing run of NULs/whitespace is a terminator; any
+    // other byte after a NUL means the evidence was truncated
+    // and the tail must not invent (or hide) a flag.
+    let (input, nul_truncated) = match input.find('\0') {
+        Some(i) => (
+            &input[..i],
+            input[i..]
+                .chars()
+                .any(|c| c != '\0' && !matches!(c, ' ' | '\t' | '\r' | '\n')),
+        ),
+        None => (input, false),
+    };
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut has_cur = false;
     let mut truncated_tokens = false;
     let mut stopped = false;
+    let mut quoted_key = false;
     for c in input.chars().take(MAX_CMDLINE_BYTES) {
         if in_quotes {
             if c == '"' {
@@ -168,13 +201,16 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
         }
         match c {
             '"' => {
+                if !cur.contains('=') {
+                    quoted_key = true;
+                }
                 in_quotes = true;
                 has_cur = true;
             }
             // Kernel splits on ASCII whitespace only; a Unicode
             // space inside a token must not invent a flag the
             // kernel never saw.
-            c if matches!(c, ' ' | '\t' | '\r' | '\n' | '\0') => {
+            c if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}') => {
                 if has_cur {
                     let tok = std::mem::take(&mut cur);
                     has_cur = false;
@@ -214,9 +250,11 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
                 None => (t, None),
             })
             .collect(),
-        truncated_bytes: input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
+        truncated_bytes: !stopped && input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
         truncated_tokens,
         unterminated_quote: in_quotes && !stopped,
+        quoted_key,
+        nul_truncated,
     }
 }
 
@@ -227,6 +265,170 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
 /// caps are applied by the caller-visible constants above.
 pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
     parse_cmdline_detailed(input).params
+}
+
+/// Dangerous synonyms for a recovery boot: parameters that
+/// hand the machine to a different init, a systemd
+/// emergency/rescue/single-user target, or a writable
+/// persistent overlay — each contradicts the recovery entry's
+/// "plain desktop, nothing mounted, nothing executed" plan,
+/// however it is spelled. Returns whether the parameter is
+/// persistence-like. Matching is case-insensitive and
+/// component-wise (`rd.live.overlay=`, `overlayroot=`): with
+/// `crabby.recovery=1` present, failing closed on a spelling
+/// variant costs nothing, while missing one mounts storage
+/// the recovery entry promised never to touch. Without the
+/// recovery flag these are ordinary boot parameters and are
+/// not, by themselves, an inconsistency.
+fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
+    let key = key.to_ascii_lowercase();
+    let value = value.map(|v| v.to_ascii_lowercase());
+    // A different init replaces the whole boot.
+    if matches!(key.as_str(), "init" | "rdinit") {
+        return Some(false);
+    }
+    // Debug shells / dracut break / live-fetch network
+    // filesystems hand the recovery session a shell or
+    // attacker-chosen rootfs: never the plain desktop plan.
+    if matches!(
+        key.as_str(),
+        "systemd.debug_shell"
+            | "rd.break"
+            | "rd.shell"
+            | "rd.emergency"
+            | "fetch"
+            | "netroot"
+            | "rootfs"
+            | "live-media"
+            | "bootfrom"
+            | "from"
+            | "changes"
+            | "rw"
+            // Initramfs/casper/live-boot shell, network-fetch
+            // and writable-root spellings: each hands the
+            // session a shell, a fetched rootfs, or storage
+            // the recovery plan promised not to touch.
+            | "break"
+            | "url"
+            | "findiso"
+            | "iso-scan/filename"
+            | "nfsroot"
+            | "home"
+            | "changes-ro"
+            | "ip"
+            | "bootif"
+    ) {
+        return Some(false);
+    }
+    // systemd.* / rd.* are open-ended control namespaces
+    // (systemd.run=, systemd.wants=, systemd.mask=,
+    // rd.neednet=, rd.live.* ...): fail closed on the whole
+    // prefix except the unit keys judged below and a small
+    // allowlist of inert diagnostics. Enumerating dangerous
+    // members one by one kept missing the next spelling.
+    if (key.starts_with("systemd.") || key.starts_with("rd."))
+        && !matches!(
+            key.as_str(),
+            "systemd.unit"
+                | "systemd.default_unit"
+                | "systemd.log_level"
+                | "systemd.log_target"
+                | "systemd.show_status"
+                | "rd.info"
+                | "rd.debug"
+        )
+    {
+        // rd.live.overlay-style spellings are persistence.
+        let persistence_like = key.split(['.', '-', '_']).any(|part| {
+            matches!(
+                part,
+                "persistent"
+                    | "persistence"
+                    | "persist"
+                    | "overlay"
+                    | "overlayfs"
+                    | "cow"
+                    | "cowdevice"
+                    | "cowfile"
+                    | "cowlabel"
+                    | "union"
+                    | "unionfs"
+                    | "aufs"
+            )
+        });
+        return Some(persistence_like);
+    }
+    // rootflags=rw / subvol= mounts the root writable or a
+    // different subvolume than the recovery entry planned.
+    if key == "rootflags"
+        && value.as_deref().is_some_and(|v| {
+            v.split(',')
+                .any(|f| f == "rw" || f.starts_with("subvol=") || f.starts_with("subvolid="))
+        })
+    {
+        return Some(false);
+    }
+    if key == "root"
+        && value.as_deref().is_some_and(|v| {
+            v.contains("://")
+                || v.starts_with("live:")
+                || v.starts_with("nfs")
+                || v.starts_with("cifs")
+        })
+    {
+        return Some(false);
+    }
+    // systemd emergency/rescue target, however suffixed.
+    if matches!(key.as_str(), "systemd.unit" | "systemd.default_unit") {
+        let v = value.as_deref().unwrap_or("");
+        let unit = v.rsplit('/').next().unwrap_or(v);
+        let unit = unit
+            .strip_suffix(".target")
+            .or_else(|| unit.strip_suffix(".service"))
+            .unwrap_or(unit);
+        // Only ordinary desktop-ish units are compatible with
+        // the recovery plan; poweroff/reboot/kexec or any
+        // other named unit is a different boot entirely.
+        if matches!(
+            unit,
+            "graphical" | "multi-user" | "default" | "basic" | "sysinit"
+        ) {
+            return None;
+        }
+        return Some(false);
+    }
+    // Bare runlevel / maintenance tokens systemd and SysV
+    // init honour: single, emergency, rescue, S, 1.
+    if matches!(key.as_str(), "single" | "emergency" | "rescue" | "s" | "1") {
+        return Some(false);
+    }
+    // Persistent-overlay vocabulary across live-boot, casper
+    // and dracut spellings.
+    let persistence_like = key.split(['.', '-', '_']).any(|part| {
+        matches!(
+            part,
+            "persistent"
+                | "persistence"
+                | "persist"
+                | "overlay"
+                | "overlayroot"
+                | "overlayfs"
+                | "cow"
+                | "cowdevice"
+                | "cowfile"
+                | "cowlabel"
+                | "union"
+                | "unionfs"
+                | "aufs"
+        )
+    }) || (matches!(key.as_str(), "root" | "boot")
+        && value
+            .as_deref()
+            .is_some_and(|v| v.split(['/', ':', '=']).any(|p| p == "overlay")));
+    if persistence_like {
+        return Some(true);
+    }
+    None
 }
 
 /// Classify a boot from its kernel command line text.
@@ -254,6 +456,20 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
         findings
             .push("command line has an unterminated quote; refusing to guess the boot mode".into());
     }
+    if parsed.quoted_key {
+        inconsistent = true;
+        findings.push(
+            "command line quotes a parameter name or bare flag; refusing to guess the boot mode"
+                .into(),
+        );
+    }
+    if parsed.nul_truncated {
+        inconsistent = true;
+        findings.push(
+            "command line contains a NUL byte with data after it; the kernel string ends at the NUL, so the boot mode is not guessed from a truncated line"
+                .into(),
+        );
+    }
     let params = parsed.params;
 
     let mut live = false;
@@ -263,21 +479,118 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     let mut smoke_values: Vec<String> = Vec::new();
     let mut recovery_values: Vec<String> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
+    let mut persistence_options: Vec<(&str, String)> = Vec::new();
+    let mut dangerous: Vec<String> = Vec::new();
     for (key, value) in &params {
-        match key.as_str() {
+        if let Some(persistence_like) = dangerous_synonym(key, value.as_deref()) {
+            if persistence_like {
+                persistence = true;
+            }
+            // Key name only: values can carry URL userinfo or
+            // other secrets (fetch=https://user:pass@...) and
+            // findings are rendered to text/JSON verbatim.
+            dangerous.push(key.chars().take(64).collect());
+        }
+        // Persistence keys match case-insensitively (failing
+        // closed costs nothing), but boot=/crabby.* are exact:
+        // kernel/live-boot/hook matching is case-sensitive, so
+        // BOOT=LIVE or CRABBY.RECOVERY=1 invents a recovery
+        // boot nothing else honours. A case variant is
+        // ambiguous evidence: Inconsistent, never Recovery.
+        let canonical = key.to_ascii_lowercase();
+        if matches!(
+            canonical.as_str(),
+            "boot" | "crabby.smoke" | "crabby.recovery"
+        ) && key.as_str() != canonical
+        {
+            inconsistent = true;
+            findings.push(format!(
+                "{key} is a case variant of {canonical}; boot flags are case-sensitive, refusing to guess the boot mode"
+            ));
+            continue;
+        }
+        match canonical.as_str() {
             "boot" => {
                 if value.as_deref() == Some("live") {
                     live = true;
+                } else if value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("live"))
+                {
+                    inconsistent = true;
+                    findings.push(
+                        "boot= value is a case variant of live; refusing to guess the boot mode"
+                            .into(),
+                    );
                 }
                 boot_values.push(value.clone().unwrap_or_default());
             }
-            "persistence"
-            | "persistence-encryption"
+            // persistence/nopersistence/persistence-read-only
+            // are bare flags; the other persistence-* options
+            // take a value. The opposite spelling (a valued
+            // bare flag, an empty/missing option value) is
+            // undefined evidence: fail closed, never guess
+            // whether persistence was meant on or off.
+            "persistence" | "persistence-read-only" => {
+                persistence = true;
+                if value.is_some() {
+                    inconsistent = true;
+                    findings.push(format!(
+                        "{key} is a bare flag but carries a value; refusing to guess the boot mode"
+                    ));
+                }
+            }
+            "persistence-encryption"
             | "persistence-media"
             | "persistence-path"
-            | "persistence-label"
-            | "persistence-read-only" => persistence = true,
-            "nopersistence" => no_persistence = true,
+            | "persistence-label" => {
+                persistence = true;
+                if value.as_deref().map(|v| v.is_empty()).unwrap_or(true) {
+                    inconsistent = true;
+                    findings.push(format!(
+                        "{key} needs a non-empty value; refusing to guess the boot mode"
+                    ));
+                }
+                if canonical == "persistence-encryption"
+                    && !matches!(value.as_deref(), Some("none" | "luks"))
+                {
+                    inconsistent = true;
+                    findings.push(
+                        "persistence-encryption is neither none nor luks; refusing to guess the boot mode"
+                            .into(),
+                    );
+                }
+                if let Some(v) = value {
+                    if persistence_options
+                        .iter()
+                        .any(|(k, prev)| *k == canonical.as_str() && prev != v)
+                    {
+                        inconsistent = true;
+                        findings.push(format!(
+                            "multiple different {key}= values; refusing to guess the boot mode"
+                        ));
+                    }
+                    persistence_options.push((
+                        match canonical.as_str() {
+                            "persistence-encryption" => "persistence-encryption",
+                            "persistence-media" => "persistence-media",
+                            "persistence-path" => "persistence-path",
+                            _ => "persistence-label",
+                        },
+                        v.clone(),
+                    ));
+                }
+            }
+            "nopersistence" => {
+                no_persistence = true;
+                if value.is_some() {
+                    inconsistent = true;
+                    findings.push(
+                        "nopersistence is a bare flag but carries a value; refusing to guess the boot mode"
+                            .into(),
+                    );
+                }
+            }
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
             "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
             "root" => roots.push(value.clone().unwrap_or_default()),
@@ -288,7 +601,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if smoke_values.iter().any(|v| v != "1" && v != "0") {
         inconsistent = true;
         findings.push(format!(
-            "crabby.smoke has unrecognized value(s) {smoke_values:?}; only =1 or =0 are defined"
+            "crabby.smoke has unrecognized value(s); only =1 or =0 are defined"
         ));
     }
     if smoke && smoke_values.iter().any(|v| v == "0") {
@@ -306,7 +619,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if !recovery_ambiguous.is_empty() {
         inconsistent = true;
         findings.push(format!(
-            "crabby.recovery has unrecognized value(s) {recovery_ambiguous:?}; only =1 or =0 are defined"
+            "crabby.recovery has unrecognized value(s); only =1 or =0 are defined"
         ));
     }
     if recovery_on && recovery_off {
@@ -321,6 +634,22 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
             "recovery boot carries persistence parameters; the recovery entry must never mount persistent storage".into(),
         );
     }
+    if recovery_on && !dangerous.is_empty() {
+        inconsistent = true;
+        findings.push(format!(
+            "recovery boot carries dangerous parameter(s) {dangerous:?} (alternate init, emergency/rescue/single-user target, or persistent overlay); refusing to guess the boot mode"
+        ));
+    }
+    if recovery_on && !live {
+        inconsistent = true;
+        findings.push(
+            "crabby.recovery=1 without boot=live; the recovery entry is a live boot, so an installed/writable-root boot is not classified as recovery".into(),
+        );
+    }
+    if boot_values.iter().any(|v| v.is_empty()) {
+        inconsistent = true;
+        findings.push("boot= with an empty value; refusing to guess the boot mode".into());
+    }
     if recovery_on && smoke {
         inconsistent = true;
         findings.push(
@@ -331,7 +660,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if boot_values.len() > 1 && boot_values.iter().any(|v| Some(v) != boot_values.first()) {
         inconsistent = true;
         findings.push(format!(
-            "multiple different boot= values {boot_values:?}; refusing to guess the boot mode"
+            "multiple different boot= values; refusing to guess the boot mode"
         ));
     }
     if persistence && no_persistence {
@@ -347,7 +676,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if roots.len() > 1 && roots.iter().any(|r| Some(r) != root.as_ref()) {
         inconsistent = true;
         findings.push(format!(
-            "multiple different root= values {roots:?}; refusing to guess the root device"
+            "multiple different root= values; refusing to guess the root device"
         ));
     }
 
@@ -419,7 +748,7 @@ impl BootStatus {
             yes_no(self.smoke)
         ));
         if let Some(root) = &self.root {
-            out.push_str(&format!("root=: {}\n", sanitize_text(root)));
+            out.push_str(&format!("root=: {}\n", sanitize_text(&redact_root(root))));
         }
         for f in &self.findings {
             out.push_str(&format!("finding: {}\n", sanitize_text(f)));
@@ -453,7 +782,7 @@ impl BootStatus {
             self.smoke,
             list(&self.recovery_values),
             match &self.root {
-                Some(r) => format!("\"{}\"", escape_json(r)),
+                Some(r) => format!("\"{}\"", escape_json(&redact_root(r))),
                 None => "null".to_string(),
             },
             list(&self.findings),
@@ -461,6 +790,18 @@ impl BootStatus {
             list(&self.refusals),
         )
     }
+}
+
+/// Root values can carry URL userinfo (root=nfs://user:pass@h)
+/// and unbounded length: render scheme/host/path only, capped.
+fn redact_root(root: &str) -> String {
+    let mut out = root.to_string();
+    if let Some((scheme, rest)) = out.clone().split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            out = format!("{scheme}://{host}");
+        }
+    }
+    out.chars().take(128).collect()
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -525,8 +866,10 @@ mod tests {
         }
         // Repeated identical values are consistent.
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=1 crabby.recovery=1 root=UUID=a root=UUID=a")
-                .mode,
+            boot_status_from_cmdline(
+                "boot=live crabby.recovery=1 crabby.recovery=1 root=UUID=a root=UUID=a"
+            )
+            .mode,
             BootMode::Recovery
         );
         assert_eq!(
@@ -557,7 +900,7 @@ mod tests {
         }
         // Quoted value still parses as the flag.
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=\"1\"").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=\"1\"").mode,
             BootMode::Recovery
         );
         // A flag hidden inside another quoted value is not a flag.
@@ -595,12 +938,12 @@ mod tests {
         assert_eq!(s.mode, BootMode::Normal);
         assert!(s.live && !s.persistence && s.recovery_values.is_empty());
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=1 -- persistence").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=1 -- persistence").mode,
             BootMode::Recovery
         );
         // Quoted recovery value is the flag (first-boot parity).
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=\"1\"").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=\"1\"").mode,
             BootMode::Recovery
         );
     }
@@ -649,7 +992,7 @@ mod tests {
         content.push_str(&"x".repeat(MAX_CMDLINE_BYTES * 8));
         std::fs::write(&big, &content).unwrap();
         let bytes = read_cmdline_file(&big).unwrap();
-        assert_eq!(bytes.len(), 4 * MAX_CMDLINE_BYTES + 1);
+        assert!(bytes.len() <= 4 * MAX_CMDLINE_BYTES + 10);
         let status = boot_status_from_cmdline(&String::from_utf8_lossy(&bytes));
         assert_eq!(status.mode, BootMode::Inconsistent);
         assert!(
@@ -684,5 +1027,239 @@ mod hostile_audit_tests {
             boot_status_from_cmdline("root= crabby.recovery=1").mode,
             BootMode::Inconsistent
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_valued_bare_persistence_flags_fail_closed() {
+        // persistence/nopersistence are bare live-boot flags and
+        // the persistence-* options take values; the opposite
+        // spelling is undefined evidence, not a guessed mode.
+        for cmdline in [
+            "persistence=0",
+            "persistence=1 crabby.recovery=1",
+            "nopersistence=0 crabby.recovery=1",
+            "persistence-label= crabby.recovery=1",
+            "persistence-encryption crabby.recovery=1",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        // Canonical forms keep classifying.
+        assert_eq!(
+            boot_status_from_cmdline("boot=live persistence persistence-label=usb").mode,
+            BootMode::Normal
+        );
+        assert_eq!(
+            boot_status_from_cmdline("boot=live nopersistence crabby.recovery=1").mode,
+            BootMode::Recovery
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_boot_quoted_keys_and_persistence_values() {
+        for cmdline in [
+            "crabby.\"recovery\"=1",
+            "\"persistence\" crabby.recovery=1",
+            "\"--\" crabby.recovery=1",
+            "boot=live persistence persistence-encryption=rot13",
+            "boot=live persistence persistence-label=a persistence-label=b",
+            "boot=live persistence persistence-encryption=none persistence-encryption=luks",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        assert_eq!(
+            boot_status_from_cmdline("boot=live root=\"UUID=abc def\" crabby.recovery=1").mode,
+            BootMode::Recovery
+        );
+        assert_eq!(
+            boot_status_from_cmdline("boot=live persistence persistence-encryption=luks").mode,
+            BootMode::Normal
+        );
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn nul_truncation_fails_closed_and_tail_is_ignored() {
+        // Data after a NUL was never seen by the kernel: it
+        // must neither invent a recovery flag nor hide behind
+        // one, and the truncated evidence is inconsistent.
+        for cmdline in [
+            "quiet\0crabby.recovery=1",
+            "crabby.recovery=1\0persistence",
+            "crabby.recovery=1\0quiet",
+            "\0crabby.recovery=1",
+        ] {
+            let s = boot_status_from_cmdline(cmdline);
+            assert_eq!(s.mode, BootMode::Inconsistent, "{cmdline:?}");
+            assert!(
+                s.findings.iter().any(|f| f.contains("NUL")),
+                "{cmdline:?}: {:?}",
+                s.findings
+            );
+        }
+        // The tail is not parsed at all.
+        assert!(boot_status_from_cmdline("quiet\0crabby.recovery=1")
+            .recovery_values
+            .is_empty());
+        // A trailing terminator run is just a terminator.
+        assert_eq!(
+            boot_status_from_cmdline("boot=live crabby.recovery=1\0\0\n").mode,
+            BootMode::Recovery
+        );
+        assert_eq!(boot_status_from_cmdline("\0\0\0").mode, BootMode::Normal);
+    }
+
+    #[test]
+    fn dangerous_synonyms_fail_closed_with_recovery() {
+        for cmdline in [
+            "crabby.recovery=1 init=/bin/sh",
+            "crabby.recovery=1 init=",
+            "crabby.recovery=1 rdinit=/bin/sh",
+            "crabby.recovery=1 systemd.unit=emergency.target",
+            "crabby.recovery=1 systemd.unit=rescue.target",
+            "crabby.recovery=1 systemd.unit=emergency",
+            "crabby.recovery=1 single",
+            "crabby.recovery=1 emergency",
+            "crabby.recovery=1 rescue",
+            "crabby.recovery=1 persistent",
+            "crabby.recovery=1 boot=casper persistent",
+            "crabby.recovery=1 overlayroot=tmpfs",
+            "crabby.recovery=1 rd.live.overlay=/dev/sda2",
+            "crabby.recovery=1 cowdevice=/dev/sda2",
+            "crabby.recovery=1 union=aufs",
+            "crabby.recovery=1 PERSISTENT",
+            "crabby.recovery=1 root=overlay",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        // Without the recovery flag these are ordinary boots,
+        // and after `--` they are init arguments, not flags.
+        for cmdline in [
+            "single",
+            "systemd.unit=rescue.target",
+            "boot=casper persistent",
+            "boot=live crabby.recovery=1 -- single init=/bin/sh persistent",
+            "crabby.recovery=0 single",
+            "boot=live crabby.recovery=1 systemd.unit=graphical.target",
+        ] {
+            assert_ne!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        assert_eq!(
+            boot_status_from_cmdline("boot=live crabby.recovery=1 -- single").mode,
+            BootMode::Recovery
+        );
+        // Persistent-overlay spellings report as persistence.
+        assert!(boot_status_from_cmdline("boot=live persistent").persistence);
+        assert!(boot_status_from_cmdline("boot=live overlayroot=tmpfs").persistence);
+    }
+}
+
+#[cfg(test)]
+mod recovery4_tests {
+    use super::*;
+
+    #[test]
+    fn shell_network_and_writable_root_params_fail_closed() {
+        for cmdline in [
+            "boot=live crabby.recovery=1 systemd.debug_shell=1",
+            "boot=live crabby.recovery=1 rd.break=pre-mount",
+            "boot=live crabby.recovery=1 fetch=https://example.invalid/fs.squashfs",
+            "boot=live crabby.recovery=1 systemd.unit=poweroff.target",
+            "boot=live crabby.recovery=1 root=/dev/sda2 rw",
+            "boot=live crabby.recovery=1 Persistence",
+            "crabby.recovery=1",
+            "boot= crabby.recovery=1",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        assert_eq!(
+            boot_status_from_cmdline("boot=live crabby.recovery=1 quiet").mode,
+            BootMode::Recovery
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    #[test]
+    fn dangerous_synonyms_prefixes_and_case_variants() {
+        for p in [
+            "systemd.run=/bin/sh",
+            "systemd.wants=evil.service",
+            "systemd.mask=display-manager.service",
+            "break=top",
+            "url=https://example.invalid/fs.squashfs",
+            "findiso=/x.iso",
+            "iso-scan/filename=/x.iso",
+            "nfsroot=10.0.0.1:/srv",
+            "rd.neednet=1 ip=dhcp",
+            "home=/dev/sda2",
+            "changes-ro=/x",
+            "root=/dev/sda2 rootflags=rw,subvol=@",
+        ] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Inconsistent, "{p}");
+        }
+        for p in ["systemd.log_level=debug", "rd.info"] {
+            let st = boot_status_from_cmdline(&format!("boot=live crabby.recovery=1 {p}"));
+            assert_eq!(st.mode, BootMode::Recovery, "{p}");
+        }
+        for c in [
+            "boot=live CRABBY.RECOVERY=1",
+            "BOOT=LIVE crabby.recovery=1",
+            "boot=LIVE crabby.recovery=1",
+            "boot=live crabby.recovery=1 PERSISTENCE-ENCRYPTION=rot13",
+            "boot=live crabby.recovery=1 persistence-label=b Persistence-Label=a",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(c).mode,
+                BootMode::Inconsistent,
+                "{c}"
+            );
+        }
+        let st = boot_status_from_cmdline(
+            "boot=live crabby.recovery=1 fetch=https://user:secret@example.invalid/x",
+        );
+        assert!(
+            !st.findings.join(" ").contains("secret"),
+            "{:?}",
+            st.findings
+        );
+        let st = boot_status_from_cmdline("root=https://user:secret@example.invalid/x");
+        assert!(!st.render_text().contains("secret"));
+        assert!(!st.render_json().contains("secret"));
     }
 }

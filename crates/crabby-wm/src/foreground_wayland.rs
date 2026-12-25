@@ -194,8 +194,14 @@ pub fn select_source(
     if explicit_display.is_some() {
         return ForegroundSource::X11;
     }
-    let wayland_named = wayland_display.is_some_and(|d| !d.trim().is_empty());
-    let wayland_session = session_type.is_some_and(|s| s.trim().eq_ignore_ascii_case("wayland"));
+    let wayland_named = wayland_display.is_some_and(|d| {
+        !d.is_empty()
+            && d.trim() == d
+            && !d.chars().any(|c| {
+                c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+    });
+    let wayland_session = session_type == Some("wayland");
     if wayland_named || wayland_session {
         ForegroundSource::Wayland
     } else {
@@ -213,17 +219,40 @@ pub fn resolve_socket(
     display: Option<&str>,
     runtime_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let display = display.map(str::trim).filter(|d| !d.is_empty());
+    // Exact display name (proof170): a set-but-empty/padded/
+    // NBSP-bearing value is refused, not trimmed or defaulted.
+    if let Some(d) = display {
+        if d.is_empty()
+            || d.trim() != d
+            || d.chars().any(|c| {
+                c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return Err(format!("WAYLAND_DISPLAY {d:?} is not an exact socket name"));
+        }
+    }
     let display = display.unwrap_or("wayland-0");
+    // An empty or relative runtime dir is not a trust
+    // boundary: "" is a lexical prefix of every absolute
+    // path, and a relative dir resolves against cwd.
+    let runtime_dir = runtime_dir.filter(|r| r.is_absolute());
     let path = Path::new(display);
-    if path.is_absolute() {
+    // Rooted, not is_absolute: a Wayland socket path is a Unix
+    // path (/run/user/...) even when this code is compiled for
+    // a host where that spelling has no drive letter.
+    if path.has_root() {
         let runtime = runtime_dir.ok_or_else(|| {
             format!(
                 "WAYLAND_DISPLAY {display:?} is absolute but XDG_RUNTIME_DIR \
                  is unset; refusing to dial outside a known runtime dir"
             )
         })?;
-        if !path.starts_with(runtime) || path == runtime {
+        if !path.starts_with(runtime)
+            || path == runtime
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(format!(
                 "WAYLAND_DISPLAY {display:?} is outside XDG_RUNTIME_DIR {}; \
                  refusing to dial it",
@@ -232,7 +261,7 @@ pub fn resolve_socket(
         }
         return Ok(path.to_path_buf());
     }
-    if display.contains('/') || display == "." || display == ".." {
+    if display.contains(['/', '\\', ' ']) || display == "." || display == ".." {
         return Err(format!(
             "WAYLAND_DISPLAY {display:?} is not a plain socket name"
         ));
@@ -297,12 +326,26 @@ enum Phase {
 /// streams drive it directly in tests.
 pub struct ForegroundTracker {
     phase: Phase,
-    zwlr: Option<(u32, u32)>, // (global name, version)
-    ext: Option<(u32, u32)>,  // (global name, version)
+    /// Set on any protocol error, manager `finished`,
+    /// bound-global removal, or display error: the readout
+    /// is dead, `identity` is `none`, and further feeds
+    /// are refused rather than resurrecting stale state.
+    dead: Option<String>,
+    /// Advertised globals per protocol, in advertisement
+    /// order. Duplicates are kept so the first *usable*
+    /// one wins, a version-0 duplicate never replaces a
+    /// usable one, and removing the first usable before
+    /// binding promotes the next usable duplicate.
+    zwlr: Vec<(u32, u32)>, // (global name, version)
+    ext: Vec<(u32, u32)>, // (global name, version)
     bound: Option<ToplevelProtocol>,
     bound_name: Option<u32>,
     handles: BTreeMap<u32, Toplevel>,
 }
+
+/// Cap on stored duplicate advertisements per protocol;
+/// further duplicates are ignored, never stored.
+const MAX_GLOBAL_CANDIDATES: usize = 16;
 
 impl Default for ForegroundTracker {
     fn default() -> Self {
@@ -314,8 +357,9 @@ impl ForegroundTracker {
     pub fn new() -> Self {
         ForegroundTracker {
             phase: Phase::Registry,
-            zwlr: None,
-            ext: None,
+            dead: None,
+            zwlr: Vec::new(),
+            ext: Vec::new(),
             bound: None,
             bound_name: None,
             handles: BTreeMap::new(),
@@ -338,6 +382,13 @@ impl ForegroundTracker {
     /// ambiguous. Titles (and ext identifiers) are never
     /// stored, so they cannot qualify either.
     pub fn identity(&self) -> Option<String> {
+        // Nothing is established before the initial burst
+        // commits (`Ready`), and nothing survives death:
+        // a pre-planted or stale identity must never
+        // publish.
+        if self.dead.is_some() || self.phase != Phase::Live {
+            return None;
+        }
         if self.bound == Some(ToplevelProtocol::ExtList) {
             if self.handles.len() != 1 {
                 return None;
@@ -360,39 +411,111 @@ impl ForegroundTracker {
     /// Feed one framed message. Errors are protocol
     /// violations or an unsupported/finished manager; the
     /// caller publishes `none` and drops the connection.
+    /// Any error poisons the tracker: identity becomes
+    /// `none` and later feeds are refused with the same
+    /// error, so a caller that keeps feeding cannot
+    /// resurrect a stale identity.
     pub fn feed(&mut self, id: u32, opcode: u16, body: &[u8]) -> Result<Feed, String> {
+        if let Some(dead) = &self.dead {
+            return Err(dead.clone());
+        }
+        match self.feed_inner(id, opcode, body) {
+            Ok(feed) => Ok(feed),
+            Err(err) => {
+                self.dead = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Mark the readout dead from outside the message
+    /// stream (socket close / read error): identity is
+    /// `none` from here on.
+    #[cfg(unix)]
+    fn kill(&mut self, reason: String) {
+        if self.dead.is_none() {
+            self.dead = Some(reason);
+        }
+    }
+
+    fn feed_inner(&mut self, id: u32, opcode: u16, body: &[u8]) -> Result<Feed, String> {
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err("Wayland message body exceeds the size cap".into());
+        }
         if id == ID_DISPLAY {
             return match opcode {
                 // wl_display.error(object, code, message).
+                // The message is compositor-controlled text:
+                // sanitise and cap it before it reaches a
+                // terminal or log.
                 0 => {
                     let mut cur = Cursor::new(body);
                     let object = cur.u32().unwrap_or(0);
                     let code = cur.u32().unwrap_or(0);
-                    let message = cur.string().unwrap_or_default();
+                    let message = cur
+                        .raw_string()
+                        .ok()
+                        .flatten()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    let message = crate::shell::sanitize_display_text(&message, 160);
                     Err(format!(
                         "compositor protocol error on object {object} (code {code}): {message}"
                     ))
                 }
-                // delete_id and anything future: no state.
+                // delete_id: the compositor retired a client
+                // object. Deleting the bound manager ends
+                // the readout; anything else is no state.
+                1 => {
+                    let mut cur = Cursor::new(body);
+                    let deleted = cur.u32()?;
+                    cur.finish()?;
+                    if deleted == ID_MANAGER && self.bound.is_some() {
+                        return Err(format!(
+                            "compositor deleted the {} object;                              foreground readout is gone (publishing explicit none)",
+                            self.bound
+                                .map(ToplevelProtocol::interface)
+                                .unwrap_or(MANAGER_INTERFACE)
+                        ));
+                    }
+                    Ok(Feed::Continue)
+                }
+                // Anything future: no state.
                 _ => Ok(Feed::Continue),
             };
         }
-        if id == ID_SYNC1 && opcode == 0 && self.phase == Phase::Registry {
+        if id == ID_SYNC1 || id == ID_SYNC2 {
+            // Sync callbacks are ours: each must arrive
+            // exactly once, in its phase, with the 4-byte
+            // `done` body. Anything else is a desynchronised
+            // or hostile stream.
+            let expected = if id == ID_SYNC1 {
+                Phase::Registry
+            } else {
+                Phase::Initial
+            };
+            if opcode != 0 || self.phase != expected || body.len() != 4 {
+                return Err("malformed or out-of-phase wl_callback.done".into());
+            }
+        }
+        if id == ID_SYNC1 && self.phase == Phase::Registry {
             // Prefer zwlr (it reports activation); fall back
             // to the ext list only when zwlr is absent or
-            // advertised at the unusable version 0. A
-            // version-0 advertisement of the only protocol
-            // on offer is an error, not an empty desktop.
-            let usable = |g: Option<(u32, u32)>| g.filter(|(_, v)| *v > 0);
-            let (protocol, name, version) = if let Some((name, version)) = usable(self.zwlr) {
+            // advertised at the unusable version 0. Among
+            // duplicate advertisements the first usable one
+            // wins. A version-0 advertisement of the only
+            // protocol on offer is an error, not an empty
+            // desktop.
+            let usable = |g: &[(u32, u32)]| g.iter().copied().find(|(_, v)| *v > 0);
+            let (protocol, name, version) = if let Some((name, version)) = usable(&self.zwlr) {
                 (ToplevelProtocol::ZwlrManager, name, version)
-            } else if let Some((name, version)) = usable(self.ext) {
+            } else if let Some((name, version)) = usable(&self.ext) {
                 (ToplevelProtocol::ExtList, name, version)
-            } else if self.zwlr.is_some() {
+            } else if !self.zwlr.is_empty() {
                 return Err(format!(
                     "compositor advertised {MANAGER_INTERFACE} version 0; refusing"
                 ));
-            } else if self.ext.is_some() {
+            } else if !self.ext.is_empty() {
                 return Err(format!(
                     "compositor advertised {EXT_LIST_INTERFACE} version 0; refusing"
                 ));
@@ -412,7 +535,7 @@ impl ForegroundTracker {
                 version,
             });
         }
-        if id == ID_SYNC2 && opcode == 0 && self.phase == Phase::Initial {
+        if id == ID_SYNC2 && self.phase == Phase::Initial {
             // The sync callback is the initial burst's atomic
             // boundary: commit staged state even where a
             // compositor omitted a handle's `done`.
@@ -424,6 +547,16 @@ impl ForegroundTracker {
         }
         if id == ID_REGISTRY {
             return self.feed_registry(opcode, body);
+        }
+        if self.phase == Phase::Registry {
+            // Before the bind decision only the display,
+            // registry, and first sync callback may speak.
+            // A manager/handle event here names an object
+            // that does not exist yet — a pre-planted
+            // identity — and is refused, never routed.
+            return Err(format!(
+                "compositor sent an event for object {id} before the                  foreign-toplevel manager was bound; refusing"
+            ));
         }
         if id == ID_MANAGER {
             return self.feed_manager(opcode, body);
@@ -444,11 +577,32 @@ impl ForegroundTracker {
                 let name = cur.u32()?;
                 let interface = cur.string()?;
                 let version = cur.u32()?;
+                cur.finish()?;
                 if self.phase == Phase::Registry {
-                    if interface == MANAGER_INTERFACE {
-                        self.zwlr = Some((name, version));
-                    } else if interface == EXT_LIST_INTERFACE {
-                        self.ext = Some((name, version));
+                    // Registry names are unique: a repeated
+                    // name is not a new global. Duplicates
+                    // under new names are kept in order so
+                    // selection/removal can promote the next
+                    // usable one; a version-0 duplicate never
+                    // replaces a usable advertisement.
+                    let known = self
+                        .zwlr
+                        .iter()
+                        .chain(self.ext.iter())
+                        .any(|(n, _)| *n == name);
+                    if !known {
+                        let slot = if interface == MANAGER_INTERFACE {
+                            Some(&mut self.zwlr)
+                        } else if interface == EXT_LIST_INTERFACE {
+                            Some(&mut self.ext)
+                        } else {
+                            None
+                        };
+                        if let Some(slot) = slot {
+                            if slot.len() < MAX_GLOBAL_CANDIDATES {
+                                slot.push((name, version));
+                            }
+                        }
                     }
                 }
                 Ok(Feed::Continue)
@@ -456,16 +610,15 @@ impl ForegroundTracker {
             // global_remove(name)
             1 => {
                 let name = cur.u32()?;
+                cur.finish()?;
                 if self.phase == Phase::Registry {
-                    // Withdrawn before selection: that
-                    // protocol is simply not on offer; the
-                    // other may still be selected.
-                    if self.zwlr.is_some_and(|(n, _)| n == name) {
-                        self.zwlr = None;
-                    }
-                    if self.ext.is_some_and(|(n, _)| n == name) {
-                        self.ext = None;
-                    }
+                    // Withdrawn before selection: drop that
+                    // candidate; a duplicate usable global
+                    // for the same protocol is promoted, and
+                    // the other protocol may still be
+                    // selected.
+                    self.zwlr.retain(|(n, _)| *n != name);
+                    self.ext.retain(|(n, _)| *n != name);
                     return Ok(Feed::Continue);
                 }
                 // After binding, only removal of the bound
@@ -496,6 +649,7 @@ impl ForegroundTracker {
             0 => {
                 let mut cur = Cursor::new(body);
                 let handle = cur.u32()?;
+                cur.finish()?;
                 if handle < SERVER_ID_MIN {
                     return Err(format!(
                         "compositor sent handle id {handle} outside the \
@@ -521,13 +675,14 @@ impl ForegroundTracker {
             }
             // finished: the manager/list will send no more
             // events.
-            1 => Err(format!(
+            1 if body.is_empty() => Err(format!(
                 "compositor finished {}; \
                  foreground readout is gone (publishing explicit none)",
                 self.bound
                     .map(ToplevelProtocol::interface)
                     .unwrap_or(MANAGER_INTERFACE)
             )),
+            1 => Err("malformed finished event body".into()),
             _ => Ok(Feed::Continue),
         }
     }
@@ -539,6 +694,9 @@ impl ForegroundTracker {
         // closed: final event, commits at once (no `done`
         // follows it).
         if opcode == 6 {
+            if !body.is_empty() {
+                return Err("malformed closed event body".into());
+            }
             self.handles.remove(&id);
             return Ok(if self.phase == Phase::Live {
                 Feed::Updated
@@ -548,10 +706,16 @@ impl ForegroundTracker {
         }
         let top = self.handles.get_mut(&id).expect("checked by caller");
         match opcode {
-            // title: deliberately not parsed or stored. A
-            // title is arbitrary app-chosen text; identity
-            // comes from app_id only.
-            0 => Ok(Feed::Continue),
+            // title: validated as a wire string (padding
+            // and trailing bytes included) but never
+            // stored. A title is arbitrary app-chosen
+            // text; identity comes from app_id only.
+            0 => {
+                let mut cur = Cursor::new(body);
+                cur.raw_string()?;
+                cur.finish()?;
+                Ok(Feed::Continue)
+            }
             // app_id(string). Null, non-UTF-8, or oversized
             // stages an invalid identity (publish `none`),
             // overwriting any previous valid one on commit;
@@ -559,19 +723,33 @@ impl ForegroundTracker {
             // error instead.
             1 => {
                 let mut cur = Cursor::new(body);
-                top.pending.app_id = cur.app_id()?.filter(|s| s.len() <= MAX_STORED_APP_ID_BYTES);
+                let app_id = cur.app_id()?;
+                cur.finish()?;
+                top.pending.app_id = app_id.filter(|s| s.len() <= MAX_STORED_APP_ID_BYTES);
+                Ok(Feed::Continue)
+            }
+            // output_enter/leave(object), parent(object):
+            // validated, no identity state.
+            2 | 3 | 7 => {
+                let mut cur = Cursor::new(body);
+                cur.u32()?;
+                cur.finish()?;
                 Ok(Feed::Continue)
             }
             // state(array of u32)
             4 => {
                 let mut cur = Cursor::new(body);
                 let states = cur.array_u32()?;
+                cur.finish()?;
                 top.pending.minimized = states.contains(&STATE_MINIMIZED);
                 top.pending.activated = states.contains(&STATE_ACTIVATED);
                 Ok(Feed::Continue)
             }
             // done: commit the staged change atomically.
             5 => {
+                if !body.is_empty() {
+                    return Err("malformed done event body".into());
+                }
                 top.committed = top.pending.clone();
                 Ok(if self.phase == Phase::Live {
                     Feed::Updated
@@ -579,8 +757,7 @@ impl ForegroundTracker {
                     Feed::Continue
                 })
             }
-            // output_enter/leave, parent, future events: no
-            // identity state.
+            // Future events: no identity state.
             _ => Ok(Feed::Continue),
         }
     }
@@ -599,6 +776,9 @@ impl ForegroundTracker {
         // follows it). Removing a handle can restore a sole
         // toplevel, so it is an identity change in Live.
         if opcode == 0 {
+            if !body.is_empty() {
+                return Err("malformed closed event body".into());
+            }
             self.handles.remove(&id);
             return Ok(if self.phase == Phase::Live {
                 Feed::Updated
@@ -610,6 +790,9 @@ impl ForegroundTracker {
         match opcode {
             // done: commit the staged change atomically.
             1 => {
+                if !body.is_empty() {
+                    return Err("malformed done event body".into());
+                }
                 top.committed = top.pending.clone();
                 Ok(if self.phase == Phase::Live {
                     Feed::Updated
@@ -617,21 +800,34 @@ impl ForegroundTracker {
                     Feed::Continue
                 })
             }
-            // title: deliberately not parsed or stored.
-            2 => Ok(Feed::Continue),
+            // title: wire-validated, never stored.
+            2 => {
+                let mut cur = Cursor::new(body);
+                cur.raw_string()?;
+                cur.finish()?;
+                Ok(Feed::Continue)
+            }
             // app_id(string): same staging rules as zwlr —
             // null/non-UTF-8/oversized stages an invalid
             // identity overwriting any previous valid one;
             // truncated/malformed is a protocol error.
             3 => {
                 let mut cur = Cursor::new(body);
-                top.pending.app_id = cur.app_id()?.filter(|s| s.len() <= MAX_STORED_APP_ID_BYTES);
+                let app_id = cur.app_id()?;
+                cur.finish()?;
+                top.pending.app_id = app_id.filter(|s| s.len() <= MAX_STORED_APP_ID_BYTES);
                 Ok(Feed::Continue)
             }
-            // identifier: a stable per-toplevel id, never
-            // read — identity is app_id only, and storing a
-            // tracking id would buy nothing.
-            4 => Ok(Feed::Continue),
+            // identifier: a stable per-toplevel id, wire-
+            // validated but never stored — identity is
+            // app_id only, and storing a tracking id would
+            // buy nothing.
+            4 => {
+                let mut cur = Cursor::new(body);
+                cur.raw_string()?;
+                cur.finish()?;
+                Ok(Feed::Continue)
+            }
             // Future events: no identity state.
             _ => Ok(Feed::Continue),
         }
@@ -678,7 +874,10 @@ impl<'a> Cursor<'a> {
         if len == 0 {
             return Ok(None);
         }
-        let end = self.pos + len;
+        if len > MAX_MESSAGE_BYTES {
+            return Err(format!("implausible Wayland string length {len}"));
+        }
+        let end = self.pos.checked_add(len).ok_or("Wayland string too long")?;
         let raw = self
             .bytes
             .get(self.pos..end)
@@ -686,8 +885,32 @@ impl<'a> Cursor<'a> {
         let text = raw
             .strip_suffix(&[0])
             .ok_or("Wayland string is not NUL-terminated")?;
-        self.pos = end + (4 - len % 4) % 4;
+        if text.contains(&0) {
+            return Err("Wayland string contains interior NUL".into());
+        }
+        // Padding to the 4-byte boundary must be present
+        // and zero; nonzero/truncated padding is a
+        // desynchronised stream, not a value to repair.
+        let padded = end + (4 - len % 4) % 4;
+        let padding = self
+            .bytes
+            .get(end..padded)
+            .ok_or("Wayland string padding is truncated")?;
+        if padding.iter().any(|b| *b != 0) {
+            return Err("Wayland string padding is not zero".into());
+        }
+        self.pos = padded;
         Ok(Some(text))
+    }
+
+    /// Known events must consume their body exactly:
+    /// trailing bytes are a desynchronised/hostile stream.
+    fn finish(&self) -> Result<(), String> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err("Wayland message has trailing bytes".into())
+        }
     }
 
     fn string(&mut self) -> Result<String, String> {
@@ -758,7 +981,9 @@ impl WaylandForeground {
         // wl_display.get_registry(2), wl_display.sync(3).
         conn.send(ID_DISPLAY, 1, &ID_REGISTRY.to_ne_bytes())?;
         conn.send(ID_DISPLAY, 0, &ID_SYNC1.to_ne_bytes())?;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("timeout too large")?;
         let mut messages = 0usize;
         loop {
             let (id, opcode, body) = conn
@@ -821,10 +1046,29 @@ impl WaylandForeground {
     /// watch cadence rather than trusting the last identity.
     pub fn poll(&mut self, timeout: Duration) -> Result<bool, String> {
         let before = self.tracker.identity();
-        let deadline = Instant::now() + timeout;
+        let deadline = match Instant::now().checked_add(timeout) {
+            Some(deadline) => deadline,
+            None => {
+                // Every error path out of poll poisons:
+                // the last identity must not keep serving
+                // as if the readout were live.
+                let err = "timeout too large".to_string();
+                self.tracker.kill(err.clone());
+                return Err(err);
+            }
+        };
         let mut messages = 0usize;
         loop {
-            let Some((id, opcode, body)) = self.next_message(deadline)? else {
+            let next = match self.next_message(deadline) {
+                Ok(next) => next,
+                Err(err) => {
+                    // Disconnect/read error: the last identity
+                    // is stale and must not keep publishing.
+                    self.tracker.kill(err.clone());
+                    return Err(err);
+                }
+            };
+            let Some((id, opcode, body)) = next else {
                 return Ok(self.tracker.identity() != before);
             };
             messages += 1;
@@ -836,8 +1080,18 @@ impl WaylandForeground {
             // anything already buffered so one burst (focus
             // leaving A, arriving at B) publishes B, not a
             // transient `none` between the two.
-            if self.tracker.identity() != before && !self.has_buffered_message()? {
-                return Ok(true);
+            if self.tracker.identity() != before {
+                match self.has_buffered_message() {
+                    Ok(false) => return Ok(true),
+                    Ok(true) => {}
+                    Err(err) => {
+                        // Malformed buffered header after a
+                        // change: poison, publish none, never
+                        // the identity just produced.
+                        self.tracker.kill(err.clone());
+                        return Err(err);
+                    }
+                }
             }
         }
     }
@@ -908,8 +1162,9 @@ impl WaylandForeground {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -978,6 +1233,26 @@ pub fn read_identity_once() -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_socket_escape_via_empty_or_dotdot_runtime_refused() {
+        assert!(resolve_socket(Some("/etc/evil"), Some(Path::new(""))).is_err());
+        assert!(resolve_socket(
+            Some("/run/user/1000/../evil/wayland-0"),
+            Some(Path::new("/run/user/1000"))
+        )
+        .is_err());
+        assert!(resolve_socket(Some("wayland-1"), Some(Path::new(""))).is_err());
+        assert!(resolve_socket(Some("wayland-1"), Some(Path::new("relative/run"))).is_err());
+        assert_eq!(
+            resolve_socket(
+                Some("/run/user/1000/wayland-1"),
+                Some(Path::new("/run/user/1000"))
+            )
+            .unwrap(),
+            PathBuf::from("/run/user/1000/wayland-1")
+        );
+    }
     use super::*;
 
     const H1: u32 = SERVER_ID_MIN + 10;
@@ -1594,9 +1869,10 @@ mod tests {
             select_source(None, None, Some("wayland")),
             ForegroundSource::Wayland
         );
+        // Case-variant session type is not exact (proof170).
         assert_eq!(
             select_source(None, Some(""), Some("Wayland")),
-            ForegroundSource::Wayland
+            ForegroundSource::X11
         );
         // Plain X11 / headless: historical path.
         assert_eq!(
@@ -1648,13 +1924,13 @@ mod tests {
         }
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
+            // Short name + counter: macOS SUN_LEN is 104 and
+            // its temp prefix is ~49 bytes (see wayland_enum).
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "crabby-wm-wayland-{tag}-{}-{}",
+                "cb-wmwl-{tag}-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-test");
@@ -1841,5 +2117,282 @@ mod tests {
             drop(conn);
             let _ = std::fs::remove_dir_all(socket.parent().unwrap());
         }
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_session_and_socket_exact() {
+        assert_eq!(
+            select_source(None, None, Some("Wayland")),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, None, Some(" wayland")),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, Some(" wayland-1 "), None),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, Some("wayland-1"), None),
+            ForegroundSource::Wayland
+        );
+        let runtime = Path::new("/run/user/1000");
+        for bad in [
+            " wayland-1",
+            "wayland-1 ",
+            "",
+            "\u{a0}wayland-1",
+            "wayland\u{a0}1",
+        ] {
+            assert!(resolve_socket(Some(bad), Some(runtime)).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+
+    const H1: u32 = SERVER_ID_MIN + 10;
+
+    fn global(name: u32, interface: &str, version: u32) -> (u32, u16, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&name.to_ne_bytes());
+        push_string(&mut body, interface);
+        body.extend_from_slice(&version.to_ne_bytes());
+        (ID_REGISTRY, 0, body)
+    }
+
+    fn feed(t: &mut ForegroundTracker, m: (u32, u16, Vec<u8>)) -> Result<Feed, String> {
+        t.feed(m.0, m.1, &m.2)
+    }
+
+    fn live() -> ForegroundTracker {
+        let mut t = ForegroundTracker::new();
+        feed(&mut t, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        feed(&mut t, (ID_SYNC1, 0, 0u32.to_ne_bytes().to_vec())).unwrap();
+        feed(&mut t, (ID_MANAGER, 0, H1.to_ne_bytes().to_vec())).unwrap();
+        let mut body = Vec::new();
+        push_string(&mut body, "crabby-paint");
+        feed(&mut t, (H1, 1, body)).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_ne_bytes());
+        body.extend_from_slice(&STATE_ACTIVATED.to_ne_bytes());
+        feed(&mut t, (H1, 4, body)).unwrap();
+        feed(&mut t, (H1, 5, Vec::new())).unwrap();
+        // Identity is not established before Ready.
+        assert_eq!(t.identity(), None);
+        feed(&mut t, (ID_SYNC2, 0, 0u32.to_ne_bytes().to_vec())).unwrap();
+        assert_eq!(t.identity().as_deref(), Some("crabby-paint"));
+        t
+    }
+
+    #[test]
+    fn preplanted_manager_and_handle_events_refused() {
+        // Manager event before any bind decision.
+        let mut t = ForegroundTracker::new();
+        assert!(feed(&mut t, (ID_MANAGER, 0, H1.to_ne_bytes().to_vec())).is_err());
+        assert_eq!(t.identity(), None);
+        // Poisoned: even a well-formed registry phase after
+        // the plant is refused.
+        assert!(feed(&mut t, global(7, MANAGER_INTERFACE, 3)).is_err());
+        // Handle event before bind likewise.
+        let mut t = ForegroundTracker::new();
+        let mut body = Vec::new();
+        push_string(&mut body, "firefox");
+        assert!(feed(&mut t, (H1, 1, body)).is_err());
+        assert_eq!(t.identity(), None);
+    }
+
+    #[test]
+    fn duplicate_globals_first_usable_wins_and_removal_promotes() {
+        // v0 first, usable second: usable binds.
+        let mut t = ForegroundTracker::new();
+        feed(&mut t, global(7, MANAGER_INTERFACE, 0)).unwrap();
+        feed(&mut t, global(8, MANAGER_INTERFACE, 3)).unwrap();
+        assert_eq!(
+            feed(&mut t, (ID_SYNC1, 0, 0u32.to_ne_bytes().to_vec())).unwrap(),
+            Feed::Bind {
+                protocol: ToplevelProtocol::ZwlrManager,
+                name: 8,
+                version: 3
+            }
+        );
+        // Usable first, v0 and another usable after: first
+        // usable still wins.
+        let mut t = ForegroundTracker::new();
+        feed(&mut t, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        feed(&mut t, global(8, MANAGER_INTERFACE, 0)).unwrap();
+        feed(&mut t, global(9, MANAGER_INTERFACE, 2)).unwrap();
+        assert_eq!(
+            feed(&mut t, (ID_SYNC1, 0, 0u32.to_ne_bytes().to_vec())).unwrap(),
+            Feed::Bind {
+                protocol: ToplevelProtocol::ZwlrManager,
+                name: 7,
+                version: 3
+            }
+        );
+        // First usable removed before binding: next usable
+        // duplicate is promoted.
+        let mut t = ForegroundTracker::new();
+        feed(&mut t, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        feed(&mut t, global(9, MANAGER_INTERFACE, 2)).unwrap();
+        feed(&mut t, (ID_REGISTRY, 1, 7u32.to_ne_bytes().to_vec())).unwrap();
+        assert_eq!(
+            feed(&mut t, (ID_SYNC1, 0, 0u32.to_ne_bytes().to_vec())).unwrap(),
+            Feed::Bind {
+                protocol: ToplevelProtocol::ZwlrManager,
+                name: 9,
+                version: 2
+            }
+        );
+    }
+
+    #[test]
+    fn death_clears_identity_and_refuses_further_feeds() {
+        // finished
+        let mut t = live();
+        assert!(feed(&mut t, (ID_MANAGER, 1, Vec::new())).is_err());
+        assert_eq!(t.identity(), None);
+        assert!(feed(&mut t, (H1, 5, Vec::new())).is_err());
+        // bound global removed
+        let mut t = live();
+        assert!(feed(&mut t, (ID_REGISTRY, 1, 7u32.to_ne_bytes().to_vec())).is_err());
+        assert_eq!(t.identity(), None);
+        // display error, message sanitised and capped
+        let mut t = live();
+        let mut body = Vec::new();
+        body.extend_from_slice(&ID_MANAGER.to_ne_bytes());
+        body.extend_from_slice(&1u32.to_ne_bytes());
+        push_string(
+            &mut body,
+            &format!("bad\u{202e}\u{1b}[31m{}", "x".repeat(10_000)),
+        );
+        let err = feed(&mut t, (ID_DISPLAY, 0, body)).unwrap_err();
+        assert!(
+            !err.contains('\u{202e}') && !err.contains('\u{1b}'),
+            "{err:?}"
+        );
+        assert!(err.len() < 400, "uncapped error: {} bytes", err.len());
+        assert_eq!(t.identity(), None);
+        // malformed event poisons too
+        let mut t = live();
+        assert!(feed(&mut t, (H1, 5, vec![0, 0, 0, 0])).is_err());
+        assert_eq!(t.identity(), None);
+    }
+
+    #[test]
+    fn trailing_garbage_and_bad_padding_rejected() {
+        // Trailing bytes after an app_id string.
+        let mut t = live();
+        let mut body = Vec::new();
+        push_string(&mut body, "firefox");
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(feed(&mut t, (H1, 1, body)).is_err());
+        assert_eq!(t.identity(), None);
+        // Nonzero string padding.
+        let mut t = live();
+        let mut body = Vec::new();
+        body.extend_from_slice(&3u32.to_ne_bytes()); // "ab\0"
+        body.extend_from_slice(b"ab\0");
+        body.push(0xff); // padding byte
+        assert!(feed(&mut t, (H1, 1, body)).is_err());
+        // Truncated padding.
+        let mut t = live();
+        let mut body = Vec::new();
+        body.extend_from_slice(&3u32.to_ne_bytes());
+        body.extend_from_slice(b"ab\0");
+        assert!(feed(&mut t, (H1, 1, body)).is_err());
+        // Sync callback with a malformed body / wrong phase.
+        let mut t = ForegroundTracker::new();
+        feed(&mut t, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        assert!(feed(&mut t, (ID_SYNC1, 0, vec![0, 0])).is_err());
+        let mut t = live();
+        assert!(feed(&mut t, (ID_SYNC2, 0, 0u32.to_ne_bytes().to_vec())).is_err());
+        assert_eq!(t.identity(), None);
+        // Trailing garbage on a title (never stored, still
+        // wire-validated).
+        let mut t = live();
+        let mut body = Vec::new();
+        push_string(&mut body, "Firefox");
+        body.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(feed(&mut t, (H1, 0, body)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    const H1: u32 = SERVER_ID_MIN + 10;
+
+    #[cfg(unix)]
+    fn live() -> ForegroundTracker {
+        let mut t = ForegroundTracker::new();
+        let mut global = Vec::new();
+        global.extend_from_slice(&7u32.to_ne_bytes());
+        push_string(&mut global, MANAGER_INTERFACE);
+        global.extend_from_slice(&3u32.to_ne_bytes());
+        t.feed(ID_REGISTRY, 0, &global).unwrap();
+        t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).unwrap();
+        t.feed(ID_MANAGER, 0, &H1.to_ne_bytes()).unwrap();
+        let mut body = Vec::new();
+        push_string(&mut body, "crabby-paint");
+        t.feed(H1, 1, &body).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_ne_bytes());
+        body.extend_from_slice(&STATE_ACTIVATED.to_ne_bytes());
+        t.feed(H1, 4, &body).unwrap();
+        t.feed(H1, 5, &[]).unwrap();
+        t.feed(ID_SYNC2, 0, &0u32.to_ne_bytes()).unwrap();
+        assert_eq!(t.identity().as_deref(), Some("crabby-paint"));
+        t
+    }
+
+    #[cfg(unix)]
+    fn wire(id: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let size = 8 + body.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_ne_bytes());
+        out.extend_from_slice(&(((size as u32) << 16) | opcode as u32).to_ne_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_error_paths_poison_identity() {
+        // Absurd timeout: error, and identity no longer served.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut conn = WaylandForeground {
+            stream,
+            buf: Vec::new(),
+            tracker: live(),
+        };
+        assert!(conn.poll(Duration::MAX).is_err());
+        assert_eq!(conn.identity(), None);
+
+        // Change commits, then a malformed buffered header:
+        // has_buffered_message errors and must poison.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut buf = wire(H1, 4, &0u32.to_ne_bytes()); // state: none
+        buf.extend(wire(H1, 5, &[])); // done: identity -> none
+        buf.extend_from_slice(&H1.to_ne_bytes());
+        buf.extend_from_slice(&(4u32 << 16).to_ne_bytes()); // implausible size
+        let mut conn = WaylandForeground {
+            stream,
+            buf,
+            tracker: live(),
+        };
+        assert!(conn.poll(Duration::from_secs(1)).is_err());
+        assert_eq!(conn.identity(), None);
+        assert!(conn.poll(Duration::from_millis(10)).is_err());
+        assert_eq!(conn.identity(), None);
     }
 }

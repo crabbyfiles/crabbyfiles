@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
@@ -64,6 +64,9 @@ impl Text {
         for ch in s.chars() {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
+            if cache.len() > 8192 && !cache.contains_key(&key) {
+                cache.clear(); // bounded glyph cache
+            }
             if !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
@@ -103,6 +106,20 @@ impl Text {
     ) {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
+    fn fit_tail(&self, s: &str, size: f32, max: f32) -> String {
+        // Input fields: the typed tail must stay visible.
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars().rev() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.insert(0, ch);
+        }
+        format!("…{out}")
+    }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
         if self.width(s, size) <= max {
             return s.into();
@@ -120,7 +137,46 @@ impl Text {
     fn wrap(&self, s: &str, size: f32, max: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut cur = String::new();
-        for word in s.split_whitespace() {
+        // Break over-wide tokens (long paths/names) so exact
+        // command text is never clipped invisibly in dialogs.
+        let mut words: Vec<String> = Vec::new();
+        let mut truncated = false;
+        // Preserve whitespace evidence visibly: tabs/newlines in
+        // an exact command must not collapse silently.
+        let visible = s
+            .replace('\t', "\\t")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n");
+        for word in visible.split(' ') {
+            if word.is_empty() {
+                words.push("␣".into());
+                continue;
+            }
+            if self.width(word, size) <= max {
+                words.push(word.to_string());
+            } else {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    if !chunk.is_empty() && self.width(&chunk, size) > max * 0.9 {
+                        words.push(std::mem::take(&mut chunk));
+                    }
+                    chunk.push(ch);
+                    if words.len() > 512 {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if !chunk.is_empty() {
+                    words.push(chunk);
+                }
+            }
+            if words.len() > 512 {
+                truncated = true;
+                break;
+            }
+        }
+        for word in &words {
+            let word = word.as_str();
             let cand = if cur.is_empty() {
                 word.to_string()
             } else {
@@ -136,15 +192,38 @@ impl Text {
         if !cur.is_empty() {
             lines.push(cur);
         }
+        if truncated {
+            lines.push("…[truncated — text too long to show in full]".into());
+        }
         lines
     }
 }
 
 // ---------- app state ----------
 enum Dialog {
-    Confirm { title: String, plan: PlannedCommand },
+    Confirm {
+        title: String,
+        plan: PlannedCommand,
+        /// Screenshot-preview plans (CRABBY_FW_DIALOG) and any
+        /// demo plan are display-only: confirm_dialog refuses
+        /// them unconditionally, so a preview can never execute
+        /// against the real backend.
+        preview_only: bool,
+        /// Fingerprint of the snapshot state the plan was made
+        /// against; re-detected and compared at confirm time so
+        /// external changes (renumbered/replaced rule, flipped
+        /// enabled state) cancel instead of executing stale.
+        fingerprint: String,
+        /// When the confirmation was opened; it expires after
+        /// CONFIRM_TTL so a stale dialog cannot be confirmed
+        /// against a firewall state that has since changed.
+        created: Instant,
+    },
     NewRule(Form),
 }
+
+/// A confirmation is only valid for two minutes.
+const CONFIRM_TTL: Duration = Duration::from_secs(120);
 
 struct Form {
     name: String,
@@ -233,6 +312,11 @@ struct App {
     /// runs (loaded on start, saved on action; demo never touches it).
     audit: AgentSession,
     audit_load_failed: bool,
+    /// Why mutations are blocked because the audit trail cannot
+    /// be trusted/persisted (no audit path, load failure, or
+    /// prefs/audit sharing one path). Checked when a mutation is
+    /// requested and again at confirm time.
+    audit_block: Option<String>,
 }
 
 impl App {
@@ -259,41 +343,210 @@ impl App {
                 ],
             ),
             audit_load_failed: false,
+            audit_block: None,
         };
         if !demo {
-            if let Some(path) = bundle::audit_path() {
-                if path.exists() {
-                    match bundle::load_audit_checkpoint(&path)
-                        .and_then(|(e, d, s, h)| app.audit.restore_audit(e, d, s, h))
-                    {
-                        Ok(()) => {}
-                        Err(e) => {
-                            // Never clobber a log that failed
-                            // verification; surface it and skip saves.
-                            app.audit_load_failed = true;
-                            app.status = format!("Audit log not loaded ({e}); saves disabled");
+            // Mutations are blocked when the audit trail cannot
+            // be persisted: no audit path at all, prefs and audit
+            // configured onto the same file (each save would
+            // clobber the other), or an existing log that fails
+            // verification (never clobber that evidence).
+            match bundle::audit_path() {
+                None => {
+                    app.audit_block = Some(
+                        "Audit log unavailable (no config directory): changes are disabled".into(),
+                    );
+                }
+                Some(path)
+                    if bundle::Prefs::path()
+                        .as_ref()
+                        .is_some_and(|p| same_file(p, &path)) =>
+                {
+                    app.audit_block = Some(format!(
+                        "Preferences and audit log share one path ({}): changes are disabled",
+                        clean(&path.display().to_string())
+                    ));
+                }
+                Some(path) => {
+                    if path.exists() {
+                        match bundle::load_audit_checkpoint(&path)
+                            .and_then(|(e, d, s, h)| app.audit.restore_audit(e, d, s, h))
+                        {
+                            Ok(()) => {}
+                            Err(e) => {
+                                app.audit_load_failed = true;
+                                app.audit_block = Some(format!(
+                                    "Audit log not loaded ({}); changes are disabled",
+                                    clean(&e)
+                                ));
+                            }
                         }
                     }
                 }
+            }
+            if let Some(block) = &app.audit_block {
+                app.status = block.clone();
             }
         }
         app.refresh();
         app
     }
+    fn refreshed_status(&self) -> String {
+        if let Some(block) = &self.audit_block {
+            return block.clone();
+        }
+        if !self.snap.status.available {
+            "Refreshed — backend unavailable (see status)".into()
+        } else if !self.snap.warnings.is_empty() {
+            format!(
+                "Refreshed — partial snapshot ({} warning(s))",
+                self.snap.warnings.len()
+            )
+        } else {
+            "Refreshed".into()
+        }
+    }
     fn refresh(&mut self) {
-        self.snap = if self.demo {
+        let snap = if self.demo {
             demo_snapshot()
         } else {
             detect_snapshot()
         };
+        self.replace_snapshot(snap);
+    }
+    /// Install a fresh snapshot. An open confirmation was made
+    /// against the old state (rule numbers/handles may now name
+    /// different rules), so replacing the snapshot cancels it.
+    fn replace_snapshot(&mut self, snap: Snapshot) {
+        if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
+            self.dialog = None;
+            self.status =
+                "Confirmation cancelled — firewall data was refreshed; review and retry".into();
+        } else if matches!(self.dialog, Some(Dialog::NewRule(_))) {
+            // The form was opened under the previous backend
+            // label; submitting against a silently swapped
+            // backend is stale-state confusion.
+            self.dialog = None;
+            self.status =
+                "New-rule form cancelled — firewall data was refreshed; review and retry".into();
+        }
+        self.snap = snap;
+        let n = self.visible().len();
+        if self.scroll >= n {
+            self.scroll = n.saturating_sub(1);
+        }
         if let Some(id) = &self.selected {
-            if self.snap.get(id).is_none() {
+            // Selected must be visible under current query/filter:
+            // Delete must never target a hidden rule.
+            if !self.visible().iter().any(|r| &r.id == id) {
                 self.selected = None;
             }
         }
         if self.selected.is_none() {
             self.selected = self.visible().first().map(|r| r.id.clone());
         }
+    }
+    /// Cancel an expired confirmation, visibly. Called from the
+    /// event loop and again at confirm time.
+    fn expire_confirmation(&mut self) {
+        if let Some(Dialog::Confirm { created, .. }) = &self.dialog {
+            if created.elapsed() > CONFIRM_TTL {
+                self.dialog = None;
+                self.status =
+                    "Confirmation expired (120s) — nothing was changed; review and retry".into();
+            }
+        }
+    }
+    fn snapshot_fingerprint(snap: &Snapshot) -> String {
+        // Length-prefixed every security-relevant field: crafted
+        // separators in ids/names cannot collide, and name/
+        // profile/protocol/number/handle/raw/warnings/defaults
+        // changes cancel a stale confirmation.
+        fn push(f: &mut String, v: &str) {
+            f.push_str(&v.len().to_string());
+            f.push(':');
+            f.push_str(v);
+            f.push(';');
+        }
+        let mut f = String::new();
+        push(&mut f, &format!("{:?}", snap.status.backend));
+        push(&mut f, &format!("{:?}", snap.status.enabled));
+        push(&mut f, &snap.status.available.to_string());
+        push(&mut f, &format!("{:?}", snap.status.profile));
+        push(&mut f, &format!("{:?}", snap.status.default_inbound));
+        push(&mut f, &format!("{:?}", snap.status.default_outbound));
+        push(&mut f, &snap.status.detail);
+        push(&mut f, &snap.status.privileged.to_string());
+        for w in &snap.warnings {
+            push(&mut f, w);
+        }
+        push(&mut f, "rules");
+        for r in &snap.rules {
+            push(&mut f, &r.id);
+            push(&mut f, &r.name);
+            push(&mut f, &format!("{:?}", r.action));
+            push(&mut f, &format!("{:?}", r.direction));
+            push(&mut f, &format!("{:?}", r.protocol));
+            push(&mut f, &format!("{:?}", r.ports));
+            push(&mut f, r.app.as_deref().unwrap_or(""));
+            push(&mut f, r.remote.as_deref().unwrap_or(""));
+            push(&mut f, &format!("{:?}", r.profile));
+            push(&mut f, &format!("{:?}", r.backend));
+            push(&mut f, &format!("{:?}", r.handle));
+            push(&mut f, &format!("{:?}", r.number));
+            push(&mut f, &r.enabled.to_string());
+            push(&mut f, &r.raw);
+        }
+        f
+    }
+    fn open_confirm(&mut self, title: String, plan: PlannedCommand) {
+        // Blind confirmation refusal: if summary/command/
+        // warnings cannot fit the fixed dialog, do not offer
+        // Confirm at all.
+        let total: usize = plan.summary().chars().count()
+            + plan.display().chars().count()
+            + plan
+                .warnings()
+                .iter()
+                .map(|w| w.chars().count())
+                .sum::<usize>();
+        if total > 2400 || plan.warnings().len() > 12 {
+            self.status =
+                "Confirmation refused: command/warnings too long to show in full; nothing was changed"
+                    .into();
+            return;
+        }
+        let fingerprint = Self::snapshot_fingerprint(&self.snap);
+        self.dialog = Some(Dialog::Confirm {
+            title,
+            plan,
+            fingerprint,
+            // Demo plans are preview-only even if one is somehow
+            // constructed; request_* refuse demo earlier too.
+            preview_only: self.demo,
+            created: Instant::now(),
+        });
+    }
+    /// Shared mutation gate: demo, audit availability, and a
+    /// backend that is actually readable/drivable right now.
+    /// Returns the status message to show when blocked.
+    fn mutation_block(&self) -> Option<String> {
+        if self.demo {
+            return Some("Demo data: changes are disabled".into());
+        }
+        if let Some(block) = &self.audit_block {
+            return Some(block.clone());
+        }
+        if !self.snap.status.available {
+            return Some("No backend available: fix detection first (see status above)".into());
+        }
+        if self.snap.status.backend == Backend::None || !self.snap.status.backend.drivable_here() {
+            return Some(format!(
+                "Backend {} cannot be driven on this machine; changes are disabled",
+                self.snap.status.backend.label()
+            ));
+        }
+        None
     }
     fn visible(&self) -> Vec<&Rule> {
         self.snap
@@ -327,58 +580,110 @@ impl App {
             self.scroll = next + 1 - page;
         }
     }
-    fn save_prefs(&self) {
+    fn save_prefs(&mut self) {
         if self.demo {
             return;
+        }
+        // Prefs and audit on one path would clobber each other;
+        // refuse the prefs save instead of destroying the log.
+        if let (Some(prefs), Some(audit)) = (bundle::Prefs::path(), bundle::audit_path()) {
+            if same_file(&prefs, &audit) {
+                self.status = format!(
+                    "Preferences NOT saved: prefs and audit log share one path ({})",
+                    clean(&prefs.display().to_string())
+                );
+                return;
+            }
         }
         let theme = match self.theme.kind {
             ThemeKind::Light => "light",
             ThemeKind::Dark => "dark",
             ThemeKind::Glass => "glass",
         };
-        let _ = bundle::Prefs {
+        // A failed prefs save must be visible, not silently
+        // dropped: the user just changed a setting.
+        if let Err(e) = (bundle::Prefs {
             theme: theme.into(),
             profile: self.profile_filter,
             locale: self.locale,
+        })
+        .save()
+        {
+            self.status = format!("Preferences NOT saved: {}", clean(&e));
         }
-        .save();
     }
     fn request_delete(&mut self) {
+        if let Some(block) = self.mutation_block() {
+            self.status = block;
+            return;
+        }
         let Some(rule) = self.selected_rule().cloned() else {
             self.status = "Select a rule first".into();
             return;
         };
-        if self.demo {
-            self.status = "Demo data: deletion is disabled".into();
+        if !self.visible().iter().any(|r| r.id == rule.id) {
+            self.status =
+                "Selected rule is not visible under the current filter; nothing deleted".into();
+            self.selected = None;
+            return;
+        }
+        // Recheck availability/identity at request time: the
+        // rule must belong to the backend the snapshot reports.
+        if rule.backend != self.snap.status.backend {
+            self.status =
+                "Selected rule is from a different backend than the current status; refresh first"
+                    .into();
             return;
         }
         match plan_delete(&rule) {
-            Ok(plan) => {
-                self.dialog = Some(Dialog::Confirm {
-                    title: "Delete this rule?".into(),
-                    plan,
-                });
-            }
+            Ok(plan) => self.open_confirm("Delete this rule?".into(), plan),
             Err(e) => self.status = e,
         }
     }
-    fn request_toggle(&mut self) {
-        if self.demo {
-            self.status = "Demo data: toggling is disabled".into();
-            return;
+    /// Toggle eligibility, shared by the button's enabled state
+    /// and request_toggle: backend available and drivable, a
+    /// backend with a real on/off switch, and a known current
+    /// state. Unknown (None) is never guessed into "turn on".
+    fn toggle_target(&self) -> Result<bool, String> {
+        if let Some(block) = self.mutation_block() {
+            return Err(block);
         }
-        let enabled = self.snap.status.enabled != Some(true);
-        match plan_set_enabled(self.snap.status.backend, enabled) {
-            Ok(plan) => {
-                self.dialog = Some(Dialog::Confirm {
-                    title: if enabled {
-                        "Turn firewall on?".into()
-                    } else {
-                        "Turn firewall OFF?".into()
-                    },
-                    plan,
-                });
+        let st = &self.snap.status;
+        if !matches!(
+            st.backend,
+            Backend::Ufw | Backend::WindowsDefender | Backend::MacPf
+        ) {
+            return Err(format!(
+                "{} has no single on/off switch; rules and chain policies are the state",
+                st.backend.label()
+            ));
+        }
+        match st.enabled {
+            Some(true) => Ok(false),
+            Some(false) => Ok(true),
+            None => Err(
+                "Firewall on/off state is unknown; refresh before toggling (refusing to guess)"
+                    .into(),
+            ),
+        }
+    }
+    fn request_toggle(&mut self) {
+        let enabled = match self.toggle_target() {
+            Ok(enabled) => enabled,
+            Err(e) => {
+                self.status = e;
+                return;
             }
+        };
+        match plan_set_enabled(self.snap.status.backend, enabled) {
+            Ok(plan) => self.open_confirm(
+                if enabled {
+                    "Turn firewall on?".into()
+                } else {
+                    "Turn firewall OFF?".into()
+                },
+                plan,
+            ),
             Err(e) => self.status = e,
         }
     }
@@ -386,13 +691,23 @@ impl App {
         let Some(Dialog::NewRule(form)) = &self.dialog else {
             return;
         };
-        if self.demo {
-            self.status = "Demo data: rule creation is disabled".into();
+        // Recheck availability at submit time, not just when
+        // the form was opened.
+        if let Some(block) = self.mutation_block() {
+            self.status = block;
+            if let Some(Dialog::NewRule(form)) = &mut self.dialog {
+                form.error = self.status.clone();
+            }
             return;
         }
         let backend = self.snap.status.backend;
         let planned = form.to_rule(backend).and_then(|r| {
             let mut plan = plan_create(&r, backend)?;
+            if self.snap.rules.len() >= crabby_firewall::analysis::MAX_ANALYZE_RULES {
+                plan.push_warning(
+                    "too many existing rules: duplicate/conflict analysis was skipped".into(),
+                );
+            }
             if self.snap.rules.len() < crabby_firewall::analysis::MAX_ANALYZE_RULES {
                 let mut all = self.snap.rules.clone();
                 all.push(r);
@@ -405,12 +720,7 @@ impl App {
             Ok(plan)
         });
         match planned {
-            Ok(plan) => {
-                self.dialog = Some(Dialog::Confirm {
-                    title: "Create this rule?".into(),
-                    plan,
-                });
-            }
+            Ok(plan) => self.open_confirm("Create this rule?".into(), plan),
             Err(e) => {
                 if let Some(Dialog::NewRule(form)) = &mut self.dialog {
                     form.error = e;
@@ -419,10 +729,72 @@ impl App {
         }
     }
     fn confirm_dialog(&mut self) {
-        let Some(Dialog::Confirm { plan, .. }) = self.dialog.take() else {
+        // Expiry first: a confirmation older than CONFIRM_TTL is
+        // cancelled, never executed against changed state.
+        self.expire_confirmation();
+        let Some(Dialog::Confirm {
+            plan,
+            preview_only,
+            fingerprint,
+            ..
+        }) = self.dialog.take()
+        else {
             return;
         };
+        // Re-detect and compare state before executing: the
+        // displayed command may now name a different rule.
+        if !preview_only && !self.demo {
+            let fresh = detect_snapshot();
+            if Self::snapshot_fingerprint(&fresh) != fingerprint {
+                self.replace_snapshot(fresh);
+                self.status =
+                    "Firewall state changed since confirmation was opened — nothing was changed; review and retry"
+                        .into();
+                return;
+            }
+            self.snap = fresh;
+        }
+        // Preview/demo plans are non-executable, full stop, and
+        // the audit gate is rechecked at confirm time.
+        if preview_only || self.demo {
+            self.status = "Preview only — nothing was changed".into();
+            return;
+        }
+        if let Some(block) = self.mutation_block() {
+            self.status = format!("{block} — nothing was changed");
+            return;
+        }
+        // Audit path revalidation immediately before execution:
+        // deleted/replaced/aliased since startup fails closed.
+        match bundle::audit_path() {
+            None => {
+                self.status = "Audit log unavailable — nothing was changed".into();
+                return;
+            }
+            Some(path) => {
+                if let Some(prefs) = bundle::Prefs::path() {
+                    if same_file(&prefs, &path) {
+                        self.status =
+                            "Preferences and audit log share one file — nothing was changed".into();
+                        return;
+                    }
+                }
+                let (anchor_seq, anchor_hash) = self.audit.audit_anchor();
+                if let Err(e) = bundle::audit_preflight(
+                    &path,
+                    self.audit.audit_log(),
+                    self.audit.audit_dropped(),
+                    anchor_seq,
+                    anchor_hash,
+                ) {
+                    self.audit_block = Some(clean(&e));
+                    self.status = format!("{} — nothing was changed", clean(&e));
+                    return;
+                }
+            }
+        }
         let result = execute_plan(&plan, true);
+        let mut audit_save_error: Option<String> = None;
         if !self.demo {
             let (outcome, detail) = match &result {
                 Ok(msg) => ("executed", msg.as_str()),
@@ -430,16 +802,23 @@ impl App {
             };
             self.audit
                 .record_external("firewall.execute_plan", plan.summary(), outcome, detail);
-            if !self.audit_load_failed {
-                if let Some(path) = bundle::audit_path() {
-                    let (anchor_seq, anchor_hash) = self.audit.audit_anchor();
-                    let _ = bundle::save_audit_checkpoint(
-                        &path,
-                        self.audit.audit_log(),
-                        self.audit.audit_dropped(),
-                        anchor_seq,
-                        anchor_hash,
-                    );
+            if self.audit_load_failed {
+                audit_save_error = Some("audit log failed to load".into());
+            } else if bundle::audit_path().is_none() {
+                audit_save_error = Some("no audit log path".into());
+            } else if let Some(path) = bundle::audit_path() {
+                let (anchor_seq, anchor_hash) = self.audit.audit_anchor();
+                // A failed audit save must be visible: the
+                // change happened, but its record did not
+                // persist, and silence would claim otherwise.
+                if let Err(e) = bundle::save_audit_checkpoint(
+                    &path,
+                    self.audit.audit_log(),
+                    self.audit.audit_dropped(),
+                    anchor_seq,
+                    anchor_hash,
+                ) {
+                    audit_save_error = Some(e);
                 }
             }
         }
@@ -447,6 +826,15 @@ impl App {
             Ok(msg) => msg,
             Err(e) => e,
         };
+        if let Some(e) = audit_save_error {
+            // Block further mutations: executing without a
+            // persistable audit trail must not repeat.
+            self.audit_block = Some(format!(
+                "Audit log NOT saved ({}); further changes are disabled until restart",
+                clean(&e)
+            ));
+            self.status = format!("{} (audit log NOT saved: {})", self.status, clean(&e));
+        }
         self.refresh();
     }
 }
@@ -662,6 +1050,15 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             if findings.len() == 1 { "" } else { "s" }
         )
     };
+    let warn_note = if app.snap.warnings.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " · ⚠ {} warning(s): {}",
+            app.snap.warnings.len(),
+            clean(&app.snap.warnings[0])
+        )
+    };
     let sub = if app.demo {
         format!(
             "{} — {}{issue_note}",
@@ -670,10 +1067,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         )
     } else {
         format!(
-            "{} · {}{}",
+            "{} · {} · captured {}s ago{}{}",
             app.snap.status.backend.label(),
-            app.snap.status.detail,
-            issue_note
+            clean(&app.snap.status.detail),
+            crabby_firewall::now_unix_secs().saturating_sub(app.snap.captured_at),
+            issue_note,
+            warn_note
         )
     };
 
@@ -720,7 +1119,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     } else {
         text.draw(
             &mut p,
-            &text.fit(&app.query, 14.0, s.width() - 52.0),
+            &text.fit_tail(&clean(&app.query), 14.0, s.width() - 52.0),
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -783,20 +1182,18 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.0,
         t.text_muted,
     );
-    let can_toggle = st.available
-        && matches!(
-            st.backend,
-            Backend::Ufw | Backend::WindowsDefender | Backend::MacPf
-        );
+    // Same eligibility request_toggle enforces: available,
+    // supported backend, known on/off state, mutations allowed.
+    let can_toggle = app.toggle_target().is_ok();
     button(
         app,
         text,
         p,
         l.toggle_btn,
-        if st.enabled == Some(true) {
-            "Turn off"
-        } else {
-            "Turn on"
+        match st.enabled {
+            Some(true) => "Turn off",
+            Some(false) => "Turn on",
+            None => "Unknown",
         },
         if can_toggle { 0 } else { 3 },
     );
@@ -869,7 +1266,20 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let r = l.cards[2];
     panel(app, p, r, t.radius_lg);
     text.draw(p, "RULES", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
-    let (total, allow, block) = app.snap.counts();
+    let (total, _, _) = app.snap.counts();
+    let allow = app
+        .snap
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Allow)
+        .count();
+    let block = app
+        .snap
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Block)
+        .count();
+    let disabled = app.snap.rules.iter().filter(|r| !r.enabled).count();
     text.draw(
         p,
         &total.to_string(),
@@ -891,7 +1301,14 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.circle(Point::new(bx, r.y() + 76.0), 5.0, RED);
     text.draw(
         p,
-        &format!("{block} block"),
+        &format!(
+            "{block} block{}",
+            if disabled > 0 {
+                format!(" · {disabled} disabled")
+            } else {
+                String::new()
+            }
+        ),
         bx + 12.0,
         r.y() + 81.0,
         13.0,
@@ -964,9 +1381,14 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             action_color(rule.action),
         );
         text.draw(p, rule.action.label(), pill.x() + 22.0, base, 12.0, t.text);
+        let display_name = if rule.enabled {
+            clean(&rule.name)
+        } else {
+            format!("{} (disabled)", clean(&rule.name))
+        };
         text.draw(
             p,
-            &text.fit(&rule.name, 14.0, cols.name_w),
+            &text.fit(&display_name, 14.0, cols.name_w),
             cols.name_x,
             base,
             14.0,
@@ -982,7 +1404,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         );
         text.draw(
             p,
-            &text.fit(&rule.target_label(), 13.0, cols.target_w),
+            &text.fit(&clean(&rule.target_label()), 13.0, cols.target_w),
             cols.target_x,
             base,
             13.0,
@@ -999,7 +1421,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         let remote = rule.remote.as_deref().unwrap_or("Anywhere");
         text.draw(
             p,
-            &text.fit(remote, 13.0, cols.remote_w),
+            &text.fit(&clean(remote), 13.0, cols.remote_w),
             cols.remote_x,
             base,
             13.0,
@@ -1014,9 +1436,13 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
     if l.rows_area.height() - used_h > 36.0 {
         let inbound = vis
             .iter()
-            .filter(|r| r.direction.label() == "Inbound")
+            .filter(|r| r.direction == Direction::Inbound)
             .count();
-        let outbound = vis.len() - inbound;
+        let outbound = vis
+            .iter()
+            .filter(|r| r.direction == Direction::Outbound)
+            .count();
+        let other_dir = vis.len() - inbound - outbound;
         let sy = l.table.bottom() - 46.0;
         p.line(
             Point::new(l.table.x() + 12.0, sy - 18.0),
@@ -1027,8 +1453,14 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         text.draw(
             p,
             &format!(
-                "{} inbound  ·  {} outbound  ·  changes ask for root/admin before anything runs",
-                inbound, outbound
+                "{} inbound  ·  {} outbound{}  ·  changes ask for root/admin before anything runs",
+                inbound,
+                outbound,
+                if other_dir > 0 {
+                    format!("  ·  {other_dir} other")
+                } else {
+                    String::new()
+                }
             ),
             l.table.x() + 16.0,
             sy,
@@ -1103,7 +1535,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text,
         );
         let mut y = cy + 90.0;
-        for line in text.wrap(&app.snap.status.detail, 13.0, 640.0) {
+        for line in text.wrap(&clean(&app.snap.status.detail), 13.0, 640.0) {
             text.draw_center(p, &line, cx, y, 13.0, t.text_muted);
             y += 20.0;
         }
@@ -1112,7 +1544,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if warn == &app.snap.status.detail {
                 continue;
             }
-            for line in text.wrap(warn, 12.0, 640.0) {
+            for line in text.wrap(&clean(warn), 12.0, 640.0) {
                 text.draw_center(p, &line, cx, y, 12.0, t.text_faint);
                 y += 18.0;
             }
@@ -1125,6 +1557,23 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             12.0,
             t.text_faint,
         );
+    } else if app.snap.rules.is_empty() && !app.snap.warnings.is_empty() {
+        shield(p, cx, cy, 30.0, AMBER, Color::WHITE, false);
+        text.draw_center(
+            p,
+            "No rules could be read (partial snapshot)",
+            cx,
+            cy + 62.0,
+            17.0,
+            t.text,
+        );
+        let mut y = cy + 90.0;
+        for warn in app.snap.warnings.iter().take(3) {
+            for line in text.wrap(&clean(warn), 12.0, 640.0) {
+                text.draw_center(p, &line, cx, y, 12.0, t.text_muted);
+                y += 18.0;
+            }
+        }
     } else if app.snap.rules.is_empty() {
         shield(p, cx, cy, 30.0, AMBER, Color::WHITE, true);
         text.draw_center(
@@ -1144,7 +1593,18 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text_muted,
         );
     } else {
-        text.draw_center(p, "No rules match your search", cx, cy + 40.0, 16.0, t.text);
+        text.draw_center(
+            p,
+            if app.query.is_empty() {
+                "No rules in this profile"
+            } else {
+                "No rules match your search"
+            },
+            cx,
+            cy + 40.0,
+            16.0,
+            t.text,
+        );
         text.draw_center(
             p,
             "Try a port number, an action like \"block\", or clear the search.",
@@ -1168,10 +1628,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             };
             format!(
                 "{} · {} {} · {}",
-                r.name,
+                clean(&r.name),
                 r.action.label(),
                 r.direction.label().to_ascii_lowercase(),
-                raw
+                clean(&raw)
             )
         }
         None => "Select a rule to see its exact backend line.".to_string(),
@@ -1202,13 +1662,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text
         },
     );
+    let can_mutate = app.mutation_block().is_none();
     button(
         app,
         text,
         p,
         l.new_btn,
         &format!("+  {}", bundle::t(app.locale, "new_rule")),
-        1,
+        if can_mutate { 1 } else { 3 },
     );
     button(
         app,
@@ -1216,7 +1677,11 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         l.delete_btn,
         bundle::t(app.locale, "delete_rule"),
-        if app.selected.is_some() { 2 } else { 3 },
+        if can_mutate && app.selected.is_some() {
+            2
+        } else {
+            3
+        },
     );
 }
 
@@ -1311,7 +1776,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
     p.border(d, 16.0, 1.0, t.border.with_alpha(255));
 
     match dialog {
-        Dialog::Confirm { title, plan } => {
+        Dialog::Confirm {
+            title,
+            plan,
+            preview_only,
+            ..
+        } => {
             shield(
                 p,
                 d.x() + 44.0,
@@ -1323,7 +1793,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             );
             text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, t.text);
             let mut y = d.y() + 88.0;
-            for line in text.wrap(plan.summary(), 14.0, d.width() - 56.0) {
+            for line in text.wrap(&clean(plan.summary()), 14.0, d.width() - 56.0) {
                 text.draw(p, &line, d.x() + 28.0, y, 14.0, t.text);
                 y += 21.0;
             }
@@ -1337,7 +1807,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 t.text_muted,
             );
             y += 10.0;
-            let cmd_lines = text.wrap(&plan.display(), 13.0, d.width() - 80.0);
+            let cmd_lines = text.wrap(&clean(&plan.display()), 13.0, d.width() - 80.0);
             let box_h = cmd_lines.len() as f32 * 20.0 + 20.0;
             let code = Rect::new(d.x() + 28.0, y, d.width() - 56.0, box_h);
             p.rounded_rect(
@@ -1362,15 +1832,38 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             }
             y += box_h + 26.0;
             for warn in plan.warnings() {
-                for line in text.wrap(warn, 13.0, d.width() - 56.0) {
+                for line in text.wrap(&clean(warn), 13.0, d.width() - 56.0) {
                     text.draw(p, &line, d.x() + 28.0, y, 13.0, AMBER);
                     y += 19.0;
+                }
+            }
+            if *preview_only || app.demo {
+                text.draw(
+                    p,
+                    "Preview only — this dialog cannot run anything.",
+                    d.x() + 28.0,
+                    y + 2.0,
+                    12.0,
+                    AMBER,
+                );
+                y += 20.0;
+            }
+            if let Some(block) = &app.audit_block {
+                for line in text.wrap(block, 12.0, d.width() - 56.0) {
+                    text.draw(p, &line, d.x() + 28.0, y + 2.0, 12.0, AMBER);
+                    y += 18.0;
                 }
             }
             if plan.requires_privilege() && !app.snap.status.privileged {
                 text.draw(
                     p,
-                    "Needs root/admin: the OS will ask for your password (pkexec).",
+                    match app.snap.status.backend {
+                        Backend::WindowsDefender => {
+                            "Needs administrator rights: Windows will prompt for elevation."
+                        }
+                        Backend::MacPf => "Needs admin rights: macOS will ask for your password.",
+                        _ => "Needs root/admin: the OS will ask for your password (pkexec).",
+                    },
                     d.x() + 28.0,
                     y + 2.0,
                     12.0,
@@ -1384,8 +1877,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 text,
                 p,
                 confirm,
-                "Confirm",
-                if plan.destructive() { 2 } else { 1 },
+                if *preview_only || app.demo {
+                    "Preview"
+                } else {
+                    "Confirm"
+                },
+                if *preview_only || app.demo || app.audit_block.is_some() {
+                    3
+                } else if plan.destructive() {
+                    2
+                } else {
+                    1
+                },
             );
         }
         Dialog::NewRule(form) => {
@@ -1459,7 +1962,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 } else {
                     text.draw(
                         p,
-                        &text.fit(values[i], 14.0, f.width() - 28.0),
+                        &text.fit_tail(values[i], 14.0, f.width() - 28.0),
                         f.x() + 14.0,
                         f.center().y + 5.0,
                         14.0,
@@ -1535,8 +2038,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 );
             }
             if !form.error.is_empty() {
-                let lines = text.wrap(&form.error, 12.0, d.width() - 56.0);
-                for (i, line) in lines.iter().take(2).enumerate() {
+                let mut lines = text.wrap(&clean(&form.error), 12.0, d.width() - 56.0);
+                if lines.len() > 2 {
+                    lines.truncate(2);
+                    lines[1].push_str(" …[truncated]");
+                }
+                for (i, line) in lines.iter().enumerate() {
                     text.draw(
                         p,
                         line,
@@ -1627,8 +2134,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.refresh_btn.contains(pt) {
+        let had_confirm = matches!(app.dialog, Some(Dialog::Confirm { .. }));
         app.refresh();
-        app.status = "Refreshed".into();
+        if !had_confirm {
+            app.status = app.refreshed_status();
+        }
         return;
     }
     for (i, prof) in [Profile::All, Profile::Home, Profile::Public]
@@ -1638,6 +2148,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if l.profile_btns[i].contains(pt) {
             app.profile_filter = *prof;
             app.scroll = 0;
+            if app
+                .selected
+                .as_ref()
+                .is_some_and(|id| !app.visible().iter().any(|r| &r.id == id))
+            {
+                app.selected = app.visible().first().map(|r| r.id.clone());
+            }
             app.save_prefs();
             return;
         }
@@ -1647,13 +2164,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if l.new_btn.contains(pt) {
-        if app.demo {
-            app.status = "Demo data: rule creation is disabled".into();
-        } else if !app.snap.status.available {
-            app.status = "No backend available: fix detection first (see status above)".into();
-        } else {
-            app.dialog = Some(Dialog::NewRule(Form::default()));
-        }
+        click_new_rule(app);
         return;
     }
     if l.delete_btn.contains(pt) {
@@ -1661,10 +2172,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if l.rows_area.contains(pt) {
-        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
-        let vis = app.visible();
-        if let Some(rule) = vis.get(idx) {
-            app.selected = Some(rule.id.clone());
+        let row = ((y - l.rows_area.y() - 4.0) / row_h()).floor();
+        let page = visible_count(&l);
+        if row >= 0.0 && (row as usize) < page {
+            let idx = app.scroll + row as usize;
+            let vis = app.visible();
+            if let Some(rule) = vis.get(idx) {
+                app.selected = Some(rule.id.clone());
+            }
         }
     }
 }
@@ -1677,22 +2192,105 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
-/// Strip control characters (incl. ESC/newlines) from untrusted
-/// backend text before terminal output.
-fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+/// Bidi/format characters that can disguise untrusted text in a
+/// terminal (same set the lib refuses in rule identities; it is
+/// crate-private there, so the binary keeps its own copy).
+fn is_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
+
+/// Strip control (incl. ESC/newlines) and bidi/format characters
+/// from untrusted backend text before terminal output, and cap
+/// the result so one hostile field cannot flood the output.
+fn clean(s: &str) -> String {
+    const MAX_CLEAN_CHARS: usize = 1024;
+    let mut out = String::new();
+    let mut kept = 0usize;
+    let mut truncated = false;
+    for c in s.chars() {
+        if c.is_control() || is_format_char(c) {
+            continue;
+        }
+        if kept >= MAX_CLEAN_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        kept += 1;
+    }
+    if truncated {
+        out.push_str("…[truncated]");
+    }
+    out
+}
+
+/// A path for diagnostics: cleaned, then debug-quoted so spaces,
+/// quotes and escapes in it cannot forge extra output lines.
+fn escape_path(s: &str) -> String {
+    format!("{:?}", clean(s))
+}
+
+const MAX_ONCE_WARNINGS: usize = 20;
+const MAX_ONCE_RULES: usize = 200;
 
 fn print_once(snap: &Snapshot, json: bool) {
     if json {
-        println!("{}", snapshot_to_json(snap));
+        // Cap and clean a copy: the JSON must not carry an
+        // unbounded rules/warnings list or raw bidi/control
+        // text, and truncation is marked, never silent.
+        let mut out = snap.clone();
+        out.status.detail = clean(&out.status.detail);
+        let total_warnings = out.warnings.len();
+        let total_rules = out.rules.len();
+        out.warnings = out.warnings.iter().map(|w| clean(w)).collect();
+        if total_rules > MAX_ONCE_RULES {
+            out.rules.truncate(MAX_ONCE_RULES);
+            out.warnings.push(format!(
+                "truncated: showing {MAX_ONCE_RULES} of {total_rules} rules"
+            ));
+        }
+        if out.warnings.len() > MAX_ONCE_WARNINGS {
+            // Reserve slots for BOTH truncation markers so the
+            // rules-truncation notice is never evicted.
+            let rules_marker = (total_rules > MAX_ONCE_RULES)
+                .then(|| format!("truncated: showing {MAX_ONCE_RULES} of {total_rules} rules"));
+            let shown = MAX_ONCE_WARNINGS - 1 - usize::from(rules_marker.is_some());
+            out.warnings.truncate(shown);
+            out.warnings.push(format!(
+                "truncated: showing {shown} of {total_warnings} warnings"
+            ));
+            if let Some(m) = rules_marker {
+                out.warnings.push(m);
+            }
+        }
+        for r in &mut out.rules {
+            r.id = clean(&r.id);
+            r.name = clean(&r.name);
+            if let Some(app) = &mut r.app {
+                *app = clean(app);
+            }
+            if let Some(remote) = &mut r.remote {
+                *remote = clean(remote);
+            }
+            r.raw = clean(&r.raw);
+        }
+        println!("{}", snapshot_to_json(&out));
         return;
     }
-    println!("Crabby Firewall — {}", snap.status.headline());
+    println!("Crabby Firewall — {}", clean(&snap.status.headline()));
     println!("{}", clean(&snap.status.detail));
     println!(
         "backend={} available={} enabled={:?} profile={} default-in={:?} default-out={:?} privileged={}",
-        snap.status.backend.label(),
+        clean(snap.status.backend.label()),
         snap.status.available,
         snap.status.enabled,
         snap.status.profile.label(),
@@ -1700,14 +2298,20 @@ fn print_once(snap: &Snapshot, json: bool) {
         snap.status.default_outbound,
         snap.status.privileged
     );
-    for warn in &snap.warnings {
+    for warn in snap.warnings.iter().take(MAX_ONCE_WARNINGS) {
         println!("warning: {}", clean(warn));
+    }
+    if snap.warnings.len() > MAX_ONCE_WARNINGS {
+        println!(
+            "warning: …[truncated: showing {MAX_ONCE_WARNINGS} of {} warnings]",
+            snap.warnings.len()
+        );
     }
     println!(
         "{:<7} {:<24} {:<9} {:<28} {:<12} {}",
         "ACTION", "NAME", "DIR", "TARGET", "PROFILE", "REMOTE"
     );
-    for r in &snap.rules {
+    for r in snap.rules.iter().take(MAX_ONCE_RULES) {
         println!(
             "{:<7} {:<24.24} {:<9} {:<28.28} {:<12} {}",
             r.action.label(),
@@ -1718,6 +2322,12 @@ fn print_once(snap: &Snapshot, json: bool) {
             clean(r.remote.as_deref().unwrap_or("Anywhere"))
         );
     }
+    if snap.rules.len() > MAX_ONCE_RULES {
+        println!(
+            "…[truncated: showing {MAX_ONCE_RULES} of {} rules]",
+            snap.rules.len()
+        );
+    }
     println!("{} rules", snap.rules.len());
 }
 
@@ -1725,14 +2335,14 @@ fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-firewall: {e}");
+            eprintln!("crabby-firewall: {}", clean(&e.to_string()));
             std::process::exit(2);
         }
     };
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-firewall: {e}");
+            eprintln!("crabby-firewall: {}", clean(&e));
             std::process::exit(2);
         }
     };
@@ -1740,57 +2350,164 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let demo = args.demo || std::env::var("CRABBY_FW_DEMO").is_ok();
+    // Mode resolution is strict: an env var that is present but
+    // unrecognised, or two modes that contradict each other, is
+    // a usage error (exit 2) — never silently reinterpreted,
+    // because demo/preview/once confusion around a firewall is
+    // how a screenshot becomes a real deletion.
+    let fail = |msg: &str| -> ! {
+        eprintln!("crabby-firewall: {}", clean(msg));
+        std::process::exit(2);
+    };
+    let env_string = |key: &str| -> Option<String> {
+        match std::env::var(key) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => fail(&format!("{key} is not valid UTF-8")),
+        }
+    };
+    let demo_env = match env_string("CRABBY_FW_DEMO").as_deref() {
+        None => None,
+        Some("1" | "true" | "yes") => Some(true),
+        Some("0" | "false" | "no") => Some(false),
+        Some(_) => fail("CRABBY_FW_DEMO must be 1/true/yes or 0/false/no"),
+    };
+    if args.demo && demo_env == Some(false) {
+        fail("--demo conflicts with CRABBY_FW_DEMO=0/false/no");
+    }
+    let demo = args.demo || demo_env == Some(true);
+    let render_env = env_string("CRABBY_FW_RENDER");
+    if render_env.as_deref() == Some("") {
+        fail("CRABBY_FW_RENDER must not be empty");
+    }
+    let render_path = match (args.render.clone(), render_env) {
+        (Some(_), Some(_)) => fail("--render conflicts with CRABBY_FW_RENDER; give one"),
+        (Some(path), None) => Some(path),
+        (None, env) => env,
+    };
+    let dialog_env = env_string("CRABBY_FW_DIALOG");
+    if let Some(v) = &dialog_env {
+        if v != "new" && v != "delete" {
+            fail("CRABBY_FW_DIALOG must be new or delete");
+        }
+        // Dialog previews exist only for headless screenshots.
+        // In a live window a preview delete confirmation would
+        // be one click from executing against real rules.
+        if render_path.is_none() {
+            fail("CRABBY_FW_DIALOG is a screenshot preview and requires --render");
+        }
+    }
+    let state_env = env_string("CRABBY_FW_STATE");
+    if let Some(v) = &state_env {
+        if v != "unavailable" {
+            fail("CRABBY_FW_STATE must be unavailable");
+        }
+        if render_path.is_none() && !demo {
+            fail("CRABBY_FW_STATE is a preview state and requires --render or --demo");
+        }
+    }
+    if args.once && render_path.is_some() {
+        fail("--once conflicts with --render");
+    }
+    if args.once && demo {
+        fail("--once refuses demo data; drop --demo/CRABBY_FW_DEMO for a real snapshot");
+    }
+    if args.json && !args.once {
+        fail("--json only works with --once");
+    }
+    if args.json && args.log.is_some() {
+        fail("--json conflicts with --log (log output is not JSON)");
+    }
+    if args.log.is_some() && !args.once {
+        fail("--log only works with --once");
+    }
+    // Recognised env vars validated in every mode, including
+    // --once: present-but-invalid must not be silently ignored.
+    if let Some(v) = env_string("CRABBY_FW_THEME") {
+        if parse_theme(&v).is_none() {
+            fail("CRABBY_FW_THEME must be light, dark or glass");
+        }
+    }
+    if let Some(v) = env_string("CRABBY_FW_LOCALE") {
+        if bundle::Locale::parse(&v).is_none() {
+            fail("CRABBY_FW_LOCALE is not a recognised locale");
+        }
+    }
     if args.once {
-        let snap = if demo {
-            demo_snapshot()
-        } else {
-            detect_snapshot()
-        };
-        print_once(&snap, args.json);
-        if let Some(path) = &args.log {
-            match bundle::read_text_bounded(std::path::Path::new(path), 16 * 1024 * 1024) {
-                Ok(text) => {
-                    let ev = bundle::parse_log(&text);
-                    println!("log {}: {}", path, bundle::log_summary(&ev));
-                    for e in ev.iter().take(20) {
-                        println!(
-                            "  {} {} {} -> {} dpt={:?}",
-                            e.action,
-                            e.direction,
-                            e.src.as_deref().unwrap_or("?"),
-                            e.dst.as_deref().unwrap_or("?"),
-                            e.dpt
+        let snap = detect_snapshot();
+        // Read the log first: printing a seemingly complete
+        // snapshot and only then failing misleads consumers.
+        let log_text = match &args.log {
+            Some(path) => {
+                match bundle::read_text_bounded(std::path::Path::new(path), 16 * 1024 * 1024) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        eprintln!(
+                            "crabby-firewall: cannot read log {}: {}",
+                            escape_path(path),
+                            clean(&e)
                         );
+                        std::process::exit(1);
                     }
                 }
-                Err(e) => {
-                    eprintln!("crabby-firewall: cannot read log {path}: {e}");
-                    std::process::exit(1);
-                }
             }
+            None => None,
+        };
+        print_once(&snap, args.json);
+        if let (Some(path), Some(text)) = (&args.log, &log_text) {
+            let ev = bundle::parse_log(text);
+            println!(
+                "log {}: {}",
+                escape_path(path),
+                clean(&bundle::log_summary(&ev))
+            );
+            for e in ev.iter().take(20) {
+                println!(
+                    "  {} {} {} -> {} dpt={:?}",
+                    clean(&e.action),
+                    clean(&e.direction),
+                    clean(e.src.as_deref().unwrap_or("?")),
+                    clean(e.dst.as_deref().unwrap_or("?")),
+                    e.dpt
+                );
+            }
+            if ev.len() > 20 {
+                println!("  …[truncated: showing 20 of {} log events]", ev.len());
+            }
+        }
+        // Exit semantics: unavailable or partial (warnings) is
+        // not process success for automation.
+        if !snap.status.available || !snap.warnings.is_empty() {
+            std::process::exit(1);
         }
         return;
     }
-    if args.log.is_some() {
-        eprintln!("crabby-firewall: --log only works with --once");
-        std::process::exit(2);
-    }
     // Demo/render runs are hermetic: real prefs never leak into them.
-    let prefs = if demo {
-        bundle::Prefs::default()
+    let (prefs, prefs_load_error) = if demo || render_path.is_some() {
+        (bundle::Prefs::default(), None)
     } else {
-        bundle::Prefs::load()
+        match bundle::Prefs::load_checked() {
+            Ok(p) => (p, None),
+            Err(e) => (bundle::Prefs::default(), Some(e)),
+        }
     };
+    let theme_env = env_string("CRABBY_FW_THEME");
+    if let Some(v) = &theme_env {
+        if parse_theme(v).is_none() {
+            fail("CRABBY_FW_THEME must be light, dark or glass");
+        }
+    }
+    let locale_env = env_string("CRABBY_FW_LOCALE");
+    if let Some(v) = &locale_env {
+        if bundle::Locale::parse(v).is_none() {
+            fail("CRABBY_FW_LOCALE is not a recognised locale");
+        }
+    }
     let choice = args
         .theme
+        .or_else(|| theme_env.as_deref().and_then(parse_theme))
         .or_else(|| {
-            std::env::var("CRABBY_FW_THEME")
-                .ok()
-                .and_then(|v| parse_theme(&v))
-        })
-        .or_else(|| {
-            if demo {
+            if demo || render_path.is_some() {
                 None
             } else {
                 parse_theme(&prefs.theme)
@@ -1798,29 +2515,38 @@ fn main() {
         })
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice), demo);
+    if let Some(e) = &prefs_load_error {
+        app.status = format!(
+            "Preferences not loaded ({}); defaults shown, file left unchanged",
+            clean(e)
+        );
+    }
     app.locale = args.locale.unwrap_or_else(|| {
-        if std::env::var("CRABBY_FW_LOCALE").is_ok() {
-            bundle::Locale::from_env()
-        } else if demo {
+        if let Some(v) = &locale_env {
+            bundle::Locale::parse(v).unwrap_or(bundle::Locale::En)
+        } else if demo || render_path.is_some() {
             bundle::Locale::En
         } else {
             prefs.locale
         }
     });
-    if !demo {
+    if !demo && render_path.is_none() {
         app.profile_filter = prefs.profile;
     }
-    if std::env::var("CRABBY_FW_STATE").as_deref() == Ok("unavailable") {
-        app.snap = Snapshot::default();
-        app.snap.status.detail =
+    if state_env.is_some() {
+        let mut snap = Snapshot::default();
+        snap.status.detail =
             "No firewall backend could be read on this machine (demo of the unavailable state)."
                 .into();
-        app.snap.warnings = vec![app.snap.status.detail.clone()];
-        app.selected = None;
+        snap.warnings = vec![snap.status.detail.clone()];
+        app.replace_snapshot(snap);
     }
-    // Optional dialog preview for screenshots: CRABBY_FW_DIALOG=new|delete
-    match std::env::var("CRABBY_FW_DIALOG").as_deref() {
-        Ok("new") => {
+    // Dialog preview for screenshots (render-only, enforced
+    // above): the delete preview is built from a synthetic demo
+    // rule, never by retargeting a selected real rule, and the
+    // confirmation is preview-only so it cannot execute.
+    match dialog_env.as_deref() {
+        Some("new") => {
             let mut form = Form::default();
             form.name = "Web dev server".into();
             form.target = "8080".into();
@@ -1828,15 +2554,26 @@ fn main() {
             form.focus = 1;
             app.dialog = Some(Dialog::NewRule(form));
         }
-        Ok("delete") => {
-            if let Some(rule) = app.selected_rule().cloned() {
-                let mut rule = rule;
-                rule.number = Some(3);
-                if let Ok(plan) = plan_delete(&rule) {
+        Some("delete") => {
+            let Some(mut rule) = demo_snapshot().rules.into_iter().next() else {
+                eprintln!("crabby-firewall: dialog preview unavailable (no demo rule)");
+                std::process::exit(1);
+            };
+            rule.id = "ufw:1".into();
+            rule.number = Some(1);
+            match plan_delete(&rule) {
+                Ok(plan) => {
                     app.dialog = Some(Dialog::Confirm {
                         title: "Delete this rule?".into(),
                         plan,
+                        preview_only: true,
+                        fingerprint: String::new(),
+                        created: Instant::now(),
                     });
+                }
+                Err(e) => {
+                    eprintln!("crabby-firewall: dialog preview failed: {}", clean(&e));
+                    std::process::exit(1);
                 }
             }
         }
@@ -1844,20 +2581,16 @@ fn main() {
     }
     let text = Text::load();
 
-    if let Some(path) = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_FW_RENDER").ok())
-    {
+    if let Some(path) = &render_path {
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Err(e) = write_render_png(&path, &png) {
-            eprintln!("crabby-firewall: {e}");
+        if let Err(e) = write_render_png(path, &png) {
+            eprintln!("crabby-firewall: {}", clean(&e));
             std::process::exit(1);
         }
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", escape_path(path));
         return;
     }
 
@@ -1869,7 +2602,7 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-firewall: {e}");
+            eprintln!("crabby-firewall: {}", clean(&e.to_string()));
             std::process::exit(1);
         }
     };
@@ -1899,24 +2632,35 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
+                // Over-cap or control/format input is rejected
+                // whole and visibly: silently truncating a paste
+                // would leave a different rule/search than typed.
+                let bad_input = s.chars().any(|c| c.is_control() || is_format_char(c));
                 if let Some(Dialog::NewRule(form)) = &mut app.dialog {
-                    let field = form.field_mut();
-                    for c in s.chars() {
-                        if field.len() < 1024 {
-                            field.push(c);
-                        }
+                    if bad_input {
+                        form.error =
+                            "Input rejected: control/format characters are not allowed; field unchanged"
+                                .into();
+                    } else if form.field_mut().len() + s.len() > 1024 {
+                        form.error =
+                            "Input rejected: field limit is 1024 bytes; field unchanged".into();
+                    } else {
+                        form.field_mut().push_str(&s);
                     }
                 } else if app.dialog.is_none() {
                     // 'n' opens the new-rule form only from an empty search,
                     // so searching for "nginx" still works.
                     if s == "n" && app.query.is_empty() {
                         click_new_rule(&mut app);
+                    } else if bad_input {
+                        app.status =
+                            "Search input rejected: control/format characters are not allowed; search unchanged"
+                                .into();
+                    } else if app.query.len() + s.len() > 512 {
+                        app.status =
+                            "Search input rejected: limit is 512 bytes; search unchanged".into();
                     } else {
-                        for c in s.chars() {
-                            if app.query.len() < 512 {
-                                app.query.push(c);
-                            }
-                        }
+                        app.query.push_str(&s);
                         app.scroll = 0;
                     }
                 }
@@ -1950,31 +2694,62 @@ fn main() {
                             form.focus = (form.focus + 1) % 3;
                         }
                     }
-                    Key::Enter => {
+                    Key::Enter if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
                         if matches!(app.dialog, Some(Dialog::NewRule(_))) {
                             app.submit_form();
                         }
                         // Confirm dialogs deliberately require a click:
-                        // Enter must never delete a firewall rule.
+                        // Enter must never delete a firewall rule, so
+                        // Enter auto-repeat cannot confirm either.
                     }
                     Key::Down if app.dialog.is_none() => app.move_selection(1, page),
                     Key::Up if app.dialog.is_none() => app.move_selection(-1, page),
                     Key::PageDown if app.dialog.is_none() => app.move_selection(page as i32, page),
                     Key::PageUp if app.dialog.is_none() => app.move_selection(-(page as i32), page),
-                    Key::Delete if app.dialog.is_none() => app.request_delete(),
-                    Key::F(5) => {
-                        app.refresh();
-                        app.status = "Refreshed".into();
+                    Key::Delete
+                        if app.dialog.is_none()
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && !modifiers.meta =>
+                    {
+                        app.request_delete()
                     }
-                    Key::Char('r') if modifiers.primary() => app.refresh(),
+                    Key::F(5) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                        // Refresh cancels an open confirmation
+                        // (see replace_snapshot); keep that
+                        // status instead of overwriting it.
+                        let had_confirm = matches!(app.dialog, Some(Dialog::Confirm { .. }));
+                        app.refresh();
+                        if !had_confirm {
+                            app.status = app.refreshed_status();
+                        }
+                    }
+                    Key::Char('r') if modifiers.primary() => {
+                        let had_confirm = matches!(app.dialog, Some(Dialog::Confirm { .. }));
+                        app.refresh();
+                        if !had_confirm {
+                            app.status = app.refreshed_status();
+                        }
+                    }
                     _ => dirty = false,
                 }
             }
             _ => {}
         }
+        // A confirmation left open past its TTL cancels itself
+        // visibly, even without further input.
+        app.expire_confirmation();
         if dirty {
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let scale = if scale.is_finite() {
+                scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).clamp(1, 8192),
+                ((h as f32 * scale) as u32).clamp(1, 8192),
+            );
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
@@ -1982,11 +2757,59 @@ fn main() {
     }
 }
 
+/// Same-file check beyond exact path equality: canonicalized
+/// paths and (unix) device/inode identity catch symlink,
+/// hard-link and relative/absolute aliases.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    // Lexical normalization catches `dir/../audit` aliases of
+    // not-yet-existing files; canonical parent catches symlinked
+    // parent aliases.
+    fn normalized(p: &std::path::Path) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    if normalized(a) == normalized(b) {
+        return true;
+    }
+    if let (Some(pa), Some(pb)) = (a.parent(), b.parent()) {
+        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(pa), std::fs::canonicalize(pb)) {
+            if ca == cb && a.file_name() == b.file_name() {
+                return true;
+            }
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn click_new_rule(app: &mut App) {
-    if app.demo {
-        app.status = "Demo data: rule creation is disabled".into();
-    } else if !app.snap.status.available {
-        app.status = "No backend available: fix detection first (see status above)".into();
+    if let Some(block) = app.mutation_block() {
+        app.status = block;
     } else {
         app.dialog = Some(Dialog::NewRule(Form::default()));
     }

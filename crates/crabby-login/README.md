@@ -21,7 +21,7 @@ webview, no new dependencies, no emojis).
 ## Real readout, honest fallback
 
 Outside `--demo`, the user list is a real read-only readout of
-`/etc/passwd`, filtered like a display manager (uid 1000–59999,
+`/etc/passwd`, filtered like a display manager (uid 1000–60000,
 real login shell; `/etc/shadow` is never read, home paths are
 not retained). Sessions are discovered from
 `/usr/local/share/{wayland-sessions,xsessions}` and
@@ -63,7 +63,7 @@ readout even for screenshots.
 
 ## Accessibility and keyboard (live mode)
 
-Demo keeps these model-only. In live mode (preview or greetd),
+Demo keeps screen-reader/OSK/magnifier/keyboard model-only; large-text, contrast, motion and announcements visibly apply in demo. In live mode (preview or greetd),
 explicit user changes attempt the real thing with fixed-argv
 allowlists and honest status:
 
@@ -89,8 +89,10 @@ cargo run --manifest-path crates/crabby-login/Cargo.toml -- --greetd   # under g
 cargo run --manifest-path crates/crabby-login/Cargo.toml -- --theme glass --state power --render out.png
 ```
 
-States for QA: `greeter`, `password`, `pin`, `lockout`,
-`power`, `signed-in` (implies `--demo`).
+States for QA: `greeter`, `password`, `pin`, `lockout`, `error`,
+`power`, `signed-in` (implies `--demo`). `--render` never
+clobbers: the destination must not exist, and `--real`
+screenshots can contain real display names.
 
 ## Window
 
@@ -101,8 +103,10 @@ button with lockout countdown. Right: user list, session
 picker, language/keyboard steppers, accessibility toggles, and
 the power menu — Sleep / Restart / Shut down open an opaque
 confirmation (plan-only in preview, logind in greetd mode).
-Tab switches user, Enter signs in/answers, Escape clears or
-cancels the greetd conversation.
+Tab/Shift+Tab switches user, Ctrl+Tab switches session,
+Enter signs in/answers (and confirms a power dialog),
+Escape clears, cancels the greetd conversation, or cancels
+the power dialog.
 
 ## Honest limits
 
@@ -123,6 +127,10 @@ cancels the greetd conversation.
   snapshot only, no login/unlock/credential/switch/power
   action. It is a library facade, not a network endpoint.
 - No timezone database: fixed offsets, DST not applied.
+- Greeter UI text/date remain English and 12-hour by default
+  regardless of selected locale; locale is passed to the
+  started session as `LANG`. Caps Lock state is not sensed
+  in greetd mode (the chip says `caps?`).
 
 ## Core (`src/lib.rs`)
 
