@@ -1320,7 +1320,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// states 1 or 14, InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
 /// DotRange count; the ink tags state a separated
-/// image, photometric 5, so never beside a stated
+/// image, one sample per ink, so never beside
+/// fewer stated samples than stated inks, and
+/// photometric 5, so never beside a stated
 /// photometric, which this profile states only as
 /// 0/1/2/3/6),
 /// NumberOfInks states a positive count, InkNames
@@ -3083,6 +3085,24 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || ink_names_count.is_some_and(|names| names != 4)
                 || dot_range_count.is_some_and(|dot_range| !matches!(dot_range, 2 | 8)))
         {
+            return false;
+        }
+        // The ink tags state a separated image, one
+        // sample per ink, so beside a stated
+        // SamplesPerPixel below the stated ink count
+        // (InkSet CMYK's four, a NumberOfInks or
+        // InkNames count, or DotRange's pair-per-ink
+        // count past one shared pair) they state inks
+        // the sample count denies. Alone, and beside
+        // at least as many samples, they state as
+        // before.
+        if spp_value.is_some_and(|spp| {
+            let spp = u64::from(spp);
+            number_of_inks.is_some_and(|inks| spp < inks)
+                || ink_names_count.is_some_and(|names| spp < names)
+                || dot_range_count.is_some_and(|dot_range| dot_range > 2 && spp < dot_range / 2)
+                || (ink_set_value == Some(1) && spp < 4)
+        }) {
             return false;
         }
         // BitsPerSample states one value per sample.
