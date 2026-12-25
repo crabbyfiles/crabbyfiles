@@ -46,9 +46,14 @@ pub struct EwmhWindow {
     pub title: String,
     /// `WM_CLASS` class part (fallback: instance, else empty).
     pub app: String,
-    /// Desktop index, `None` = sticky / all desktops
-    /// (`_NET_WM_DESKTOP == 0xFFFFFFFF` or property absent).
+    /// Desktop index when known. `None` with
+    /// `sticky: true` = all desktops
+    /// (`_NET_WM_DESKTOP == 0xFFFFFFFF`); `None` with
+    /// `sticky: false` = desktop unknown (property absent
+    /// or corrupt) — absent is never sticky.
     pub desktop: Option<usize>,
+    /// True only for the real sticky value `0xFFFFFFFF`.
+    pub sticky: bool,
     pub pid: Option<u32>,
     /// Absolute geometry on the root window, when readable.
     pub rect: Option<Geo>,
@@ -73,7 +78,10 @@ pub struct EwmhSnapshot {
     pub wm_name: Option<String>,
     pub active_window: Option<u64>,
     pub current_desktop: Option<usize>,
-    pub desktop_count: usize,
+    /// `_NET_NUMBER_OF_DESKTOPS` when present and
+    /// plausible; `None` = absent/corrupt, never a
+    /// fabricated 1.
+    pub desktop_count: Option<usize>,
     pub desktop_names: Vec<String>,
     /// One work area per desktop (`_NET_WORKAREA` quads).
     pub workareas: Vec<Geo>,
@@ -94,9 +102,11 @@ impl EwmhSnapshot {
             "X11 {}: {} window(s), {} desktop(s), current {}, WM {}",
             display,
             self.windows.len(),
-            self.desktop_count,
+            self.desktop_count
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into()),
             self.current_desktop
-                .filter(|d| *d < self.desktop_count)
+                .filter(|d| self.desktop_count.is_some_and(|n| *d < n))
                 .map(|d| (d + 1).to_string())
                 .unwrap_or_else(|| "?".into()),
             crate::shell::sanitize_display_text(self.wm_name.as_deref().unwrap_or("unknown"), 64),
@@ -128,6 +138,62 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
     out
 }
 
+/// Merge `_NET_CLIENT_LIST_STACKING` and
+/// `_NET_CLIENT_LIST`: stacking order for the windows it
+/// lists, then client-list windows it omitted, appended
+/// in client-list order. An empty (or absent) stacking
+/// list must never override a non-empty client list, and
+/// a subset stacking list must not drop the rest.
+/// Zeroes dropped, duplicates removed, capped.
+pub fn merge_client_lists(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> Vec<u64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<u64> = Vec::new();
+    for list in [stacking, plain].into_iter().flatten() {
+        for v in list {
+            if out.len() >= MAX_EWMH_WINDOWS {
+                return out;
+            }
+            let id = u64::from(*v);
+            if id != 0 && seen.insert(id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Whether an EWMH WM answered. `_NET_SUPPORTED` counts
+/// only as a format-32 atom list containing at least one
+/// plausible atom (nonzero, within the 32-bit atom
+/// space): a format-16 property or `[0]` alone is not a
+/// window manager. A present client list (either
+/// property, format-32) also counts.
+pub fn ewmh_supported(
+    supported: Option<(i32, &[u64])>,
+    plain_present: bool,
+    stacking_present: bool,
+) -> bool {
+    if plain_present || stacking_present {
+        return true;
+    }
+    match supported {
+        Some((32, atoms)) => atoms
+            .iter()
+            .take(4096)
+            .any(|a| *a != 0 && *a <= u64::from(u32::MAX)),
+        _ => false,
+    }
+}
+
+/// `_NET_SUPPORTING_WM_CHECK` verification: the check
+/// window's own `_NET_SUPPORTING_WM_CHECK` must point
+/// back at itself before its `_NET_WM_NAME` is trusted
+/// as the WM name (EWMH spec). Anything else — absent,
+/// zero, or pointing elsewhere — is unverified.
+pub fn supporting_wm_verified(check: u64, self_reference: Option<u64>) -> bool {
+    check != 0 && self_reference == Some(check)
+}
+
 /// `_NET_WM_DESKTOP`: 0xFFFFFFFF = sticky/all desktops.
 /// Outer `None` = value out of range for `count` desktops.
 pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
@@ -139,24 +205,40 @@ pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
     }
 }
 
-/// Resolve a window's desktop for display: sticky only for
-/// the real sticky value (or an absent property, `None`
-/// input); an out-of-range desktop is corrupt and must not
-/// be conflated with sticky (visible on every desktop) —
-/// it lands on the current desktop instead.
-pub fn desktop_or_current(
-    value: Option<u32>,
-    count: usize,
-    current: Option<usize>,
-) -> Option<usize> {
+/// Resolve a window's `(desktop, sticky)` from its raw
+/// `_NET_WM_DESKTOP` value. Sticky is only the real
+/// `0xFFFFFFFF` value: an absent property is an unknown
+/// desktop, not sticky, and an out-of-range value is
+/// corrupt/unknown, never remapped onto the current
+/// desktop at read time (placement fallback is the sync
+/// layer's explicit choice; identity checks must see the
+/// unknown). With an unknown desktop count a plausible
+/// index (< 64) is kept as-is rather than fabricated
+/// away.
+pub fn resolve_desktop(value: Option<u32>, count: Option<usize>) -> (Option<usize>, bool) {
     match value {
-        None => None,
-        Some(v) => match desktop_of(v, count) {
-            Some(d) => d,
-            None if count == 0 => None,
-            None => Some(current.unwrap_or(0).min(count - 1)),
-        },
+        None => (None, false),
+        Some(0xFFFF_FFFF) => (None, true),
+        Some(v) => {
+            let v = v as usize;
+            let plausible = match count {
+                Some(n) => v < n,
+                None => v < 64,
+            };
+            if plausible {
+                (Some(v), false)
+            } else {
+                (None, false)
+            }
+        }
     }
+}
+
+/// Plausible `_NET_NUMBER_OF_DESKTOPS`: absent, zero, or
+/// implausibly large is unknown (`None`), never clamped
+/// into a fabricated count.
+pub fn desktop_count_of(value: Option<u32>) -> Option<usize> {
+    value.map(|n| n as usize).filter(|n| (1..=64).contains(n))
 }
 
 /// `_NET_DESKTOP_NAMES`: NUL-separated UTF-8, trailing NUL
@@ -230,7 +312,7 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
         ) else {
             return Vec::new();
         };
-        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 {
+        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 || x > 65_536 || y > 65_536 {
             return Vec::new();
         }
         out.push(Geo::new(x, y, w, h));
@@ -262,6 +344,27 @@ pub fn cardinals(values: &[u64]) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// Chunked property-read pinning: the first chunk pins
+/// `(actual_type, actual_format)`; a later chunk with a
+/// different type/format is a corrupt reply and the whole
+/// property is refused, never returned as a partial
+/// value masquerading as complete. Formats other than
+/// 8/16/32 are refused outright.
+pub fn pin_chunk(
+    pinned: Option<(u64, i32)>,
+    actual_type: u64,
+    actual_format: i32,
+) -> Option<(u64, i32)> {
+    if actual_type == 0 || !matches!(actual_format, 8 | 16 | 32) {
+        return None;
+    }
+    match pinned {
+        None => Some((actual_type, actual_format)),
+        Some(pin) if pin == (actual_type, actual_format) => Some(pin),
+        Some(_) => None,
+    }
+}
+
 // ---------- model sync ----------
 
 /// Replace the model's window/workspace view with a real
@@ -284,49 +387,86 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     if !snap.supported {
         return;
     }
+    if wm.workspaces.is_empty() {
+        return;
+    }
+    // Cap a forged snapshot at the reader's own cap: sync
+    // must not do unbounded/quadratic work on it.
+    let windows = &snap.windows[..snap.windows.len().min(MAX_EWMH_WINDOWS)];
     // Duplicate or zero window ids are ambiguous identity
     // evidence (proof16): refuse the whole sync rather
     // than letting the last copy win and take focus.
     {
         let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for w in &snap.windows {
+        for w in windows {
             if w.id == 0 || !ids.insert(w.id) {
                 return;
             }
         }
     }
-    let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
-    while wm.workspaces.len() < want {
-        let n = wm.workspaces.len() + 1;
-        if wm.create_workspace(&n.to_string()).is_err() {
-            break;
+    // Unknown desktop count (absent/corrupt): keep the
+    // existing workspaces exactly — do not fabricate a
+    // one-desktop session, grow/rename from untrusted
+    // names, or remap every window onto workspace 0.
+    if let Some(count) = snap.desktop_count {
+        let want = count.clamp(1, crate::model::MAX_WORKSPACES);
+        while wm.workspaces.len() < want {
+            let n = wm.workspaces.len() + 1;
+            if wm.create_workspace(&n.to_string()).is_err() {
+                break;
+            }
         }
-    }
-    for (i, name) in snap.desktop_names.iter().enumerate() {
-        if let Some(ws) = wm.workspaces.get(i) {
-            let id = ws.id;
-            if !name.trim().is_empty() {
-                let _ = wm.rename_workspace(id, name);
+        for (i, name) in snap.desktop_names.iter().enumerate().take(count) {
+            if let Some(ws) = wm.workspaces.get(i) {
+                let id = ws.id;
+                if !name.trim().is_empty() {
+                    let _ = wm.rename_workspace(id, name);
+                }
             }
         }
     }
     let monitor = wm.primary_monitor().map(|m| m.id).unwrap_or(0);
     if let Some(area) = snap
         .current_desktop
+        .filter(|d| snap.desktop_count.is_some_and(|n| *d < n))
         .and_then(|d| snap.workareas.get(d))
-        .or_else(|| snap.workareas.first())
     {
         if let Some(m) = wm.monitors.iter_mut().find(|m| m.id == monitor) {
+            // A forged workarea Geo is clamped to sane
+            // bounds before it reaches the model.
             if area.w > 0 && area.h > 0 {
-                m.work_area = *area;
+                m.work_area = Geo::new(
+                    area.x.clamp(-65_536, 65_536),
+                    area.y.clamp(-65_536, 65_536),
+                    area.w.clamp(1, 65_536),
+                    area.h.clamp(1, 65_536),
+                );
             }
         }
     }
-    let current = snap.current_desktop.unwrap_or(0).min(want - 1);
-    let current_id = wm.workspaces[current].id;
-    let _ = wm.switch_workspace(monitor, current_id);
+    // Current workspace: switch only on a known count with
+    // a valid current desktop; otherwise keep the
+    // monitor's existing workspace instead of fabricating
+    // desktop 0.
+    let current_id = match (snap.desktop_count, snap.current_desktop) {
+        (Some(count), Some(d)) if d < count && d < wm.workspaces.len() => {
+            let id = wm.workspaces[d].id;
+            let _ = wm.switch_workspace(monitor, id);
+            id
+        }
+        _ => wm
+            .primary_monitor()
+            .map(|m| m.workspace)
+            .filter(|id| wm.workspaces.iter().any(|w| w.id == *id))
+            .unwrap_or(wm.workspaces[0].id),
+    };
+    let current = wm
+        .workspaces
+        .iter()
+        .position(|w| w.id == current_id)
+        .unwrap_or(0);
 
-    let live: Vec<u64> = snap.windows.iter().map(|w| w.id).collect();
+    let live: Vec<u64> = windows.iter().map(|w| w.id).collect();
     let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     let stale: Vec<u64> = wm
         .windows
@@ -337,11 +477,14 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     for id in stale {
         let _ = wm.close_window(id);
     }
-    for win in &snap.windows {
-        // Out-of-range desktop is corrupt: land on current,
-        // never clamp to the last workspace (proof18).
+    for win in windows {
+        // Known desktop within the existing workspaces
+        // lands there; sticky/unknown/out-of-range lands
+        // on the current workspace, never clamped to the
+        // last one (proof18) and never remapped to 0 by
+        // an unknown count.
         let ws_index = match win.desktop {
-            Some(d) if d < want => d,
+            Some(d) if d < wm.workspaces.len() => d,
             _ => current,
         };
         let ws_id = wm.workspaces[ws_index].id;
@@ -370,7 +513,9 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             workspace: ws_id,
             monitor,
             rect: win.rect,
-            sticky: win.desktop.is_none(),
+            // True sticky only; an unknown desktop is not
+            // visible-on-all-desktops.
+            sticky: win.sticky && win.desktop.is_none(),
             urgent: win.urgent,
             minimized: win.minimized,
             maximized: win.maximized,
@@ -387,15 +532,20 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         .filter(|id| wm.window(*id).is_some())
         .collect();
     let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
-    // Stacking: snapshot order is bottom-to-top.
+    // Stacking: snapshot order is bottom-to-top. Rank map
+    // + set membership keep this linear (a contains/
+    // position scan per window was quadratic).
+    let rank: std::collections::HashMap<u64, usize> =
+        live.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     wm.z_order.retain(|id| live_set.contains(id));
+    let in_z: std::collections::HashSet<u64> = wm.z_order.iter().copied().collect();
     for id in &live {
-        if !wm.z_order.contains(id) {
+        if !in_z.contains(id) {
             wm.z_order.push(*id);
         }
     }
     wm.z_order
-        .sort_by_key(|id| live.iter().position(|l| l == id).unwrap_or(usize::MAX));
+        .sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
     // MRU: active first, then reverse stacking.
     let mut mru: Vec<u64> = Vec::new();
     let mut mru_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -466,14 +616,17 @@ pub fn list_windows(_display: Option<&str>) -> Result<EwmhSnapshot, String> {
         .into())
 }
 
+/// Linux X11 connection, shared with `ewmh_control` so a
+/// control request snapshots, revalidates, and sends on
+/// one connection to one resolved display.
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use super::*;
     use std::ffi::{c_char, c_int, c_long, c_uchar, c_ulong, c_void, CString};
 
-    type Display = c_void;
-    type Xid = c_ulong;
-    type Atom = c_ulong;
+    pub(crate) type Display = c_void;
+    pub(crate) type Xid = c_ulong;
+    pub(crate) type Atom = c_ulong;
 
     const XA_WM_NAME: Atom = 39;
     const XA_WM_CLASS: Atom = 67;
@@ -484,14 +637,14 @@ mod linux {
     const MAX_PROP_BYTES: usize = 1 << 20;
 
     #[repr(C)]
-    struct XErrorEvent {
-        ty: c_int,
-        display: *mut Display,
-        resourceid: Xid,
-        serial: c_ulong,
-        error_code: c_uchar,
-        request_code: c_uchar,
-        minor_code: c_uchar,
+    pub(crate) struct XErrorEvent {
+        pub(crate) ty: c_int,
+        pub(crate) display: *mut Display,
+        pub(crate) resourceid: Xid,
+        pub(crate) serial: c_ulong,
+        pub(crate) error_code: c_uchar,
+        pub(crate) request_code: c_uchar,
+        pub(crate) minor_code: c_uchar,
     }
 
     #[repr(C)]
@@ -521,7 +674,8 @@ mod linux {
         screen: *mut c_void,
     }
 
-    type ErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>;
+    pub(crate) type ErrorHandler =
+        Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>;
 
     #[link(name = "X11")]
     extern "C" {
@@ -561,6 +715,17 @@ mod linux {
         fn XFree(data: *mut c_void) -> c_int;
     }
 
+    /// Install an X error handler, returning the previous
+    /// one. Shared with `ewmh_control` so the extern is
+    /// declared exactly once.
+    pub(crate) fn set_error_handler(handler: ErrorHandler) -> ErrorHandler {
+        unsafe { XSetErrorHandler(handler) }
+    }
+
+    pub(crate) fn sync_display(dpy: *mut Display) {
+        unsafe { XSync(dpy, 0) };
+    }
+
     /// Windows can vanish between the client list and the
     /// per-window reads; the default X error handler would
     /// kill the process on BadWindow. Swallow errors for the
@@ -569,7 +734,7 @@ mod linux {
         0
     }
 
-    struct Conn {
+    pub(crate) struct Conn {
         dpy: *mut Display,
         root: Xid,
         previous_handler: ErrorHandler,
@@ -586,21 +751,43 @@ mod linux {
     }
 
     impl Conn {
-        fn atom(&self, name: &str) -> Atom {
+        pub(crate) fn dpy(&self) -> *mut Display {
+            self.dpy
+        }
+
+        pub(crate) fn root(&self) -> Xid {
+            self.root
+        }
+
+        /// Intern only if the atom already exists (0 when
+        /// it does not): read paths must not create atoms.
+        pub(crate) fn atom(&self, name: &str) -> Atom {
             let Ok(c) = CString::new(name) else { return 0 };
             unsafe { XInternAtom(self.dpy, c.as_ptr(), 1) }
         }
 
+        /// Intern, creating the atom if needed (send path:
+        /// the message type must exist for the WM to
+        /// recognise it).
+        pub(crate) fn atom_create(&self, name: &str) -> Atom {
+            let Ok(c) = CString::new(name) else { return 0 };
+            unsafe { XInternAtom(self.dpy, c.as_ptr(), 0) }
+        }
+
         /// Raw property payload: (format, bytes for format 8,
         /// widened values for format 16/32).
-        fn prop(&self, win: Xid, atom: Atom) -> Option<(c_int, Vec<u8>, Vec<u64>)> {
+        pub(crate) fn prop(&self, win: Xid, atom: Atom) -> Option<(c_int, Vec<u8>, Vec<u64>)> {
             if atom == 0 || win == 0 {
                 return None;
             }
             let mut offset: c_long = 0;
             let mut bytes: Vec<u8> = Vec::new();
             let mut values: Vec<u64> = Vec::new();
-            let mut format_out: c_int;
+            // First chunk pins (type, format); a later chunk
+            // that disagrees refuses the whole property
+            // instead of returning a partial value as if
+            // complete.
+            let mut pinned: Option<(u64, c_int)> = None;
             loop {
                 let mut actual_type: Atom = 0;
                 let mut actual_format: c_int = 0;
@@ -624,14 +811,38 @@ mod linux {
                         &mut prop,
                     )
                 };
-                if rc != SUCCESS || actual_type == 0 {
+                if rc != SUCCESS {
                     if !prop.is_null() {
                         unsafe { XFree(prop.cast()) };
                     }
                     return None;
                 }
-                format_out = actual_format;
+                pinned = match pin_chunk(pinned, actual_type as u64, actual_format) {
+                    Some(pin) => Some(pin),
+                    None => {
+                        if !prop.is_null() {
+                            unsafe { XFree(prop.cast()) };
+                        }
+                        return None;
+                    }
+                };
                 let n = nitems as usize;
+                // Refuse an oversized property up front
+                // rather than after allocating it.
+                let item_bytes = match actual_format {
+                    8 => 1usize,
+                    16 => 2,
+                    _ => 4,
+                };
+                if n.checked_mul(item_bytes)
+                    .and_then(|b| b.checked_add(bytes_after as usize))
+                    .is_none_or(|total| total > MAX_PROP_BYTES)
+                {
+                    if !prop.is_null() {
+                        unsafe { XFree(prop.cast()) };
+                    }
+                    return None;
+                }
                 if !prop.is_null() && n > 0 {
                     unsafe {
                         match actual_format {
@@ -649,27 +860,24 @@ mod linux {
                         XFree(prop.cast());
                     }
                 }
-                let got = match actual_format {
-                    8 => n,
-                    16 => n * 2,
-                    32 => n * 4,
-                    _ => 0,
-                };
-                if bytes.len() + values.len() * 8 > MAX_PROP_BYTES {
-                    // Truncated property is not authoritative:
-                    // a partial client list sync-deleted the
-                    // windows it failed to mention. Refuse.
-                    return None;
-                }
-                if bytes_after == 0 || got == 0 {
+                let got = n * item_bytes;
+                if bytes_after == 0 {
                     break;
+                }
+                if got == 0 {
+                    // More bytes promised but none delivered:
+                    // a partial value is not authoritative
+                    // (a partial client list sync-deleted the
+                    // windows it failed to mention). Refuse.
+                    return None;
                 }
                 offset += (got / 4).max(1) as c_long;
             }
+            let (_, format_out) = pinned?;
             Some((format_out, bytes, values))
         }
 
-        fn cardinals_prop(&self, win: Xid, name: &str) -> Option<Vec<u32>> {
+        pub(crate) fn cardinals_prop(&self, win: Xid, name: &str) -> Option<Vec<u32>> {
             // Format must be exactly 32: a format-8/16 reply
             // decoded as cardinals invents ids/desktops.
             let (format, _, values) = self.prop(win, self.atom(name))?;
@@ -679,7 +887,7 @@ mod linux {
             cardinals_checked(&values)
         }
 
-        fn text_prop(&self, win: Xid, name: &str) -> Option<String> {
+        pub(crate) fn text_prop(&self, win: Xid, name: &str) -> Option<String> {
             let (format, bytes, _) = self.prop(win, self.atom(name))?;
             if format != 8 {
                 return None;
@@ -691,7 +899,24 @@ mod linux {
             (!s.is_empty()).then_some(s)
         }
 
-        fn atom_name(&self, atom: Atom) -> Option<String> {
+        /// `WM_CLASS` class (fallback instance, else
+        /// empty), format-8 only. Shared with the control
+        /// path's target-identity revalidation.
+        pub(crate) fn wm_class(&self, win: Xid) -> String {
+            match self.prop(win, XA_WM_CLASS) {
+                Some((8, bytes, _)) => {
+                    let (instance, class) = parse_wm_class(&bytes);
+                    if class.is_empty() {
+                        instance
+                    } else {
+                        class
+                    }
+                }
+                _ => String::new(),
+            }
+        }
+
+        pub(crate) fn atom_name(&self, atom: Atom) -> Option<String> {
             if atom == 0 {
                 return None;
             }
@@ -702,7 +927,7 @@ mod linux {
                 }
                 let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
                 XFree(p.cast());
-                Some(s)
+                Some(clean_prop_text(s.as_bytes(), 128))
             }
         }
 
@@ -726,6 +951,13 @@ mod linux {
     }
 
     pub fn list_windows(display: Option<&str>) -> Result<EwmhSnapshot, String> {
+        let (conn, display_name) = open(display)?;
+        Ok(snapshot(&conn, &display_name))
+    }
+
+    /// Resolve the display name once and open one
+    /// connection to it.
+    pub(crate) fn open(display: Option<&str>) -> Result<(Conn, String), String> {
         let display_name = display
             .map(str::to_string)
             .or_else(|| std::env::var("DISPLAY").ok())
@@ -749,30 +981,40 @@ mod linux {
             root,
             previous_handler,
         };
+        Ok((conn, display_name))
+    }
 
-        let supported_atoms = conn
-            .prop(root, conn.atom("_NET_SUPPORTED"))
-            .map(|(_, _, v)| v)
-            .unwrap_or_default();
+    /// Read one snapshot on an open connection.
+    pub(crate) fn snapshot(conn: &Conn, display_name: &str) -> EwmhSnapshot {
+        let root = conn.root;
+        let supported_prop = conn.prop(root, conn.atom("_NET_SUPPORTED"));
         let stacking = conn.cardinals_prop(root, "_NET_CLIENT_LIST_STACKING");
         let plain = conn.cardinals_prop(root, "_NET_CLIENT_LIST");
-        let client_ids = parse_client_list(stacking.as_deref().or(plain.as_deref()).unwrap_or(&[]));
-        let supported = !supported_atoms.is_empty() || plain.is_some() || stacking.is_some();
+        let client_ids = merge_client_lists(stacking.as_deref(), plain.as_deref());
+        let supported = ewmh_supported(
+            supported_prop
+                .as_ref()
+                .map(|(format, _, values)| (*format, values.as_slice())),
+            plain.is_some(),
+            stacking.is_some(),
+        );
 
-        let desktop_count = conn
-            .cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
-            .and_then(|v| v.first().copied())
-            .map(|n| (n as usize).clamp(1, 64))
-            .unwrap_or(1);
+        let desktop_count = desktop_count_of(
+            conn.cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
+                .and_then(|v| v.first().copied()),
+        );
         let current_desktop = conn
             .cardinals_prop(root, "_NET_CURRENT_DESKTOP")
             .and_then(|v| v.first().copied())
             .map(|n| n as usize)
-            .filter(|n| *n < desktop_count);
-        let desktop_names = conn
-            .prop(root, conn.atom("_NET_DESKTOP_NAMES"))
-            .map(|(_, bytes, _)| parse_desktop_names(&bytes))
-            .unwrap_or_default();
+            .filter(|n| match desktop_count {
+                Some(count) => *n < count,
+                None => *n < 64,
+            });
+        let desktop_names = match conn.prop(root, conn.atom("_NET_DESKTOP_NAMES")) {
+            Some((8, bytes, _)) => parse_desktop_names(&bytes),
+            _ => Vec::new(),
+        };
         let workareas = conn
             .cardinals_prop(root, "_NET_WORKAREA")
             .map(|v| parse_workareas(&v))
@@ -782,11 +1024,20 @@ mod linux {
             .and_then(|v| v.first().copied())
             .map(u64::from)
             .filter(|id| *id != 0);
+        // Trust the WM name only when the check window's
+        // own _NET_SUPPORTING_WM_CHECK points back at
+        // itself; otherwise any client could plant a name.
         let wm_name = conn
             .cardinals_prop(root, "_NET_SUPPORTING_WM_CHECK")
             .and_then(|v| v.first().copied())
             .map(u64::from)
-            .filter(|id| *id != 0)
+            .filter(|check| {
+                let self_ref = conn
+                    .cardinals_prop(*check as Xid, "_NET_SUPPORTING_WM_CHECK")
+                    .and_then(|v| v.first().copied())
+                    .map(u64::from);
+                supporting_wm_verified(*check, self_ref)
+            })
             .and_then(|check| conn.text_prop(check as Xid, "_NET_WM_NAME"));
 
         let state_atom = |name: &str| conn.atom(name);
@@ -803,45 +1054,38 @@ mod linux {
             let win = id as Xid;
             let title = conn
                 .text_prop(win, "_NET_WM_NAME")
-                .or_else(|| {
-                    conn.prop(win, XA_WM_NAME)
-                        .map(|(_, bytes, _)| clean_prop_text(&bytes, 256))
+                .or_else(|| match conn.prop(win, XA_WM_NAME) {
+                    Some((8, bytes, _)) => Some(clean_prop_text(&bytes, 256)),
+                    _ => None,
                 })
                 .unwrap_or_default();
-            let app = conn
-                .prop(win, XA_WM_CLASS)
-                .map(|(_, bytes, _)| {
-                    let (instance, class) = parse_wm_class(&bytes);
-                    if class.is_empty() {
-                        instance
-                    } else {
-                        class
-                    }
-                })
-                .unwrap_or_default();
-            let desktop = desktop_or_current(
+            let app = conn.wm_class(win);
+            let (desktop, sticky) = resolve_desktop(
                 conn.cardinals_prop(win, "_NET_WM_DESKTOP")
                     .and_then(|v| v.first().copied()),
                 desktop_count,
-                current_desktop,
             );
             let pid = conn
                 .cardinals_prop(win, "_NET_WM_PID")
                 .and_then(|v| v.first().copied())
                 .filter(|p| *p != 0);
-            let state_values = conn
-                .prop(win, conn.atom("_NET_WM_STATE"))
-                .map(|(_, _, v)| v)
-                .unwrap_or_default();
+            // _NET_WM_STATE / WM_STATE are format-32 atom/
+            // cardinal lists; any other format is corrupt
+            // and establishes no state.
+            let state_values = match conn.prop(win, conn.atom("_NET_WM_STATE")) {
+                Some((32, _, v)) => v,
+                _ => Vec::new(),
+            };
             let has = |a: Atom| a != 0 && state_values.contains(&(a as u64));
             // ICCCM WM_STATE: 3 = IconicState (minimized).
-            let iconic = conn
-                .prop(win, wm_state_atom)
-                .and_then(|(_, _, v)| v.first().copied())
-                .is_some_and(|s| s == 3);
+            let iconic = match conn.prop(win, wm_state_atom) {
+                Some((32, _, v)) => v.first().copied() == Some(3),
+                _ => false,
+            };
             let mut seen_atoms = std::collections::HashSet::new();
             let state_atoms = state_values
                 .iter()
+                .filter(|a| **a != 0 && **a <= u64::from(u32::MAX))
                 .filter(|a| seen_atoms.insert(**a))
                 .take(MAX_STATE_ATOMS)
                 .filter_map(|a| conn.atom_name(*a as Atom))
@@ -852,6 +1096,7 @@ mod linux {
                 title,
                 app,
                 desktop,
+                sticky,
                 pid,
                 rect: conn.geometry(win),
                 minimized: has(hidden) || iconic,
@@ -863,8 +1108,8 @@ mod linux {
             });
         }
 
-        Ok(EwmhSnapshot {
-            display: display_name,
+        EwmhSnapshot {
+            display: display_name.to_string(),
             supported,
             wm_name,
             active_window,
@@ -873,7 +1118,7 @@ mod linux {
             desktop_names,
             workareas,
             windows,
-        })
+        }
     }
 }
 
@@ -905,7 +1150,7 @@ mod tests {
             wm_name: Some("Openbox".into()),
             active_window: Some(0x200),
             current_desktop: Some(1),
-            desktop_count: 3,
+            desktop_count: Some(3),
             desktop_names: vec!["Code".into(), "Web".into(), "Chat".into()],
             workareas: vec![Geo::new(0, 0, 1920, 1040); 3],
             windows: vec![
@@ -914,6 +1159,7 @@ mod tests {
                     title: "Files".into(),
                     app: "CrabbyFiles".into(),
                     desktop: Some(0),
+                    sticky: false,
                     pid: Some(42),
                     rect: Some(Geo::new(10, 10, 800, 600)),
                     minimized: false,
@@ -928,6 +1174,7 @@ mod tests {
                     title: "Browser".into(),
                     app: "Firefox".into(),
                     desktop: Some(1),
+                    sticky: false,
                     pid: None,
                     rect: Some(Geo::new(0, 0, 1920, 1040)),
                     minimized: false,
@@ -942,6 +1189,7 @@ mod tests {
                     title: String::new(),
                     app: String::new(),
                     desktop: None,
+                    sticky: true,
                     pid: None,
                     rect: None,
                     minimized: true,
@@ -1033,7 +1281,7 @@ mod tests {
         };
         let snap = list_windows(Some(&display)).expect("open test display");
         assert_eq!(snap.display, display);
-        assert!(snap.desktop_count >= 1);
+        assert!(snap.desktop_count.is_none_or(|n| n >= 1));
     }
     #[test]
     fn proof62_cardinals_workareas_names_fail_closed() {
@@ -1069,12 +1317,13 @@ mod proof3_tests {
     use super::*;
     #[test]
     fn invalid_desktop_is_not_sticky() {
-        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 4, Some(1)), None);
-        assert_eq!(desktop_or_current(None, 4, Some(1)), None);
-        assert_eq!(desktop_or_current(Some(2), 4, Some(1)), Some(2));
-        // Out of range: current desktop, never sticky.
-        assert_eq!(desktop_or_current(Some(7), 4, Some(1)), Some(1));
-        assert_eq!(desktop_or_current(Some(7), 4, None), Some(0));
+        assert_eq!(resolve_desktop(Some(0xFFFF_FFFF), Some(4)), (None, true));
+        // Absent property: unknown desktop, NOT sticky.
+        assert_eq!(resolve_desktop(None, Some(4)), (None, false));
+        assert_eq!(resolve_desktop(Some(2), Some(4)), (Some(2), false));
+        // Out of range: unknown, never sticky and never
+        // remapped onto the current desktop at read time.
+        assert_eq!(resolve_desktop(Some(7), Some(4)), (None, false));
     }
 }
 
@@ -1143,7 +1392,7 @@ mod proof13_tests {
             wm_name: None,
             active_window: Some(0x200),
             current_desktop: Some(3),
-            desktop_count: 4,
+            desktop_count: Some(4),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![EwmhWindow {
@@ -1151,6 +1400,7 @@ mod proof13_tests {
                 title: "Forged".into(),
                 app: "Firefox".into(),
                 desktop: Some(99),
+                sticky: false,
                 pid: None,
                 rect: None,
                 minimized: false,
@@ -1188,6 +1438,7 @@ mod proof16_tests {
             title: title.into(),
             app: "App".into(),
             desktop: Some(0),
+            sticky: false,
             pid: None,
             rect: None,
             minimized: false,
@@ -1203,7 +1454,7 @@ mod proof16_tests {
             wm_name: Some("Openbox".into()),
             active_window: Some(0x100),
             current_desktop: Some(0),
-            desktop_count: 3,
+            desktop_count: Some(3),
             desktop_names: vec!["Code".into()],
             workareas: vec![],
             windows: vec![win("First"), win("Second")],
@@ -1232,6 +1483,7 @@ mod proof18_tests {
             title: format!("w{id}"),
             app: "app".into(),
             desktop,
+            sticky: false,
             pid: None,
             rect: None,
             minimized: false,
@@ -1250,7 +1502,7 @@ mod proof18_tests {
             wm_name: None,
             active_window: None,
             current_desktop: Some(0),
-            desktop_count: 2,
+            desktop_count: Some(2),
             desktop_names: vec!["one".into(), "two".into()],
             workareas: Vec::new(),
             windows,
@@ -1303,6 +1555,7 @@ mod proof20_tests {
                 title: format!("w{id}"),
                 app: "app".into(),
                 desktop: Some(0),
+                sticky: false,
                 pid: None,
                 rect: None,
                 minimized: false,
@@ -1320,7 +1573,7 @@ mod proof20_tests {
                 wm_name: None,
                 active_window: Some(0x200),
                 current_desktop: Some(0),
-                desktop_count: 1,
+                desktop_count: Some(1),
                 desktop_names: vec!["one".into()],
                 workareas: Vec::new(),
                 windows,
@@ -1353,7 +1606,7 @@ mod proof22_tests {
             wm_name: None,
             active_window: Some(42),
             current_desktop: Some(0),
-            desktop_count: 1,
+            desktop_count: Some(1),
             desktop_names: vec![],
             workareas: vec![],
             windows: vec![EwmhWindow {
@@ -1361,6 +1614,7 @@ mod proof22_tests {
                 title: "t".into(),
                 app: "App".into(),
                 desktop: Some(0),
+                sticky: false,
                 pid: None,
                 rect: Some(Geo::new(0, 0, 800, 600)),
                 minimized: true,
@@ -1407,11 +1661,19 @@ mod proof149_tests {
         // one-desktop session: desktop 0 must not be minted,
         // and the current-desktop fallback must not invent it.
         assert_eq!(desktop_of(0, 0), None);
-        assert_eq!(desktop_or_current(Some(0), 0, None), None);
-        assert_eq!(desktop_or_current(Some(7), 0, Some(0)), None);
+        // Absent/corrupt count is unknown, not 1.
+        assert_eq!(desktop_count_of(None), None);
+        assert_eq!(desktop_count_of(Some(0)), None);
+        assert_eq!(desktop_count_of(Some(10_000)), None);
+        assert_eq!(desktop_count_of(Some(4)), Some(4));
+        // With an unknown count a plausible index is kept,
+        // an implausible one is unknown.
+        assert_eq!(resolve_desktop(Some(0), None), (Some(0), false));
+        assert_eq!(resolve_desktop(Some(7), None), (Some(7), false));
+        assert_eq!(resolve_desktop(Some(10_000), None), (None, false));
         // Sticky stays sticky even with no count.
         assert_eq!(desktop_of(0xFFFF_FFFF, 0), Some(None));
-        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 0, None), None);
+        assert_eq!(resolve_desktop(Some(0xFFFF_FFFF), None), (None, true));
     }
 }
 
@@ -1427,5 +1689,130 @@ mod wm2_tests {
     fn client_list_capped() {
         let v: Vec<u32> = (1..=5000).collect();
         assert_eq!(parse_client_list(&v).len(), MAX_EWMH_WINDOWS);
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+
+    fn win(id: u64, desktop: Option<usize>, sticky: bool) -> EwmhWindow {
+        EwmhWindow {
+            id,
+            title: format!("w{id}"),
+            app: "app".into(),
+            desktop,
+            sticky,
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: Vec::new(),
+        }
+    }
+
+    fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: Some(2),
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: Vec::new(),
+            windows,
+        }
+    }
+
+    #[test]
+    fn empty_or_subset_stacking_never_drops_client_windows() {
+        // Empty stacking + non-empty client list.
+        assert_eq!(merge_client_lists(Some(&[]), Some(&[10, 20])), vec![10, 20]);
+        // Subset stacking: stacking order first, unlisted
+        // client windows appended in client order.
+        assert_eq!(
+            merge_client_lists(Some(&[20]), Some(&[10, 20, 30])),
+            vec![20, 10, 30]
+        );
+        // Stacking-only and plain-only still work; zeroes
+        // and duplicates dropped.
+        assert_eq!(merge_client_lists(Some(&[0, 5, 5]), None), vec![5]);
+        assert_eq!(merge_client_lists(None, Some(&[7])), vec![7]);
+        assert!(merge_client_lists(None, None).is_empty());
+    }
+
+    #[test]
+    fn supported_needs_format32_plausible_atoms_or_client_list() {
+        // Format-16 / [0] / empty alone: not supported.
+        assert!(!ewmh_supported(Some((16, &[5])), false, false));
+        assert!(!ewmh_supported(Some((32, &[0])), false, false));
+        assert!(!ewmh_supported(Some((32, &[])), false, false));
+        assert!(!ewmh_supported(None, false, false));
+        assert!(!ewmh_supported(Some((8, &[5])), false, false));
+        // Plausible format-32 atoms, or a client list.
+        assert!(ewmh_supported(Some((32, &[0, 5])), false, false));
+        assert!(ewmh_supported(None, true, false));
+        assert!(ewmh_supported(Some((16, &[5])), false, true));
+    }
+
+    #[test]
+    fn chunk_type_format_pinned() {
+        let pin = pin_chunk(None, 31, 32).unwrap();
+        assert_eq!(pin_chunk(Some(pin), 31, 32), Some(pin));
+        // Type or format drift mid-property refuses.
+        assert_eq!(pin_chunk(Some(pin), 4, 32), None);
+        assert_eq!(pin_chunk(Some(pin), 31, 16), None);
+        // Absent type / bogus format refuses outright.
+        assert_eq!(pin_chunk(None, 0, 32), None);
+        assert_eq!(pin_chunk(None, 31, 24), None);
+    }
+
+    #[test]
+    fn supporting_wm_must_be_self_referential() {
+        assert!(supporting_wm_verified(0x400, Some(0x400)));
+        assert!(!supporting_wm_verified(0x400, Some(0x500)));
+        assert!(!supporting_wm_verified(0x400, None));
+        assert!(!supporting_wm_verified(0, Some(0)));
+    }
+
+    #[test]
+    fn unknown_count_keeps_existing_workspaces_and_windows() {
+        let mut wm = crate::model::demo_wm();
+        let before_names: Vec<String> = wm.workspaces.iter().map(|w| w.name.clone()).collect();
+        let before_current = wm.primary_monitor().unwrap().workspace;
+        let mut s = snap(vec![win(101, Some(1), false), win(102, None, false)]);
+        s.desktop_count = None;
+        s.current_desktop = None;
+        s.desktop_names = vec!["Forged".into()];
+        sync_into(&mut wm, &s);
+        // Workspaces neither grown, shrunk, nor renamed;
+        // monitor not switched to a fabricated desktop 0.
+        assert_eq!(wm.workspaces.len(), before_names.len());
+        let after_names: Vec<String> = wm.workspaces.iter().map(|w| w.name.clone()).collect();
+        assert_eq!(after_names, before_names);
+        assert_eq!(wm.primary_monitor().unwrap().workspace, before_current);
+        // Known-desktop window keeps its workspace; the
+        // unknown-desktop window is not sticky.
+        assert_eq!(wm.window(101).unwrap().workspace, wm.workspaces[1].id);
+        assert!(!wm.window(102).unwrap().sticky);
+    }
+
+    #[test]
+    fn sync_caps_windows_and_clamps_forged_workarea() {
+        let windows: Vec<EwmhWindow> = (1..=2000).map(|i| win(i, Some(0), false)).collect();
+        let mut s = snap(windows);
+        s.workareas = vec![Geo::new(i32::MAX, i32::MIN, i32::MAX, 100)];
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        assert!(wm.windows.len() <= MAX_EWMH_WINDOWS);
+        let area = wm.primary_monitor().unwrap().work_area;
+        assert!(area.x.abs() <= 65_536 && area.y.abs() <= 65_536);
+        assert!(area.w <= 65_536 && area.h <= 65_536);
+        // Implausible workarea origins refuse the property.
+        assert!(parse_workareas(&[70_000, 0, 1920, 1040]).is_empty());
     }
 }

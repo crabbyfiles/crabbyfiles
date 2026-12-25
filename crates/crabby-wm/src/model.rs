@@ -17,7 +17,7 @@
 //! All geometry is integer logical pixels. Ratios are per-mille
 //! integers so layouts are exact and testable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::shell::{
     sanitize_display_text, MAX_APP_CHARS, MAX_MONITOR_NAME_CHARS, MAX_TITLE_CHARS,
@@ -682,6 +682,21 @@ impl AltTabSession {
 }
 
 pub const MAX_WORKSPACES: usize = 12;
+/// Most windows the model will hold. New windows (model or
+/// external) past the cap are refused; updates to an
+/// existing external window are still applied.
+pub const MAX_WINDOWS: usize = 1024;
+/// Most monitors the model will hold; `add_monitor` past
+/// the cap is refused (returns the 0 sentinel).
+pub const MAX_MONITORS: usize = 64;
+
+/// Case-insensitive equality for already-sanitised names,
+/// without allocating lowercased copies.
+fn names_equal_ci(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
 
 #[derive(Clone, Debug)]
 pub struct Wm {
@@ -737,15 +752,18 @@ impl Wm {
         // out again. Wrap past the top (0 is never an id) and
         // scan for the first unused id; the live set is
         // finite, so this terminates.
+        // Index the live ids once: scanning every vec per
+        // candidate was quadratic when the counter wrapped
+        // into a dense id range.
+        let used: HashSet<u64> = self
+            .windows
+            .iter()
+            .map(|w| w.id)
+            .chain(self.workspaces.iter().map(|w| w.id))
+            .chain(self.monitors.iter().map(|m| m.id))
+            .collect();
         let mut candidate = self.next_id;
-        loop {
-            if candidate != 0
-                && !self.windows.iter().any(|w| w.id == candidate)
-                && !self.workspaces.iter().any(|w| w.id == candidate)
-                && !self.monitors.iter().any(|m| m.id == candidate)
-            {
-                break;
-            }
+        while candidate == 0 || used.contains(&candidate) {
             candidate = candidate.wrapping_add(1);
         }
         self.next_id = candidate.wrapping_add(1);
@@ -803,14 +821,72 @@ impl Wm {
         }
     }
     pub fn visible_windows(&self) -> Vec<&Window> {
+        // Index once: a window/monitor lookup per z-order
+        // entry was quadratic in the window count. First
+        // record wins for a duplicated id, and a duplicated
+        // z-order entry yields the window once.
+        let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        for w in &self.windows {
+            by_id.entry(w.id).or_insert(w);
+        }
+        let mut shown: HashMap<u64, u64> = HashMap::new();
+        for m in &self.monitors {
+            shown.entry(m.id).or_insert(m.workspace);
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
         self.z_order
             .iter()
-            .filter_map(|id| self.window(*id))
-            .filter(|w| self.is_visible(w))
+            .filter(|id| seen.insert(**id))
+            .filter_map(|id| by_id.get(id).copied())
+            .filter(|w| {
+                w.state != WindowState::Minimized
+                    && shown
+                        .get(&w.monitor)
+                        .is_some_and(|ws| w.sticky || *ws == w.workspace)
+            })
             .collect()
     }
 
+    /// Focus the most recent visible window in MRU order
+    /// (skipping `exclude`, duplicates and dead ids), or
+    /// clear focus. Indexed single pass; the fallback
+    /// searches scattered through the state machine used to
+    /// re-scan the window vec per MRU entry.
+    fn focus_mru_fallback(&mut self, exclude: Option<u64>) {
+        let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        for w in &self.windows {
+            by_id.entry(w.id).or_insert(w);
+        }
+        let mut shown: HashMap<u64, u64> = HashMap::new();
+        for m in &self.monitors {
+            shown.entry(m.id).or_insert(m.workspace);
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let next = self.mru.iter().copied().find(|id| {
+            seen.insert(*id)
+                && Some(*id) != exclude
+                && by_id.get(id).is_some_and(|w| {
+                    w.state != WindowState::Minimized
+                        && shown
+                            .get(&w.monitor)
+                            .is_some_and(|ws| w.sticky || *ws == w.workspace)
+                })
+        });
+        self.focused = None;
+        if let Some(next) = next {
+            self.focus(next);
+        }
+    }
+
     // ----- monitors -----
+    /// Add a monitor, returning its id. Refused adds return
+    /// 0 (never a live id): past [`MAX_MONITORS`], or when
+    /// the sanitised name duplicates an existing monitor's
+    /// sanitised name (case-insensitive) — a duplicate name
+    /// makes name-based targeting hit the wrong display.
+    /// An empty name gets a generated unique `Display` name
+    /// instead of colliding. A refused add changes nothing,
+    /// including which monitor is primary.
     pub fn add_monitor(
         &mut self,
         name: &str,
@@ -820,13 +896,40 @@ impl Wm {
         primary: bool,
         workspace: u64,
     ) -> u64 {
+        if self.monitors.len() >= MAX_MONITORS {
+            return 0;
+        }
+        let sanitized = sanitize_display_text(name, MAX_MONITOR_NAME_CHARS);
+        let name = if sanitized.is_empty() {
+            // Generated fallback: uniquify rather than refuse.
+            let mut candidate = "Display".to_string();
+            let mut n = 2usize;
+            while self.monitors.iter().any(|m| {
+                names_equal_ci(
+                    &sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS),
+                    &candidate,
+                )
+            }) {
+                candidate = format!("Display {n}");
+                n += 1;
+            }
+            candidate
+        } else if self.monitors.iter().any(|m| {
+            names_equal_ci(
+                &sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS),
+                &sanitized,
+            )
+        }) {
+            return 0;
+        } else {
+            sanitized
+        };
         let id = self.alloc_id();
         if primary {
             for m in &mut self.monitors {
                 m.primary = false;
             }
         }
-        let name = sanitize_display_text(name, MAX_MONITOR_NAME_CHARS);
         // A monitor must show a real workspace: a forged or
         // stale workspace id would make every window on it
         // invisible with no switch target. Fall back to the
@@ -839,11 +942,7 @@ impl Wm {
         };
         self.monitors.push(Monitor {
             id,
-            name: if name.is_empty() {
-                "Display".into()
-            } else {
-                name
-            },
+            name,
             rect: rect.sanitized(),
             work_area: work_area.sanitized(),
             scale_milli: scale_milli.clamp(250, 4000),
@@ -863,18 +962,50 @@ impl Wm {
         let Some(pos) = self.monitors.iter().position(|m| m.id == id) else {
             return Err(format!("no monitor {id}"));
         };
+        // Validate the migration target before removing
+        // anything: the primary remaining monitor, or the
+        // first remaining one showing a real workspace. If
+        // every remaining monitor shows a forged/missing
+        // workspace, refuse rather than strand the migrated
+        // windows on a workspace that does not exist.
+        let target = self
+            .monitors
+            .iter()
+            .filter(|m| m.id != id)
+            .filter(|m| self.workspace(m.workspace).is_some())
+            .find(|m| m.primary)
+            .or_else(|| {
+                self.monitors
+                    .iter()
+                    .filter(|m| m.id != id)
+                    .find(|m| self.workspace(m.workspace).is_some())
+            })
+            .cloned()
+            .ok_or("no remaining monitor shows an existing workspace")?;
         let gone = self.monitors.remove(pos);
         if gone.primary {
             if let Some(first) = self.monitors.first_mut() {
                 first.primary = true;
             }
         }
-        let target = self.primary_monitor().expect("a monitor remains").clone();
+        let gap = self.layout_cfg.gap;
         for w in &mut self.windows {
             if w.monitor == id {
                 w.monitor = target.id;
-                w.rect = remap_rect(w.rect, gone.work_area, target.work_area);
                 w.restore_rect = remap_rect(w.restore_rect, gone.work_area, target.work_area);
+                // Maximized/fullscreen/snapped geometry is
+                // defined by the monitor, not proportional:
+                // resize to the target instead of remapping.
+                w.rect = match w.state {
+                    WindowState::Maximized => target.work_area,
+                    WindowState::Fullscreen => target.rect,
+                    _ => match w.placement {
+                        Placement::Snapped(zone) if zone != SnapZone::Maximize => {
+                            snap_rect(zone, target.work_area, gap)
+                        }
+                        _ => remap_rect(w.rect, gone.work_area, target.work_area),
+                    },
+                };
             }
         }
         self.retile_all();
@@ -887,26 +1018,48 @@ impl Wm {
         if self.workspaces.len() >= MAX_WORKSPACES {
             return Err(format!("workspace limit ({MAX_WORKSPACES}) reached"));
         }
+        let sanitized = sanitize_display_text(name, MAX_WORKSPACE_NAME_CHARS);
+        // Duplicate sanitised names (case-insensitive) are
+        // refused: name-based targeting (rules) must never
+        // be ambiguous between two workspaces. An empty
+        // name gets the smallest unused numeric name.
+        let name = if sanitized.is_empty() {
+            let mut n = 1usize;
+            loop {
+                let candidate = n.to_string();
+                if !self.workspaces.iter().any(|w| {
+                    names_equal_ci(
+                        &sanitize_display_text(&w.name, MAX_WORKSPACE_NAME_CHARS),
+                        &candidate,
+                    )
+                }) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        } else if self.workspaces.iter().any(|w| {
+            names_equal_ci(
+                &sanitize_display_text(&w.name, MAX_WORKSPACE_NAME_CHARS),
+                &sanitized,
+            )
+        }) {
+            return Err(format!("workspace name {sanitized:?} already exists"));
+        } else {
+            sanitized
+        };
         let id = self.alloc_id();
-        let name = sanitize_display_text(name, MAX_WORKSPACE_NAME_CHARS);
         self.workspaces.push(Workspace {
             id,
-            name: if name.is_empty() {
-                format!("{}", self.workspaces.len() + 1)
-            } else {
-                name
-            },
+            name,
             layout: LayoutKind::Bsp,
         });
         Ok(id)
     }
 
     pub fn rename_workspace(&mut self, id: u64, name: &str) -> Result<(), String> {
-        let ws = self
-            .workspaces
-            .iter_mut()
-            .find(|w| w.id == id)
-            .ok_or_else(|| format!("no workspace {id}"))?;
+        if self.workspace(id).is_none() {
+            return Err(format!("no workspace {id}"));
+        }
         // Sanitise first: a name of only bidi/zero-width
         // characters is empty for every practical purpose and
         // was previously accepted as an invisible label.
@@ -914,6 +1067,23 @@ impl Wm {
         if name.is_empty() {
             return Err("workspace name must not be empty".into());
         }
+        // Renaming onto another workspace's sanitised name
+        // (case-insensitive) would make name targeting
+        // ambiguous; renaming to its own name is fine.
+        if self.workspaces.iter().any(|w| {
+            w.id != id
+                && names_equal_ci(
+                    &sanitize_display_text(&w.name, MAX_WORKSPACE_NAME_CHARS),
+                    &name,
+                )
+        }) {
+            return Err(format!("workspace name {name:?} already exists"));
+        }
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == id)
+            .expect("checked above");
         ws.name = name;
         Ok(())
     }
@@ -939,7 +1109,7 @@ impl Wm {
             .position(|w| w.id == id)
             .ok_or_else(|| format!("no workspace {id}"))?;
         self.workspaces.remove(pos);
-        let shown_elsewhere: Vec<u64> = self
+        let shown_elsewhere: HashSet<u64> = self
             .monitors
             .iter()
             .filter(|m| m.workspace != id)
@@ -960,18 +1130,21 @@ impl Wm {
         // distinct unshown workspace when enough exist; the
         // fallback is only shared when duplicates are
         // unavoidable (fewer workspaces than monitors).
-        let mut unshown: Vec<u64> = self
+        let unshown: Vec<u64> = self
             .workspaces
             .iter()
             .map(|w| w.id)
             .filter(|id| !shown_elsewhere.contains(id))
             .collect();
+        let mut next_unshown = 0usize;
         for m in &mut self.monitors {
             if m.workspace == id {
-                m.workspace = if unshown.is_empty() {
-                    fallback
+                m.workspace = if next_unshown < unshown.len() {
+                    let ws = unshown[next_unshown];
+                    next_unshown += 1;
+                    ws
                 } else {
-                    unshown.remove(0)
+                    fallback
                 };
             }
         }
@@ -1000,13 +1173,14 @@ impl Wm {
         // to a workspace nobody shows when one exists, else
         // to `previous` (duplicate then unavoidable: fewer
         // workspaces than monitors).
-        let shown: Vec<u64> = self.monitors.iter().map(|m| m.workspace).collect();
-        let mut free: Vec<u64> = self
+        let shown: HashSet<u64> = self.monitors.iter().map(|m| m.workspace).collect();
+        let free: Vec<u64> = self
             .workspaces
             .iter()
             .map(|w| w.id)
             .filter(|id| !shown.contains(id))
             .collect();
+        let mut next_free = 0usize;
         let mut swapped = false;
         for m in &mut self.monitors {
             if m.id == monitor {
@@ -1015,25 +1189,16 @@ impl Wm {
                 if !swapped {
                     m.workspace = previous;
                     swapped = true;
-                } else if free.is_empty() {
+                } else if next_free >= free.len() {
                     m.workspace = previous;
                 } else {
-                    m.workspace = free.remove(0);
+                    m.workspace = free[next_free];
+                    next_free += 1;
                 }
             }
         }
         // Focus follows the workspace: most recent visible window.
-        let next_focus = self
-            .mru
-            .iter()
-            .copied()
-            .find(|id| self.window(*id).is_some_and(|w| self.is_visible(w)));
-        match next_focus {
-            Some(id) => {
-                self.focus(id);
-            }
-            None => self.focused = None,
-        }
+        self.focus_mru_fallback(None);
         Ok(())
     }
 
@@ -1056,6 +1221,9 @@ impl Wm {
         workspace: u64,
         monitor: u64,
     ) -> Result<u64, String> {
+        if self.windows.len() >= MAX_WINDOWS {
+            return Err(format!("window limit ({MAX_WINDOWS}) reached"));
+        }
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
@@ -1110,7 +1278,14 @@ impl Wm {
     /// directly (no focus repair: the host WM owns focus, the
     /// sync layer sets it from the active window). Placement
     /// is Floating because we did not tile this window.
-    pub fn upsert_external_window(&mut self, ext: ExternalWindow) {
+    ///
+    /// Returns true when the record was applied, false when
+    /// it was refused whole (hostile/contradictory record,
+    /// a new window past [`MAX_WINDOWS`], or a duplicated
+    /// existing id, where updating only the first record
+    /// would target the wrong window). Updates to an
+    /// existing window are applied even at the cap.
+    pub fn upsert_external_window(&mut self, ext: ExternalWindow) -> bool {
         // Refuse hostile records whole (no partial update):
         // id 0 is the missing sentinel; an unknown workspace
         // or monitor cannot be placed; more than one of
@@ -1130,7 +1305,11 @@ impl Wm {
             || self.workspaces.iter().any(|w| w.id == ext.id)
             || self.monitors.iter().any(|m| m.id == ext.id)
         {
-            return;
+            return false;
+        }
+        let existing = self.windows.iter().filter(|w| w.id == ext.id).count();
+        if existing > 1 || (existing == 0 && self.windows.len() >= MAX_WINDOWS) {
+            return false;
         }
         // Keep model-allocated ids clear of external ids.
         if ext.id >= self.next_id {
@@ -1148,36 +1327,77 @@ impl Wm {
         let is_focused = self.focused == Some(ext.id);
         let title = sanitize_display_text(&ext.title, MAX_TITLE_CHARS);
         let app = sanitize_display_text(&ext.app, MAX_APP_CHARS);
-        if let Some(w) = self.window_mut(ext.id) {
-            w.title = title;
-            w.app = app;
-            w.workspace = ext.workspace;
-            w.monitor = ext.monitor;
-            if let Some(rect) = ext.rect {
-                w.rect = rect.sanitized();
-                w.restore_rect = rect.sanitized();
+        if existing == 1 {
+            let (old_workspace, old_monitor, old_placement) = {
+                let w = self.window(ext.id).expect("one existing record");
+                (w.workspace, w.monitor, w.placement)
+            };
+            {
+                let w = self.window_mut(ext.id).expect("one existing record");
+                w.title = title;
+                w.app = app;
+                w.workspace = ext.workspace;
+                w.monitor = ext.monitor;
+                if let Some(rect) = ext.rect {
+                    let rect = rect.sanitized();
+                    // A maximized/fullscreen rect is not a
+                    // restore rect: overwriting restore_rect
+                    // with it made un-maximizing restore to
+                    // full size. Entering max/fullscreen
+                    // remembers the pre-state rect; staying
+                    // there preserves the remembered one.
+                    match state {
+                        WindowState::Maximized | WindowState::Fullscreen => {
+                            if !matches!(w.state, WindowState::Maximized | WindowState::Fullscreen)
+                            {
+                                w.restore_rect = w.rect;
+                            }
+                        }
+                        _ => w.restore_rect = rect,
+                    }
+                    w.rect = rect;
+                }
+                w.sticky = ext.sticky;
+                w.urgent = ext.urgent && !is_focused;
+                w.always_on_top = ext.always_on_top;
+                if state == WindowState::Minimized && w.state != WindowState::Minimized {
+                    w.prev_state = w.state;
+                }
+                w.state = state;
+                w.placement = Placement::Floating;
             }
-            w.sticky = ext.sticky;
-            w.urgent = ext.urgent && !is_focused;
-            w.always_on_top = ext.always_on_top;
-            if state == WindowState::Minimized && w.state != WindowState::Minimized {
-                w.prev_state = w.state;
+            // A workspace/monitor move (or leaving the tiled
+            // set for Floating) changes both sides' tiles.
+            if old_workspace != ext.workspace
+                || old_monitor != ext.monitor
+                || old_placement == Placement::Tiled
+            {
+                self.retile(old_workspace);
+                if ext.workspace != old_workspace {
+                    self.retile(ext.workspace);
+                }
             }
-            w.state = state;
-            w.placement = Placement::Floating;
             // An external update must not strand focus on a
             // now-minimized/hidden window (proof23), matching
-            // move/set_state repair.
+            // move/set_state repair — including falling back
+            // to the most recent visible window, not just
+            // clearing focus.
             if is_focused && !self.window(ext.id).is_some_and(|w| self.is_visible(w)) {
-                self.focused = None;
+                self.focus_mru_fallback(Some(ext.id));
             }
-            return;
+            return true;
         }
-        let rect = ext.rect.map(|r| r.sanitized()).unwrap_or_else(|| {
-            self.monitor(ext.monitor)
-                .map(|m| cascade_rect(m.work_area, self.windows.len(), 880, 560))
-                .unwrap_or(Geo::new(0, 0, 880, 560))
-        });
+        let cascade = self
+            .monitor(ext.monitor)
+            .map(|m| cascade_rect(m.work_area, self.windows.len(), 880, 560))
+            .unwrap_or(Geo::new(0, 0, 880, 560));
+        let rect = ext.rect.map(|r| r.sanitized()).unwrap_or(cascade);
+        // A new maximized/fullscreen window's restore rect
+        // is a plausible normal rect, not its full-size rect.
+        let restore_rect = match state {
+            WindowState::Maximized | WindowState::Fullscreen => cascade,
+            _ => rect,
+        };
         self.windows.push(Window {
             id: ext.id,
             title,
@@ -1188,7 +1408,7 @@ impl Wm {
             prev_state: WindowState::Normal,
             placement: Placement::Floating,
             rect,
-            restore_rect: rect,
+            restore_rect,
             min_w: 320,
             min_h: 200,
             always_on_top: ext.always_on_top,
@@ -1199,6 +1419,7 @@ impl Wm {
         if !self.mru.contains(&ext.id) {
             self.mru.push(ext.id);
         }
+        true
     }
 
     /// Mark a window urgent (demands attention). The focused
@@ -1225,15 +1446,7 @@ impl Wm {
         self.mru.retain(|x| *x != id);
         self.z_order.retain(|x| *x != id);
         if self.focused == Some(id) {
-            self.focused = None;
-            if let Some(next) = self
-                .mru
-                .iter()
-                .copied()
-                .find(|x| self.window(*x).is_some_and(|w| self.is_visible(w)))
-            {
-                self.focus(next);
-            }
+            self.focus_mru_fallback(Some(id));
         }
         self.retile(gone.workspace);
         Ok(gone)
@@ -1262,18 +1475,6 @@ impl Wm {
         // staying on an invisible one. Sticky windows stay
         // visible and keep focus.
         self.repair_focus_if_invisible();
-        // Focus must not stay on a window the move just hid.
-        if self.focused == Some(id) && !self.window(id).is_some_and(|w| self.is_visible(w)) {
-            self.focused = None;
-            if let Some(next) = self
-                .mru
-                .iter()
-                .copied()
-                .find(|x| self.window(*x).is_some_and(|w| self.is_visible(w)))
-            {
-                self.focus(next);
-            }
-        }
         Ok(())
     }
 
@@ -1282,6 +1483,16 @@ impl Wm {
             .monitor(monitor)
             .cloned()
             .ok_or_else(|| format!("no monitor {monitor}"))?;
+        // The window lands on the workspace the target
+        // monitor shows; if that workspace does not exist
+        // the move would strand it invisibly. Refuse before
+        // mutating anything.
+        if self.workspace(target.workspace).is_none() {
+            return Err(format!(
+                "monitor {monitor} shows missing workspace {}",
+                target.workspace
+            ));
+        }
         let (old_ws, from_area) = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
             let from = self
@@ -1290,11 +1501,25 @@ impl Wm {
                 .unwrap_or(target.work_area);
             (w.workspace, from)
         };
+        let gap = self.layout_cfg.gap;
         {
             let w = self.window_mut(id).expect("checked above");
             w.monitor = monitor;
-            w.rect = remap_rect(w.rect, from_area, target.work_area);
             w.restore_rect = remap_rect(w.restore_rect, from_area, target.work_area);
+            // Maximized/fullscreen/snapped geometry is
+            // defined by the monitor: resize to the target
+            // area instead of proportionally remapping a
+            // full-size rect into a smaller/larger one.
+            w.rect = match w.state {
+                WindowState::Maximized => target.work_area,
+                WindowState::Fullscreen => target.rect,
+                _ => match w.placement {
+                    Placement::Snapped(zone) if zone != SnapZone::Maximize => {
+                        snap_rect(zone, target.work_area, gap)
+                    }
+                    _ => remap_rect(w.rect, from_area, target.work_area),
+                },
+            };
             // Land on the workspace that monitor is showing.
             w.workspace = target.workspace;
         }
@@ -1308,12 +1533,19 @@ impl Wm {
     /// workspace's tiled windows tile in their own monitor's
     /// work area). Floating/snapped/maximized/fullscreen and
     /// minimized windows are left alone.
-    pub fn retile(&mut self, workspace: u64) {
+    ///
+    /// Returns how many windows were actually placed. A
+    /// layout pass places at most [`MAX_TILES`] windows per
+    /// monitor; tiled windows past that keep their previous
+    /// rect, and the shortfall is visible here (placed <
+    /// tiled count) instead of being silently dropped. A
+    /// missing or Floating-layout workspace places 0.
+    pub fn retile(&mut self, workspace: u64) -> usize {
         let Some(layout) = self.workspace(workspace).map(|w| w.layout) else {
-            return;
+            return 0;
         };
         if layout == LayoutKind::Floating {
-            return;
+            return 0;
         }
         let mut by_monitor: HashMap<u64, Vec<u64>> = HashMap::new();
         for w in &self.windows {
@@ -1324,25 +1556,33 @@ impl Wm {
                 by_monitor.entry(w.monitor).or_default().push(w.id);
             }
         }
+        // First-record index per id, so assigning rects is
+        // not a linear window search per tile.
+        let mut pos_by_id: HashMap<u64, usize> = HashMap::new();
+        for (pos, w) in self.windows.iter().enumerate() {
+            pos_by_id.entry(w.id).or_insert(pos);
+        }
         let cfg = self.layout_cfg;
+        let mut placed = 0usize;
         for (monitor, ids) in by_monitor {
             let Some(area) = self.monitor(monitor).map(|m| m.work_area) else {
                 continue;
             };
             let rects = layout_rects(layout, area, ids.len(), &cfg);
             for (id, rect) in ids.iter().zip(rects) {
-                if let Some(w) = self.window_mut(*id) {
-                    w.rect = rect;
+                if let Some(&pos) = pos_by_id.get(id) {
+                    self.windows[pos].rect = rect;
+                    placed += 1;
                 }
             }
         }
+        placed
     }
 
-    pub fn retile_all(&mut self) {
+    /// Retile every workspace; returns the total placed.
+    pub fn retile_all(&mut self) -> usize {
         let ids: Vec<u64> = self.workspaces.iter().map(|w| w.id).collect();
-        for id in ids {
-            self.retile(id);
-        }
+        ids.into_iter().map(|id| self.retile(id)).sum()
     }
 
     pub fn set_floating(&mut self, id: u64, floating: bool) -> Result<(), String> {
@@ -1351,15 +1591,18 @@ impl Wm {
                 .window_mut(id)
                 .ok_or_else(|| format!("no window {id}"))?;
             if floating {
-                if w.placement == Placement::Tiled {
+                if matches!(w.state, WindowState::Maximized | WindowState::Fullscreen) {
+                    // Floating a maximized/fullscreen window
+                    // exits that state at its restore rect,
+                    // not at full-monitor size.
+                    w.rect = w.restore_rect;
+                    w.state = WindowState::Normal;
+                } else if w.placement == Placement::Tiled {
                     // Pop out at a sensible size, centred on tile.
                     let (cx, cy) = w.rect.center();
                     w.rect = Geo::new(cx.saturating_sub(440), cy.saturating_sub(280), 880, 560);
                 }
                 w.placement = Placement::Floating;
-                if w.state == WindowState::Maximized {
-                    w.state = WindowState::Normal;
-                }
             } else {
                 w.placement = Placement::Tiled;
             }
@@ -1430,14 +1673,18 @@ impl Wm {
         // a full layout (proof22): dedupe before counting —
         // and before taking zone slots, or the duplicate
         // crowds a distinct window out (proof23).
-        let mut seen = std::collections::HashSet::new();
+        let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        for w in &self.windows {
+            by_id.entry(w.id).or_insert(w);
+        }
+        let mut seen = HashSet::new();
         let ids: Vec<u64> = self
             .mru
             .iter()
             .copied()
             .filter(|id| seen.insert(*id))
             .filter(|id| {
-                self.window(*id).is_some_and(|w| {
+                by_id.get(id).is_some_and(|w| {
                     w.workspace == workspace
                         && w.state != WindowState::Minimized
                         && w.placement != Placement::Floating
@@ -1550,15 +1797,7 @@ impl Wm {
             }
         }
         if target == WindowState::Minimized && self.focused == Some(id) {
-            self.focused = None;
-            if let Some(next) = self
-                .mru
-                .iter()
-                .copied()
-                .find(|x| *x != id && self.window(*x).is_some_and(|w| self.is_visible(w)))
-            {
-                self.focus(next);
-            }
+            self.focus_mru_fallback(Some(id));
         }
         self.retile(ws);
         Ok(())
@@ -1610,14 +1849,20 @@ impl Wm {
         self.mru.retain(|x| *x != id);
         self.mru.insert(0, id);
         self.z_order.retain(|x| *x != id);
-        // Always-on-top windows stay above the newly focused one.
+        // Always-on-top windows stay above the newly focused
+        // one. Index the flag once: a window lookup per
+        // z-order entry made focus quadratic.
+        let mut on_top_by_id: HashMap<u64, bool> = HashMap::new();
+        for w in &self.windows {
+            on_top_by_id.entry(w.id).or_insert(w.always_on_top);
+        }
         let insert_at = self
             .z_order
             .iter()
-            .rposition(|x| !self.window(*x).is_some_and(|w| w.always_on_top))
+            .rposition(|x| !on_top_by_id.get(x).copied().unwrap_or(false))
             .map(|i| i + 1)
             .unwrap_or(0);
-        let on_top = self.window(id).is_some_and(|w| w.always_on_top);
+        let on_top = on_top_by_id.get(&id).copied().unwrap_or(false);
         if on_top {
             self.z_order.push(id);
         } else {
@@ -1628,9 +1873,24 @@ impl Wm {
 
     /// Topmost visible window at a point, if any.
     pub fn window_at(&self, px: i32, py: i32) -> Option<u64> {
+        // Index once instead of a window+monitor lookup per
+        // z-order entry (pointer-move hot path).
+        let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        for w in &self.windows {
+            by_id.entry(w.id).or_insert(w);
+        }
+        let mut shown: HashMap<u64, u64> = HashMap::new();
+        for m in &self.monitors {
+            shown.entry(m.id).or_insert(m.workspace);
+        }
         self.z_order.iter().rev().copied().find(|id| {
-            self.window(*id)
-                .is_some_and(|w| self.is_visible(w) && w.rect.contains(px, py))
+            by_id.get(id).is_some_and(|w| {
+                w.state != WindowState::Minimized
+                    && shown
+                        .get(&w.monitor)
+                        .is_some_and(|ws| w.sticky || *ws == w.workspace)
+                    && w.rect.contains(px, py)
+            })
         })
     }
 
@@ -1724,18 +1984,7 @@ impl Wm {
         {
             return;
         }
-        self.focused = None;
-        let mut seen: Vec<u64> = Vec::new();
-        let next = self.mru.iter().copied().find(|cand| {
-            if seen.contains(cand) {
-                return false;
-            }
-            seen.push(*cand);
-            *cand != id && self.window(*cand).is_some_and(|w| self.is_visible(w))
-        });
-        if let Some(next) = next {
-            self.focus(next);
-        }
+        self.focus_mru_fallback(Some(id));
     }
 
     // ----- Alt-Tab -----
@@ -1751,17 +2000,26 @@ impl Wm {
         // (restored/forged model) append in snapshot order
         // instead of being unreachable by Alt-Tab. Minimized
         // windows stay in the order (commit restores them).
+        // Index once: order.contains + a window/monitor
+        // lookup per MRU/window entry was quadratic.
+        let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        for w in &self.windows {
+            by_id.entry(w.id).or_insert(w);
+        }
+        let mut shown: HashMap<u64, u64> = HashMap::new();
+        for m in &self.monitors {
+            shown.entry(m.id).or_insert(m.workspace);
+        }
         let in_scope = |w: &Window| {
             !current_workspace_only
                 || w.sticky
-                || self
-                    .monitor(w.monitor)
-                    .is_some_and(|m| m.workspace == w.workspace)
+                || shown.get(&w.monitor).is_some_and(|ws| *ws == w.workspace)
         };
         let mut order: Vec<u64> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         for id in &self.mru {
-            if !order.contains(id) {
-                if let Some(w) = self.window(*id) {
+            if seen.insert(*id) {
+                if let Some(w) = by_id.get(id) {
                     if in_scope(w) {
                         order.push(*id);
                     }
@@ -1769,10 +2027,11 @@ impl Wm {
             }
         }
         for w in &self.windows {
-            if !order.contains(&w.id) && in_scope(w) {
+            if !seen.contains(&w.id) && in_scope(w) {
                 // Skip a duplicate record whose first record
                 // was out of scope: one id, one verdict.
-                if self.window(w.id).is_some_and(|first| in_scope(first)) {
+                if by_id.get(&w.id).is_some_and(|first| in_scope(first)) {
+                    seen.insert(w.id);
                     order.push(w.id);
                 }
             }
@@ -2789,5 +3048,214 @@ mod resume1_tests {
         );
         let r = cascade_rect(Geo::new(0, 0, 100, 100), usize::MAX, 10, 10);
         assert!(r.x >= 0 && r.y >= 0);
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+
+    fn ext(id: u64, workspace: u64, monitor: u64) -> ExternalWindow {
+        ExternalWindow {
+            id,
+            title: "host".into(),
+            app: "host".into(),
+            workspace,
+            monitor,
+            rect: None,
+            sticky: false,
+            urgent: false,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+        }
+    }
+
+    #[test]
+    fn wm3_caps_and_duplicate_names_refused() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let mon = wm.primary_monitor().unwrap().id;
+        // Duplicate sanitised workspace names, any case.
+        assert!(wm.create_workspace("1").is_err());
+        let code = wm.create_workspace("Code").unwrap();
+        assert!(wm.create_workspace("code").is_err());
+        assert!(wm.rename_workspace(code, "1").is_err());
+        assert!(wm.rename_workspace(code, "CODE").is_ok());
+        // Duplicate monitor name refused with the 0 sentinel,
+        // and nothing changes.
+        let before = wm.monitors.len();
+        assert_eq!(
+            wm.add_monitor(
+                "primary display (model)",
+                Geo::new(0, 0, 800, 600),
+                Geo::new(0, 0, 800, 600),
+                1000,
+                false,
+                ws
+            ),
+            0
+        );
+        assert_eq!(wm.monitors.len(), before);
+        // Empty monitor names get distinct generated names.
+        let m1 = wm.add_monitor(
+            "",
+            Geo::new(0, 0, 800, 600),
+            Geo::new(0, 0, 800, 600),
+            1000,
+            false,
+            ws,
+        );
+        let m2 = wm.add_monitor(
+            "",
+            Geo::new(0, 0, 800, 600),
+            Geo::new(0, 0, 800, 600),
+            1000,
+            false,
+            ws,
+        );
+        assert!(m1 != 0 && m2 != 0 && m1 != m2);
+        assert_ne!(wm.monitor(m1).unwrap().name, wm.monitor(m2).unwrap().name);
+        // Window cap: new refused, existing external update allowed.
+        let id = wm.add_window("A", "a", ws, mon).unwrap();
+        let template = wm.window(id).unwrap().clone();
+        while wm.windows.len() < MAX_WINDOWS {
+            let mut w = template.clone();
+            w.id = 10_000 + wm.windows.len() as u64;
+            wm.windows.push(w);
+        }
+        assert!(wm.add_window("B", "b", ws, mon).is_err());
+        assert!(!wm.upsert_external_window(ext(999_999, ws, mon)));
+        let mut update = ext(id, ws, mon);
+        update.title = "updated".into();
+        assert!(wm.upsert_external_window(update));
+        assert_eq!(wm.window(id).unwrap().title, "updated");
+        // Monitor cap.
+        let mtemplate = wm.monitors[0].clone();
+        while wm.monitors.len() < MAX_MONITORS {
+            let mut m = mtemplate.clone();
+            m.id = 20_000 + wm.monitors.len() as u64;
+            m.name = format!("M{}", m.id);
+            wm.monitors.push(m);
+        }
+        assert_eq!(
+            wm.add_monitor(
+                "one more",
+                Geo::new(0, 0, 800, 600),
+                Geo::new(0, 0, 800, 600),
+                1000,
+                false,
+                ws
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn wm3_upsert_restore_focus_fallback_and_retile() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let ws2 = wm.create_workspace("2").unwrap();
+        let mon = wm.primary_monitor().unwrap().id;
+        let a = wm.add_window("A", "a", ws, mon).unwrap();
+        let b = wm.add_window("B", "b", ws, mon).unwrap();
+        let b_width_before = wm.window(b).unwrap().rect.w;
+        // Moving a out via external upsert retiles b to full width.
+        assert!(wm.upsert_external_window(ext(a, ws2, mon)));
+        assert!(wm.window(b).unwrap().rect.w > b_width_before);
+        assert!(wm.upsert_external_window(ext(a, ws, mon)));
+        // Focused-then-minimized falls back, not just clears.
+        wm.focus(b);
+        wm.focus(a);
+        let mut min = ext(a, ws, mon);
+        min.minimized = true;
+        assert!(wm.upsert_external_window(min));
+        assert_eq!(wm.focused, Some(b));
+        // Entering maximized remembers the normal rect;
+        // staying maximized preserves it.
+        let normal = Geo::new(10, 10, 400, 300);
+        {
+            let w = wm.window_mut(a).unwrap();
+            w.state = WindowState::Normal;
+            w.rect = normal;
+            w.restore_rect = normal;
+        }
+        let area = wm.monitor(mon).unwrap().work_area;
+        let mut max = ext(a, ws, mon);
+        max.maximized = true;
+        max.rect = Some(area);
+        assert!(wm.upsert_external_window(max.clone()));
+        assert_eq!(wm.window(a).unwrap().restore_rect, normal);
+        assert!(wm.upsert_external_window(max));
+        assert_eq!(wm.window(a).unwrap().restore_rect, normal);
+        // Refused records report false.
+        assert!(!wm.upsert_external_window(ext(0, ws, mon)));
+    }
+
+    #[test]
+    fn wm3_monitor_move_remove_and_set_floating_geometry() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let ws2 = wm.create_workspace("2").unwrap();
+        let mon = wm.primary_monitor().unwrap().id;
+        let mon2 = wm.add_monitor(
+            "Second",
+            Geo::new(1920, 0, 1280, 720),
+            Geo::new(1920, 0, 1280, 680),
+            1000,
+            false,
+            ws2,
+        );
+        assert!(mon2 != 0);
+        let id = wm.add_window("A", "a", ws, mon).unwrap();
+        wm.set_state(id, WindowState::Maximized).unwrap();
+        wm.move_window_to_monitor(id, mon2).unwrap();
+        assert_eq!(
+            wm.window(id).unwrap().rect,
+            wm.monitor(mon2).unwrap().work_area
+        );
+        // Target monitor showing a missing workspace: refused whole.
+        wm.monitors
+            .iter_mut()
+            .find(|m| m.id == mon)
+            .unwrap()
+            .workspace = 999_999;
+        assert!(wm.move_window_to_monitor(id, mon).is_err());
+        assert_eq!(wm.window(id).unwrap().monitor, mon2);
+        wm.monitors
+            .iter_mut()
+            .find(|m| m.id == mon)
+            .unwrap()
+            .workspace = ws;
+        // Removing mon2 resizes the maximized window to primary.
+        wm.remove_monitor(mon2).unwrap();
+        assert_eq!(
+            wm.window(id).unwrap().rect,
+            wm.monitor(mon).unwrap().work_area
+        );
+        // set_floating on maximized restores the restore rect.
+        let restore = Geo::new(50, 50, 500, 400);
+        wm.window_mut(id).unwrap().restore_rect = restore;
+        wm.set_floating(id, true).unwrap();
+        let w = wm.window(id).unwrap();
+        assert_eq!(w.state, WindowState::Normal);
+        assert_eq!(w.rect, restore);
+    }
+
+    #[test]
+    fn wm3_retile_reports_placed_past_tile_cap() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let mon = wm.primary_monitor().unwrap().id;
+        let id = wm.add_window("A", "a", ws, mon).unwrap();
+        let template = wm.window(id).unwrap().clone();
+        for i in 0..600u64 {
+            let mut w = template.clone();
+            w.id = 30_000 + i;
+            wm.windows.push(w);
+        }
+        assert_eq!(wm.retile(ws), MAX_TILES);
+        assert_eq!(wm.retile(999_999), 0);
     }
 }

@@ -253,63 +253,117 @@ fn bool_tag(b: bool) -> &'static str {
 
 /// Serialize the whole WM model. Deterministic order
 /// (workspaces, monitors, windows, then focus/MRU/z) so a
-/// save/load/save cycle is byte-stable.
+/// save/load/save cycle is byte-stable for a clean model.
+///
+/// Output is capped and sanitised like `save_wm` preflight
+/// demands: counts are truncated to the restore caps, ids
+/// are deduplicated across kinds (first wins) and invalid
+/// ids dropped, labels are sanitised to their caps, and
+/// geometry/scale/layout values are clamped to the ranges
+/// restore accepts — a forged model cannot make this emit
+/// an unbounded or unloadable session. (`save_wm` is
+/// stricter: it refuses such a model instead of truncating.)
 pub fn serialize_wm(wm: &Wm) -> String {
+    let valid_id = |id: u64| id > 0 && id < u64::MAX - 1_000_000;
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut out = String::from(WM_SESSION_HEADER);
     out.push('\n');
     out.push_str(&format!(
         "policy\t{}\nlayout\t{}\t{}\t{}\t{}\n",
         policy_tag(wm.focus_policy),
-        wm.layout_cfg.gap,
-        wm.layout_cfg.outer_gap,
-        wm.layout_cfg.master_ratio_milli,
-        wm.layout_cfg.master_count
+        wm.layout_cfg.gap.clamp(0, 64),
+        wm.layout_cfg.outer_gap.clamp(0, 64),
+        wm.layout_cfg.master_ratio_milli.clamp(100, 900),
+        wm.layout_cfg.master_count.clamp(1, 8)
     ));
-    for ws in &wm.workspaces {
+    let mut ws_ids: Vec<u64> = Vec::new();
+    for ws in wm.workspaces.iter().take(MAX_WORKSPACES) {
+        if !valid_id(ws.id) || !seen.insert(ws.id) {
+            continue;
+        }
+        ws_ids.push(ws.id);
+        let name = sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS);
+        let name = if name.is_empty() {
+            format!("{}", ws_ids.len())
+        } else {
+            name
+        };
         out.push_str(&format!(
             "workspace\t{}\t{}\t{}\n",
             ws.id,
-            esc(&ws.name),
+            esc(&name),
             ws.layout.label()
         ));
     }
-    for m in &wm.monitors {
+    let mut mon_ids: Vec<u64> = Vec::new();
+    for m in wm.monitors.iter().take(MAX_RESTORED_MONITORS) {
+        if !valid_id(m.id) || !seen.insert(m.id) {
+            continue;
+        }
+        mon_ids.push(m.id);
+        let name = sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS);
         out.push_str(&format!(
             "monitor\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             m.id,
-            esc(&m.name),
-            geo_fields(m.rect),
-            geo_fields(m.work_area),
-            m.scale_milli,
+            esc(if name.is_empty() { "Display" } else { &name }),
+            geo_fields(m.rect.sanitized()),
+            geo_fields(m.work_area.sanitized()),
+            m.scale_milli.clamp(250, 4000),
             bool_tag(m.primary),
-            m.workspace
+            if ws_ids.contains(&m.workspace) {
+                m.workspace
+            } else {
+                ws_ids.first().copied().unwrap_or(1)
+            }
         ));
     }
-    for w in &wm.windows {
+    let mut win_ids: Vec<u64> = Vec::new();
+    for w in wm.windows.iter().take(MAX_RESTORED_WINDOWS) {
+        if !valid_id(w.id) || !seen.insert(w.id) {
+            continue;
+        }
+        win_ids.push(w.id);
         out.push_str(&format!(
             "window\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             w.id,
-            esc(&w.title),
-            esc(&w.app),
-            w.workspace,
-            w.monitor,
+            esc(&sanitize_display_text(&w.title, MAX_TITLE_CHARS)),
+            esc(&sanitize_display_text(&w.app, MAX_APP_CHARS)),
+            if ws_ids.contains(&w.workspace) {
+                w.workspace
+            } else {
+                ws_ids.first().copied().unwrap_or(1)
+            },
+            if mon_ids.contains(&w.monitor) {
+                w.monitor
+            } else {
+                mon_ids.first().copied().unwrap_or(1)
+            },
             state_tag(w.state),
-            state_tag(w.prev_state),
+            state_tag(if w.prev_state == WindowState::Minimized {
+                WindowState::Normal
+            } else {
+                w.prev_state
+            }),
             placement_tag(w.placement),
-            geo_fields(w.rect),
-            geo_fields(w.restore_rect),
-            w.min_w,
-            w.min_h,
+            geo_fields(w.rect.sanitized()),
+            geo_fields(w.restore_rect.sanitized()),
+            w.min_w.clamp(0, MAX_COORDINATE),
+            w.min_h.clamp(0, MAX_COORDINATE),
             bool_tag(w.always_on_top),
             bool_tag(w.sticky),
             bool_tag(w.urgent)
         ));
     }
-    if let Some(f) = wm.focused {
+    if let Some(f) = wm.focused.filter(|id| win_ids.contains(id)) {
         out.push_str(&format!("focused\t{f}\n"));
     }
     let ids = |v: &[u64]| {
+        let mut emitted: std::collections::HashSet<u64> = std::collections::HashSet::new();
         v.iter()
+            .take(8192)
+            .copied()
+            .filter(|id| win_ids.contains(id) && emitted.insert(*id))
+            .take(MAX_RESTORED_WINDOWS)
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(",")
@@ -901,42 +955,168 @@ fn parse_ids(s: &str) -> Option<Vec<u64>> {
 /// well under this); anything larger is planted/corrupt.
 pub const MAX_SESSION_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Refuse if any existing ancestor component of `path`
+/// (including `path` itself) is a symlink. Checking only the
+/// immediate parent let a symlinked grandparent redirect the
+/// session/render wherever it points. Nonexistent components
+/// are skipped (the caller re-checks after creating them).
+/// Honest cost: legitimately symlinked ancestors (macOS
+/// `/tmp` -> `/private/tmp`, a symlinked `$HOME`) are refused
+/// too — name the real path instead.
+pub(crate) fn refuse_symlinked_ancestors(path: &Path) -> std::io::Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(md) = std::fs::symlink_metadata(ancestor) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "path ancestor {} is a symlink; refusing",
+                        ancestor.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn splitmix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn unpredictable_u64(seed: u64) -> u64 {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            return u64::from_le_bytes(bytes) ^ seed;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    splitmix(nanos ^ seed ^ (std::process::id() as u64).rotate_left(32))
+}
+
+/// Preflight: refuse anything restore would drop, clamp,
+/// sanitise or repair, so save never reports success for a
+/// session that loads back smaller or different. The
+/// explicit checks run before serializing (bounded scans:
+/// sanitising is capped, equality fails on length first);
+/// a serialize->deserialize roundtrip is the backstop.
+fn validate_for_save(wm: &Wm) -> std::io::Result<()> {
+    let refuse = |what: &str| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("session {what}; refusing to save a session that would not load back intact"),
+        ))
+    };
+    if wm.workspaces.is_empty() || wm.monitors.is_empty() {
+        return refuse("has no workspace or no monitor");
+    }
+    if wm.workspaces.len() > MAX_WORKSPACES
+        || wm.monitors.len() > MAX_RESTORED_MONITORS
+        || wm.windows.len() > MAX_RESTORED_WINDOWS
+        || wm.mru.len() > MAX_RESTORED_WINDOWS
+        || wm.z_order.len() > MAX_RESTORED_WINDOWS
+    {
+        return refuse("exceeds restore caps");
+    }
+    let cfg = wm.layout_cfg;
+    if !(0..=64).contains(&cfg.gap)
+        || !(0..=64).contains(&cfg.outer_gap)
+        || !(100..=900).contains(&cfg.master_ratio_milli)
+        || !(1..=8).contains(&cfg.master_count)
+    {
+        return refuse("layout config is outside restore ranges");
+    }
+    let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for id in wm
+        .workspaces
+        .iter()
+        .map(|w| w.id)
+        .chain(wm.monitors.iter().map(|m| m.id))
+        .chain(wm.windows.iter().map(|w| w.id))
+    {
+        if id == 0 || id >= u64::MAX - 1_000_000 || !ids.insert(id) {
+            return refuse("has a zero, near-max or duplicate id");
+        }
+    }
+    let ws_ids: std::collections::HashSet<u64> = wm.workspaces.iter().map(|w| w.id).collect();
+    let mon_ids: std::collections::HashSet<u64> = wm.monitors.iter().map(|m| m.id).collect();
+    let win_ids: std::collections::HashSet<u64> = wm.windows.iter().map(|w| w.id).collect();
+    for ws in &wm.workspaces {
+        if ws.name.is_empty()
+            || sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS) != ws.name
+        {
+            return refuse("workspace name is empty or over-cap/unsanitised");
+        }
+    }
+    if wm.monitors.iter().filter(|m| m.primary).count() != 1 {
+        return refuse("does not have exactly one primary monitor");
+    }
+    let mut shown: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for m in &wm.monitors {
+        if m.name.is_empty() || sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS) != m.name {
+            return refuse("monitor name is empty or over-cap/unsanitised");
+        }
+        if !ws_ids.contains(&m.workspace) || !shown.insert(m.workspace) {
+            return refuse("monitor shows a missing or already-shown workspace");
+        }
+        if !m.rect.is_plausible()
+            || !m.work_area.is_plausible()
+            || !(250..=4000).contains(&m.scale_milli)
+        {
+            return refuse("monitor geometry/scale is outside restore ranges");
+        }
+    }
+    for w in &wm.windows {
+        if sanitize_display_text(&w.title, MAX_TITLE_CHARS) != w.title
+            || sanitize_display_text(&w.app, MAX_APP_CHARS) != w.app
+        {
+            return refuse("window title/app is over-cap/unsanitised");
+        }
+        if !ws_ids.contains(&w.workspace) || !mon_ids.contains(&w.monitor) {
+            return refuse("window references a missing workspace/monitor");
+        }
+        if !w.rect.is_plausible()
+            || !w.restore_rect.is_plausible()
+            || !(0..=MAX_COORDINATE).contains(&w.min_w)
+            || !(0..=MAX_COORDINATE).contains(&w.min_h)
+            || w.prev_state == WindowState::Minimized
+        {
+            return refuse("window geometry/state is outside restore ranges");
+        }
+    }
+    for list in [&wm.mru, &wm.z_order] {
+        let set: std::collections::HashSet<u64> = list.iter().copied().collect();
+        if list.len() != wm.windows.len() || set != win_ids {
+            return refuse("MRU/z-order is not exactly the window set");
+        }
+    }
+    if let Some(id) = wm.focused {
+        match wm.windows.iter().find(|w| w.id == id) {
+            Some(w) if wm.is_visible(w) && !w.urgent => {}
+            _ => return refuse("focus dangles or rests on a hidden/minimized/urgent window"),
+        }
+    }
+    Ok(())
+}
+
 pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     use std::io::Write;
     // Never report success for a session load_wm would refuse
-    // whole as oversized: check before touching the old file.
-    // Preflight everything restore would truncate/drop, so
-    // save never reports success for a session that loads
-    // back smaller; also bound field lengths before
-    // serializing (huge forged titles allocated whole) and
-    // refuse raw control/format text the esc format would
-    // persist verbatim.
-    let bad_text = |t: &str| {
-        t.len() > 8192
-            || t.chars()
-                .any(|c| (c.is_control() && c != '\t') || crate::rules::is_format_char(c))
-    };
-    if wm.workspaces.len() > MAX_WORKSPACES
-        || wm.mru.len() > MAX_RESTORED_WINDOWS
-        || wm.z_order.len() > MAX_RESTORED_WINDOWS
-        || wm.workspaces.iter().any(|w| bad_text(&w.name))
-        || wm.monitors.iter().any(|m| bad_text(&m.name))
-        || wm
-            .windows
-            .iter()
-            .any(|w| bad_text(&w.title) || bad_text(&w.app))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "session exceeds restore caps or carries unpersistable text; refusing to save",
-        ));
-    }
-    if wm.windows.len() > MAX_RESTORED_WINDOWS || wm.monitors.len() > MAX_RESTORED_MONITORS {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "session exceeds restore caps; refusing to save an unloadable session",
-        ));
-    }
+    // whole as oversized or load back smaller: preflight
+    // before touching the old file.
+    validate_for_save(wm)?;
     let text = serialize_wm(wm);
     if text.len() as u64 > MAX_SESSION_BYTES {
         return Err(std::io::Error::new(
@@ -947,46 +1127,48 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
             ),
         ));
     }
+    let (back, report) = deserialize_wm(&text);
+    if !report.is_clean() || serialize_wm(&back) != text {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session would not round-trip intact; refusing to save",
+        ));
+    }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        // Refuse a symlinked config dir: the session file's
-        // parent is our data dir, and create_dir_all + rename
-        // through a link there writes the session wherever it
-        // points, not where the caller named. Ancestors above
-        // the config dir may legitimately be symlinks (macOS
-        // /tmp -> /private/tmp, symlinked $HOME or
-        // ~/.local/share), so the check is scoped to the
-        // config dir itself; anything below it is the parent
-        // of a deeper session path and is checked the same
-        // way. Residual TOCTOU: the config dir could still be
-        // swapped for a symlink between this check and the
-        // rename by someone with write access to its parent;
-        // the create-new temp + rename below at least never
-        // follows a symlinked final file.
-        if let Ok(md) = std::fs::symlink_metadata(parent) {
-            if md.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("session parent {} is a symlink; refusing", parent.display()),
-                ));
-            }
-        }
+        // Refuse a symlinked ancestor anywhere above the
+        // session file, not just the immediate parent, and
+        // re-check after create_dir_all. Residual TOCTOU: an
+        // ancestor could still be swapped between check and
+        // rename by someone with write access above it; the
+        // create-new temp + rename at least never follows a
+        // symlinked final file.
+        refuse_symlinked_ancestors(parent)?;
         std::fs::create_dir_all(parent)?;
+        refuse_symlinked_ancestors(parent)?;
     }
-    // Unpredictable create-new temp (0600 on Unix): a
-    // predictable `session.tmp` let a pre-planted symlink
-    // redirect the write onto a victim file before rename.
-    let stem = path
+    // Short, unpredictable create-new temp (0600 on Unix):
+    // a predictable `session.tmp` let a pre-planted symlink
+    // redirect the write, and embedding the full file name
+    // overflowed NAME_MAX for long session names. Fixed-size
+    // hashed name instead.
+    let stem_hash = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "session".into());
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|n| {
+            n.to_string_lossy()
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |a, b| {
+                    (a ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+                })
+        })
         .unwrap_or(0);
     let mut last_err = None;
-    for attempt in 0..16u32 {
-        let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{attempt}", std::process::id());
+    for attempt in 0..16u64 {
+        let tmp_name = format!(
+            ".crabby-wm-{:016x}-{:016x}.tmp",
+            splitmix(stem_hash ^ attempt),
+            unpredictable_u64(stem_hash ^ attempt.rotate_left(29))
+        );
         let tmp = parent
             .map(|p| p.join(&tmp_name))
             .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
@@ -1031,7 +1213,32 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
     // Bounded, no-follow, regular-file only: a planted huge
     // file or symlink/FIFO must not be slurped or block at
     // shell startup; oversized refuses whole (fresh default).
+    // A symlinked ancestor component refuses too, as (on
+    // Unix) does a group/other-writable or foreign-owned
+    // session file: whoever could write it could forge the
+    // restored desktop.
     use std::io::Read;
+    let corrupt = || {
+        (
+            Wm::new(),
+            RestoreReport {
+                dropped_lines: 1,
+                ..RestoreReport::default()
+            },
+        )
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if refuse_symlinked_ancestors(parent).is_err() {
+            return corrupt();
+        }
+    }
+    // Final component: symlink refusal on every platform,
+    // not only where O_NOFOLLOW exists.
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            return corrupt();
+        }
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1043,15 +1250,6 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
         let flags = 0x0100 | 0x0004;
         options.custom_flags(flags);
     }
-    let corrupt = || {
-        (
-            Wm::new(),
-            RestoreReport {
-                dropped_lines: 1,
-                ..RestoreReport::default()
-            },
-        )
-    };
     let mut file = match options.open(path) {
         Ok(f) => f,
         // Missing is a clean fresh start; any other open
@@ -1062,7 +1260,29 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
         Err(_) => return corrupt(),
     };
     match file.metadata() {
-        Ok(md) if md.is_file() && md.len() <= MAX_SESSION_BYTES => {}
+        Ok(md) if md.is_file() && md.len() <= MAX_SESSION_BYTES => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if md.mode() & 0o022 != 0 {
+                    return corrupt();
+                }
+                // Owner check where the effective uid is
+                // readable without libc (/proc on Linux);
+                // elsewhere the mode check still applies.
+                if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                    if let Some(euid) = status.lines().find_map(|l| {
+                        l.strip_prefix("Uid:")
+                            .and_then(|rest| rest.split_whitespace().nth(1))
+                            .and_then(|v| v.parse::<u32>().ok())
+                    }) {
+                        if md.uid() != euid {
+                            return corrupt();
+                        }
+                    }
+                }
+            }
+        }
         _ => return corrupt(),
     }
     let mut buf = Vec::new();
@@ -1097,22 +1317,39 @@ pub struct WorkspaceCard {
 }
 
 pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
+    // Caps before building: one pass over a bounded window
+    // prefix for counts, never windows_on per workspace over
+    // a forged model.
+    let windows = &wm.windows[..wm.windows.len().min(8192)];
+    let mut counts: std::collections::HashMap<u64, (usize, usize)> =
+        std::collections::HashMap::new();
+    for w in windows {
+        let e = counts.entry(w.workspace).or_default();
+        e.0 += 1;
+        if w.urgent {
+            e.1 += 1;
+        }
+    }
+    let active: std::collections::HashSet<u64> =
+        wm.monitors.iter().take(8192).map(|m| m.workspace).collect();
+    let focused = wm
+        .focused
+        .and_then(|id| windows.iter().find(|w| w.id == id));
     wm.workspaces
         .iter()
+        .take(MAX_WORKSPACES)
         .map(|ws| {
-            let wins = wm.windows_on(ws.id);
+            let (window_count, urgent_count) = counts.get(&ws.id).copied().unwrap_or_default();
             WorkspaceCard {
                 workspace: ws.id,
                 name: sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
                 layout: ws.layout,
-                window_count: wins.len(),
-                urgent_count: wins.iter().filter(|w| w.urgent).count(),
-                focused_title: wm
-                    .focused
-                    .and_then(|id| wm.window(id))
+                window_count,
+                urgent_count,
+                focused_title: focused
                     .filter(|w| w.workspace == ws.id)
                     .map(|w| sanitize_display_text(&w.title, crate::shell::MAX_LABEL_CHARS)),
-                active: wm.monitors.iter().any(|m| m.workspace == ws.id),
+                active: active.contains(&ws.id),
             }
         })
         .collect()
@@ -1131,13 +1368,18 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     }
     // Forged MRU duplicates/dangling ids are one/no window
     // (proof23), and matching is against the sanitised
-    // label the user actually sees.
+    // label the user actually sees. Inputs are capped
+    // before the walk and lookups go through an index.
+    let windows = &wm.windows[..wm.windows.len().min(8192)];
+    let win_by_id: std::collections::HashMap<u64, &Window> =
+        windows.iter().map(|w| (w.id, w)).collect();
     let mut seen = std::collections::HashSet::new();
     wm.mru
         .iter()
+        .take(4096)
         .copied()
         .filter(|id| seen.insert(*id))
-        .filter(|id| match wm.window(*id) {
+        .filter(|id| match win_by_id.get(id) {
             Some(w) => {
                 q.is_empty()
                     || sanitize_display_text(&w.title, MAX_TITLE_CHARS)
@@ -1149,6 +1391,7 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
             }
             None => false,
         })
+        .take(MAX_RESTORED_WINDOWS)
         .collect()
 }
 
@@ -1476,7 +1719,9 @@ mod proof9_tests {
             w.title = "t".repeat(600);
             wm.windows.push(w);
         }
-        assert!(serialize_wm(&wm).len() as u64 > MAX_SESSION_BYTES);
+        // WM3: serialize_wm itself is bounded for forged models;
+        // save_wm still refuses the oversize model whole.
+        assert!(serialize_wm(&wm).len() as u64 <= MAX_SESSION_BYTES);
         assert!(save_wm(&wm, &path).is_err(), "unloadable session saved Ok");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous-good");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1496,11 +1741,12 @@ mod proof9_tests {
     }
     #[cfg(unix)]
     #[test]
-    fn proof9r_save_allows_symlinked_ancestor_above_config_dir() {
-        // Legit setups symlink ancestors above our data dir
-        // (macOS /tmp -> /private/tmp, symlinked $HOME or
-        // ~/.local/share): only the config dir itself (the
-        // session file's parent) and below are checked.
+    fn proof9r_save_refuses_symlinked_ancestor_above_config_dir() {
+        // WM3: the ancestor walk refuses a symlinked
+        // component anywhere above the session file, not
+        // just the immediate parent — a link higher up
+        // redirects the write just the same. (Legitimately
+        // symlinked ancestors must name the real path.)
         let dir = tmpdir("linkancestor");
         let real = dir.join("real");
         let config = real.join("crabby-shell");
@@ -1508,15 +1754,13 @@ mod proof9_tests {
         let link = dir.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let wm = crate::model::demo_wm();
-        save_wm(&wm, &link.join("crabby-shell").join("session.txt")).unwrap();
+        assert!(save_wm(&wm, &link.join("crabby-shell").join("session.txt")).is_err());
+        assert!(!config.join("session.txt").exists());
+        // The real path still saves and loads.
+        save_wm(&wm, &config.join("session.txt")).unwrap();
         assert!(config.join("session.txt").exists());
-        // A symlinked component at/below the config dir (here
-        // the session's immediate parent inside it) refuses.
-        let victim = dir.join("victim");
-        std::fs::create_dir_all(&victim).unwrap();
-        std::os::unix::fs::symlink(&victim, config.join("sub")).unwrap();
-        assert!(save_wm(&wm, &config.join("sub").join("session.txt")).is_err());
-        assert!(!victim.join("session.txt").exists());
+        let (_back, report) = load_wm(&link.join("crabby-shell").join("session.txt"));
+        assert!(!report.is_clean(), "load through symlinked ancestor");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1792,6 +2036,108 @@ mod wm2_tests {
         let mut wm = crate::model::demo_wm();
         wm.windows[0].title = "evil\u{1b}[2J".into();
         assert!(save_wm(&wm, &path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-wm3-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn wm3_save_preflight_refuses_what_would_load_back_smaller() {
+        let dir = tmpdir("preflight");
+        let path = dir.join("session.txt");
+        std::fs::write(&path, "previous-good").unwrap();
+        let cases: Vec<Box<dyn Fn(&mut Wm)>> = vec![
+            Box::new(|wm: &mut Wm| wm.windows[1].id = wm.windows[0].id), // duplicate
+            Box::new(|wm: &mut Wm| wm.windows[0].id = 0),                // zero
+            Box::new(|wm: &mut Wm| wm.focused = Some(999_999)),          // dangling focus
+            Box::new(|wm: &mut Wm| wm.mru.push(999_999)),                // dangling MRU
+            Box::new(|wm: &mut Wm| {
+                wm.z_order.pop();
+            }), // missing z
+            Box::new(|wm: &mut Wm| wm.windows[0].title = "t".repeat(300)), // over-cap title
+            Box::new(|wm: &mut Wm| wm.workspaces[0].name = "w".repeat(100)),
+            Box::new(|wm: &mut Wm| wm.windows[0].workspace = 999_999), // dangling ref
+            Box::new(|wm: &mut Wm| wm.monitors[0].workspace = wm.monitors[1].workspace),
+        ];
+        for (i, mutate) in cases.into_iter().enumerate() {
+            let mut wm = crate::model::demo_wm();
+            mutate(&mut wm);
+            assert!(save_wm(&wm, &path).is_err(), "case {i} saved");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous-good");
+        }
+        // The intact demo model still saves and round-trips.
+        save_wm(&crate::model::demo_wm(), &path).unwrap();
+        let (_back, report) = load_wm(&path);
+        assert!(report.is_clean(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn wm3_serialize_caps_forged_model() {
+        let mut wm = crate::model::demo_wm();
+        let proto = wm.windows[0].clone();
+        for i in 0..5000u64 {
+            let mut w = proto.clone();
+            w.id = 700_000 + i;
+            w.title = "x".repeat(10_000);
+            wm.windows.push(w);
+            wm.mru.push(700_000 + i);
+        }
+        let text = serialize_wm(&wm);
+        assert!(
+            text.len() as u64 <= MAX_SESSION_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        let (back, _report) = deserialize_wm(&text);
+        assert!(back.windows.len() <= MAX_RESTORED_WINDOWS);
+        assert!(back
+            .windows
+            .iter()
+            .all(|w| w.title.chars().count() <= MAX_TITLE_CHARS));
+    }
+    #[test]
+    fn wm3_save_long_filename_and_overview_filter_caps() {
+        let dir = tmpdir("longname");
+        let path = dir.join(format!("{}.txt", "s".repeat(240)));
+        save_wm(&crate::model::demo_wm(), &path).unwrap();
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Overview/filter stay capped on a forged model.
+        let mut wm = crate::model::demo_wm();
+        let proto = wm.windows[0].clone();
+        for i in 0..5000u64 {
+            let mut w = proto.clone();
+            w.id = 800_000 + i;
+            wm.windows.push(w);
+            wm.mru.push(800_000 + i);
+        }
+        assert!(workspace_overview(&wm).len() <= MAX_WORKSPACES);
+        assert!(alt_tab_filter(&wm, "").len() <= MAX_RESTORED_WINDOWS);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn wm3_load_refuses_group_writable_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("mode");
+        let path = dir.join("session.txt");
+        save_wm(&crate::model::demo_wm(), &path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(!report.is_clean(), "group/other-writable session loaded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -376,12 +376,14 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     let max_x = area.right() - w;
     let max_y = area.bottom() - h;
     let mut candidates: Vec<(i32, i32)> = Vec::new();
+    let mut seen_candidates: std::collections::HashSet<(i32, i32)> =
+        std::collections::HashSet::new();
     let mut push = |x: i32, y: i32| {
         let c = (
             x.clamp(area.x, max_x.max(area.x)),
             y.clamp(area.y, max_y.max(area.y)),
         );
-        if !candidates.contains(&c) {
+        if seen_candidates.insert(c) {
             candidates.push(c);
         }
     };
@@ -553,12 +555,25 @@ pub fn raise_within_layer(
     overrides: &[(u64, StackLayer)],
     id: u64,
 ) -> Vec<u64> {
+    // Index once: filtering `current` with a linear window
+    // search per entry was quadratic.
+    let valid: std::collections::HashSet<u64> = windows.iter().map(|w| w.id).collect();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut order: Vec<u64> = current
         .iter()
         .copied()
-        .filter(|c| *c != id && windows.iter().any(|w| w.id == *c))
+        .filter(|c| *c != id && valid.contains(c) && seen.insert(*c))
         .collect();
-    if windows.iter().any(|w| w.id == id) {
+    // Windows missing from `current` must be ranked
+    // explicitly below the raised window: leaving them out
+    // gave them restack's top-of-layer rank, so a missing
+    // same-layer window ended up *above* the raised one.
+    for w in windows {
+        if w.id != id && seen.insert(w.id) {
+            order.push(w.id);
+        }
+    }
+    if valid.contains(&id) {
         order.push(id);
     }
     restack(windows, &order, overrides)
@@ -571,16 +586,26 @@ pub fn lower_within_layer(
     overrides: &[(u64, StackLayer)],
     id: u64,
 ) -> Vec<u64> {
+    let valid: std::collections::HashSet<u64> = windows.iter().map(|w| w.id).collect();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut order: Vec<u64> = Vec::with_capacity(current.len());
-    if windows.iter().any(|w| w.id == id) {
+    if valid.contains(&id) {
+        seen.insert(id);
         order.push(id);
     }
     order.extend(
         current
             .iter()
             .copied()
-            .filter(|c| *c != id && windows.iter().any(|w| w.id == *c)),
+            .filter(|c| *c != id && valid.contains(c) && seen.insert(*c)),
     );
+    // Missing windows keep restack's top-of-layer position,
+    // ranked explicitly after the current order.
+    for w in windows {
+        if seen.insert(w.id) {
+            order.push(w.id);
+        }
+    }
     restack(windows, &order, overrides)
 }
 
@@ -591,21 +616,30 @@ pub fn is_top_of_layer(
     overrides: &[(u64, StackLayer)],
     id: u64,
 ) -> bool {
-    let Some(w) = windows.iter().find(|w| w.id == id) else {
+    // Index once: a window+override search per order entry
+    // was quadratic. First occurrence wins for duplicates.
+    let mut by_id: std::collections::HashMap<u64, &Window> = std::collections::HashMap::new();
+    for w in windows {
+        by_id.entry(w.id).or_insert(w);
+    }
+    let mut override_map: std::collections::HashMap<u64, StackLayer> =
+        std::collections::HashMap::new();
+    for (oid, l) in overrides {
+        override_map.entry(*oid).or_insert(*l);
+    }
+    let Some(w) = by_id.get(&id) else {
         return false;
     };
-    let my_layer = overrides
-        .iter()
-        .find(|(oid, _)| *oid == id)
-        .map(|(_, l)| *l)
+    let my_layer = override_map
+        .get(&id)
+        .copied()
         .unwrap_or_else(|| layer_of(w));
     // Walk top-down; the first window of my layer decides.
     for oid in order.iter().rev() {
-        if let Some(other) = windows.iter().find(|w| w.id == *oid) {
-            let l = overrides
-                .iter()
-                .find(|(x, _)| x == oid)
-                .map(|(_, l)| *l)
+        if let Some(other) = by_id.get(oid) {
+            let l = override_map
+                .get(oid)
+                .copied()
                 .unwrap_or_else(|| layer_of(other));
             if l == my_layer {
                 return *oid == id;
@@ -700,26 +734,49 @@ pub fn focus_decision(
 /// visible window, else none. `mru` is front = most recent,
 /// matching `Wm::mru`.
 pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
-    let closing_ws = wm.window(closing).map(|w| w.workspace);
-    let usable =
-        |w: &Window| w.id != closing && w.state != WindowState::Minimized && wm.is_visible(w);
-    // Same workspace first, in MRU order.
-    for id in &wm.mru {
-        if let Some(w) = wm.window(*id) {
-            if usable(w) && (Some(w.workspace) == closing_ws || w.sticky) {
-                return Some(w.id);
-            }
-        }
+    // Index once: a window+monitor lookup per MRU entry
+    // (twice) was quadratic.
+    let mut by_id: std::collections::HashMap<u64, &Window> = std::collections::HashMap::new();
+    for w in &wm.windows {
+        by_id.entry(w.id).or_insert(w);
     }
+    let mut shown: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for m in &wm.monitors {
+        shown.entry(m.id).or_insert(m.workspace);
+    }
+    let closing_ws = by_id.get(&closing).map(|w| w.workspace);
+    let usable = |w: &Window| {
+        w.id != closing
+            && w.state != WindowState::Minimized
+            && shown
+                .get(&w.monitor)
+                .is_some_and(|ws| w.sticky || *ws == w.workspace)
+    };
+    // Same workspace first, in MRU order; remember the
+    // first usable window anywhere as the second choice.
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut any: Option<u64> = None;
     for id in &wm.mru {
-        if let Some(w) = wm.window(*id) {
+        if !seen.insert(*id) {
+            continue;
+        }
+        if let Some(w) = by_id.get(id) {
             if usable(w) {
-                return Some(w.id);
+                if Some(w.workspace) == closing_ws || w.sticky {
+                    return Some(w.id);
+                }
+                if any.is_none() {
+                    any = Some(w.id);
+                }
             }
         }
     }
-    wm.visible_windows()
-        .into_iter()
+    if any.is_some() {
+        return any;
+    }
+    wm.z_order
+        .iter()
+        .filter_map(|id| by_id.get(id).copied())
         .find(|w| usable(w))
         .map(|w| w.id)
 }
@@ -1066,5 +1123,53 @@ mod proof170_tests {
         for l in StackLayer::ALL {
             assert_eq!(StackLayer::from_label(l.label()), Some(l));
         }
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm3_raise_missing_same_layer_window_stays_below() {
+        let mut wm = demo_wm();
+        // All Normal layer for a clean same-layer check.
+        for w in &mut wm.windows {
+            w.always_on_top = false;
+            if w.state == WindowState::Fullscreen {
+                w.state = WindowState::Normal;
+            }
+        }
+        let ids: Vec<u64> = wm.windows.iter().map(|w| w.id).collect();
+        let (raised, missing) = (ids[0], ids[1]);
+        // `missing` is absent from the current order.
+        let current: Vec<u64> = ids.iter().copied().filter(|id| *id != missing).collect();
+        let order = raise_within_layer(&wm.windows, &current, &[], raised);
+        assert_eq!(order.len(), ids.len());
+        assert_eq!(
+            *order.last().unwrap(),
+            raised,
+            "missing window above raised: {order:?}"
+        );
+        assert!(is_top_of_layer(&wm.windows, &order, &[], raised));
+        assert!(!is_top_of_layer(&wm.windows, &order, &[], missing));
+        let lowered = lower_within_layer(&wm.windows, &current, &[], raised);
+        assert_eq!(lowered[0], raised);
+        assert_eq!(lowered.len(), ids.len());
+    }
+
+    #[test]
+    fn wm3_focus_fallback_dedupes_forged_mru() {
+        let mut wm = demo_wm();
+        let focused = wm.focused.unwrap();
+        let other = wm
+            .visible_windows()
+            .iter()
+            .find(|w| w.id != focused)
+            .map(|w| w.id)
+            .unwrap();
+        wm.mru = vec![focused, focused, 999_999, other, other];
+        assert_eq!(focus_fallback(&wm, focused), Some(other));
     }
 }

@@ -30,6 +30,7 @@
 //! Where no real channel answers, the window model is
 //! exactly that: a model, and the UI says so.
 
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,24 +285,87 @@ fn drm_connected(status: &str) -> bool {
 }
 
 /// A /proc pid directory name: canonical decimal, >= 1.
+/// Linux `pid_max` tops out at 2^22 (4194304, seven
+/// digits), so longer names are not pids this scan may
+/// open — the old five-digit cap missed real pids on
+/// hosts with a raised `pid_max`.
 fn canonical_proc_pid(name: &str) -> bool {
-    canonical_number(name) && name != "0"
+    !name.is_empty()
+        && name.len() <= 7
+        && name.bytes().all(|b| b.is_ascii_digit())
+        && (name.len() == 1 || !name.starts_with('0'))
+        && name != "0"
+        && name.parse::<u32>().is_ok_and(|pid| pid <= 4_194_304)
 }
+
+/// Read at most `cap` bytes of a small host file.
+/// Returns the bytes plus whether the file held more:
+/// `comm`/`status` callers refuse truncated content
+/// outright, `modes` may still use a complete first
+/// line. An unbounded `read_to_string` on a hostile or
+/// pathological `/proc`/`/sys` entry must not allocate
+/// without limit.
+fn read_bounded(path: &Path, cap: usize) -> Option<(Vec<u8>, bool)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let truncated = bytes.len() > cap;
+    bytes.truncate(cap);
+    Some((bytes, truncated))
+}
+
+fn read_bounded_string(path: &Path, cap: usize) -> Option<String> {
+    let (bytes, truncated) = read_bounded(path, cap)?;
+    if truncated {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Caps for the small host files this probe reads.
+/// `comm` is at most TASK_COMM_LEN (16) plus newline and
+/// DRM `status` is one word; both get generous headroom.
+/// `modes` is a list, so it gets more, and only its
+/// first line is ever parsed.
+const MAX_COMM_BYTES: usize = 64;
+const MAX_STATUS_BYTES: usize = 64;
+const MAX_MODES_BYTES: usize = 16 * 1024;
+/// Entry/output caps so a flooded directory cannot make
+/// the probe scan or allocate without limit.
+const MAX_DRM_ENTRIES: usize = 4096;
+const MAX_DRM_OUTPUTS: usize = 256;
+const MAX_PROC_ENTRIES: usize = 1_000_000;
 
 fn read_drm(root: &Path) -> Vec<DrmOutput> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
         return out;
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(MAX_DRM_ENTRIES) {
+        if out.len() >= MAX_DRM_OUTPUTS {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         // card0-HDMI-A-1 style entries carry status/modes.
         if !valid_connector_name(&name) {
             continue;
         }
         let dir = entry.path();
-        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
-        let modes = std::fs::read_to_string(dir.join("modes")).unwrap_or_default();
+        let status = read_bounded_string(&dir.join("status"), MAX_STATUS_BYTES).unwrap_or_default();
+        // Only the first mode line is parsed; a modes list
+        // longer than the cap still yields it when that
+        // line itself is complete inside the cap.
+        let modes = match read_bounded(&dir.join("modes"), MAX_MODES_BYTES) {
+            Some((bytes, truncated)) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if truncated && !text.contains('\n') {
+                    String::new()
+                } else {
+                    text
+                }
+            }
+            None => String::new(),
+        };
         out.push(DrmOutput {
             connector: name,
             connected: drm_connected(&status),
@@ -313,20 +377,60 @@ fn read_drm(root: &Path) -> Vec<DrmOutput> {
     out
 }
 
+/// Owner uid of a `/proc/<pid>` directory, when the
+/// platform exposes it. The directory (not `comm`) is
+/// stat'ed: its ownership is the process's real uid.
+#[cfg(unix)]
+fn owner_uid(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|md| md.uid())
+}
+
+#[cfg(not(unix))]
+fn owner_uid(_path: &Path) -> Option<u32> {
+    None
+}
+
 fn scan_compositor(proc_root: &Path) -> Option<String> {
+    // Our own uid from /proc/self ownership; a compositor
+    // owned by this user is the session's compositor,
+    // while another user's same-named process (a second
+    // seat/session on a shared host) must not be reported
+    // as ours when an own-uid match exists.
+    scan_compositor_for_uid(proc_root, owner_uid(Path::new("/proc/self")))
+}
+
+fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<String> {
     let entries = std::fs::read_dir(proc_root).ok()?;
-    for entry in entries.flatten() {
+    let mut other_uid_match: Option<String> = None;
+    for entry in entries.flatten().take(MAX_PROC_ENTRIES) {
         let name = entry.file_name().to_string_lossy().to_string();
         if !canonical_proc_pid(&name) {
             continue;
         }
-        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-            if let Some(c) = known_compositor(&comm) {
+        let Some(comm) = read_bounded_string(&entry.path().join("comm"), MAX_COMM_BYTES) else {
+            continue;
+        };
+        let Some(c) = known_compositor(&comm) else {
+            continue;
+        };
+        match own_uid {
+            // No uid evidence available: first match wins,
+            // as before.
+            None => return Some(c.to_string()),
+            Some(uid) if owner_uid(&entry.path()) == Some(uid) => {
                 return Some(c.to_string());
+            }
+            // Another user's (or unstat'able) compositor:
+            // remember it, but keep scanning for our own.
+            Some(_) => {
+                if other_uid_match.is_none() {
+                    other_uid_match = Some(c.to_string());
+                }
             }
         }
     }
-    None
+    other_uid_match
 }
 
 /// Probe the real host. Read-only; safe anywhere.
@@ -587,5 +691,83 @@ mod proof22_tests {
         assert_eq!(kind, SessionKind::None);
         assert_eq!(display, None);
         assert_eq!(wayland, None);
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-wm-probe-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn pid_scan_covers_seven_digit_pids_within_pid_max() {
+        assert!(canonical_proc_pid("99999"));
+        assert!(canonical_proc_pid("100000"));
+        assert!(canonical_proc_pid("4194304"));
+        for bad in ["4194305", "9999999", "10000000", "0", "007"] {
+            assert!(!canonical_proc_pid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bounded_reads_refuse_oversized_comm_and_status() {
+        let root = temp_root("bounded");
+        // A 7-digit pid whose comm is a flood: bounded read
+        // refuses it instead of allocating/claiming it.
+        let pid = root.join("4194304");
+        std::fs::create_dir_all(&pid).unwrap();
+        std::fs::write(pid.join("comm"), "sway\n".repeat(10_000)).unwrap();
+        assert_eq!(scan_compositor_for_uid(&root, None), None);
+        // The same pid with an exact comm is found.
+        std::fs::write(pid.join("comm"), "sway\n").unwrap();
+        assert_eq!(
+            scan_compositor_for_uid(&root, None).as_deref(),
+            Some("sway")
+        );
+        // Oversized DRM status is not "connected"; an
+        // oversized modes list still yields its first line.
+        let drm = root.join("card0-HDMI-A-1");
+        std::fs::create_dir_all(&drm).unwrap();
+        std::fs::write(drm.join("status"), "connected\n".repeat(10_000)).unwrap();
+        let mut modes = "1920x1080\n".to_string();
+        modes.push_str(&"1280x720\n".repeat(10_000));
+        std::fs::write(drm.join("modes"), modes).unwrap();
+        let outputs = read_drm(&root);
+        assert_eq!(outputs.len(), 1);
+        assert!(!outputs[0].connected);
+        assert_eq!(outputs[0].mode, Some((1920, 1080)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compositor_scan_prefers_same_uid() {
+        let root = temp_root("uid");
+        for (pid, comm) in [("100", "sway\n"), ("200", "labwc\n")] {
+            let dir = root.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), comm).unwrap();
+        }
+        let own = owner_uid(&root).expect("temp dir has an owner");
+        // Both entries are own-uid here, so the scan returns
+        // one of them; with a foreign own-uid both are
+        // other-uid and the first remembered match is kept.
+        let found = scan_compositor_for_uid(&root, Some(own)).unwrap();
+        assert!(found == "sway" || found == "labwc", "{found}");
+        let foreign = scan_compositor_for_uid(&root, Some(own.wrapping_add(1))).unwrap();
+        assert!(foreign == "sway" || foreign == "labwc", "{foreign}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

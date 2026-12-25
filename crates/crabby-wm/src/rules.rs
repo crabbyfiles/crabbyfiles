@@ -54,23 +54,71 @@ pub(crate) fn is_format_char(c: char) -> bool {
         | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
+/// Most characters scanned for hostile text. A string
+/// longer than this is treated as hostile outright: the
+/// old scan stopped at the cap, so a control/format
+/// character past it spoofed past the check, while
+/// scanning a forged megabyte string whole is unbounded
+/// work. Every legitimate name/pattern is far shorter.
+const MAX_HOSTILE_SCAN_CHARS: usize = 8192;
+
 fn has_hostile_text(s: &str) -> bool {
-    s.chars()
-        .take(8192)
-        .any(|c| c.is_control() || is_format_char(c))
+    let mut chars = s.chars();
+    for _ in 0..MAX_HOSTILE_SCAN_CHARS {
+        match chars.next() {
+            Some(c) => {
+                if c.is_control() || is_format_char(c) {
+                    return true;
+                }
+            }
+            None => return false,
+        }
+    }
+    // Anything past the scan cap is hostile by length.
+    chars.next().is_some()
+}
+
+/// Rule name with control/format characters removed (as
+/// word separators, so stripping cannot join two words
+/// into a different name), whitespace collapsed, and
+/// length capped. Bounded scan.
+fn clean_rule_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for c in name.chars().take(1024) {
+        if c.is_control() || is_format_char(c) || c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            if chars >= MAX_RULE_NAME_CHARS {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= MAX_RULE_NAME_CHARS {
+            break;
+        }
+        out.push(c);
+        chars += 1;
+    }
+    out
 }
 
 /// Rule name as it may appear in matched lists / traces:
 /// control/format stripped, length capped, even when the rule
 /// was hand-built bypassing [`WindowRule::new`].
 fn display_rule_name(name: &str) -> String {
-    // Bound raw chars scanned: a forged name of millions of
-    // format chars was rescanned whole per trace field.
-    name.chars()
-        .take(1024)
-        .filter(|c| !c.is_control() && !is_format_char(*c))
-        .take(128)
-        .collect()
+    clean_rule_name(name)
+}
+
+/// True when `s` has more than `cap` characters, scanning
+/// at most `cap + 1` of them.
+fn over_char_cap(s: &str, cap: usize) -> bool {
+    s.chars().take(cap + 1).count() > cap
 }
 
 /// Longest pattern a rule may carry; longer patterns are
@@ -81,6 +129,22 @@ pub const MAX_PATTERN_CHARS: usize = 256;
 pub const MAX_SUBJECT_CHARS: usize = 1024;
 /// Most rules one resolution pass will consider.
 pub const MAX_RULES: usize = 512;
+/// Most rules (enabled and disabled together) one
+/// resolve/validate pass will scan. Past this the pass
+/// reports truncation instead of silently pretending the
+/// unscanned tail was considered; a forged `rules` vec of
+/// millions of disabled rules cannot make a pass unbounded.
+pub const MAX_RULES_SCANNED: usize = 4096;
+/// Longest rule name resolution will seal/apply. Longer
+/// names (only reachable by hand-forging the pub field;
+/// [`WindowRule::new`] caps) are refused by validation
+/// and skipped by resolution, so seal hashing is bounded.
+pub const MAX_RULE_NAME_CHARS: usize = 128;
+/// Longest workspace target name. Model workspace names
+/// are capped at 64 chars, so a longer target can never
+/// name a real workspace and is refused, not truncated
+/// into a prefix that might name a different one.
+pub const MAX_WORKSPACE_TARGET_CHARS: usize = 64;
 
 /// How a pattern is compared against a subject string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +344,8 @@ pub enum MonitorTarget {
     /// 0-based index into the monitor list.
     Index(usize),
     /// The monitor the pointer is on (caller supplies it;
-    /// resolution falls back to primary when unknown).
+    /// unknown/stale resolves to nothing, reported as
+    /// monitor_missing — never silently to primary).
     Pointer,
     /// The monitor showing the target workspace, if any.
     WorkspaceMonitor,
@@ -341,7 +406,10 @@ pub struct WindowRule {
 impl WindowRule {
     pub fn new(name: &str) -> WindowRule {
         WindowRule {
-            name: name.chars().take(128).collect(),
+            // Strip control/format characters at entry so a
+            // rule name cannot spoof traces/logs or another
+            // rule's name with invisible characters.
+            name: clean_rule_name(name),
             priority: 0,
             enabled: true,
             app: None,
@@ -411,8 +479,13 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
             message: m.to_string(),
         })
     };
-    if rule.name.trim().is_empty() {
+    // Every check is bounded: a forged megabyte name or
+    // workspace target must not be trimmed/scanned whole.
+    if clean_rule_name(&rule.name).is_empty() {
         push("rule has no name");
+    }
+    if over_char_cap(&rule.name, MAX_RULE_NAME_CHARS) {
+        push("rule name exceeds the length cap and will not resolve");
     }
     if has_hostile_text(&rule.name) {
         push("rule name contains control or invisible-format characters");
@@ -439,7 +512,7 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
                     "pattern contains control or invisible-format characters and will never match",
                 );
             }
-            if p.text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS {
+            if over_char_cap(&p.text, MAX_PATTERN_CHARS) {
                 push("pattern exceeds the length cap and will never match");
             }
         }
@@ -449,10 +522,18 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
         push("workspace index is 1-based; 0 is invalid");
     }
     if let Some(WorkspaceTarget::Name(n)) = &a.workspace {
-        if n.trim().is_empty() {
+        if n.chars()
+            .take(MAX_HOSTILE_SCAN_CHARS + 1)
+            .all(char::is_whitespace)
+        {
             push("workspace name is empty");
-        } else if n.trim() != n {
+        } else if n.chars().next().is_some_and(char::is_whitespace)
+            || n.chars().next_back().is_some_and(char::is_whitespace)
+        {
             push("workspace name has surrounding whitespace");
+        }
+        if over_char_cap(n, MAX_WORKSPACE_TARGET_CHARS) {
+            push("workspace name exceeds the length cap and will not resolve");
         }
         if has_hostile_text(n) {
             push("workspace name contains control or invisible-format characters");
@@ -463,8 +544,10 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
             push("opacity per-mille outside 100..=1000 will be clamped");
         }
     }
-    if a.min_w.is_some_and(|v| v < 1) || a.min_h.is_some_and(|v| v < 1) {
-        push("minimum size below 1px will be clamped");
+    if a.min_w.is_some_and(|v| !(1..=16384).contains(&v))
+        || a.min_h.is_some_and(|v| !(1..=16384).contains(&v))
+    {
+        push("minimum size outside 1..=16384 will be clamped");
     }
     if a.snap.is_some() && a.floating == Some(true) {
         push("snap zone and floating conflict; snap wins at apply time");
@@ -476,6 +559,22 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
         push("window cannot both start minimized and take focus");
     }
     out
+}
+
+/// Length caps every string seal hashing touches. A rule
+/// past any cap is refused by [`validate_rule`] and
+/// skipped by resolution, so hashing a matched rule is
+/// always over bounded strings.
+fn rule_within_length_caps(rule: &WindowRule) -> bool {
+    !over_char_cap(&rule.name, MAX_RULE_NAME_CHARS)
+        && [&rule.app, &rule.title]
+            .into_iter()
+            .flatten()
+            .all(|p| !over_char_cap(&p.text, MAX_PATTERN_CHARS))
+        && match &rule.actions.workspace {
+            Some(WorkspaceTarget::Name(n)) => !over_char_cap(n, MAX_WORKSPACE_TARGET_CHARS),
+            _ => true,
+        }
 }
 
 /// The merged decision for one new window, plus the trace.
@@ -504,6 +603,11 @@ pub struct ResolvedPlacement {
     /// Human-readable per-field provenance, e.g.
     /// "workspace <- rule 'Chat to 3'".
     pub trace: Vec<String>,
+    /// True when resolution did not consider every rule:
+    /// the scan hit [`MAX_RULES_SCANNED`] total rules or
+    /// [`MAX_RULES`] enabled rules, so a rule past the cap
+    /// may also have matched. Reported, never silent.
+    pub truncated: bool,
     /// Seal set only by [`RuleSet::resolve`] over the matched
     /// indices/names (proof13): a hand-forged placement must
     /// not consume once-rules via [`RuleSet::mark_fired`].
@@ -512,6 +616,37 @@ pub struct ResolvedPlacement {
     /// field mutation still work, but tampering with the
     /// matched set breaks the seal.
     seal: u64,
+    /// Seal over the resolved fields alone, set only by
+    /// [`RuleSet::resolve`]: [`apply_to_window`] has no
+    /// rule set to verify `seal` against, so it verifies
+    /// this instead and refuses a hand-forged or tampered
+    /// placement. (Full set identity is verified by
+    /// [`RuleSet::apply_to_window`] / `mark_fired`.)
+    action_seal: u64,
+}
+
+/// Seal value for a placement whose strings exceed the
+/// length caps seal hashing is bounded by. Never a valid
+/// seal: verification refuses it explicitly, so hashing
+/// a forged megabyte name/trace is never attempted.
+const SEAL_REFUSED: u64 = u64::MAX;
+
+/// True when every string in `resolved` is within the
+/// caps seal hashing assumes (byte-length checks only,
+/// so the check itself is O(1) per string).
+fn resolved_within_length_caps(resolved: &ResolvedPlacement) -> bool {
+    resolved.matched_indices.len() <= MAX_RULES
+        && resolved.matched_rules.len() <= MAX_RULES
+        && resolved
+            .matched_rules
+            .iter()
+            .all(|n| n.len() <= MAX_RULE_NAME_CHARS * 4)
+        && resolved.trace.len() <= MAX_RULES * 16
+        && resolved.trace.iter().all(|l| l.len() <= 1024)
+        && match &resolved.workspace {
+            Some(WorkspaceTarget::Name(n)) => n.len() <= MAX_WORKSPACE_TARGET_CHARS * 4,
+            _ => true,
+        }
 }
 
 /// FNV-1a over the set identity, matched indices/names, and
@@ -520,6 +655,9 @@ pub struct ResolvedPlacement {
 /// to a different RuleSet with same name/index, still
 /// consumed once-rules). 0 is the unsealed value.
 fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlacement) -> u64 {
+    if !resolved_within_length_caps(resolved) {
+        return SEAL_REFUSED;
+    }
     if resolved.matched_indices.is_empty() && resolved.matched_rules.is_empty() {
         return 0;
     }
@@ -551,6 +689,7 @@ fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlaceme
         // verified; Debug-formatting allocated huge forged
         // strings whole. Byte-wise mixing allocates nothing.
         match rules.get(*index) {
+            Some(rule) if !rule_within_length_caps(rule) => return SEAL_REFUSED,
             Some(rule) => {
                 mix(&rule.name.len().to_le_bytes());
                 mix(rule.name.as_bytes());
@@ -628,7 +767,72 @@ fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlaceme
         mix(line.as_bytes());
         mix(&[0xfe]);
     }
-    hash.max(1)
+    mix(&[u8::from(resolved.truncated)]);
+    if hash == 0 || hash == SEAL_REFUSED {
+        1
+    } else {
+        hash
+    }
+}
+
+/// FNV-1a over the resolved fields, matched set, trace
+/// and truncation flag — everything `apply_to_window`
+/// acts on. Bounded by the same length caps as
+/// [`resolution_seal`]; over-cap input is refused, not
+/// hashed whole.
+fn action_seal(resolved: &ResolvedPlacement) -> u64 {
+    if !resolved_within_length_caps(resolved) {
+        return SEAL_REFUSED;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&resolved.matched_indices.len().to_le_bytes());
+    mix(&resolved.matched_rules.len().to_le_bytes());
+    for (index, name) in resolved.matched_indices.iter().zip(&resolved.matched_rules) {
+        mix(&index.to_le_bytes());
+        mix(name.as_bytes());
+        mix(&[0xff]);
+    }
+    match &resolved.workspace {
+        Some(WorkspaceTarget::Name(n)) => {
+            mix(&[1]);
+            mix(&n.len().to_le_bytes());
+            mix(n.as_bytes());
+        }
+        other => mix(format!("{other:?}").as_bytes()),
+    }
+    mix(format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        resolved.monitor,
+        resolved.floating,
+        resolved.sticky,
+        resolved.always_on_top,
+        resolved.snap,
+        resolved.initial_state,
+        resolved.min_w,
+        resolved.min_h,
+        resolved.opacity_milli,
+        resolved.layer,
+        resolved.focus_on_open,
+        resolved.follow_on_open,
+        resolved.rect,
+    )
+    .as_bytes());
+    for line in &resolved.trace {
+        mix(line.as_bytes());
+        mix(&[0xfe]);
+    }
+    mix(&[u8::from(resolved.truncated)]);
+    if hash == 0 || hash == SEAL_REFUSED {
+        1
+    } else {
+        hash
+    }
 }
 
 fn next_set_id() -> u64 {
@@ -694,52 +898,56 @@ impl RuleSet {
 
     pub fn validate_all(&self) -> Vec<RuleDiagnostic> {
         // `rules` is pub: a forged oversized vec must not
-        // make validation unbounded (proof19). Cap enabled and
-        // disabled separately (proof21, mirroring `new`/
-        // `resolve`): a raw take let disabled junk crowd an
-        // enabled invalid rule out of validation while
-        // `resolve` still used it.
+        // make validation unbounded. Scan at most
+        // MAX_RULES_SCANNED rules in total (enabled and
+        // disabled together); within the scan, cap enabled
+        // and disabled separately so disabled junk cannot
+        // crowd an enabled rule out of validation while
+        // `resolve` still uses it. Anything not validated
+        // is reported as a truncation diagnostic, never
+        // silently passed over.
         let (mut enabled, mut disabled) = (0usize, 0usize);
-        let mut out: Vec<RuleDiagnostic> = self
-            .rules
+        let mut first_omitted: Option<usize> = None;
+        let mut selected: Vec<usize> = Vec::new();
+        for (i, r) in self.rules.iter().enumerate().take(MAX_RULES_SCANNED) {
+            let count = if r.enabled {
+                &mut enabled
+            } else {
+                &mut disabled
+            };
+            *count += 1;
+            if *count <= MAX_RULES {
+                selected.push(i);
+            } else if first_omitted.is_none() {
+                first_omitted = Some(i);
+            }
+        }
+        if self.rules.len() > MAX_RULES_SCANNED && first_omitted.is_none() {
+            first_omitted = Some(MAX_RULES_SCANNED);
+        }
+        let mut out: Vec<RuleDiagnostic> = selected
             .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                let count = if r.enabled {
-                    &mut enabled
-                } else {
-                    &mut disabled
-                };
-                *count += 1;
-                *count <= MAX_RULES
-            })
-            .flat_map(|(i, r)| validate_rule(i, r))
+            .flat_map(|&i| validate_rule(i, &self.rules[i]))
             .collect();
+        if let Some(i) = first_omitted {
+            out.push(RuleDiagnostic {
+                rule_index: i,
+                message: format!(
+                    "rule list truncated: scanned at most {MAX_RULES_SCANNED} rules, validated at most {MAX_RULES} enabled and {MAX_RULES} disabled; rules from index {i} were not validated"
+                ),
+            });
+        }
         // Duplicate once-rule names are ambiguous in the UI and
         // in name-based reporting; flag every later duplicate.
-        let (mut enabled, mut disabled) = (0usize, 0usize);
-        let selected: Vec<usize> = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                let count = if r.enabled {
-                    &mut enabled
-                } else {
-                    &mut disabled
-                };
-                *count += 1;
-                *count <= MAX_RULES
-            })
-            .map(|(i, _)| i)
-            .collect();
+        // Indexed with a set: the pairwise scan was quadratic,
+        // and over-cap names (already flagged above) are not
+        // hashed whole.
+        let mut seen_once: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for &i in &selected {
             let r = &self.rules[i];
             if r.once
-                && selected
-                    .iter()
-                    .filter(|&&j| j < i)
-                    .any(|&j| self.rules[j].once && self.rules[j].name == r.name)
+                && r.name.len() <= MAX_RULE_NAME_CHARS * 4
+                && !seen_once.insert(r.name.as_str())
             {
                 out.push(RuleDiagnostic {
                     rule_index: i,
@@ -757,33 +965,54 @@ impl RuleSet {
     /// with the result after actually placing the window, so
     /// a preview resolution cannot consume a once-rule.
     pub fn resolve(&self, app: &str, title: &str) -> ResolvedPlacement {
-        // Consider at most MAX_RULES enabled rules even
-        // when the pub vec was forged past the cap
-        // (proof19); disabled rules never match.
+        // Scan at most MAX_RULES_SCANNED rules in total
+        // (disabled included: millions of disabled rules
+        // before an enabled one must not make resolution
+        // unbounded) and consider at most MAX_RULES enabled
+        // rules, even when the pub vec was forged past the
+        // caps. Either cap sets `truncated` on the result.
+        // Rules past the length caps are skipped whole
+        // (validation flags them), keeping seal hashing
+        // over bounded strings.
+        let fired: std::collections::HashSet<usize> = self.fired_once_idx.iter().copied().collect();
+        let mut truncated = self.rules.len() > MAX_RULES_SCANNED;
         let mut considered = 0usize;
         let mut matching: Vec<(usize, &WindowRule)> = Vec::new();
-        for (i, r) in self.rules.iter().enumerate() {
+        for (i, r) in self.rules.iter().enumerate().take(MAX_RULES_SCANNED) {
             if !r.enabled {
                 continue;
             }
             considered += 1;
             if considered > MAX_RULES {
+                truncated = true;
                 break;
             }
-            if r.matches(app, title) && !(r.once && self.fired_once_idx.contains(&i)) {
+            if rule_within_length_caps(r)
+                && r.matches(app, title)
+                && !(r.once && fired.contains(&i))
+            {
                 matching.push((i, r));
             }
         }
         // Stable sort by priority: equal priorities keep list
         // order, and later application wins per-field.
         matching.sort_by_key(|(_, r)| r.priority);
-        let mut out = ResolvedPlacement::default();
+        let mut out = ResolvedPlacement {
+            truncated,
+            ..Default::default()
+        };
+        if truncated {
+            out.trace.push(format!(
+                "rules truncated: scanned at most {MAX_RULES_SCANNED} rules, considered at most {MAX_RULES} enabled"
+            ));
+        }
         for (i, rule) in matching {
             out.matched_rules.push(display_rule_name(&rule.name));
             out.matched_indices.push(i);
             merge_rule(&mut out, rule);
         }
         out.seal = resolution_seal(self.set_id, &self.rules, &out);
+        out.action_seal = action_seal(&out);
         out
     }
 
@@ -792,7 +1021,10 @@ impl RuleSet {
         // Only a placement `resolve` actually produced (seal
         // intact over its matched set) may consume once-rules;
         // a forged or tampered one is ignored (proof13).
-        if resolved.seal != resolution_seal(self.set_id, &self.rules, resolved) {
+        // SEAL_REFUSED (over-cap strings) never verifies.
+        if resolved.seal == SEAL_REFUSED
+            || resolved.seal != resolution_seal(self.set_id, &self.rules, resolved)
+        {
             return;
         }
         if !resolved.matched_indices.is_empty() {
@@ -812,6 +1044,8 @@ impl RuleSet {
             return;
         }
         // Hand-built resolution without indices: name fallback.
+        // (Seal verification above means this only runs for
+        // a resolution `resolve` produced, or an empty one.)
         for name in &resolved.matched_rules {
             if self.rules.iter().any(|r| &r.name == name && r.once)
                 && !self.fired_once.contains(name)
@@ -819,6 +1053,31 @@ impl RuleSet {
                 self.fired_once.push(name.clone());
             }
         }
+    }
+
+    /// Apply a resolution this set produced, verifying the
+    /// full seal (set identity + matched rule contents)
+    /// before mutating the window. A forged, tampered or
+    /// cross-set resolution is refused whole
+    /// (`ApplyReport::refused`). Prefer this over the free
+    /// [`apply_to_window`], which can only verify the
+    /// action seal.
+    pub fn apply_to_window(
+        &self,
+        wm: &mut Wm,
+        window_id: u64,
+        resolved: &ResolvedPlacement,
+        pointer_monitor: Option<u64>,
+    ) -> ApplyReport {
+        if resolved.seal == SEAL_REFUSED
+            || resolved.seal != resolution_seal(self.set_id, &self.rules, resolved)
+        {
+            return ApplyReport {
+                refused: true,
+                ..Default::default()
+            };
+        }
+        apply_to_window(wm, window_id, resolved, pointer_monitor)
     }
 
     /// Re-arm every once-rule (e.g. at session start).
@@ -846,7 +1105,27 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
             }
         };
     }
-    take!(workspace);
+    // Workspace target names are capped, never truncated:
+    // an over-cap name is refused (trace says so) rather
+    // than shortened into a prefix naming another
+    // workspace. Resolution already skips such rules;
+    // this is defence in depth for direct merges.
+    match &a.workspace {
+        Some(WorkspaceTarget::Name(n)) if over_char_cap(n, MAX_WORKSPACE_TARGET_CHARS) => {
+            out.trace.push(format!(
+                "workspace refused (name over cap) <- rule '{}'",
+                display_rule_name(&rule.name)
+            ));
+        }
+        Some(v) => {
+            out.workspace = Some(v.clone());
+            out.trace.push(format!(
+                "workspace <- rule '{}'",
+                display_rule_name(&rule.name)
+            ));
+        }
+        None => {}
+    }
     take!(monitor);
     take!(floating);
     take!(sticky);
@@ -892,13 +1171,34 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
 pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Option<u64> {
     match target {
         WorkspaceTarget::Name(name) => {
-            // Exact name only; duplicate names are ambiguous
-            // and resolve to nothing (proof170).
-            let mut hits = wm.workspaces.iter().filter(|w| &w.name == name);
-            match (hits.next(), hits.next()) {
-                (Some(w), None) => Some(w.id),
-                _ => None,
+            // Exact name, case-insensitive as documented on
+            // WorkspaceTarget::Name; no trimming. Duplicate
+            // names (forged model; creation refuses them)
+            // are ambiguous and resolve to nothing. Bounded:
+            // an over-cap target never matches, and a
+            // workspace name too long to equal it is skipped
+            // without a whole-string comparison.
+            if over_char_cap(name, MAX_WORKSPACE_TARGET_CHARS) {
+                return None;
             }
+            let mut hit: Option<u64> = None;
+            for w in &wm.workspaces {
+                if w.name.len() > MAX_WORKSPACE_TARGET_CHARS * 4 {
+                    continue;
+                }
+                let equal = w
+                    .name
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(name.chars().flat_map(char::to_lowercase));
+                if equal {
+                    if hit.is_some() {
+                        return None;
+                    }
+                    hit = Some(w.id);
+                }
+            }
+            hit
         }
         WorkspaceTarget::Index(n) => {
             if *n == 0 {
@@ -907,7 +1207,10 @@ pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Opt
                 wm.workspaces.get(n - 1).map(|w| w.id)
             }
         }
-        WorkspaceTarget::Current => wm.monitor(monitor).map(|m| m.workspace),
+        WorkspaceTarget::Current => wm
+            .monitor(monitor)
+            .map(|m| m.workspace)
+            .filter(|ws| wm.workspace(*ws).is_some()),
     }
 }
 
@@ -922,13 +1225,15 @@ pub fn resolve_monitor(
     match target {
         MonitorTarget::Primary => wm.primary_monitor().map(|m| m.id),
         MonitorTarget::Index(n) => wm.monitors.get(n).map(|m| m.id),
-        MonitorTarget::Pointer => pointer_monitor
-            .filter(|id| wm.monitor(*id).is_some())
-            .or_else(|| wm.primary_monitor().map(|m| m.id)),
+        // Pointer/WorkspaceMonitor name a specific monitor:
+        // when it is unknown or absent the target is
+        // missing, not the primary monitor (applying to
+        // primary would move the window to the wrong
+        // display while reporting success).
+        MonitorTarget::Pointer => pointer_monitor.filter(|id| wm.monitor(*id).is_some()),
         MonitorTarget::WorkspaceMonitor => workspace
             .and_then(|ws| wm.monitors.iter().find(|m| m.workspace == ws))
-            .map(|m| m.id)
-            .or_else(|| wm.primary_monitor().map(|m| m.id)),
+            .map(|m| m.id),
     }
 }
 
@@ -944,6 +1249,10 @@ pub struct ApplyReport {
     pub want_follow: bool,
     pub opacity_milli: Option<u32>,
     pub layer: Option<StackLayer>,
+    /// The placement was refused whole before any
+    /// mutation: forged/tampered seal, or a snap/state
+    /// combination that cannot apply. Nothing changed.
+    pub refused: bool,
 }
 
 /// Apply a resolved placement to a model window. Workspace /
@@ -952,12 +1261,51 @@ pub struct ApplyReport {
 /// validation). Focus/follow are *reported*, not performed:
 /// only the caller knows whether stealing focus is right
 /// right now (see `placement::focus_decision`).
+///
+/// The placement's action seal is verified first: a
+/// hand-forged or tampered placement is refused whole
+/// (`ApplyReport::refused`). Obtain placements from
+/// [`RuleSet::resolve`], and prefer
+/// [`RuleSet::apply_to_window`] where the set is at hand.
 pub fn apply_to_window(
     wm: &mut Wm,
     window_id: u64,
     resolved: &ResolvedPlacement,
     pointer_monitor: Option<u64>,
 ) -> ApplyReport {
+    // Verify the action seal like mark_fired verifies the
+    // set seal: a hand-forged or tampered placement is
+    // refused whole, before any mutation. A completely
+    // empty placement (no actions, no matches, no trace)
+    // is a no-op and needs no seal. Prefer
+    // RuleSet::apply_to_window, which also verifies set
+    // identity and matched rule contents.
+    let noop = resolved.matched_rules.is_empty()
+        && resolved.matched_indices.is_empty()
+        && resolved.trace.is_empty()
+        && !resolved.truncated
+        && resolved.workspace.is_none()
+        && resolved.monitor.is_none()
+        && resolved.floating.is_none()
+        && resolved.sticky.is_none()
+        && resolved.always_on_top.is_none()
+        && resolved.snap.is_none()
+        && resolved.initial_state.is_none()
+        && resolved.min_w.is_none()
+        && resolved.min_h.is_none()
+        && resolved.opacity_milli.is_none()
+        && resolved.layer.is_none()
+        && resolved.focus_on_open.is_none()
+        && resolved.follow_on_open.is_none()
+        && resolved.rect.is_none();
+    if !noop
+        && (resolved.action_seal == SEAL_REFUSED || resolved.action_seal != action_seal(resolved))
+    {
+        return ApplyReport {
+            refused: true,
+            ..Default::default()
+        };
+    }
     let mut report = ApplyReport {
         want_focus: resolved.focus_on_open.unwrap_or(false),
         want_follow: resolved.follow_on_open.unwrap_or(false),
@@ -968,9 +1316,57 @@ pub fn apply_to_window(
         layer: resolved.layer,
         ..Default::default()
     };
-    if wm.window(window_id).is_none() {
+    let Some(window) = wm.window(window_id) else {
         // Nothing applied: no focus/follow wants either.
         return ApplyReport::default();
+    };
+    // Prevalidate the snap/state combination before any
+    // mutation, so an infeasible combination refuses
+    // whole instead of partially applying (monitor/
+    // workspace/sticky/min-size) and then failing at the
+    // snap. Effective state accounts for initial_state,
+    // including restore-from-minimized returning to
+    // prev_state.
+    let effective_state = match resolved.initial_state {
+        Some(WindowState::Normal) if window.state == WindowState::Minimized => {
+            if window.prev_state == WindowState::Minimized {
+                WindowState::Normal
+            } else {
+                window.prev_state
+            }
+        }
+        Some(state) => state,
+        None => window.state,
+    };
+    let state_infeasible = matches!(
+        (window.state, resolved.initial_state),
+        (WindowState::Fullscreen, Some(WindowState::Minimized))
+    );
+    let snap_infeasible = resolved.snap.is_some()
+        && matches!(
+            effective_state,
+            WindowState::Minimized | WindowState::Fullscreen
+        );
+    // set_state/snap also need a monitor; if the window's
+    // monitor is missing and no monitor move will fix it,
+    // they would fail after earlier fields mutated.
+    let needs_monitor = resolved.snap.is_some() || resolved.initial_state.is_some();
+    let monitor_ok = wm.monitor(window.monitor).is_some()
+        || resolved.monitor.is_some_and(|mt| {
+            let ws_hint = resolved
+                .workspace
+                .as_ref()
+                .and_then(|t| resolve_workspace(wm, t, window.monitor));
+            resolve_monitor(wm, mt, pointer_monitor, ws_hint).is_some_and(|mid| {
+                wm.monitor(mid)
+                    .is_some_and(|m| wm.workspace(m.workspace).is_some())
+            })
+        });
+    if state_infeasible || snap_infeasible || (needs_monitor && !monitor_ok) {
+        return ApplyReport {
+            refused: true,
+            ..Default::default()
+        };
     }
     // Monitor first, so a workspace-current target reads the
     // right monitor and rect clamping uses the right area.
@@ -985,6 +1381,11 @@ pub fn apply_to_window(
                 if wm.move_window_to_monitor(window_id, mid).is_ok() {
                     report.monitor = Some(mid);
                     monitor_id = Some(mid);
+                } else {
+                    // E.g. target monitor shows a missing
+                    // workspace: the monitor target is
+                    // effectively missing, say so.
+                    report.monitor_missing = true;
                 }
             }
             None => report.monitor_missing = true,
@@ -995,6 +1396,8 @@ pub fn apply_to_window(
             Some(wsid) => {
                 if wm.move_window_to_workspace(window_id, wsid).is_ok() {
                     report.workspace = Some(wsid);
+                } else {
+                    report.workspace_missing = true;
                 }
             }
             None => report.workspace_missing = true,
@@ -1007,6 +1410,10 @@ pub fn apply_to_window(
         if let Some(v) = resolved.always_on_top {
             w.always_on_top = v;
         }
+        // Clamp the stored floors too: a forged existing
+        // min_w of i32::MAX must not survive an apply.
+        w.min_w = w.min_w.clamp(1, 16384);
+        w.min_h = w.min_h.clamp(1, 16384);
         if let Some(v) = resolved.min_w {
             w.min_w = w.min_w.max(v.clamp(1, 16384));
         }
@@ -1097,19 +1504,24 @@ mod tests {
         let mut wm = demo_wm();
         let id = wm.windows[0].id;
         let mon_rect = wm.monitor(wm.window(id).unwrap().monitor).unwrap().rect;
-        let resolved = ResolvedPlacement {
+        // WM3: apply verifies the seal, so placements come
+        // from resolve, not hand-built literals.
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             rect: Some(Geo::new(10, 10, 400, 300)),
             initial_state: Some(WindowState::Fullscreen),
             ..Default::default()
-        };
+        })])
+        .resolve("a", "b");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(wm.window(id).unwrap().state, WindowState::Fullscreen);
         assert_eq!(wm.window(id).unwrap().rect, mon_rect);
-        let resolved = ResolvedPlacement {
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             focus_on_open: Some(true),
             follow_on_open: Some(true),
+            workspace: Some(WorkspaceTarget::Index(1)),
             ..Default::default()
-        };
+        })])
+        .resolve("a", "b");
         let report = apply_to_window(&mut wm, 999_999, &resolved, None);
         assert!(!report.want_focus && !report.want_follow);
     }
@@ -1276,10 +1688,11 @@ mod tests {
         let mut wm = demo_wm();
         let before = wm.workspaces.len();
         let id = wm.windows[0].id;
-        let resolved = ResolvedPlacement {
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             workspace: Some(WorkspaceTarget::Name("no such place".into())),
             ..Default::default()
-        };
+        })])
+        .resolve("a", "b");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.workspace_missing);
         assert_eq!(wm.workspaces.len(), before);
@@ -1289,12 +1702,14 @@ mod tests {
     fn workspace_by_name_exact_only() {
         let wm = demo_wm();
         let name = wm.workspaces[1].name.clone();
+        // WM3: exact name, case-insensitive as documented
+        // on WorkspaceTarget::Name (still no trimming).
         let got = resolve_workspace(
             &wm,
             &WorkspaceTarget::Name(name.to_uppercase()),
             wm.monitors[0].id,
         );
-        assert_eq!(got, None); // proof170: exact name only
+        assert_eq!(got, Some(wm.workspaces[1].id));
         assert_eq!(
             resolve_workspace(&wm, &WorkspaceTarget::Name(name), wm.monitors[0].id),
             Some(wm.workspaces[1].id)
@@ -1313,10 +1728,28 @@ mod tests {
             resolve_monitor(&wm, MonitorTarget::Index(99), None, None),
             None
         );
-        // Pointer fallback to primary when unknown/stale.
+        // WM3: Pointer/WorkspaceMonitor missing is missing,
+        // never a silent primary fallback.
         assert_eq!(
             resolve_monitor(&wm, MonitorTarget::Pointer, Some(999_999), None),
-            Some(primary)
+            None
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::Pointer, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_monitor(&wm, MonitorTarget::WorkspaceMonitor, None, Some(999_999)),
+            None
+        );
+        assert_eq!(
+            resolve_monitor(
+                &wm,
+                MonitorTarget::WorkspaceMonitor,
+                None,
+                Some(wm.monitors[0].workspace)
+            ),
+            Some(wm.monitors[0].id)
         );
     }
 
@@ -1324,11 +1757,12 @@ mod tests {
     fn snap_beats_floating_at_apply() {
         let mut wm = demo_wm();
         let id = wm.windows[0].id;
-        let resolved = ResolvedPlacement {
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             snap: Some(SnapZone::LeftHalf),
             floating: Some(true),
             ..Default::default()
-        };
+        })])
+        .resolve("a", "b");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(
             wm.window(id).unwrap().placement,
@@ -1541,12 +1975,17 @@ mod proof80_tests {
 
     #[test]
     fn proof80_validate_flags_format_and_padded_names() {
-        let rule = WindowRule::new("ok\u{202e}")
+        // WM3: the constructor strips format characters, so
+        // a hostile name is only reachable by forging the
+        // pub field — validation still flags that.
+        assert_eq!(WindowRule::new("ok\u{202e}").name, "ok");
+        let mut rule = WindowRule::new("ok")
             .app(Pattern::contains("ch\u{200b}at"))
             .actions(RuleActions {
                 workspace: Some(WorkspaceTarget::Name(" Code ".into())),
                 ..Default::default()
             });
+        rule.name = "ok\u{202e}".into();
         let diags = validate_rule(0, &rule);
         assert!(diags.len() >= 3, "{diags:?}");
     }
@@ -1670,9 +2109,12 @@ mod proof22_tests {
     use super::*;
     #[test]
     fn proof22_forged_resolution_fields_clamped_and_failed_snap_not_focus() {
+        // WM3: a forged (unsealed) placement is refused
+        // whole — no min-size, opacity or focus claims.
         let mut wm = crate::model::demo_wm();
         let id = wm.windows[0].id;
         let _ = wm.set_state(id, WindowState::Minimized);
+        let min_before = wm.window(id).unwrap().min_w;
         let forged = ResolvedPlacement {
             snap: Some(SnapZone::LeftHalf),
             min_w: Some(i32::MAX),
@@ -1682,17 +2124,24 @@ mod proof22_tests {
             ..Default::default()
         };
         let report = apply_to_window(&mut wm, id, &forged, None);
-        assert!(
-            wm.window(id).unwrap().min_w <= 16384,
-            "min_w forged: {}",
-            wm.window(id).unwrap().min_w
-        );
-        assert!(wm.window(id).unwrap().min_h <= 16384);
+        assert!(report.refused);
+        assert_eq!(wm.window(id).unwrap().min_w, min_before);
+        assert_eq!(report.opacity_milli, None);
+        assert!(!report.want_focus);
+        // A sealed resolution with extreme fields still
+        // clamps them at merge/apply.
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            min_w: Some(i32::MAX),
+            min_h: Some(i32::MAX),
+            opacity_milli: Some(u32::MAX),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(!report.refused);
+        assert_eq!(wm.window(id).unwrap().min_w, 16384);
+        assert_eq!(wm.window(id).unwrap().min_h, 16384);
         assert_eq!(report.opacity_milli, Some(1000));
-        assert!(
-            !report.want_focus,
-            "snap failed (minimized) but focus claimed"
-        );
     }
 }
 
@@ -1704,11 +2153,12 @@ mod proof23_tests {
     fn proof23_follow_dropped_when_workspace_missing() {
         let mut wm = demo_wm();
         let id = wm.windows[0].id;
-        let resolved = ResolvedPlacement {
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             workspace: Some(WorkspaceTarget::Name("no such place".into())),
             follow_on_open: Some(true),
             ..Default::default()
-        };
+        })])
+        .resolve("a", "b");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.workspace_missing);
         assert!(!report.want_follow, "follow claimed to a missing workspace");
@@ -1724,11 +2174,12 @@ mod proof24_tests {
         let mut wm = demo_wm();
         let id = wm.windows[0].id;
         wm.set_state(id, WindowState::Minimized).unwrap();
-        let resolved = ResolvedPlacement {
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             snap: Some(SnapZone::LeftHalf),
             initial_state: Some(WindowState::Normal),
             ..Default::default()
-        };
+        })])
+        .resolve("a", "b");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(
             wm.window(id).unwrap().placement,
@@ -1811,9 +2262,10 @@ mod proof170_tests {
             resolve_workspace(&wm, &WorkspaceTarget::Name(name.clone()), mon),
             Some(wm.workspaces[1].id)
         );
+        // WM3: case-insensitive exact name, as documented.
         assert_eq!(
             resolve_workspace(&wm, &WorkspaceTarget::Name(name.to_uppercase()), mon),
-            None
+            Some(wm.workspaces[1].id)
         );
         assert_eq!(
             resolve_workspace(&wm, &WorkspaceTarget::Name(format!(" {name}")), mon),
@@ -1833,18 +2285,177 @@ mod wm2_tests {
     use super::*;
     #[test]
     fn seal_binds_once_for_overlong_rule() {
+        // WM3: an over-cap rule name is refused by
+        // validation and skipped by resolution, so seal
+        // hashing never runs over the forged string.
         let mut rule = WindowRule::new("x").app(Pattern::exact("firefox"));
         rule.name = "n".repeat(5000);
         let mut rs = RuleSet::new(vec![rule]);
+        assert!(
+            rs.validate_all()
+                .iter()
+                .any(|d| d.message.contains("length cap")),
+            "{:?}",
+            rs.validate_all()
+        );
         let resolved = rs.resolve("firefox", "");
-        assert_eq!(resolved.matched_rules.len(), 1);
-        // Flip once after resolve: seal must break.
+        assert!(resolved.matched_rules.is_empty());
         rs.rules[0].once = true;
         rs.mark_fired(&resolved);
-        assert_eq!(
-            rs.resolve("firefox", "").matched_rules.len(),
-            1,
-            "tampered overlong rule was consumed as fired"
+        assert!(rs.resolve("firefox", "").matched_rules.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm3_scan_cap_reports_truncation() {
+        // 5000 disabled rules forged past construction: the
+        // enabled rule after them is beyond the scan cap,
+        // and both passes say so instead of scanning all.
+        let mut set = RuleSet::new(vec![]);
+        for i in 0..5000 {
+            let mut r = WindowRule::new(&format!("off{i}")).app(Pattern::exact("x"));
+            r.enabled = false;
+            set.rules.push(r);
+        }
+        set.rules
+            .push(WindowRule::new("real").app(Pattern::exact("firefox")));
+        let resolved = set.resolve("firefox", "");
+        assert!(resolved.truncated);
+        assert!(resolved.matched_rules.is_empty());
+        assert!(
+            set.validate_all()
+                .iter()
+                .any(|d| d.message.contains("truncated")),
+            "{:?}",
+            set.validate_all().len()
         );
+        // Enabled cap also reports truncation.
+        let mut set = RuleSet::new(vec![]);
+        for i in 0..(MAX_RULES + 10) {
+            set.rules.push(WindowRule::new(&format!("r{i}")));
+        }
+        let resolved = set.resolve("a", "b");
+        assert!(resolved.truncated);
+        assert_eq!(resolved.matched_rules.len(), MAX_RULES);
+    }
+
+    #[test]
+    fn wm3_apply_verifies_seal_and_refuses_tamper() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let sticky_before = wm.window(id).unwrap().sticky;
+        let set = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(!sticky_before),
+            ..Default::default()
+        })]);
+        let mut resolved = set.resolve("a", "b");
+        resolved.sticky = Some(sticky_before);
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.refused);
+        assert_eq!(wm.window(id).unwrap().sticky, sticky_before);
+        // Cross-set resolution refused by the set method.
+        let resolved = set.resolve("a", "b");
+        let other = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(!sticky_before),
+            ..Default::default()
+        })]);
+        assert!(other.apply_to_window(&mut wm, id, &resolved, None).refused);
+        assert_eq!(wm.window(id).unwrap().sticky, sticky_before);
+        // The producing set applies it.
+        let report = set.apply_to_window(&mut wm, id, &resolved, None);
+        assert!(!report.refused);
+        assert_eq!(wm.window(id).unwrap().sticky, !sticky_before);
+    }
+
+    #[test]
+    fn wm3_monitor_missing_not_primary_and_no_partial_apply() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let mon_before = wm.window(id).unwrap().monitor;
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            monitor: Some(MonitorTarget::Pointer),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.monitor_missing);
+        assert_eq!(wm.window(id).unwrap().monitor, mon_before);
+        // Snap on a minimized window refuses whole: the
+        // sticky field must not partially apply first.
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        let sticky_before = wm.window(id).unwrap().sticky;
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(!sticky_before),
+            snap: Some(SnapZone::LeftHalf),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.refused);
+        assert_eq!(wm.window(id).unwrap().sticky, sticky_before);
+        assert_eq!(wm.window(id).unwrap().state, WindowState::Minimized);
+    }
+
+    #[test]
+    fn wm3_hostile_text_past_scan_cap_and_name_spoof() {
+        assert!(!has_hostile_text(&"a".repeat(MAX_HOSTILE_SCAN_CHARS)));
+        assert!(has_hostile_text(&"a".repeat(MAX_HOSTILE_SCAN_CHARS + 1)));
+        assert!(has_hostile_text(&format!(
+            "{}\u{202e}",
+            "a".repeat(MAX_HOSTILE_SCAN_CHARS + 100)
+        )));
+        let rule = WindowRule::new("Chat\u{202e} to\n3");
+        assert!(!rule
+            .name
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c)));
+        // Over-cap workspace target refused, not truncated.
+        let set = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            workspace: Some(WorkspaceTarget::Name("w".repeat(100))),
+            ..Default::default()
+        })]);
+        assert!(set.resolve("a", "b").matched_rules.is_empty());
+        assert!(set
+            .validate_all()
+            .iter()
+            .any(|d| d.message.contains("length cap")));
+    }
+
+    #[test]
+    fn wm3_workspace_name_case_insensitive_unique_only() {
+        let mut wm = demo_wm();
+        let name = wm.workspaces[1].name.clone();
+        let mon = wm.monitors[0].id;
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name.to_lowercase()), mon),
+            Some(wm.workspaces[1].id)
+        );
+        // A case-variant duplicate makes it ambiguous.
+        wm.workspaces[0].name = name.to_uppercase();
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name), mon),
+            None
+        );
+    }
+
+    #[test]
+    fn wm3_forged_existing_min_size_clamped_on_apply() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.window_mut(id).unwrap().min_w = i32::MAX;
+        wm.window_mut(id).unwrap().min_h = i32::MAX;
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(true),
+            ..Default::default()
+        })])
+        .resolve("a", "b");
+        apply_to_window(&mut wm, id, &resolved, None);
+        assert_eq!(wm.window(id).unwrap().min_w, 16384);
+        assert_eq!(wm.window(id).unwrap().min_h, 16384);
     }
 }
