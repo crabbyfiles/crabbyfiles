@@ -15153,8 +15153,9 @@ fn workday(
     Some(day as f64 + frac)
 }
 
-/// WEEKNUM core: type 1 weeks start Sunday, type 2 Monday
-/// (week 1 contains Jan 1 either way), type 21 is ISO 8601.
+/// WEEKNUM core: type 1 weeks start Sunday, type 2 Monday,
+/// types 11..=17 start Monday..Sunday respectively (week 1
+/// contains Jan 1 in every case), type 21 is ISO 8601.
 fn weeknum(serial: f64, ty: i64) -> Option<i64> {
     if !serial.is_finite() || serial < 1.0 {
         return None;
@@ -15171,18 +15172,24 @@ fn weeknum(serial: f64, ty: i64) -> Option<i64> {
             let jan1 = days_from_civil(iso_year, 1, 1);
             Some((thursday - jan1) / 7 + 1)
         }
-        1 | 2 => {
-            let jan1_serial = excel_date_serial(y, 1, 1)?;
-            // Weekday of Jan 1 in the chosen system (0 = first
-            // day of a week): type 1 Sunday-first, type 2
-            // Monday-first.
-            let jan1_mon0 = serial_weekday_mon0(jan1_serial) as i64;
-            let offset = if ty == 1 {
-                (jan1_mon0 + 1) % 7
-            } else {
-                jan1_mon0
+        1 | 2 | 11..=17 => {
+            // Week-start day, Monday=0..Sunday=6: type 1 and
+            // 17 Sunday, type 2 and 11 Monday, 12..=16
+            // Tuesday..Saturday.
+            let start_mon0 = match ty {
+                1 | 17 => 6,
+                2 => 0,
+                _ => ty - 11,
             };
-            let doy = days_from_civil(y, m, d) - days_from_civil(y, 1, 1);
+            let jan1_serial = excel_date_serial(y, 1, 1)?;
+            // Days from the start of week 1 to Jan 1, i.e. how
+            // far into its week Jan 1 falls.
+            let jan1_mon0 = serial_weekday_mon0(jan1_serial) as i64;
+            let offset = (jan1_mon0 - start_mon0).rem_euclid(7);
+            // Serial difference, not civil day-of-year, so
+            // 1900 dates after the fictitious 1900-02-29 count
+            // it like Excel's serial arithmetic does.
+            let doy = day - jan1_serial;
             Some((doy + offset) / 7 + 1)
         }
         _ => None,
@@ -16502,6 +16509,69 @@ mod tests {
             ("D2", "=WEEKDAY(DATE(2023,1,1),4)"),
             ("D3", "=WEEKDAY(DATE(2023,1,1),10)"),
             ("D4", "=WEEKDAY(DATE(2023,1,1),18)"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), f);
+            assert_eq!(val(&s, addr), CellValue::Error("#NUM!".into()), "{f}");
+        }
+    }
+
+    #[test]
+    fn weeknum_return_types_11_to_17() {
+        // Excel WEEKNUM return types 11..=17 start weeks on
+        // Monday..Sunday respectively (11 = type 2, 17 = type
+        // 1); week 1 is the week containing Jan 1 either way.
+        // 2024-01-01 is a Monday, so each start day rolls to
+        // week 2 on its first occurrence after Jan 1.
+        let mut s = Sheet::new("t");
+        let cases: &[(&str, &str, f64)] = &[
+            ("A1", "=WEEKNUM(DATE(2024,1,7),11)", 1.0),
+            ("A2", "=WEEKNUM(DATE(2024,1,8),11)", 2.0),
+            ("A3", "=WEEKNUM(DATE(2024,1,1),12)", 1.0),
+            ("A4", "=WEEKNUM(DATE(2024,1,2),12)", 2.0),
+            ("A5", "=WEEKNUM(DATE(2024,1,8),12)", 2.0),
+            ("A6", "=WEEKNUM(DATE(2024,1,9),12)", 3.0),
+            ("A7", "=WEEKNUM(DATE(2024,1,2),13)", 1.0),
+            ("A8", "=WEEKNUM(DATE(2024,1,3),13)", 2.0),
+            ("B1", "=WEEKNUM(DATE(2024,1,3),14)", 1.0),
+            ("B2", "=WEEKNUM(DATE(2024,1,4),14)", 2.0),
+            ("B3", "=WEEKNUM(DATE(2024,1,4),15)", 1.0),
+            ("B4", "=WEEKNUM(DATE(2024,1,5),15)", 2.0),
+            ("B5", "=WEEKNUM(DATE(2024,1,5),16)", 1.0),
+            ("B6", "=WEEKNUM(DATE(2024,1,6),16)", 2.0),
+            ("B7", "=WEEKNUM(DATE(2024,1,6),17)", 1.0),
+            ("B8", "=WEEKNUM(DATE(2024,1,7),17)", 2.0),
+            // 2023-01-01 is a Sunday: Monday-start week 1 is
+            // Dec 26..Jan 1, Sunday-start week 1 is Jan 1..7.
+            ("C1", "=WEEKNUM(DATE(2023,1,1),11)", 1.0),
+            ("C2", "=WEEKNUM(DATE(2023,1,2),11)", 2.0),
+            ("C3", "=WEEKNUM(DATE(2023,1,7),17)", 1.0),
+            ("C4", "=WEEKNUM(DATE(2023,1,8),17)", 2.0),
+            // Year end: 2024-12-31 is a Tuesday, the first day
+            // of Tuesday-start week 54 (week 1 held only Jan 1)
+            // and inside Monday-start week 53.
+            ("C5", "=WEEKNUM(DATE(2024,12,31),11)", 53.0),
+            ("C6", "=WEEKNUM(DATE(2024,12,31),12)", 54.0),
+            // Return type truncates, like WEEKDAY's.
+            ("C7", "=WEEKNUM(DATE(2024,1,2),12.9)", 2.0),
+            // Serial arithmetic in 1900: Excel counts the
+            // fictitious 1900-02-29, so Sunday 1900-03-04
+            // (serial 64) opens Sunday-start week 10, not 9.
+            ("C8", "=WEEKNUM(DATE(1900,3,4),1)", 10.0),
+        ];
+        for (addr, f, _) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), *f);
+        }
+        for (addr, f, want) in cases {
+            assert_eq!(num(&s, addr), *want, "{f}");
+        }
+        // Types outside 1, 2, 11..=17 and 21 stay #NUM!.
+        for (addr, f) in [
+            ("D1", "=WEEKNUM(DATE(2024,1,1),0)"),
+            ("D2", "=WEEKNUM(DATE(2024,1,1),3)"),
+            ("D3", "=WEEKNUM(DATE(2024,1,1),10)"),
+            ("D4", "=WEEKNUM(DATE(2024,1,1),18)"),
+            ("D5", "=WEEKNUM(DATE(2024,1,1),20)"),
+            ("D6", "=WEEKNUM(DATE(2024,1,1),22)"),
         ] {
             s.set(CellAddr::parse(addr).unwrap(), f);
             assert_eq!(val(&s, addr), CellValue::Error("#NUM!".into()), "{f}");

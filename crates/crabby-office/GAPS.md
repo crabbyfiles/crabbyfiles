@@ -77,7 +77,7 @@ external dependencies, no telemetry):
   Leap-2), TIME/HOUR/MINUTE/SECOND, EDATE/EOMONTH (month-end
   clamping), DAYS, NETWORKDAYS/WORKDAY and their .INTL forms
   (weekend codes and 7-char masks, holiday ranges, negative
-  ranges), WEEKNUM (types 1/2/21), ISOWEEKNUM, DATEDIF
+  ranges), WEEKNUM (types 1/2/11-17/21), ISOWEEKNUM, DATEDIF
   (Y/M/D/YM/YD/MD, month-end clamping like EDATE),
   DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY, Mon DD YYYY;
   strict calendar validation, two-digit years in the
