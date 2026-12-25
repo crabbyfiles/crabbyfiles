@@ -12,6 +12,14 @@
 
 use crabby_tls_rustls::{client_config, connect, roots_from_pem_bundle, system_roots};
 use std::io::{Read, Write};
+
+/// Broken-pipe-safe stderr: `elog!` panics if stderr is
+/// closed, which a probe piped into `head` would hit.
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 use std::time::Duration;
 
 fn main() {
@@ -24,26 +32,21 @@ fn main() {
     {
         Ok(args) if args.len() == 3 || args.len() == 4 => args,
         _ => {
-            eprintln!("usage: probe <host> <port> [ca-bundle.pem]");
+            elog!("usage: probe <host> <port> [ca-bundle.pem]");
             std::process::exit(2);
         }
     };
     let host = &args[1];
     // Host goes into an HTTP header: reject anything that could
     // inject headers or is not a plain DNS name.
-    if host.is_empty()
-        || host.len() > 253
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-    {
-        eprintln!("invalid host");
+    if !valid_host(host) {
+        elog!("invalid host (DNS name only; punycode for IDN, no trailing dot, no IP literal)");
         std::process::exit(2);
     }
     let port: u16 = match args[2].parse() {
         Ok(p) if p != 0 => p,
         _ => {
-            eprintln!("port must be 1..=65535");
+            elog!("port must be 1..=65535");
             std::process::exit(2);
         }
     };
@@ -53,7 +56,7 @@ fn main() {
         // open; this is a manual probe taking an operator-named
         // path, so the residual is acceptable and noted.)
         if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-            eprintln!("CA bundle is not a regular file: {path:?}");
+            elog!("CA bundle is not a regular file: {path:?}");
             std::process::exit(2);
         }
         // Bounded read: checking the length after fs::read would
@@ -65,24 +68,30 @@ fn main() {
         }) {
             Ok(pem) if pem.len() <= 4 * 1024 * 1024 => pem,
             Ok(_) => {
-                eprintln!("CA bundle oversized");
+                elog!("CA bundle oversized");
                 std::process::exit(2);
             }
             Err(e) => {
-                eprintln!("read CA bundle: {e}");
+                elog!("read CA bundle: {e}");
                 std::process::exit(2);
             }
         };
         let (roots, added, skipped) = roots_from_pem_bundle(&pem);
         // Debug-format the path: argv text must not inject
         // terminal escapes into the operator's console.
-        eprintln!("roots from {path:?}: {added} added, {skipped} skipped");
+        elog!("roots from {path:?}: {added} added, {skipped} skipped");
+        // A partial trust set is a usage error, not something
+        // to probe with silently (same policy as system_roots).
+        if added == 0 || skipped > 0 {
+            elog!("CA bundle is not a clean root bundle");
+            std::process::exit(2);
+        }
         roots
     } else {
         match system_roots() {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("system roots: {e}");
+                elog!("system roots: {e}");
                 std::process::exit(1);
             }
         }
@@ -90,14 +99,14 @@ fn main() {
     let config = match client_config(roots, &[b"http/1.1"]) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("client config: {e}");
+            elog!("client config: {e}");
             std::process::exit(1);
         }
     };
     let mut stream = match connect(host, port, config) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("TLS connect: {e}");
+            elog!("TLS connect: {e}");
             std::process::exit(1);
         }
     };
@@ -115,10 +124,11 @@ fn main() {
             && stream.set_write_timeout(Some(remaining)).is_ok()
     };
     if !apply_timeout(&stream) {
-        eprintln!("could not set data-phase timeout");
+        elog!("could not set data-phase timeout");
         std::process::exit(1);
     }
-    println!(
+    let _ = writeln!(
+        std::io::stdout(),
         "connected: version={:?} suite={:?} alpn={:?}",
         stream.protocol_version(),
         stream.cipher_suite(),
@@ -127,35 +137,53 @@ fn main() {
             .map(|p| sanitize(&String::from_utf8_lossy(&p)))
     );
     let request = format!(
-        "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: crabbyfiles-rustls-prototype-probe\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: crabbyfiles-rustls-prototype-probe\r\n\r\n"
     );
     if let Err(e) = stream.write_all(request.as_bytes()) {
-        eprintln!("write: {e}");
+        elog!("write: {e}");
         std::process::exit(1);
     }
     let mut response = Vec::new();
     let mut buf = [0u8; 4096];
+    // Read failure, truncation (EOF without close_notify), and
+    // deadline expiry are failures with partial output, not a
+    // successful probe: scripts must be able to tell.
+    let mut read_failed = false;
     loop {
         if !apply_timeout(&stream) {
-            eprintln!("read ended: data-phase deadline exceeded");
+            elog!("read ended: data-phase deadline exceeded");
+            read_failed = true;
             break;
         }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                response.extend_from_slice(&buf[..n]);
-                if response.len() > 8192 {
+                let take = n.min(8192usize.saturating_sub(response.len()));
+                response.extend_from_slice(&buf[..take]);
+                if response.len() >= 8192 {
                     break;
                 }
             }
             Err(e) => {
-                eprintln!("read ended: {e}");
+                elog!("read ended: {e}");
+                read_failed = true;
                 break;
             }
         }
     }
-    println!("--- first {} response bytes ---", response.len());
-    println!("{}", sanitize(&String::from_utf8_lossy(&response)));
+    let _ = writeln!(
+        std::io::stdout(),
+        "--- first {} response bytes ---",
+        response.len()
+    );
+    let _ = writeln!(
+        std::io::stdout(),
+        "{}",
+        sanitize(&String::from_utf8_lossy(&response))
+    );
+    if read_failed {
+        std::process::exit(1);
+    }
 }
 
 /// Server bytes are untrusted terminal input: escape control
@@ -167,24 +195,60 @@ fn sanitize(text: &str) -> String {
         .flat_map(|c| {
             let format = matches!(c,
                 '\u{00ad}'
+                | '\u{034f}'
                 | '\u{0600}'..='\u{0605}'
                 | '\u{061c}'
                 | '\u{06dd}'
                 | '\u{070f}'
                 | '\u{0890}'..='\u{0891}'
                 | '\u{08e2}'
-                | '\u{180e}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{2064}'
+                | '\u{2065}'
                 | '\u{2066}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
-                | '\u{fff0}'..='\u{ffff}');
-            if c == '\n' || c == '\r' || c == '\t' || (!c.is_control() && !format) {
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{ffff}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}');
+            if c == '\n' || c == '\t' || (!c.is_control() && !format) {
                 vec![c]
             } else {
                 c.escape_debug().collect()
             }
         })
         .collect()
+}
+
+/// Same host rules as the crate's `validate_host` (the probe
+/// rejects at usage time what `connect` would refuse later):
+/// bounded DNS name, no empty/overlong/hyphen-edged labels, no
+/// IP literals or IP-ish numeric forms.
+fn valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    let last = host.rsplit('.').next().unwrap_or(host);
+    !last.bytes().all(|b| b.is_ascii_digit())
 }
