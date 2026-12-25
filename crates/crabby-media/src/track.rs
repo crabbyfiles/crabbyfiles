@@ -42573,4 +42573,151 @@ mod proof223b_tests {
             "PNG eXIf SensitivityType agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof306_png_exif_flash_no_function_agreement() {
+        // Flash bit 5 states no flash function.
+        // Beside it, bit 0 (flash fired), bits 1-2
+        // (strobe return light not detected /
+        // detected), mode 1 (compulsory flash
+        // firing), and bit 6 (red-eye reduction
+        // supported) each state a flash the same
+        // value denies; only an unknown mode (0)
+        // or compulsory suppression (2) states
+        // nothing a missing flash contradicts, so
+        // a no-function value is exactly 0x20 or
+        // 0x30. A positive FlashEnergy, the strobe
+        // energy at capture, likewise contradicts
+        // a stated no flash function. Alone, with
+        // a flash function present, and beside a
+        // zero energy, they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (Flash, then FlashEnergy), external values
+        // past the Exif IFD.
+        let exif = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = if *ty == 3 { 2 } else { 8 };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let flash = |v: u16| (0x9209u16, 3u16, v.to_le_bytes().to_vec());
+        let energy = |num: u32| {
+            let mut bytes = num.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            (0xA20Bu16, 5u16, bytes)
+        };
+        for (png, label) in [
+            (exif(&[flash(0x00)]), "pin: Flash not fired"),
+            (exif(&[flash(0x01)]), "pin: Flash fired"),
+            (exif(&[flash(0x57)]), "pin: Flash fired return red-eye"),
+            (exif(&[flash(0x20)]), "pin: Flash no function"),
+            (
+                exif(&[flash(0x30)]),
+                "pin: Flash no function suppression",
+            ),
+            (exif(&[flash(0x40)]), "pin: Flash red-eye supported"),
+            (exif(&[energy(5)]), "pin: FlashEnergy positive alone"),
+            (exif(&[energy(0)]), "pin: FlashEnergy zero alone"),
+            (
+                exif(&[flash(0x01), energy(5)]),
+                "pin: Flash fired with energy",
+            ),
+            (
+                exif(&[flash(0x20), energy(0)]),
+                "pin: Flash no function zero energy",
+            ),
+            (
+                exif(&[flash(0x30), energy(0)]),
+                "pin: Flash no function suppression zero energy",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(&[flash(0x21)]), "Flash no function fired"),
+            (
+                exif(&[flash(0x24)]),
+                "Flash no function return not detected",
+            ),
+            (exif(&[flash(0x26)]), "Flash no function return detected"),
+            (
+                exif(&[flash(0x28)]),
+                "Flash no function compulsory firing",
+            ),
+            (exif(&[flash(0x60)]), "Flash no function red-eye"),
+            (
+                exif(&[flash(0x20), energy(5)]),
+                "Flash no function positive energy",
+            ),
+            (
+                exif(&[flash(0x30), energy(5)]),
+                "Flash no function suppression positive energy",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Flash no-function agreement cases wrong: {bad:?}"
+        );
+    }
 }
