@@ -1321,7 +1321,12 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// 8-bit samples only, and 14, lossless sequential,
 /// coding 2- to 16-bit samples, so never beside a
 /// stated BitsPerSample depth outside that
-/// precision; Compression 6, JPEG encoding,
+/// precision; a JPEGPointTransforms value shifts
+/// its sample right by that many bits, so never
+/// at or past a stated depth; PageNumber states
+/// the total pages, so a one-page total never
+/// beside the multi-page NewSubfileType bit or
+/// SubfileType 3; Compression 6, JPEG encoding,
 /// likewise never beside a depth outside 2 to 16
 /// bits, a palette photometric, whose indices
 /// JPEG does not code, or a SampleFormat stating
@@ -1749,6 +1754,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut jpeg_proc, mut jpeg_tag) = (None::<u16>, false);
         let (mut jpeg_lossless_tag, mut jpeg_table_tag) = (false, false);
         let mut jpeg_component_counts: Vec<u64> = Vec::new();
+        let mut jpeg_point_transforms: Option<Vec<u16>> = None;
+        let mut page_total: Option<u16> = None;
         let mut jpeg_tables: Vec<(u16, Vec<u32>)> = Vec::new();
         let mut jpeg_tables_stated = false;
         let mut new_subfile_value: Option<u32> = None;
@@ -2303,8 +2310,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x0129 => {
                     // PageNumber: page, then total pages
-                    // (0 = total unknown).
+                    // (0 = total unknown; agreement with
+                    // a stated multi-page state is
+                    // checked below).
                     let v = shorts(value);
+                    if ty == 3 && n == 2 {
+                        page_total = Some(v[1]);
+                    }
                     ty == 3 && n == 2 && (v[1] == 0 || v[0] < v[1])
                 }
                 0x011C => {
@@ -2894,6 +2906,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     jpeg_tag = true;
                     jpeg_lossless_tag = true;
                     jpeg_component_counts.push(n);
+                    if tag == 0x0206 && ty == 3 {
+                        jpeg_point_transforms = Some(shorts(value));
+                    }
                     ty == 3
                         && shorts(value).iter().all(|v| {
                             if tag == 0x0205 {
@@ -4566,6 +4581,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // PageNumber states the total pages (0,
+        // unknown), and NewSubfileType bit 1 (or
+        // SubfileType 3) states a single page of a
+        // multi-page image, so beside that state a
+        // stated total of one page states a
+        // multi-page image of one page. Either
+        // alone, a total past one or unknown beside
+        // the multi-page state, and a one-page total
+        // beside the other subfile states state as
+        // before.
+        if page_total == Some(1)
+            && (new_subfile_value.is_some_and(|v| v & 2 != 0) || subfile_value == Some(3))
+        {
+            return false;
+        }
         // The ink tags (InkSet, NumberOfInks,
         // InkNames, DotRange) state the inks of a
         // separated image, PhotometricInterpretation
@@ -4639,6 +4669,24 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
             };
             if depths.iter().any(|depth| !coded(depth)) {
+                return false;
+            }
+        }
+        // JPEGPointTransforms states, per component,
+        // the lossless point transform: the sample
+        // is shifted right by that many bits before
+        // coding, so beside a stated BitsPerSample
+        // depth a transform at or past that depth
+        // shifts every stated bit out. Either alone
+        // and a transform below the depth state as
+        // before. (Counts already agree above, so
+        // the zip is whole.)
+        if let (Some(transforms), Some(depths)) = (&jpeg_point_transforms, &bps_values) {
+            if transforms
+                .iter()
+                .zip(depths)
+                .any(|(transform, depth)| transform >= depth)
+            {
                 return false;
             }
         }
