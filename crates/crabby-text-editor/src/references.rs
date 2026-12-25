@@ -443,6 +443,21 @@ fn rust_format_context(text: &str, start: usize) -> bool {
         ("debug_assert_eq", 2),
         ("debug_assert_ne", 2),
     ];
+    // Main's denylist, kept as a guard on the allowlist
+    // above (union): these never interpolate.
+    const NON_FORMAT: &[&str] = &[
+        "concat",
+        "include_str",
+        "include_bytes",
+        "env",
+        "option_env",
+        "cfg",
+        "matches",
+        "vec",
+        "macro_rules",
+        "thread_local",
+        "lazy_static",
+    ];
     let before = &text[..start];
     let seg_start = before.rfind(';').map_or(0, |p| p + 1);
     let seg = &before[seg_start..];
@@ -470,12 +485,18 @@ fn rust_format_context(text: &str, start: usize) -> bool {
                 let name = &seg[name_start..i];
                 let inner = &seg[k + 1..];
                 let trimmed = inner.trim();
-                if FORMAT_FIRST.contains(&name) && trimmed.is_empty() {
+                if !NON_FORMAT.contains(&name) && FORMAT_FIRST.contains(&name) && trimmed.is_empty()
+                {
                     return true;
                 }
-                if trimmed.ends_with(',') && bracket_depth(inner) == 0 {
+                if !NON_FORMAT.contains(&name)
+                    && trimmed.ends_with(',')
+                    && bracket_depth(inner) == 0
+                {
                     // Format string directly after the
-                    // macro's format-position comma.
+                    // macro's format-position comma
+                    // (proof31 exact comma count; main's
+                    // NON_FORMAT denylist kept as guard).
                     if let Some(&(_, commas)) = FORMAT_AFTER_COMMA.iter().find(|(n, _)| *n == name)
                     {
                         return top_level_commas(inner) == commas;

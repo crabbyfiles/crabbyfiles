@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- CrabbyFiles sitemap. Paths verified against README.md and docs/ URLs in
+     crabbyfiles/crabbyfiles (main, 2026-12-25). There is no verified
+     /download path (README's Download link is an in-page anchor), so none is
+     listed. /privacy is the URL named in docs/PRIVACY_STORE.md; confirm it is
+     live in the site source before deploying this file (see site/README.md). -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://crabbyfiles.com/</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/updates</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/suite</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/os</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/contribute</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/privacy</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/archive</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/backup</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/browser</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/calculator</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/calendar</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/clipboard</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/clock</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/editor</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/files</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/mail</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/media</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/notes</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/office</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/paint</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/pdf</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/store</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/tasks</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/terminal</loc><lastmod>2026-12-25</lastmod></url>
+  <url><loc>https://crabbyfiles.com/apps/viewer</loc><lastmod>2026-12-25</lastmod></url>
+</urlset>

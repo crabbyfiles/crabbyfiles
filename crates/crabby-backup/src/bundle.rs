@@ -44,7 +44,9 @@
 //! signature.
 //!
 //! Honest limits: a bundle is not encrypted (`.crabenc` is
-//! the encryption layer) and not compressed, and carries one
+//! the encryption layer) and not compressed (chunk records
+//! carry plain bytes; Leap-29 store compression is decoded
+//! on export and re-applied on import), and carries one
 //! snapshot only — its parent chain link stays a digest
 //! reference to a snapshot the destination may not have.
 
@@ -55,7 +57,10 @@ use std::path::{Path, PathBuf};
 
 use foundation::crypto::Sha256;
 
-use crate::dedup::{chunk_path, store_for_snapshot};
+use crate::dedup::{
+    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_for_snapshot,
+    CHUNK_MAX_LEN,
+};
 use crate::lock::JobLock;
 use crate::signing::{
     load_signature_text, verify_signature_text, SignatureVerdict, MAX_SIGNATURE_BYTES,
@@ -64,7 +69,7 @@ use crate::signing::{
 use crate::{
     check_case_collisions, check_rel_path, create_symlink, create_unique_temp, ensure_real_dir,
     ensure_rel_dirs, hex, invalid, is_sha256_hex, read_manifest_text, remove_partial_dir,
-    BackupError, Result, SnapshotManifest, MANIFEST_NAME,
+    snapshot_files_ancestor_unsafe, BackupError, Result, SnapshotManifest, MANIFEST_NAME,
 };
 
 pub const BUNDLE_MAGIC: &[u8] = b"CRABBY-BUNDLE 1\n";
@@ -152,7 +157,7 @@ fn hash_stream<R: Read>(mut r: R, sink: Option<&mut dyn Write>) -> Result<(u64, 
         if let Some(w) = sink.as_deref_mut() {
             w.write_all(&buf[..n])?;
         }
-        total += n as u64;
+        total = total.saturating_add(n as u64);
     }
     Ok((total, hex(&hasher.finalize())))
 }
@@ -211,7 +216,14 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
     // one hash mean a spliced manifest).
     let mut chunks: BTreeMap<&str, u32> = BTreeMap::new();
     let mut legacy: Vec<&crate::FileEntry> = Vec::new();
+    let mut seen_paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for f in &manifest.files {
+        if !seen_paths.insert(f.rel_path.as_str()) {
+            return invalid(format!(
+                "manifest records {:?} more than once; refusing bundle",
+                f.rel_path
+            ));
+        }
         if f.is_chunked() {
             for c in &f.chunks {
                 match chunks.insert(c.sha256_hex.as_str(), c.len) {
@@ -258,31 +270,27 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
         }
         let mut stored = 0u64;
         for (hash, len) in &chunks {
-            let path = chunk_path(&store, hash)?;
-            match fs::symlink_metadata(&path) {
-                Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
-                _ => {
-                    return invalid(format!(
-                        "chunk {hash} is not a regular file in the store; bundle not written"
-                    ))
-                }
-            }
-            let file = fs::File::open(&path).map_err(|e| {
-                BackupError::NotFound(format!("referenced chunk {hash} missing: {e}"))
+            // Leap-29: bundle records carry plain chunk bytes;
+            // a compressed store container is decoded (and
+            // hash-verified) here, so the bundle format and
+            // older readers are unaffected.
+            let bytes = read_chunk_plain(&store, hash, *len).ok_or_else(|| {
+                BackupError::NotFound(format!(
+                    "referenced chunk {hash} missing or corrupt in the store; bundle not written"
+                ))
             })?;
-            // Hash while copying; header first needs the hash,
-            // which is the chunk name itself, verified after.
             write_record_header(&mut out, b'C', hash, u64::from(*len), hash)?;
-            let (n, digest) = hash_stream(file, Some(&mut out))?;
-            if n != u64::from(*len) || digest != *hash {
-                return invalid(format!(
-                    "chunk {hash} on disk is {n} bytes hashing to {digest}; snapshot is corrupt, bundle not written"
-                ));
-            }
-            stored = stored.saturating_add(n);
+            out.write_all(&bytes)?;
+            stored = stored.saturating_add(bytes.len() as u64);
         }
         for f in &legacy {
             let path = snapshot_dir.join("files").join(&f.rel_path);
+            if snapshot_files_ancestor_unsafe(snapshot_dir, &f.rel_path) {
+                return invalid(format!(
+                    "legacy file {} passes through a symlink or non-directory inside the snapshot; bundle not written",
+                    f.rel_path
+                ));
+            }
             match fs::symlink_metadata(&path) {
                 Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
                 _ => {
@@ -292,11 +300,14 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
                     ))
                 }
             }
-            let file = fs::File::open(&path).map_err(|e| {
+            // No-follow open + bounded stream: a swapped
+            // symlink/FIFO or a growing file must not hang
+            // export or fill the disk before the size check.
+            let file = crate::open_regular_no_follow(&path).map_err(|e| {
                 BackupError::NotFound(format!("legacy file {} missing: {e}", f.rel_path))
             })?;
             write_record_header(&mut out, b'F', &f.rel_path, f.size, &f.sha256_hex)?;
-            let (n, digest) = hash_stream(file, Some(&mut out))?;
+            let (n, digest) = hash_stream(file.take(f.size.saturating_add(1)), Some(&mut out))?;
             if n != f.size || digest != f.sha256_hex {
                 return invalid(format!(
                     "legacy file {} on disk does not match the manifest; bundle not written",
@@ -463,9 +474,15 @@ fn expected_records(
 }
 
 fn valid_component(id: &str) -> bool {
+    // Defense in depth (chief0025, salvaged from chief1725): a
+    // bundle job/snapshot id becomes a path component and a
+    // rendered identity, so control / invisible-format spoofs
+    // refuse here too, not only in the manifest header check.
     !id.is_empty()
         && id.len() <= 255
         && !id.contains(['/', '\\', '\0'])
+        && !id.chars().any(|c| c.is_control())
+        && !crate::has_invisible_format(id)
         && id != "."
         && id != ".."
         && !id.starts_with(".partial-")
@@ -506,7 +523,7 @@ fn inspect_bundle_full(
     if head.len > crate::MAX_MANIFEST_BYTES {
         return invalid("bundle manifest exceeds the manifest size bound");
     }
-    let mut manifest_bytes = Vec::with_capacity(head.len as usize);
+    let mut manifest_bytes = Vec::new();
     let digest = reader.consume(head.len, Some(&mut manifest_bytes))?;
     if digest != head.sha256_hex {
         return invalid("bundle manifest payload does not match its digest");
@@ -538,7 +555,7 @@ fn inspect_bundle_full(
             if head.len > MAX_SIGNATURE_BYTES {
                 return invalid("bundle signature record exceeds the sidecar size bound");
             }
-            let mut bytes = Vec::with_capacity(head.len as usize);
+            let mut bytes = Vec::new();
             let digest = reader.consume(head.len, Some(&mut bytes))?;
             if digest != head.sha256_hex {
                 return invalid("bundle signature payload does not match its digest");
@@ -692,8 +709,9 @@ pub struct BundleImportReport {
 /// Execute a bundle import: re-verifies the bundle while
 /// streaming it in (a bundle swapped after planning cannot
 /// smuggle unverified bytes), under the per-job lock. Chunks
-/// already in the store are reused only after a size check and
-/// are never overwritten; the snapshot lands via a `.partial-`
+/// already in the store are reused only after their stored
+/// bytes hash-verify against their name and are never
+/// overwritten; the snapshot lands via a `.partial-`
 /// directory rename. Refuses when the snapshot already exists.
 pub fn execute_bundle_import(bundle: &Path, destination: &Path) -> Result<BundleImportReport> {
     execute_bundle_import_with_trust(bundle, destination, &BundleTrustPolicy::default())
@@ -780,7 +798,7 @@ pub fn execute_bundle_import_with_trust(
                 {
                     return invalid("bundle signature record is duplicated or oversized");
                 }
-                let mut bytes = Vec::with_capacity(head.len as usize);
+                let mut bytes = Vec::new();
                 let digest = reader.consume(head.len, Some(&mut bytes))?;
                 if digest != head.sha256_hex {
                     return invalid("bundle signature payload digest mismatch");
@@ -804,70 +822,72 @@ pub fn execute_bundle_import_with_trust(
                     if !seen_chunks.insert(head.name.clone()) {
                         return invalid(format!("bundle carries chunk {} twice", head.name));
                     }
-                    let path = chunk_path(&store, &head.name)?;
-                    if let Ok(md) = fs::symlink_metadata(&path) {
-                        if md.file_type().is_symlink() || !md.is_file() || md.len() != head.len {
+                    // Leap-29: the bundle carries plain bytes;
+                    // the store re-applies compression. An
+                    // already-present chunk (plain or
+                    // compressed) is kept, but the bundle
+                    // payload is still hash-checked.
+                    // Swapped-bundle hardening: inspect already
+                    // cross-checked this record, but the file
+                    // may have changed since. Refuse a header
+                    // whose name is not its own digest or whose
+                    // plain length exceeds the chunk bound
+                    // before allocating or storing anything.
+                    if head.name != head.sha256_hex
+                        || !is_sha256_hex(&head.name)
+                        || head.len > CHUNK_MAX_LEN as u64
+                    {
+                        return invalid("bundle chunk record header is inconsistent");
+                    }
+                    let plain_len = u32::try_from(head.len).map_err(|_| {
+                        BackupError::Invalid("bundle chunk record is oversized".into())
+                    })?;
+                    if chunk_present(&store, &head.name, plain_len) {
+                        // Presence is size/container shape only:
+                        // a same-size corrupt chunk must not be
+                        // reused on trust, or the imported
+                        // snapshot lands referencing bytes that
+                        // do not hash to their name. Verify the
+                        // stored bytes; refuse (never silently
+                        // overwrite) when they do not check out.
+                        if read_chunk_plain(&store, &head.name, plain_len).is_none() {
                             return invalid(format!(
-                                "chunk store corrupt: {} exists but is not a {}-byte regular file",
-                                path.display(),
-                                head.len
+                                "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
+                                head.name
                             ));
                         }
-                        // Present with the right size: still hash
-                        // the bundle payload (never trust either
-                        // side blindly), keep the stored chunk.
                         let digest = reader.consume(head.len, None)?;
                         if digest != head.sha256_hex {
                             return invalid("bundle chunk payload digest mismatch");
                         }
                         report.reused_chunks += 1;
+                    } else if chunk_path(&store, &head.name)
+                        .map(|path| fs::symlink_metadata(&path).is_ok())
+                        .unwrap_or(false)
+                    {
+                        return invalid(format!(
+                            "chunk store corrupt: chunk {} exists but is not a plain or compressed {}-byte chunk",
+                            head.name, head.len
+                        ));
                     } else {
-                        let fanout = path.parent().expect("chunk path has a fanout parent");
-                        ensure_real_dir(fanout)?;
-                        let (tmp, mut file) = create_unique_temp(fanout, "chunk-partial")?;
-                        let digest = reader.consume(head.len, Some(&mut file))?;
-                        file.sync_all()?;
-                        drop(file);
+                        let mut bytes = Vec::new();
+                        let digest = reader.consume(head.len, Some(&mut bytes))?;
                         if digest != head.sha256_hex {
-                            let _ = fs::remove_file(&tmp);
                             return invalid("bundle chunk payload digest mismatch");
                         }
-                        // Another job process may have landed the
-                        // same chunk meanwhile; rename would
-                        // replace identical content, but keep the
-                        // create-only discipline instead.
-                        match fs::hard_link(&tmp, &path) {
-                            Ok(()) => {
-                                let _ = fs::remove_file(&tmp);
-                                report.new_chunks += 1;
-                            }
-                            // Landed meanwhile as a regular file
-                            // of the right length: reused. A
-                            // symlink or wrong shape there is a
-                            // corrupt store, never "reused".
-                            Err(_)
-                                if fs::symlink_metadata(&path)
-                                    .map(|md| {
-                                        md.is_file()
-                                            && !md.file_type().is_symlink()
-                                            && md.len() == head.len
-                                    })
-                                    .unwrap_or(false) =>
-                            {
-                                let _ = fs::remove_file(&tmp);
-                                report.reused_chunks += 1;
-                            }
-                            // No hard links on this filesystem
-                            // and the chunk is still absent:
-                            // rename lands it.
-                            Err(_) if fs::symlink_metadata(&path).is_err() => {
-                                fs::rename(&tmp, &path)?;
-                                report.new_chunks += 1;
-                            }
-                            Err(e) => {
-                                let _ = fs::remove_file(&tmp);
-                                return Err(e.into());
-                            }
+                        let (is_new, _stored) = store_chunk_plain(&store, &bytes, &head.name)?;
+                        if !is_new && read_chunk_plain(&store, &head.name, plain_len).is_none() {
+                            // Appeared between the presence check
+                            // and the store: same reuse rule.
+                            return invalid(format!(
+                                "chunk store corrupt: chunk {} is present but does not hash-verify; refusing to reuse it",
+                                head.name
+                            ));
+                        }
+                        if is_new {
+                            report.new_chunks += 1;
+                        } else {
+                            report.reused_chunks += 1;
                         }
                     }
                 }
@@ -1404,8 +1424,10 @@ mod tests {
         std::os::unix::fs::symlink(&victim, fanout.join(format!("{}.partial", &hash[2..])))
             .unwrap();
         let result = execute_bundle_import(&bundle, &dest2);
+        // Unique create_new temp names: the planted predictable
+        // symlink is never opened; import may succeed safely.
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
-        assert!(result.is_err(), "planted symlink import: {result:?}");
+        assert!(result.is_ok(), "planted symlink import: {result:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1423,8 +1445,79 @@ mod tests {
         let victim = root.join("victim.txt");
         fs::write(&victim, b"keep me").unwrap();
         std::os::unix::fs::symlink(&victim, bundle.with_extension("crabbundle-partial")).unwrap();
-        assert!(export_bundle(&snap.dir, &bundle).is_err());
+        // Unique create_new temp names: planted symlink untouched.
+        assert!(export_bundle(&snap.dir, &bundle).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief0025_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_valid_component_refuses_format_and_control() {
+        for bad in [
+            "job\u{13430}",
+            "job\u{fdd0}",
+            "job\u{fff0}",
+            "job\u{10ffff}",
+            "job\u{200b}",
+            "job\u{202e}",
+            "job\u{0007}",
+            "job\u{001b}[31m",
+            "job\u{0085}",
+            "job\tname",
+            "job\nname",
+        ] {
+            assert!(!valid_component(bad), "{bad:?}");
+        }
+        assert!(valid_component("job-1_2.3"));
+    }
+}
+
+#[cfg(test)]
+mod backup3_bundle_tests {
+    use super::*;
+    use crate::{list_snapshots, run_backup, BackupJob};
+
+    #[test]
+    fn import_refuses_same_size_corrupt_chunk_already_in_store() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-backup3-bundle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), vec![b'x'; 5000]).unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("snap.crabbundle");
+        let info = export_bundle(&snap.dir, &bundle).unwrap();
+        // Pre-plant a same-size corrupt chunk in the import
+        // destination store: reuse must hash-verify and refuse,
+        // not land a snapshot referencing corrupt bytes.
+        let chunk = &snap.manifest.files[0].chunks[0];
+        let dest2 = root.join("dest2");
+        let store = dest2.join(&info.job_id).join("chunks");
+        let path = chunk_path(&store, &chunk.sha256_hex).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![b'y'; chunk.len as usize]).unwrap();
+        let err = execute_bundle_import(&bundle, &dest2).unwrap_err();
+        assert!(err.to_string().contains("hash-verify"), "{err}");
+        // Corrupt chunk untouched, no snapshot landed.
+        assert_eq!(fs::read(&path).unwrap(), vec![b'y'; chunk.len as usize]);
+        assert!(!dest2
+            .join(&info.job_id)
+            .join("snapshots")
+            .join(&info.snapshot_id)
+            .exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -105,7 +105,10 @@ impl TileKind {
     }
 
     pub fn from_id(id: &str) -> Option<TileKind> {
-        TileKind::ALL.iter().copied().find(|k| k.id() == id.trim())
+        TileKind::ALL
+            .iter()
+            .copied()
+            .find(|k| k.id().eq_ignore_ascii_case(id.trim()))
     }
 
     pub fn label(self) -> &'static str {
@@ -247,11 +250,16 @@ impl PanelContext {
             } else {
                 Some(true)
             },
-            battery: snap.battery.as_ref().map(|(_, pct, status)| BatteryState {
-                pct: (*pct).min(100),
-                charging: status.eq_ignore_ascii_case("charging"),
+            // A reading over 100% is garbage: unknown, not
+            // full and not absent (proof33).
+            battery: snap.battery.as_ref().and_then(|(_, pct, status)| {
+                (*pct <= 100).then_some(BatteryState {
+                    pct: *pct,
+                    charging: status.eq_ignore_ascii_case("charging"),
+                })
             }),
-            battery_probed: probed || snap.battery.is_some(),
+            battery_probed: (probed && snap.battery.is_none())
+                || snap.battery.as_ref().is_some_and(|(_, pct, _)| *pct <= 100),
             on_ac: snap.ac_online,
         }
     }
@@ -311,8 +319,12 @@ pub fn tile_view(kind: TileKind, s: &Settings, ctx: &PanelContext) -> TileView {
         }
         TileKind::Bluetooth => match ctx.bluetooth_present {
             Some(false) => (
-                false,
-                "No Bluetooth hardware".into(),
+                s.bluetooth_enabled,
+                if s.bluetooth_enabled {
+                    "On (stored), no Bluetooth hardware".into()
+                } else {
+                    "No Bluetooth hardware".into()
+                },
                 Availability::Unavailable("No Bluetooth hardware detected".into()),
             ),
             _ if s.airplane_mode => (
@@ -348,8 +360,12 @@ pub fn tile_view(kind: TileKind, s: &Settings, ctx: &PanelContext) -> TileView {
         ),
         TileKind::BatterySaver => match (ctx.battery, ctx.battery_probed) {
             (None, true) => (
-                false,
-                "No battery detected".into(),
+                s.battery_saver,
+                if s.battery_saver {
+                    "On (stored), no battery detected".into()
+                } else {
+                    "No battery detected".into()
+                },
                 Availability::Unavailable("No battery detected on this device".into()),
             ),
             (None, false) => (
@@ -357,14 +373,19 @@ pub fn tile_view(kind: TileKind, s: &Settings, ctx: &PanelContext) -> TileView {
                 "Battery not probed".into(),
                 Availability::Degraded("Battery state not probed".into()),
             ),
+            (Some(b), _) if b.pct > 100 => (
+                s.battery_saver,
+                "Battery unknown".into(),
+                Availability::Degraded("Battery reading is out of range".into()),
+            ),
             (Some(b), _) => (
                 s.battery_saver,
                 if s.battery_saver {
-                    format!("On, battery {}%", b.pct.min(100))
+                    format!("On, battery {}%", b.pct)
                 } else if b.charging {
-                    format!("Off, charging at {}%", b.pct.min(100))
+                    format!("Off, charging at {}%", b.pct)
                 } else {
-                    format!("Off, battery {}%", b.pct.min(100))
+                    format!("Off, battery {}%", b.pct)
                 },
                 Availability::Available,
             ),
@@ -418,7 +439,24 @@ pub fn toggle_tile(
     ctx: &PanelContext,
 ) -> Result<(Effect, String), String> {
     if let Availability::Unavailable(reason) = tile_view(kind, s, ctx).availability {
-        return Err(reason);
+        // Turning a stored-on tile off is always allowed
+        // (proof33): unavailable must not trap a preference on.
+        let turning_off =
+            kind.stored_on(s) && matches!(kind, TileKind::Bluetooth | TileKind::BatterySaver);
+        if !turning_off {
+            return Err(reason);
+        }
+        if kind == TileKind::Bluetooth && s.airplane_mode {
+            // settings::apply refuses every Bluetooth toggle
+            // under airplane mode (it must never unblock the
+            // radio), so routing this tightening through it
+            // silently left the stored preference on. Clear
+            // the stored bits directly; the returned effect
+            // plans Bluetooth off, never on.
+            s.bluetooth_enabled = false;
+            s.bluetooth_discoverable = false;
+            return Ok((Effect::Bluetooth, "Bluetooth off".into()));
+        }
     }
     Ok(settings::apply(s, kind.apply_id(), Action::Toggle))
 }
@@ -511,7 +549,9 @@ impl TileLayout {
     /// panel. A file with a valid header and at least one known
     /// tile is honoured as written.
     pub fn from_text(text: &str) -> TileLayout {
-        let mut lines = text.lines().take(MAX_VISIBLE_TILES + 64);
+        // Scan past junk lines (proof25): a junk prefix must
+        // not hide the real tiles. Still bounded.
+        let mut lines = text.lines().take(16384);
         if lines.next() != Some(LAYOUT_HEADER) {
             return TileLayout::default();
         }
@@ -575,12 +615,13 @@ impl TileLayout {
     }
 
     pub fn load_from(path: &Path) -> TileLayout {
-        // Bounded read: the file is tiny by construction.
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.len() <= 4096 => {
-                TileLayout::from_text(&String::from_utf8_lossy(&bytes))
-            }
-            _ => TileLayout::default(),
+        // Bounded read enforced while reading (the file is
+        // tiny by construction), not after slurping it whole.
+        let text = crate::core::read_text_bounded(path, 4096);
+        if text.is_empty() {
+            TileLayout::default()
+        } else {
+            TileLayout::from_text(&text)
         }
     }
 }
@@ -595,7 +636,7 @@ pub fn grid_shape(count: usize, width_px: u32) -> (usize, usize) {
     if count == 0 {
         return (0, 0);
     }
-    let cols = ((width_px + 8) / 120).clamp(2, 6) as usize;
+    let cols = (width_px.saturating_add(8) / 120).clamp(2, 6) as usize;
     let cols = cols.min(count);
     (cols, count.div_ceil(cols))
 }
@@ -635,7 +676,9 @@ impl SliderKind {
     pub fn pct(self, s: &Settings) -> u8 {
         match self {
             SliderKind::Volume => s.volume_pct.min(100),
-            SliderKind::Brightness => s.brightness_pct.min(100),
+            // The panel floor applies to the shown value too
+            // (proof25), not only to drags.
+            SliderKind::Brightness => s.brightness_pct.clamp(BRIGHTNESS_FLOOR_PCT, 100),
         }
     }
 
@@ -770,9 +813,10 @@ pub struct Panel {
 
 pub fn build_panel(s: &Settings, ctx: &PanelContext, layout: &TileLayout) -> Panel {
     let header = match (ctx.battery, ctx.battery_probed, ctx.on_ac) {
+        (Some(b), _, _) if b.pct > 100 => "Battery state unknown".into(),
         (Some(b), _, _) => format!(
             "Battery {}%{}",
-            b.pct.min(100),
+            b.pct,
             if b.charging { ", charging" } else { "" }
         ),
         (None, true, Some(true)) => "Plugged in, no battery".into(),
@@ -789,7 +833,7 @@ pub fn build_panel(s: &Settings, ctx: &PanelContext, layout: &TileLayout) -> Pan
     if s.night_light {
         active_modes.push("Night light");
     }
-    if s.battery_saver {
+    if s.battery_saver && !(ctx.battery_probed && ctx.battery.is_none()) {
         active_modes.push("Battery saver");
     }
     if s.game_mode {
@@ -853,7 +897,7 @@ pub fn settings_health(s: &Settings, ctx: &PanelContext) -> Vec<HealthFinding> {
             "network.airplane",
         );
     }
-    if s.battery_saver && s.power_plan == "performance" {
+    if s.battery_saver && s.power_plan.trim().eq_ignore_ascii_case("performance") {
         push(
             "battery-saver-performance-plan",
             HealthSeverity::Warning,
@@ -910,6 +954,27 @@ pub fn settings_health(s: &Settings, ctx: &PanelContext) -> Vec<HealthFinding> {
                 .into(),
             Category::Users,
             "accounts.auto_login",
+        );
+    }
+    if s.brightness_pct > 100 {
+        push(
+            "brightness-over-100",
+            HealthSeverity::Warning,
+            format!(
+                "Stored brightness is {}%, over the 100% maximum",
+                s.brightness_pct
+            ),
+            Category::Display,
+            "display.brightness",
+        );
+    }
+    if s.volume_pct > 100 {
+        push(
+            "volume-over-100",
+            HealthSeverity::Warning,
+            format!("Stored volume is {}%, over the 100% maximum", s.volume_pct),
+            Category::Sound,
+            "sound.volume",
         );
     }
     if s.brightness_pct == 0 {
@@ -1000,8 +1065,10 @@ mod tests {
 
     #[test]
     fn unavailable_tiles_refuse_without_changing_settings() {
-        // No Bluetooth hardware.
+        // No Bluetooth hardware (stored off: turning on refuses;
+        // proof33 covers turning a stored-on tile off).
         let mut s = Settings::default();
+        s.bluetooth_enabled = false;
         let mut c = ctx();
         c.bluetooth_present = Some(false);
         let before = s.clone();
@@ -1030,6 +1097,33 @@ mod tests {
         assert!(matches!(view.availability, Availability::Degraded(_)));
         toggle_tile(TileKind::BatterySaver, &mut s, &c).unwrap();
         assert!(s.battery_saver);
+    }
+
+    #[test]
+    fn wifi_tile_under_airplane_with_stored_on_turns_on_not_off() {
+        // Contradictory stored state (imported/hand-edited
+        // file: airplane on, Wi-Fi stored on — the health
+        // check flags exactly this). The tile shows Wi-Fi
+        // off and promises turning it on exits airplane
+        // mode, so one tap must do that; flipping the stored
+        // preference instead turned Wi-Fi off and left
+        // airplane mode on, contradicting the tile.
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.wifi = true;
+        let view = tile_view(TileKind::Wifi, &s, &ctx());
+        assert!(!view.on, "tile must show effective off");
+        // The confirmation gate on the live path must agree
+        // on the direction before anything is applied.
+        let confirmation =
+            settings::confirmation_for("network.wifi", Action::Toggle, &s, &Snapshot::default())
+                .expect("wifi toggle is confirmation-gated");
+        assert_eq!(confirmation.title, "Turn Wi-Fi on?");
+        assert_eq!(confirmation.confirm_label, "Turn on");
+        let (_, status) = toggle_tile(TileKind::Wifi, &mut s, &ctx()).unwrap();
+        assert!(s.wifi && !s.airplane_mode, "status: {status}");
+        assert!(status.contains("on"), "status: {status}");
+        assert!(tile_view(TileKind::Wifi, &s, &ctx()).on);
     }
 
     #[test]
@@ -1194,7 +1288,7 @@ mod tests {
                 ("wlan0".into(), "up".into()),
                 ("eth0".into(), "down".into()),
             ],
-            battery: Some(("BAT0".into(), 140, "Charging".into())),
+            battery: Some(("BAT0".into(), 90, "Charging".into())),
             ac_online: Some(true),
             ..Snapshot::default()
         };
@@ -1205,7 +1299,7 @@ mod tests {
         assert_eq!(
             c.battery,
             Some(BatteryState {
-                pct: 100,
+                pct: 90,
                 charging: true
             })
         );
@@ -1246,5 +1340,136 @@ mod tests {
             .collect();
         assert_eq!(names, ["quick-settings-tiles.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_grid_slider_floor_and_layout_junk_prefix() {
+        assert_eq!(grid_shape(12, u32::MAX), (6, 2));
+        let mut s = Settings::default();
+        s.brightness_pct = 0;
+        assert_eq!(SliderKind::Brightness.pct(&s), BRIGHTNESS_FLOOR_PCT);
+        // Junk lines before the real tiles must not hide them.
+        let mut text = String::from(LAYOUT_HEADER);
+        text.push('\n');
+        for _ in 0..200 {
+            text.push_str("junk\n");
+        }
+        text.push_str("tile\twifi\n");
+        assert_eq!(TileLayout::from_text(&text).visible(), [TileKind::Wifi]);
+    }
+}
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    fn ctx() -> PanelContext {
+        PanelContext {
+            interfaces_up: 1,
+            bluetooth_present: Some(true),
+            battery: Some(BatteryState {
+                pct: 72,
+                charging: false,
+            }),
+            battery_probed: true,
+            on_ac: Some(false),
+        }
+    }
+    #[test]
+    fn proof33_unavailable_stored_on_tile_can_be_turned_off() {
+        // Bluetooth: no hardware, stored on.
+        let mut s = Settings::default();
+        s.bluetooth_enabled = true;
+        let mut c = ctx();
+        c.bluetooth_present = Some(false);
+        assert!(
+            tile_view(TileKind::Bluetooth, &s, &c).on,
+            "stored-on shown off"
+        );
+        toggle_tile(TileKind::Bluetooth, &mut s, &c).unwrap();
+        assert!(!s.bluetooth_enabled);
+        assert!(
+            toggle_tile(TileKind::Bluetooth, &mut s, &c).is_err(),
+            "turning on without hardware allowed"
+        );
+        // Bluetooth suppressed by airplane, stored on: turning stored off is tightening.
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        toggle_tile(TileKind::Bluetooth, &mut s, &ctx()).unwrap();
+        assert!(!s.bluetooth_enabled && s.airplane_mode);
+        // Battery saver: probed-absent battery, stored on.
+        let mut s = Settings::default();
+        s.battery_saver = true;
+        let mut c = ctx();
+        c.battery = None;
+        assert!(
+            tile_view(TileKind::BatterySaver, &s, &c).on,
+            "stored-on shown off"
+        );
+        toggle_tile(TileKind::BatterySaver, &mut s, &c).unwrap();
+        assert!(!s.battery_saver);
+        assert!(toggle_tile(TileKind::BatterySaver, &mut s, &c).is_err());
+    }
+    #[test]
+    fn proof33_battery_over_100_is_unknown_not_full() {
+        let snap = Snapshot {
+            platform: "Linux",
+            battery: Some(("BAT0".into(), 140, "Charging".into())),
+            ..Snapshot::default()
+        };
+        let c = PanelContext::from_snapshot(&snap);
+        assert_eq!(
+            c.battery, None,
+            "garbage pct clamped to full: {:?}",
+            c.battery
+        );
+        assert!(
+            !c.battery_probed,
+            "invalid reading must read unknown, not absent"
+        );
+        let mut s = Settings::default();
+        s.battery_saver = true;
+        let mut c = ctx();
+        c.battery = Some(BatteryState {
+            pct: 255,
+            charging: true,
+        });
+        let panel = build_panel(&s, &c, &TileLayout::default());
+        assert!(panel.header.contains("unknown"), "{}", panel.header);
+        // Stored saver with probed-absent battery is not an active mode chip.
+        let mut c = ctx();
+        c.battery = None;
+        assert!(!build_panel(&s, &c, &TileLayout::default())
+            .active_modes
+            .contains(&"Battery saver"));
+    }
+    #[test]
+    fn proof33_layout_junk_prefix_and_case_variant_ids() {
+        let mut text = String::from(LAYOUT_HEADER);
+        text.push('\n');
+        for _ in 0..5000 {
+            text.push_str("junk\n");
+        }
+        text.push_str("tile\tWiFi\ntile\tMUTE\n");
+        assert_eq!(
+            TileLayout::from_text(&text).visible(),
+            [TileKind::Wifi, TileKind::Muted]
+        );
+    }
+    #[test]
+    fn proof33_health_plan_case_and_percent_ranges() {
+        let mut s = Settings::default();
+        s.battery_saver = true;
+        s.power_plan = " Performance ".into();
+        s.brightness_pct = 200;
+        s.volume_pct = 250;
+        let ids: Vec<&str> = settings_health(&s, &ctx()).iter().map(|f| f.id).collect();
+        assert!(ids.contains(&"battery-saver-performance-plan"), "{ids:?}");
+        assert!(ids.contains(&"brightness-over-100"), "{ids:?}");
+        assert!(ids.contains(&"volume-over-100"), "{ids:?}");
     }
 }
