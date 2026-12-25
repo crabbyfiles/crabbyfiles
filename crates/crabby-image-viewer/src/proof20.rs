@@ -661,7 +661,9 @@ mod tests {
         for (i, (tag, ty, n, v)) in [
             (256u16, 4u16, 1u32, 1u32),
             (257, 4, 1, 1),
-            (273, 4, 1, packet_at as u32),
+            // Strip byte after the packet, not inside
+            // its value extent (proof28 gate parity).
+            (273, 4, 1, (packet_at + packet.len()) as u32),
             (279, 4, 1, 1),
             (700, 1, packet.len() as u32, packet_at as u32),
         ]
