@@ -41223,4 +41223,180 @@ mod proof223b_tests {
             "PNG eXIf SubfileType agreement cases wrong: {bad:?}"
         );
     }
+    #[test]
+    fn proof299_heif_icc_psei_version_43() {
+        // The psei element type was added in profile
+        // version 4.3 (proof294): a version 4 profile
+        // stating an earlier minor version states no
+        // psei element, whichever tag carries it, as
+        // a version 2 profile states none. Version
+        // 4.3 and later (and version 5) state it as
+        // before, and the version 4 element types
+        // state in any version 4 profile. The dict
+        // and cicp types stay unpinned on this axis:
+        // they state at 4.3 as proof296-298 pin.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let psei = {
+            let mut e = b"psei".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&[7; 16]);
+            e.extend_from_slice(&p234_mluc());
+            e
+        };
+        let with = |sig: &'static [u8; 4]| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((sig, psei.clone()));
+            p234_icc(&tags)
+        };
+        let version = |profile: &[u8], major: u8, minor_bcd: u8| {
+            let mut p = profile.to_vec();
+            p[8] = major;
+            p[9] = minor_bcd;
+            p
+        };
+        for sig in [b"psid" as &'static [u8; 4], b"priv"] {
+            let profile = with(sig);
+            add(&version(&profile, 4, 0x30), true, "pin: v4.3 psei");
+            add(&version(&profile, 4, 0x40), true, "pin: v4.4 psei");
+            add(&version(&profile, 5, 0x00), true, "pin: v5.0 psei");
+            add(&version(&profile, 4, 0x00), false, "v4.0 psei");
+            add(&version(&profile, 4, 0x10), false, "v4.1 psei");
+            add(&version(&profile, 4, 0x20), false, "v4.2 psei");
+            add(&version(&profile, 4, 0x29), false, "v4.2.9 psei");
+        }
+        let base = p234_icc(&p236_joined(&[p236_base(), p236_matrix()]));
+        add(&version(&base, 4, 0x00), true, "pin: v4.0 mluc base");
+        add(&version(&base, 4, 0x20), true, "pin: v4.2 mluc base");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC psei version cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof299_png_exif_transfer_range_components() {
+        // TransferRange states the black/white pair
+        // for each of the three colour components
+        // (proof261), as a 768-entry TransferFunction
+        // states three colour tables: beside a stated
+        // SamplesPerPixel below three, or a stated
+        // one-component photometric (gray 0/1,
+        // palette 3), it states colour components
+        // the other tags deny. Alone, and beside a
+        // three-component photometric or at least
+        // three samples, it states as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // Entries in tag order: Photometric-
+        // Interpretation, SamplesPerPixel, then
+        // TransferRange, its six SHORTs after the IFD.
+        let case = |photometric: Option<u16>, spp: Option<u16>| {
+            let mut entries = Vec::new();
+            if let Some(value) = photometric {
+                entries.push(entry(0x0106, 3, 1, sh(value)));
+            }
+            if let Some(value) = spp {
+                entries.push(entry(0x0115, 3, 1, sh(value)));
+            }
+            let at = 8 + 2 + 12 * (entries.len() + 1) + 4;
+            entries.push(entry(0x0156, 3, 6, (at as u32).to_le_bytes()));
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            for value in [0u16, 255, 0, 255, 0, 255] {
+                d.extend_from_slice(&value.to_le_bytes());
+            }
+            rgb(d)
+        };
+        for (photometric, spp, label) in [
+            (None, None, "pin: TransferRange alone"),
+            (Some(2), Some(3), "pin: TransferRange RGB SPP3"),
+            (Some(6), Some(3), "pin: TransferRange YCbCr SPP3"),
+            (Some(2), Some(4), "pin: TransferRange RGB SPP4"),
+            (None, Some(3), "pin: TransferRange SPP3"),
+        ] {
+            add(&case(photometric, spp), true, label);
+        }
+        for (photometric, spp, label) in [
+            (None, Some(1), "TransferRange SPP1"),
+            (None, Some(2), "TransferRange SPP2"),
+            (Some(0), None, "TransferRange white-is-zero gray"),
+            (Some(1), None, "TransferRange black-is-zero gray"),
+            (Some(3), None, "TransferRange palette"),
+            (Some(0), Some(3), "TransferRange gray SPP3"),
+            (Some(3), Some(3), "TransferRange palette SPP3"),
+        ] {
+            add(&case(photometric, spp), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf TransferRange component cases wrong: {bad:?}"
+        );
+    }
+
 }
