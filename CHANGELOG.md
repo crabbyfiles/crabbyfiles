@@ -6,6 +6,25 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 05:11 EST: parser/transaction hardening
+
+- Core: a comment, processing instruction, or conditional section
+  spelled inside a plist DTD markup declaration no longer desyncs
+  the step-over; fake entities inside it declare nothing and the
+  real declaration after it is kept.
+- Browser: small hyphen-minus (U+FE63) host spellings canonicalize
+  to ASCII hyphens like their WHATWG form.
+- Mail: address-list resync recovers neighbours after an
+  unterminated comment/quote following words after a mailbox
+  (#912 corpus, stays open).
+- Office: external-links, tracked-changes, and merge-jobs books
+  gain whole-book validation and clone-and-commit mutations;
+  decode/save refuse invalid books, including credential-bearing
+  targets/labels.
+- Settings editor: fullwidth comment markers (U+FF03/U+FF1B) and
+  fullwidth kind-token letters import as framing; path and payload
+  forms stay strict.
+
 ### Chief cycle 2026-12-25 04:41 EST: parser/transaction hardening
 
 - Core: macOS plist entity declarations outside the internal subset
