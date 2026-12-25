@@ -51557,4 +51557,396 @@ mod proof223b_tests {
             "PNG eXIf DOUBLE bound integer format cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof332_png_exif_short_bound_signed_format_agreement() {
+        // Min/MaxSampleValue state the minimum and
+        // maximum sample value per sample in SHORT
+        // form, so beside a stated signed
+        // SampleFormat (2) and BitsPerSample depth a
+        // stated bound is a value such a sample
+        // holds: at most 2^(depth-1) - 1, as the
+        // DOUBLE form already states beside that
+        // format (proof331). Either side alone, a
+        // bound at the signed range end, a bound
+        // beside an unsigned, floating-point, or
+        // undefined format, and a signed bound with
+        // no depth stated state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = if *ty == 3 { 2 } else { 8 };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        for (entries, label) in [
+            (vec![sh(0x0119, &[255])], "pin: Max alone"),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0119, &[127]), sh(0x0153, &[2])],
+                "pin: signed 8-bit Max at range end",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8]),
+                    sh(0x0118, &[0]),
+                    sh(0x0119, &[127]),
+                    sh(0x0153, &[2]),
+                ],
+                "pin: signed 8-bit Min and Max in range",
+            ),
+            (
+                vec![sh(0x0102, &[16]), sh(0x0119, &[32767]), sh(0x0153, &[2])],
+                "pin: signed 16-bit Max at range end",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0119, &[255]), sh(0x0153, &[1])],
+                "pin: unsigned 8-bit Max at range end",
+            ),
+            (
+                vec![sh(0x0102, &[16]), sh(0x0119, &[65535]), sh(0x0153, &[3])],
+                "pin: Max beside a float format",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0119, &[255]), sh(0x0153, &[4])],
+                "pin: Max beside an undefined format",
+            ),
+            (
+                vec![sh(0x0119, &[40000]), sh(0x0153, &[2])],
+                "pin: signed Max, no depth stated",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8, 8]),
+                    sh(0x0119, &[255, 127]),
+                    sh(0x0153, &[1, 2]),
+                ],
+                "pin: unsigned beside signed sample Max",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![sh(0x0102, &[8]), sh(0x0119, &[128]), sh(0x0153, &[2])],
+                "Max past signed 8-bit range",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0119, &[255]), sh(0x0153, &[2])],
+                "Max at unsigned end, signed format",
+            ),
+            (
+                vec![sh(0x0102, &[8]), sh(0x0118, &[128]), sh(0x0153, &[2])],
+                "Min past signed 8-bit range",
+            ),
+            (
+                vec![sh(0x0102, &[16]), sh(0x0119, &[32768]), sh(0x0153, &[2])],
+                "Max past signed 16-bit range",
+            ),
+            (
+                vec![sh(0x0102, &[4]), sh(0x0119, &[8]), sh(0x0153, &[2])],
+                "Max past signed 4-bit range",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[8, 8]),
+                    sh(0x0119, &[255, 128]),
+                    sh(0x0153, &[1, 2]),
+                ],
+                "second sample Max past signed range",
+            ),
+            (
+                vec![
+                    sh(0x0102, &[16, 8]),
+                    sh(0x0118, &[0, 200]),
+                    sh(0x0153, &[2, 2]),
+                ],
+                "second sample Min past signed range",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf SHORT bound signed format cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof332_png_exif_palette_bound_colormap_agreement() {
+        // A palette photometric (3), or Indexed 1
+        // stating pixels indexing the ColorMap
+        // although the photometric is not palette,
+        // states the first sample as an index into
+        // the ColorMap's stated colour planes, so a
+        // stated first-sample bound (Min/MaxSample-
+        // Value or SMin/SMaxSampleValue) lies inside
+        // the stated palette: never negative and
+        // never at or past the colour count. Either
+        // side alone, a bound at the last colour, a
+        // bound past the first sample, and a bound
+        // beside no stated palette state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = match *ty {
+                    3 => 2,
+                    12 => 8,
+                    _ => 4,
+                };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let db = |tag: u16, values: &[f64]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 12u16, d)
+        };
+        // A ColorMap of the stated colour count:
+        // three SHORT planes of that many entries.
+        let cmap = |colours: usize| sh(0x0140, &vec![0u16; 3 * colours]);
+        for (entries, label) in [
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[1]), cmap(2)],
+                "pin: palette Max at last of two colours",
+            ),
+            (
+                vec![
+                    sh(0x0106, &[3]),
+                    sh(0x0118, &[0]),
+                    sh(0x0119, &[1]),
+                    cmap(2),
+                ],
+                "pin: palette Min and Max inside two colours",
+            ),
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[7]), cmap(8)],
+                "pin: palette Max at last of eight colours",
+            ),
+            (
+                vec![sh(0x0106, &[3]), cmap(4), db(0x0155, &[3.0])],
+                "pin: palette SMax at last of four colours",
+            ),
+            (
+                vec![
+                    sh(0x0106, &[3]),
+                    cmap(2),
+                    db(0x0154, &[0.0]),
+                    db(0x0155, &[1.0]),
+                ],
+                "pin: palette SMin and SMax inside two colours",
+            ),
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[10])],
+                "pin: palette Max, no ColorMap stated",
+            ),
+            (
+                vec![sh(0x0119, &[10]), cmap(2)],
+                "pin: Max beside a ColorMap, no photometric",
+            ),
+            (
+                vec![sh(0x0106, &[2]), sh(0x0119, &[10])],
+                "pin: RGB Max, no ColorMap stated",
+            ),
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[1, 255]), cmap(2)],
+                "pin: extra sample Max past the palette",
+            ),
+            (
+                vec![
+                    sh(0x0106, &[2]),
+                    sh(0x0119, &[1]),
+                    cmap(2),
+                    sh(0x015A, &[1]),
+                ],
+                "pin: indexed Max at last of two colours",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[2]), cmap(2)],
+                "palette Max at the colour count",
+            ),
+            (
+                vec![sh(0x0106, &[3]), sh(0x0118, &[2]), cmap(2)],
+                "palette Min at the colour count",
+            ),
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[4]), cmap(4)],
+                "palette Max past four colours",
+            ),
+            (
+                vec![sh(0x0106, &[3]), cmap(2), db(0x0155, &[2.0])],
+                "palette SMax at the colour count",
+            ),
+            (
+                vec![sh(0x0106, &[3]), cmap(2), db(0x0154, &[2.0])],
+                "palette SMin at the colour count",
+            ),
+            (
+                vec![sh(0x0106, &[3]), cmap(2), db(0x0154, &[-1.0])],
+                "palette SMin below the first colour",
+            ),
+            (
+                vec![sh(0x0106, &[3]), cmap(2), db(0x0155, &[-1.0])],
+                "palette SMax below the first colour",
+            ),
+            (
+                vec![sh(0x0106, &[3]), sh(0x0119, &[2, 0]), cmap(2)],
+                "palette first Max past, extra sample inside",
+            ),
+            (
+                vec![
+                    sh(0x0106, &[2]),
+                    sh(0x0119, &[2]),
+                    cmap(2),
+                    sh(0x015A, &[1]),
+                ],
+                "indexed Max at the colour count",
+            ),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf palette bound ColorMap cases wrong: {bad:?}"
+        );
+    }
 }
