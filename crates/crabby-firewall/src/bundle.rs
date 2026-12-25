@@ -7,78 +7,540 @@
 //! only writes Crabby's own prefs/audit files; analysis is pure.
 
 use crate::{Action, AuditEntry, Direction, Profile, Rule, Snapshot};
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Read a whole text file with a hard size cap (hostile/oversized
-/// files are refused by name instead of being loaded unbounded).
-pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
-    // Refuse symlinks/non-regular files (a FIFO would block the
-    // open; a symlink could redirect a prefs/audit read), open
-    // nonblocking on unix, and saturate cap+1 so cap=u64::MAX
-    // cannot wrap to 0.
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "{} is not a regular file (symlinks refused)",
-            path.display()
-        ));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK raw value (no libc dep): Linux/Android
-        // 0o4000, macOS/BSD 0x0004. The Linux value is
-        // O_EXCL on macOS, so a FIFO would block the open.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
-    }
-    let f = opts.open(path).map_err(|e| e.to_string())?;
-    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let mut buf = Vec::new();
-    f.take(cap.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
-    if buf.len() as u64 > cap {
-        return Err(format!("{} exceeds {cap} byte limit", path.display()));
-    }
-    String::from_utf8(buf).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+// ------------------------------------------------------------------ file IO
+//
+// Plan/file TOCTOU: a file validated by path and then used by path
+// can be swapped in between (regular file -> symlink/FIFO/hardlink,
+// parent component -> symlink), so the bytes read or the entry
+// replaced are not the ones that were checked. On
+// Linux/Android/macOS every operation below is fd-relative (the
+// house pattern from crabby-lock prefs / core contained
+// extraction): parent components are walked from `/` (or `.`)
+// relative to a pinned parent fd with O_NOFOLLOW|O_DIRECTORY, the
+// final file is opened with openat(O_NOFOLLOW|O_NONBLOCK), reads
+// re-verify fstat identity after the read, and writes create the
+// temp file and renameat inside the pinned directory after
+// re-verifying the destination identity (and, for the audit log,
+// its exact validated contents) immediately before the rename.
+// A symlinked parent component is refused (macOS canonical
+// /tmp|/var|/etc -> /private/* prefixes excepted), as are a
+// symlinked/non-regular/hardlinked destination. Residual honest
+// limit: a swap in the instant between the final recheck and
+// renameat can still replace the directory entry being renamed
+// over; rename never writes through a symlink or hardlink target,
+// so the worst case is forking/clobbering that swapped-in entry,
+// never mutating the file it points at. Other platforms keep a
+// path-based fallback with the same checks/rechecks; the
+// component-swap window there remains (no dirfd rename in std).
+// openat/mkdirat/renameat/unlinkat are libc (OS API) declarations;
+// no new dependency.
+
+fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let file = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Some((parent, file))
 }
 
-/// Atomic save: unique `create_new` temp (never follows a planted
-/// symlink at a predictable name), 0600 on Unix, fsync, rename over.
-/// Refuses to replace a symlink / non-regular file / hardlink:
-/// rename would silently swap the link (or fork a hardlinked audit
-/// log into two divergent copies) instead of writing the file the
-/// caller named.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn canonical_macos_parent(parent: &Path) -> PathBuf {
+    for link in ["/tmp", "/var", "/etc"] {
+        let link_path = Path::new(link);
+        let is_canonical = std::fs::read_link(link_path)
+            .map(|t| t.to_str() == Some(&format!("private{link}")))
+            .unwrap_or(false);
+        if is_canonical {
+            if let Ok(rest) = parent.strip_prefix(link_path) {
+                return Path::new("/private").join(&link[1..]).join(rest);
+            }
+        }
+    }
+    parent.to_path_buf()
+}
+
+/// What a write expects to find at the destination, re-verified
+/// in the pinned directory immediately before the rename so the
+/// entry replaced is the entry that was validated.
+#[derive(Clone, Copy)]
+pub(crate) enum Expected<'a> {
+    /// No expectation (last writer wins), identity still rechecked.
+    Any,
+    /// Destination must still not exist.
+    Absent,
+    /// Destination must still hold exactly these bytes.
+    Contents(&'a [u8]),
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+mod fdio {
+    use super::{canonical_macos_parent, split_parent_file, Expected};
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Component, Path};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0o100;
+        pub const O_EXCL: i32 = 0o200;
+        pub const O_NONBLOCK: i32 = 0o4000;
+        pub const O_DIRECTORY: i32 = 0o200_000;
+        pub const O_NOFOLLOW: i32 = 0o400_000;
+        pub const O_CLOEXEC: i32 = 0o2_000_000;
+    }
+    #[cfg(target_os = "macos")]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0x200;
+        pub const O_EXCL: i32 = 0x800;
+        pub const O_NONBLOCK: i32 = 0x4;
+        pub const O_DIRECTORY: i32 = 0x10_0000;
+        pub const O_NOFOLLOW: i32 = 0x100;
+        pub const O_CLOEXEC: i32 = 0x100_0000;
+    }
+    use flags::*;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        fn renameat(
+            olddirfd: i32,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: i32,
+            newpath: *const std::ffi::c_char,
+        ) -> i32;
+        fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+    }
+
+    fn open_at(dir: &File, name: &OsStr, flags: i32, mode: u32) -> io::Result<File> {
+        let cname = c_name(name)?;
+        // SAFETY: cname is a valid NUL-terminated string for the
+        // call; dir is a live directory fd. The mode argument is
+        // consumed only with O_CREAT.
+        let fd = unsafe { openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just returned by openat and is owned by
+        // nobody else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Pin `parent` by walking each component relative to the
+    /// previous fd with O_NOFOLLOW, creating missing components
+    /// 0700 first when `create` is set. A symlinked or
+    /// non-directory component fails the walk at the moment of
+    /// use, not at an earlier check.
+    fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
+        let parent = canonical_macos_parent(parent);
+        let mut cur = if parent.is_absolute() {
+            File::open("/")?
+        } else {
+            File::open(".")?
+        };
+        for comp in parent.components() {
+            let name = match comp {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(name) => name,
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path has a platform prefix",
+                    ))
+                }
+            };
+            if create && name != ".." {
+                let cname = c_name(name)?;
+                // SAFETY: as open_at. EEXIST is fine: the
+                // no-follow open below verifies what is there is
+                // a real directory, not a planted link.
+                let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(17) {
+                        return Err(err);
+                    }
+                }
+            }
+            cur = open_at(
+                &cur,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0,
+            )?;
+        }
+        Ok(cur)
+    }
+
+    fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.mode() == b.mode()
+            && a.uid() == b.uid()
+            && a.nlink() == b.nlink()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+    }
+
+    /// Open the final component no-follow/nonblocking in the
+    /// pinned directory. `Ok(None)` = absent; a symlink fails
+    /// with ELOOP and a FIFO opens but fails the regular check
+    /// in callers.
+    fn open_final(dir: &File, file: &OsStr) -> io::Result<Option<File>> {
+        match open_at(dir, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn read_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+        let (parent, file) = split_parent_file(path)
+            .ok_or_else(|| format!("{} has no file name", path.display()))?;
+        let dir = open_parent(&parent, false).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                format!("{}: not found", path.display())
+            } else {
+                format!("{}: {e}", path.display())
+            }
+        })?;
+        let handle = open_final(&dir, &file)
+            .map_err(|e| {
+                format!(
+                    "{} is not a regular file (symlinks refused): {e}",
+                    path.display()
+                )
+            })?
+            .ok_or_else(|| format!("{}: not found", path.display()))?;
+        let meta = handle.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        let mut buf = Vec::new();
+        (&handle)
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() as u64 > cap {
+            return Err(format!("{} exceeds {cap} byte limit", path.display()));
+        }
+        // The file must not have changed under the read: an
+        // in-place rewrite racing the metadata check could
+        // otherwise pair a regular-file verdict with contents
+        // that were never validated as a whole.
+        let after = handle.metadata().map_err(|e| e.to_string())?;
+        if !same_identity(&meta, &after) || buf.len() as u64 != meta.len() {
+            return Err(format!(
+                "{} changed while being read; refusing a torn snapshot",
+                path.display()
+            ));
+        }
+        Ok(buf)
+    }
+
+    /// Identity of the current destination, refusing a
+    /// symlinked/non-regular/hardlinked entry. `Ok(None)` =
+    /// absent.
+    fn destination_identity(
+        dir: &File,
+        file: &OsStr,
+        path: &Path,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let Some(handle) = open_final(dir, file).map_err(|e| {
+            format!(
+                "{} is not a regular file (symlinks refused); not overwritten: {e}",
+                path.display()
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let meta = handle.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
             return Err(format!(
                 "{} is not a regular file (symlinks refused); not overwritten",
                 path.display()
             ));
         }
-        #[cfg(unix)]
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "{} is hardlinked; refusing to fork it by rename",
+                path.display()
+            ));
+        }
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+
+    pub fn write_atomic(
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        expected: Expected<'_>,
+    ) -> Result<(), String> {
+        let (parent, file) = split_parent_file(path)
+            .ok_or_else(|| format!("{} has no file name", path.display()))?;
+        let dir = open_parent(&parent, true).map_err(|e| e.to_string())?;
+        let before = destination_identity(&dir, &file, path)?;
+        let file_name = file.to_string_lossy().into_owned();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..16u32 {
+            let tmp_name = format!(
+                ".{file_name}.tmp-{}-{nonce}-{}-{attempt}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let tmp = OsStr::new(&tmp_name);
+            let mut handle = match open_at(
+                &dir,
+                tmp,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                mode,
+            ) {
+                Ok(h) => h,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            let cleanup = |dir: &File, tmp: &OsStr| {
+                if let Ok(c_tmp) = c_name(tmp) {
+                    // SAFETY: c_tmp valid; unlinkat in the pinned
+                    // directory only ever names our own temp.
+                    unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                }
+            };
+            if let Err(e) = handle.write_all(bytes).and_then(|()| handle.sync_all()) {
+                drop(handle);
+                cleanup(&dir, tmp);
+                return Err(e.to_string());
+            }
+            drop(handle);
+            // Re-verify the destination in the pinned directory
+            // immediately before the rename: same entry that was
+            // validated (identity, still regular/single-link),
+            // and for the audit log the exact bytes that passed
+            // no-clobber verification. A swap since validation
+            // is refused, never renamed over.
+            let recheck = destination_identity(&dir, &file, path).and_then(|now| {
+                if now != before {
+                    return Err(format!(
+                        "{} changed since it was validated; not overwritten",
+                        path.display()
+                    ));
+                }
+                match expected {
+                    Expected::Any => Ok(()),
+                    Expected::Absent if now.is_none() => Ok(()),
+                    Expected::Absent => Err(format!(
+                        "{} appeared since it was validated; not overwritten",
+                        path.display()
+                    )),
+                    Expected::Contents(want) => {
+                        let handle = open_final(&dir, &file)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| {
+                                format!("{} vanished since validation", path.display())
+                            })?;
+                        let mut got = Vec::new();
+                        (&handle)
+                            .take(want.len() as u64 + 1)
+                            .read_to_end(&mut got)
+                            .map_err(|e| e.to_string())?;
+                        if got != want {
+                            return Err(format!(
+                                "{} changed since it was validated; not overwritten",
+                                path.display()
+                            ));
+                        }
+                        Ok(())
+                    }
+                }
+            });
+            if let Err(e) = recheck {
+                cleanup(&dir, tmp);
+                return Err(e);
+            }
+            let c_tmp = c_name(tmp).map_err(|e| e.to_string())?;
+            let c_file = c_name(&file).map_err(|e| e.to_string())?;
+            // SAFETY: both names are valid NUL-terminated
+            // strings; dir is the pinned parent fd for both.
+            let rc = unsafe {
+                renameat(
+                    dir.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    dir.as_raw_fd(),
+                    c_file.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                let e = io::Error::last_os_error();
+                cleanup(&dir, tmp);
+                return Err(e.to_string());
+            }
+            // Fsync the directory so the rename itself is
+            // durable; without it a crash can resurrect the old
+            // audit/prefs file after a reported save.
+            let _ = dir.sync_all();
+            return Ok(());
+        }
+        Err("could not create a unique temp file".into())
+    }
+}
+
+/// Read a whole text file with a hard size cap (hostile/oversized
+/// files are refused by name instead of being loaded unbounded).
+/// Symlinked final components and parent components are refused
+/// at open time (fd-relative where supported), never followed.
+pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
+    let buf = read_bytes_bounded(path, cap)?;
+    String::from_utf8(buf).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn read_bytes_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    fdio::read_bounded(path, cap)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn read_bytes_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    // Path-based fallback: no-follow/nonblocking open decided by
+    // the open itself (not a prior metadata check), fstat
+    // regular check, post-read identity recheck on Unix.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW|O_NONBLOCK, BSD values (Linux/Android/macOS
+        // take the fd-relative path above).
+        opts.custom_flags(0x0100 | 0x0004);
+    }
+    let handle = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{}: not found", path.display())
+        } else {
+            format!(
+                "{} is not a regular file (symlinks refused): {e}",
+                path.display()
+            )
+        }
+    })?;
+    let meta = handle.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut buf = Vec::new();
+    (&handle)
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > cap {
+        return Err(format!("{} exceeds {cap} byte limit", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let after = handle.metadata().map_err(|e| e.to_string())?;
+        if after.dev() != meta.dev()
+            || after.ino() != meta.ino()
+            || after.mode() != meta.mode()
+            || after.nlink() != meta.nlink()
+            || after.len() != meta.len()
+            || after.mtime() != meta.mtime()
+            || after.mtime_nsec() != meta.mtime_nsec()
+            || buf.len() as u64 != meta.len()
         {
-            use std::os::unix::fs::MetadataExt as _;
-            if meta.nlink() > 1 {
+            return Err(format!(
+                "{} changed while being read; refusing a torn snapshot",
+                path.display()
+            ));
+        }
+    }
+    Ok(buf)
+}
+
+/// Atomic save: unique exclusively-created temp in the pinned
+/// parent directory (never follows a planted symlink at a
+/// predictable name), fsync, rename over, directory fsync.
+/// Refuses to replace a symlink / non-regular file / hardlink,
+/// and re-verifies the destination (identity, plus `expected`
+/// contents) immediately before the rename.
+pub(crate) fn write_bytes_atomic(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    expected: Expected<'_>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        fdio::write_atomic(path, bytes, mode, expected)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        write_bytes_atomic_fallback(path, bytes, mode, expected)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn destination_check_fallback(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(format!(
-                    "{} is hardlinked; refusing to fork it by rename",
+                    "{} is not a regular file (symlinks refused); not overwritten",
                     path.display()
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.nlink() > 1 {
+                    return Err(format!(
+                        "{} is hardlinked; refusing to fork it by rename",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(true)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn write_bytes_atomic_fallback(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    expected: Expected<'_>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let _ = mode;
+    let existed_before = destination_check_fallback(path)?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -90,7 +552,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .unwrap_or_else(|| "crabby-firewall".into());
     for _ in 0..16 {
         let tmp = path.with_file_name(format!(
-            "{name}.tmp-{}-{}",
+            ".{name}.tmp-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -99,21 +561,53 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(mode);
         }
         match opts.open(&tmp) {
             Ok(mut f) => {
-                let r = f
-                    .write_all(text.as_bytes())
-                    .and_then(|_| f.sync_all())
-                    .and_then(|_| std::fs::rename(&tmp, path));
+                let r = f.write_all(bytes).and_then(|_| f.sync_all());
+                drop(f);
+                let r = r.map_err(|e| e.to_string()).and_then(|()| {
+                    // Recheck destination + expected contents
+                    // immediately before the rename.
+                    let exists_now = destination_check_fallback(path)?;
+                    if exists_now != existed_before {
+                        return Err(format!(
+                            "{} changed since it was validated; not overwritten",
+                            path.display()
+                        ));
+                    }
+                    match expected {
+                        Expected::Any => {}
+                        Expected::Absent if !exists_now => {}
+                        Expected::Absent => {
+                            return Err(format!(
+                                "{} appeared since it was validated; not overwritten",
+                                path.display()
+                            ))
+                        }
+                        Expected::Contents(want) => {
+                            let got =
+                                read_bytes_bounded(path, want.len() as u64).map_err(|_| {
+                                    format!(
+                                        "{} changed since it was validated; not overwritten",
+                                        path.display()
+                                    )
+                                })?;
+                            if got != want {
+                                return Err(format!(
+                                    "{} changed since it was validated; not overwritten",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+                });
                 if r.is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    return r.map_err(|e| e.to_string());
+                    return r;
                 }
-                // Fsync the directory so the rename itself is
-                // durable; without it a crash can resurrect the
-                // old audit/prefs file after a reported save.
                 #[cfg(unix)]
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     if let Ok(d) = std::fs::File::open(dir) {
@@ -127,6 +621,10 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         }
     }
     Err("could not create a unique temp file".into())
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    write_bytes_atomic(path, text.as_bytes(), 0o600, Expected::Any)
 }
 
 // ------------------------------------------------------------------ i18n
@@ -609,9 +1107,22 @@ pub fn save_audit_checkpoint(
     // than (or diverges from) the one being saved — two GUI
     // instances, or a stale session, must not silently roll the
     // audit trail back. A corrupt existing log is evidence and
-    // is preserved, not replaced.
-    if path.exists() {
-        let (existing, _, existing_anchor_seq, existing_anchor_hash) = load_audit_checkpoint(path)
+    // is preserved, not replaced. The exact bytes verified here
+    // are bound into the write: they are re-read in the pinned
+    // directory immediately before the rename, so a log swapped
+    // in after verification is refused instead of clobbered
+    // (and a log appearing where none existed likewise).
+    let existing_raw = match read_text_bounded(path, 16 * 1024 * 1024) {
+        Ok(text) => Some(text),
+        Err(e) if e.ends_with(": not found") => None,
+        Err(e) => {
+            return Err(format!(
+                "existing audit log not overwritten (it failed verification: {e})"
+            ))
+        }
+    };
+    if let Some(raw) = &existing_raw {
+        let (existing, _, existing_anchor_seq, existing_anchor_hash) = verify_audit_text(raw)
             .map_err(|e| {
                 format!("existing audit log not overwritten (it failed verification: {e})")
             })?;
@@ -636,9 +1147,15 @@ pub fn save_audit_checkpoint(
             }
         }
     }
-    write_atomic(
+    let expected = match &existing_raw {
+        Some(raw) => Expected::Contents(raw.as_bytes()),
+        None => Expected::Absent,
+    };
+    write_bytes_atomic(
         path,
-        &audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash),
+        audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash).as_bytes(),
+        0o600,
+        expected,
     )
 }
 /// Load and verify the hash chain (seq from 1, prev-hash linkage,
@@ -653,8 +1170,11 @@ pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
 /// Verification starts from the checkpoint anchor, so a capped log
 /// verifies without its dropped prefix.
 pub fn load_audit_checkpoint(path: &Path) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
-    let (entries, dropped, anchor_seq, anchor_hash) =
-        audit_from_text_checkpoint(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
+    verify_audit_text(&read_text_bounded(path, 16 * 1024 * 1024)?)
+}
+
+fn verify_audit_text(text: &str) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+    let (entries, dropped, anchor_seq, anchor_hash) = audit_from_text_checkpoint(text)?;
     let mut prev = anchor_hash.clone();
     for (i, e) in entries.iter().enumerate() {
         if Some(e.seq)
@@ -1478,6 +1998,60 @@ mod proof158_tests {
             assert!(write_atomic(&hard, "evil").is_err());
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod firewall2_toctou_tests {
+    use super::*;
+
+    fn fixture(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabby-fw2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_refused_for_read_and_write_victim_intact() {
+        let dir = fixture("parent");
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/prefs.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("linkdir")).unwrap();
+        // A parent swapped (or planted) as a symlink must not
+        // redirect a prefs/audit read or save into its target.
+        assert!(read_text_bounded(&dir.join("linkdir/prefs.txt"), 1024).is_err());
+        assert!(write_atomic(&dir.join("linkdir/prefs.txt"), "evil").is_err());
+        assert!(write_atomic(&dir.join("linkdir/new.txt"), "evil").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("real/prefs.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!dir.join("real/new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expected_contents_and_absent_bind_the_rename() {
+        let dir = fixture("expected");
+        let path = dir.join("audit.txt");
+        // Absent expectation: a file appearing after validation
+        // is not clobbered.
+        std::fs::write(&path, "appeared").unwrap();
+        assert!(write_bytes_atomic(&path, b"new", 0o600, Expected::Absent).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "appeared");
+        // Contents expectation: exact validated bytes may be
+        // replaced; different bytes may not.
+        assert!(write_bytes_atomic(&path, b"new", 0o600, Expected::Contents(b"other")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "appeared");
+        write_bytes_atomic(&path, b"new", 0o600, Expected::Contents(b"appeared")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        // Nested parents are created and the save round-trips.
+        let nested = dir.join("a/b/prefs.txt");
+        write_atomic(&nested, "theme=dark").unwrap();
+        assert_eq!(read_text_bounded(&nested, 1024).unwrap(), "theme=dark");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
