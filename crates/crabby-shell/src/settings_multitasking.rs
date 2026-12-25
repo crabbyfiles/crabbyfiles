@@ -1374,11 +1374,29 @@ pub struct AuditEntry {
 }
 
 /// Replace path-like tokens (`/home/...`, `~/...`) with `[path]`.
+/// Prefixed forms count too (proof29): `path=/home/...`,
+/// `file:///home/...`, `~user/...`, and drive paths like
+/// `C:\Users\...` must not survive verbatim.
 pub fn redact_paths(text: &str) -> String {
+    fn is_path_token(core: &str) -> bool {
+        let bytes = core.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\');
+        (core.starts_with('/') && core.len() > 1)
+            || core.starts_with('~') && core.contains('/')
+            || drive
+            || core.contains("=/")
+            || core.contains("=~")
+            || core.contains("file://")
+            || core.contains(":~/")
+            || (core.contains(":/") && !core.contains("://"))
+    }
     text.split_whitespace()
         .map(|tok| {
             let core = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ','));
-            if (core.starts_with('/') && core.len() > 1) || core.starts_with("~/") {
+            if is_path_token(core) {
                 "[path]"
             } else {
                 tok
@@ -2026,7 +2044,9 @@ impl MultitaskingSettings {
     }
 
     /// Parse the text form over the defaults, then sanitize. Unknown
-    /// keys and unparseable values are ignored.
+    /// keys and unparseable values are ignored. Duplicate keys:
+    /// first value wins (proof29, as proof28 update config), so an
+    /// appended duplicate cannot flip agent/audit guards.
     pub fn parse(text: &str) -> Self {
         let mut s = MultitaskingSettings::default();
         let bool_of = |v: &str| match v {
@@ -2034,6 +2054,7 @@ impl MultitaskingSettings {
             "false" => Some(false),
             _ => None,
         };
+        let mut seen_keys: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2043,6 +2064,10 @@ impl MultitaskingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if seen_keys.contains(&k) {
+                continue;
+            }
+            seen_keys.push(k);
             match k {
                 "snap.enabled" => {
                     if let Some(b) = bool_of(v) {
@@ -4345,5 +4370,96 @@ mod proof26_tests {
             agent.permission_for(AgentAction::LaunchApp),
             Permission::Deny
         );
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        // An appended duplicate must not flip a restrictive first
+        // value (proof28 update-config rule, applied here).
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.scope=own-windows\nagent.scope=all-desktops\n\
+             agent.default_permission=deny\nagent.default_permission=allow\n\
+             agent.confirm_close=true\nagent.confirm_close=false\n\
+             agent.allow_in_background=false\nagent.allow_in_background=true\n\
+             agent.session_grant_minutes=0\nagent.session_grant_minutes=480\n",
+        );
+        assert!(!s.agent.enabled, "duplicate enabled the agent");
+        assert_eq!(s.agent.scope, AgentScope::OwnWindows);
+        assert_eq!(s.agent.default_permission, Permission::Deny);
+        assert!(s.agent.confirm_close, "duplicate dropped confirm_close");
+        assert!(!s.agent.allow_in_background);
+        assert_eq!(s.agent.session_grant_minutes, 0);
+        assert_eq!(
+            s.agent
+                .decide(AgentAction::LaunchApp, AgentScope::OwnWindows),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn proof29_duplicate_audit_keys_cannot_weaken() {
+        let s = MultitaskingSettings::parse(
+            "audit.enabled=true\naudit.enabled=false\n\
+             audit.redact_paths=true\naudit.redact_paths=false\n\
+             audit.log_allowed=true\naudit.log_allowed=false\n\
+             audit.log_denied=true\naudit.log_denied=false\n\
+             audit.include_window_titles=false\naudit.include_window_titles=true\n\
+             audit.retention_days=30\naudit.retention_days=365\n\
+             audit.max_entries=1000\naudit.max_entries=100000\n",
+        );
+        assert!(s.audit.enabled, "duplicate disabled audit");
+        assert!(s.audit.redact_paths, "duplicate disabled redaction");
+        assert!(s.audit.log_allowed && s.audit.log_denied);
+        assert!(!s.audit.include_window_titles);
+        assert_eq!(s.audit.retention_days, 30);
+        assert_eq!(s.audit.max_entries, 1000);
+    }
+
+    #[test]
+    fn proof29_duplicate_list_keys_first_line_wins() {
+        let s = MultitaskingSettings::parse(
+            "agent.enabled=true\n\
+             agent.per_action=launch-app:deny\n\
+             agent.per_action=launch-app:allow,focus-window:allow\n\
+             snap.enabled=false\nsnap.enabled=true\n\
+             snap.layouts=halves\nsnap.layouts=six-grid\n\
+             backgrounds.per_desktop=0|wall-a.png|fill\n\
+             backgrounds.per_desktop=0|wall-b.png|fill\n",
+        );
+        assert_eq!(
+            s.agent.permission_for(AgentAction::LaunchApp),
+            Permission::Deny,
+            "second per_action line upgraded deny to allow"
+        );
+        assert_ne!(
+            s.agent.permission_for(AgentAction::FocusWindow),
+            Permission::Allow,
+            "second per_action line granted focus-window"
+        );
+        assert!(!s.snap.enabled, "duplicate enabled snap");
+        assert_eq!(s.snap.layouts, vec!["halves".to_string()]);
+        assert_eq!(s.backgrounds.per_desktop.len(), 1);
+        assert_eq!(s.backgrounds.per_desktop[0].wallpaper, "wall-a.png");
+    }
+
+    #[test]
+    fn proof29_redact_paths_covers_prefixed_paths() {
+        // Paths glued to a prefix are still paths: key=value,
+        // file:// URLs, ~user, and Windows drive paths must not
+        // survive audit redaction verbatim.
+        let out = redact_paths(
+            "opened path=/home/u/secret.txt via file:///home/u/other.txt \
+             and ~other/notes.txt plus C:\\Users\\u\\doc.txt done",
+        );
+        assert!(!out.contains("/home/u"), "path leaked: {out}");
+        assert!(!out.contains("~other"), "path leaked: {out}");
+        assert!(!out.contains("C:\\Users"), "path leaked: {out}");
+        assert!(out.contains("done"), "plain words kept: {out}");
     }
 }

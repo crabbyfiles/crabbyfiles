@@ -1108,10 +1108,18 @@ impl Default for AgentSettings {
 
 impl AgentSettings {
     pub fn permission_for(&self, action: AgentAction) -> Permission {
+        // Forged duplicate entries resolve most-restrictive
+        // (proof29): a twin must never upgrade a Deny.
+        let rank = |p: Permission| match p {
+            Permission::Deny => 0,
+            Permission::Ask => 1,
+            Permission::Allow => 2,
+        };
         self.permissions
             .iter()
-            .find(|p| p.action == action)
+            .filter(|p| p.action == action)
             .map(|p| p.permission)
+            .min_by_key(|p| rank(*p))
             .unwrap_or_else(|| action.default_permission())
     }
 
@@ -1124,13 +1132,13 @@ impl AgentSettings {
         } else {
             permission
         };
-        match self.permissions.iter_mut().find(|p| p.action == action) {
-            Some(p) => p.permission = stored,
-            None => self.permissions.push(AgentPermission {
-                action,
-                permission: stored,
-            }),
-        }
+        // Replace every twin, not just the first, so a stale
+        // duplicate cannot resurrect afterwards (proof29).
+        self.permissions.retain(|p| p.action != action);
+        self.permissions.push(AgentPermission {
+            action,
+            permission: stored,
+        });
         stored
     }
 }
@@ -1315,6 +1323,17 @@ impl SearchSettings {
             && (!self.web.enabled || self.web.share_query == QuerySharing::Never)
         {
             return deny("Web search is off or queries may not be shared");
+        }
+        // A file action with no path cannot be checked against
+        // exclusions / index roots: fail closed (proof29) instead
+        // of skipping both boundary checks.
+        if path.is_none()
+            && !matches!(
+                action,
+                AgentAction::SearchFiles | AgentAction::WebSearch | AgentAction::RunCommand
+            )
+        {
+            return deny("Path is unknown; exclusion and index-root boundaries cannot be checked");
         }
         if let Some(path) = path {
             if self.file_search.respect_exclusions
@@ -1859,14 +1878,21 @@ impl SearchSettings {
         self.file_search.snippet_chars = self.file_search.snippet_chars.clamp(20, 1000);
 
         // Rebuild permissions in canonical order, defaults filled.
+        // Duplicate twins resolve most-restrictive (proof29).
         let old = std::mem::take(&mut self.agent.permissions);
+        let rank = |p: Permission| match p {
+            Permission::Deny => 0,
+            Permission::Ask => 1,
+            Permission::Allow => 2,
+        };
         self.agent.permissions = AgentAction::ALL
             .iter()
             .map(|&action| {
                 let permission = old
                     .iter()
-                    .find(|p| p.action == action)
+                    .filter(|p| p.action == action)
                     .map(|p| p.permission)
+                    .min_by_key(|p| rank(*p))
                     .unwrap_or_else(|| action.default_permission());
                 AgentPermission {
                     action,
@@ -2305,15 +2331,19 @@ impl SearchSettings {
     /// Parse persisted text. Unknown keys and invalid values fall
     /// back to defaults; the result is sanitized, so a hand-edited
     /// file can never produce an unsafe configuration. Duplicate
-    /// restrictive keys (agent permissions, secret redaction, and
-    /// the agent guard booleans) only ever tighten: a repeated
+    /// scalar keys: first value wins (proof29), so a repeated
     /// line appended later cannot weaken an earlier restriction.
+    /// Repeatable keys (`index.root`, `index.exclusion`,
+    /// `agent.permission`) accumulate per identity, with duplicate
+    /// permissions only ever tightening.
     pub fn parse(text: &str) -> Self {
         let mut c = SearchSettings::default();
         let mut roots: Vec<IndexRoot> = Vec::new();
         let mut exclusions: Vec<Exclusion> = Vec::new();
         let mut saw_roots = false;
         let mut saw_exclusions = false;
+        // Scalar keys already seen; first value wins (proof29).
+        let mut seen_keys: Vec<&str> = Vec::new();
         // Restrictive keys already set explicitly in this text;
         // repeats may only tighten them (see parse docs).
         let mut seen_permissions: Vec<AgentAction> = Vec::new();
@@ -2330,6 +2360,12 @@ impl SearchSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if !matches!(k, "index.root" | "index.exclusion" | "agent.permission") {
+                if seen_keys.contains(&k) {
+                    continue;
+                }
+                seen_keys.push(k);
+            }
             let b = |slot: &mut bool| {
                 if let Some(x) = parse_bool(v) {
                     *slot = x;
@@ -3542,6 +3578,162 @@ mod proof26_tests {
             s.decide_agent_action(AgentAction::WebSearch, None).decision,
             Decision::Ask,
             "AskEachTime query sharing returned agent Allow with no consent"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_audit_keys_cannot_loosen() {
+        let s = SearchSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.max_actions_per_session=1\nagent.max_actions_per_session=1000\n\
+             agent.action_timeout_secs=5\nagent.action_timeout_secs=600\n\
+             audit.enabled=true\naudit.enabled=false\n\
+             audit.redact_query_text=true\naudit.redact_query_text=false\n\
+             audit.tamper_evident_hash_chain=true\n\
+             audit.tamper_evident_hash_chain=false\n\
+             audit.log_agent_actions=true\naudit.log_agent_actions=false\n\
+             audit.retention_days=30\naudit.retention_days=3650\n",
+        );
+        assert!(!s.agent.enabled, "duplicate enabled the agent");
+        assert_eq!(s.agent.max_actions_per_session, 1);
+        assert_eq!(s.agent.action_timeout_secs, 5);
+        assert!(s.audit.enabled, "duplicate disabled audit");
+        assert!(s.audit.redact_query_text, "duplicate disabled redaction");
+        assert!(s.audit.tamper_evident_hash_chain);
+        assert!(s.audit.log_agent_actions);
+        assert_eq!(s.audit.retention_days, 30);
+    }
+
+    #[test]
+    fn proof29_duplicate_web_semantic_history_keys_cannot_loosen() {
+        let s = SearchSettings::parse(
+            "web.enabled=false\nweb.enabled=true\n\
+             web.share_query=never\nweb.share_query=allowed\n\
+             web.safe_search=strict\nweb.safe_search=off\n\
+             web.personalized_results=false\nweb.personalized_results=true\n\
+             semantic.mode=off\nsemantic.mode=agent\n\
+             semantic.send_snippets_to_agent=false\n\
+             semantic.send_snippets_to_agent=true\n\
+             semantic.ask_before_agent_query=true\n\
+             semantic.ask_before_agent_query=false\n\
+             history.record_queries=false\nhistory.record_queries=true\n\
+             history.private_mode_by_default=true\n\
+             history.private_mode_by_default=false\n\
+             history.clear_on_exit=true\nhistory.clear_on_exit=false\n",
+        );
+        assert!(!s.web.enabled, "duplicate enabled web search");
+        assert_eq!(s.web.share_query, QuerySharing::Never);
+        assert_eq!(s.web.safe_search, SafeSearch::Strict);
+        assert!(!s.web.personalized_results);
+        assert_eq!(s.semantic.mode, SemanticMode::Off);
+        assert!(!s.semantic.send_snippets_to_agent);
+        assert!(s.semantic.ask_before_agent_query);
+        assert!(!s.history.record_queries);
+        assert!(s.history.private_mode_by_default);
+        assert!(s.history.clear_on_exit);
+    }
+
+    #[test]
+    fn proof29_duplicate_index_keys_cannot_widen() {
+        let s = SearchSettings::parse(
+            "index.enabled=false\nindex.enabled=true\n\
+             index.follow_symlinks=false\nindex.follow_symlinks=true\n\
+             index.include_hidden=false\nindex.include_hidden=true\n\
+             index.respect_ignore_files=true\nindex.respect_ignore_files=false\n\
+             file_search.include_hidden=false\nfile_search.include_hidden=true\n\
+             file_search.include_system_files=false\n\
+             file_search.include_system_files=true\n\
+             file_search.respect_exclusions=true\n\
+             file_search.respect_exclusions=false\n\
+             file_search.search_content=false\nfile_search.search_content=true\n",
+        );
+        assert!(!s.index.enabled, "duplicate enabled the index");
+        assert!(!s.index.follow_symlinks);
+        assert!(!s.index.include_hidden);
+        assert!(s.index.respect_ignore_files);
+        assert!(!s.file_search.include_hidden);
+        assert!(!s.file_search.include_system_files);
+        assert!(s.file_search.respect_exclusions);
+        assert!(!s.file_search.search_content);
+    }
+
+    #[test]
+    fn proof29_forged_twin_permissions_resolve_most_restrictive() {
+        // In-memory twins (either order) must never resolve to the
+        // looser grant, and sanitized()/set_permission must not
+        // resurrect a stale twin (multitasking proof26 rule).
+        let mut s = SearchSettings::default();
+        s.agent.permissions = vec![
+            AgentPermission {
+                action: AgentAction::RenameFile,
+                permission: Permission::Allow,
+            },
+            AgentPermission {
+                action: AgentAction::RenameFile,
+                permission: Permission::Deny,
+            },
+        ];
+        assert_eq!(
+            s.agent.permission_for(AgentAction::RenameFile),
+            Permission::Deny,
+            "forged twin resolved to allow"
+        );
+        let s = s.sanitized();
+        assert_eq!(
+            s.agent.permission_for(AgentAction::RenameFile),
+            Permission::Deny,
+            "sanitized() resurrected the allow twin"
+        );
+        let mut agent = AgentSettings::default();
+        agent.permissions.push(AgentPermission {
+            action: AgentAction::RenameFile,
+            permission: Permission::Allow,
+        });
+        agent.set_permission(AgentAction::RenameFile, Permission::Deny);
+        assert_eq!(
+            agent.permission_for(AgentAction::RenameFile),
+            Permission::Deny,
+            "set_permission left a stale allow twin"
+        );
+    }
+
+    #[test]
+    fn proof29_pathless_file_action_cannot_bypass_boundary() {
+        // A file action with no path cannot be checked against
+        // exclusions / index roots, so it must not be allowed
+        // (input proof26 unknown-target rule).
+        let mut s = SearchSettings::default();
+        s.agent
+            .set_permission(AgentAction::RenameFile, Permission::Allow);
+        s.agent.require_confirmation_for_mutations = false;
+        s.agent
+            .set_permission(AgentAction::OpenFile, Permission::Allow);
+        for action in [
+            AgentAction::OpenFile,
+            AgentAction::RenameFile,
+            AgentAction::MoveFile,
+            AgentAction::DeleteFile,
+            AgentAction::CreateFolder,
+            AgentAction::CopyPath,
+            AgentAction::RevealInFolder,
+            AgentAction::SummarizeFile,
+        ] {
+            assert_eq!(
+                s.decide_agent_action(action, None).decision,
+                Decision::Deny,
+                "pathless {action:?} was not denied"
+            );
+        }
+        // Pathless-by-design actions keep their normal decision.
+        assert_eq!(
+            s.decide_agent_action(AgentAction::SearchFiles, None)
+                .decision,
+            Decision::Allow
         );
     }
 }

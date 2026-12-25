@@ -1021,6 +1021,11 @@ impl AgentSettings {
             }
             None => {}
         }
+        // A KeyChord request with no chord cannot be checked
+        // against reserved/blocked chords: fail closed (proof29).
+        if req.action == AgentAction::KeyChord && req.chord.is_none() {
+            return deny("chord is unknown; reserved/blocked chords cannot be checked");
+        }
         if let Some(chord) = &req.chord {
             if chord.is_reserved() {
                 return deny("chord is reserved by the system");
@@ -1702,10 +1707,13 @@ impl InputSettings {
 
     /// Parse flat config text over the defaults. Returns the
     /// sanitized settings plus one warning per ignored line/value;
-    /// never fails.
+    /// never fails. Duplicate keys: first value wins with a
+    /// warning (proof29), so an appended duplicate cannot flip
+    /// agent permissions, guards, or restriction lists.
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = InputSettings::default();
         let mut warnings: Vec<String> = Vec::new();
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1716,6 +1724,14 @@ impl InputSettings {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
+            if seen_keys.contains(&key) {
+                warnings.push(format!(
+                    "line {}: duplicate key {key}; first value kept",
+                    idx + 1
+                ));
+                continue;
+            }
+            seen_keys.push(key);
             if !s.apply_config_value(key, value) {
                 warnings.push(format!("line {}: ignored {key}={value}", idx + 1));
             }
@@ -2783,6 +2799,93 @@ mod proof26_tests {
         a.allowed_apps = vec!["crabbyfiles".into()];
         let mut req = AgentRequest::new(AgentAction::TypeText);
         req.app = Some("crabbyfiles".into());
+        assert_eq!(a.authorize(&req).decision, Permission::Allow);
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        let (s, warnings) = InputSettings::from_config_text(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.typing=deny\nagent.typing=allow\n\
+             agent.click=deny\nagent.click=allow\n\
+             agent.change_settings=deny\nagent.change_settings=allow\n",
+        );
+        assert!(!warnings.is_empty(), "duplicate keys produced no warning");
+        assert!(!s.agent.enabled, "duplicate enabled agent input");
+        assert_eq!(s.agent.typing, Permission::Deny);
+        assert_eq!(s.agent.click, Permission::Deny);
+        assert_eq!(s.agent.change_settings, Permission::Deny);
+    }
+
+    #[test]
+    fn proof29_duplicate_guard_keys_cannot_weaken() {
+        let (s, _) = InputSettings::from_config_text(
+            "agent.confirm_sensitive=true\nagent.confirm_sensitive=false\n\
+             agent.audit_enabled=true\nagent.audit_enabled=false\n\
+             agent.audit_redact_text=true\nagent.audit_redact_text=false\n\
+             agent.max_actions_per_minute=1\nagent.max_actions_per_minute=6000\n\
+             agent.session_timeout_secs=60\nagent.session_timeout_secs=86400\n\
+             agent.audit_retention_days=30\nagent.audit_retention_days=365\n",
+        );
+        assert!(s.agent.confirm_sensitive, "duplicate dropped confirmation");
+        assert!(s.agent.audit_enabled, "duplicate disabled audit");
+        assert!(s.agent.audit_redact_text, "duplicate disabled redaction");
+        assert_eq!(s.agent.max_actions_per_minute, 1);
+        assert_eq!(s.agent.session_timeout_secs, 60);
+        assert_eq!(s.agent.audit_retention_days, 30);
+    }
+
+    #[test]
+    fn proof29_duplicate_list_keys_cannot_clear_restrictions() {
+        let (s, _) = InputSettings::from_config_text(
+            "agent.allowed_apps=crabbyfiles\nagent.allowed_apps=\n\
+             agent.blocked_apps=bank\nagent.blocked_apps=\n\
+             agent.blocked_chords=Ctrl+Shift+Q\nagent.blocked_chords=\n\
+             keyboard.shortcuts=\n\
+             keyboard.shortcuts=evil|Ctrl+Shift+E|launch:evil|true\n",
+        );
+        assert_eq!(
+            s.agent.allowed_apps,
+            vec!["crabbyfiles".to_string()],
+            "duplicate cleared the allowlist"
+        );
+        assert_eq!(
+            s.agent.blocked_apps,
+            vec!["bank".to_string()],
+            "duplicate cleared the blocklist"
+        );
+        assert_eq!(s.agent.blocked_chords.len(), 1);
+        assert!(
+            s.keyboard.shortcuts.iter().all(|sc| sc.id != "evil"),
+            "duplicate installed a shortcut"
+        );
+    }
+
+    #[test]
+    fn proof29_unknown_chord_cannot_bypass_chord_checks() {
+        // A KeyChord request carrying no chord cannot be checked
+        // against reserved/blocked chords (proof26 unknown-app
+        // rule applied to chords).
+        let mut a = AgentSettings {
+            enabled: true,
+            shortcuts: Permission::Allow,
+            ..Default::default()
+        };
+        a.blocked_chords = vec![KeyChord::parse("Ctrl+Shift+Q").unwrap()];
+        assert_eq!(
+            a.authorize(&AgentRequest::new(AgentAction::KeyChord))
+                .decision,
+            Permission::Deny,
+            "chordless KeyChord request was allowed"
+        );
+        // A named, unblocked chord still works.
+        let mut req = AgentRequest::new(AgentAction::KeyChord);
+        req.chord = KeyChord::parse("Ctrl+Shift+T");
         assert_eq!(a.authorize(&req).decision, Permission::Allow);
     }
 }
