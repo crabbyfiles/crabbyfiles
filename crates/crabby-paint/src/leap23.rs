@@ -337,6 +337,12 @@ pub struct Cam16 {
 impl Cam16 {
     /// Re-validate a (possibly forged) appearance value.
     pub fn validate(&self) -> bool {
+        // Cross-field consistency, not just ranges: hue
+        // quadrature is a function of h, M vanishes exactly
+        // when C does (M = C * FL^1/4, FL > 0), and black
+        // (J = 0) has no chroma/brightness/colourfulness.
+        // A forged value otherwise scores delta-E 0 against
+        // a genuinely different colour.
         finite_in(self.j, 0.0, 400.0)
             && finite_in(self.c, 0.0, 200.0)
             && finite_in(self.h, 0.0, 360.0)
@@ -344,6 +350,21 @@ impl Cam16 {
             && finite_in(self.m, 0.0, 1_000.0)
             && finite_in(self.s, 0.0, 1_000.0)
             && finite_in(self.hue_quadrature, 0.0, 400.0)
+            && hue_quadrature(self.h).is_some_and(|hq| (hq - self.hue_quadrature).abs() <= 1.0e-6)
+            && (self.c == 0.0) == (self.m == 0.0)
+            && (self.j != 0.0 || (self.c == 0.0 && self.q == 0.0 && self.s == 0.0))
+            // q/m/s are derived, not free (proof round
+            // 12): Q vanishes exactly when J does,
+            // s = 100*sqrt(M/Q), and M = C*FL^(1/4) with
+            // FL <= ~17.1 over the accepted adapting
+            // luminance range, so M/C <= ~2.04. Forged
+            // q/m/s otherwise scored delta-E 0 between
+            // different chromas (UCS reads only j/m/h).
+            && (self.j == 0.0) == (self.q == 0.0)
+            && (self.c == 0.0 || self.m / self.c <= 2.1)
+            && (self.q == 0.0
+                || (self.s - 100.0 * (self.m / self.q).sqrt()).abs()
+                    <= 1.0e-6 * self.s.max(1.0))
     }
 }
 
@@ -584,6 +605,11 @@ pub fn delta_e_cam16(a: Xyz, b: Xyz, viewing: &Cam16Viewing) -> Option<f64> {
 /// `leap18`, then viewed under `viewing` — pass a D65-white
 /// viewing unless deliberately modelling a mismatch.
 pub fn cam16_from_argb(argb: u32, viewing: &Cam16Viewing) -> Option<Cam16> {
+    // argb_to_xyz premultiplies by alpha (proof28):
+    // alpha-1 stored RGB is (nearly) invisible and must
+    // not report opaque appearance correlates (proof
+    // round 15; the manual premultiply here would now
+    // double-darken).
     cam16_forward(argb_to_xyz(argb), viewing)
 }
 
@@ -602,7 +628,18 @@ pub fn cam16_to_argb(j: f64, c: f64, h: f64, alpha: u8, viewing: &Cam16Viewing) 
 /// is exact only if both whites are D65 or the result
 /// stays in gamut. Alpha preserved.
 pub fn appearance_adapt_argb(argb: u32, from: &Cam16Viewing, to: &Cam16Viewing) -> Option<u32> {
-    let cam = cam16_from_argb(argb, from)?;
+    // Adaptation preserves the stored colour's
+    // appearance and the alpha separately, so it reads
+    // the unpremultiplied RGB (cam16_from_argb reports
+    // the visible, premultiplied colour instead):
+    // opaque-ify before the premultiplying conversion,
+    // alpha-0 canonicalises to black.
+    let straight = if argb >> 24 == 0 {
+        0
+    } else {
+        argb | 0xff00_0000
+    };
+    let cam = cam16_forward(argb_to_xyz(straight), from)?;
     let alpha = (argb >> 24) as u8;
     cam16_to_argb(cam.j, cam.c, cam.h, alpha, to)
 }
@@ -646,6 +683,9 @@ pub fn cam16_canvas_report(canvas: &Canvas, viewing: &Cam16Viewing) -> Option<Ca
     let mut chromatic = 0usize;
     let mut quadrants = [0usize; 4];
     for &px in &canvas.pixels {
+        // argb_to_xyz premultiplies by alpha (proof28):
+        // alpha-0/semi stored RGB must not report as
+        // opaque chromatic (proof round 7).
         let cam = forward_derived(argb_to_xyz(px), &der)?;
         sum_j += cam.j;
         sum_c += cam.c;
@@ -696,7 +736,9 @@ pub fn adapt_canvas_appearance(
     let der_from = derive(from)?;
     let mut out = Vec::with_capacity(pixels);
     for &px in &canvas.pixels {
-        let cam = forward_derived(argb_to_xyz(px), &der_from)?;
+        // Straight colour, as appearance_adapt_argb.
+        let straight = if px >> 24 == 0 { 0 } else { px | 0xff00_0000 };
+        let cam = forward_derived(argb_to_xyz(straight), &der_from)?;
         out.push(cam16_to_argb(cam.j, cam.c, cam.h, (px >> 24) as u8, to)?);
     }
     Canvas::from_pixels(canvas.width, canvas.height, out)
@@ -939,7 +981,10 @@ pub fn murray_davies_area(r_paper: f64, r_solid: f64, r_sample: f64) -> Option<f
     if denom <= 1e-12 {
         return None;
     }
-    Some((1.0 - r_sample / r_paper) / denom)
+    // Numerator can overflow for subnormal r_paper:
+    // Some(-inf) for in-range input (proof16).
+    let area = (1.0 - r_sample / r_paper) / denom;
+    area.is_finite().then_some(area)
 }
 
 /// Calibrate n from measured patches (`samples` =
@@ -988,6 +1033,7 @@ pub fn fit_yule_nielsen_n(
     let step = 0.025;
     let mut best_n = MIN_YULE_NIELSEN_N;
     let mut best_err = rmse(best_n);
+    let mut worst_err = best_err;
     let mut n = MIN_YULE_NIELSEN_N + step;
     while n <= MAX_YULE_NIELSEN_N + 1e-12 {
         let err = rmse(n);
@@ -995,7 +1041,15 @@ pub fn fit_yule_nielsen_n(
             best_err = err;
             best_n = n;
         }
+        worst_err = worst_err.max(err);
         n += step;
+    }
+    // Flat objective: the samples identify nothing about n
+    // (e.g. zero coverage predicts the paper primary for
+    // every n). Returning an arbitrary n with ~0 RMSE is a
+    // false calibration.
+    if worst_err - best_err <= 1.0e-12 {
+        return None;
     }
     // Golden-section refinement on the bracketing interval.
     let mut lo = (best_n - step).max(MIN_YULE_NIELSEN_N);
@@ -1044,6 +1098,53 @@ pub fn invert_cmy(model: &NeugebauerModel, target_rgb: [f64; 3]) -> Option<([f64
     }
     if target_rgb.iter().any(|r| !finite_in(*r, 0.0, 1.0)) {
         return None;
+    }
+    // Flat model: every coverage predicts the same
+    // colour, so coverages are unidentifiable and any
+    // returned triple is fabricated (proof round 13,
+    // mirroring the Yule-Nielsen flat-objective refusal).
+    let corner = model.predict_with_n(&[0.0, 0.0, 0.0], model.n)?;
+    let mut identifiable = false;
+    for mask in 1..8usize {
+        let cov = [
+            if mask & 1 != 0 { 1.0 } else { 0.0 },
+            if mask & 2 != 0 { 1.0 } else { 0.0 },
+            if mask & 4 != 0 { 1.0 } else { 0.0 },
+        ];
+        let p = model.predict_with_n(&cov, model.n)?;
+        if (0..3).any(|i| (p[i] - corner[i]).abs() > 1e-12) {
+            identifiable = true;
+        }
+    }
+    if !identifiable {
+        return None;
+    }
+    // Per-ink identifiability (proof round 15): an ink
+    // whose primaries are identical with/without it is
+    // inert, and its returned coverage would be
+    // fabricated even when the other inks identify.
+    for ink in 0..3 {
+        let mut ink_identifiable = false;
+        for mask in 0..8usize {
+            if mask & (1 << ink) != 0 {
+                continue;
+            }
+            let cov = |m: usize| {
+                [
+                    if m & 1 != 0 { 1.0 } else { 0.0 },
+                    if m & 2 != 0 { 1.0 } else { 0.0 },
+                    if m & 4 != 0 { 1.0 } else { 0.0 },
+                ]
+            };
+            let without = model.predict_with_n(&cov(mask), model.n)?;
+            let with = model.predict_with_n(&cov(mask | (1 << ink)), model.n)?;
+            if (0..3).any(|i| (with[i] - without[i]).abs() > 1e-12) {
+                ink_identifiable = true;
+            }
+        }
+        if !ink_identifiable {
+            return None;
+        }
     }
     let objective = |cov: [f64; 3]| -> f64 {
         match model.predict_with_n(&cov, model.n) {
@@ -1275,7 +1376,10 @@ mod tests {
         let dark = Cam16Viewing::dark(WhitePoint::D65.xyz(), 5.0).unwrap();
         let adapted = appearance_adapt_argb(0x80ff_ffff, &average, &dark).unwrap();
         assert_eq!(adapted >> 24, 0x80); // alpha preserved
-        let cam = cam16_from_argb(adapted, &dark).unwrap();
+                                         // cam16_from_argb now reports the premultiplied
+                                         // visible colour (proof15), so read the stored
+                                         // RGB back at full alpha.
+        let cam = cam16_from_argb(adapted | 0xff00_0000, &dark).unwrap();
         assert!(approx(cam.j, 100.0, 1.0), "adapted white J {}", cam.j);
     }
     #[test]

@@ -31,7 +31,7 @@
 //! (their RGB is not display colour), and sampling is
 //! stride-based over at most [`MAX_QUANT_SAMPLES`] pixels so
 //! huge canvases stay bounded. Hostile-input rules:
-//! inconsistent canvases refused, `k` clamped to
+//! inconsistent canvases refused, `k` refused past
 //! `1..=`[`MAX_QUANT_COLORS`], iterations capped, no panics.
 
 use std::collections::HashMap;
@@ -48,17 +48,27 @@ pub const MAX_KMEANS_ITERATIONS: usize = 100;
 /// Most pixels one quality/index pass processes.
 pub const MAX_QUANT_PIXELS: usize = 16_777_216;
 
+/// Palette colours are opaque; transparent entries have
+/// no colour and canonicalise to black, semi-transparent
+/// entries composite over white (display colour).
+fn opaque_swatch(c: u32) -> u32 {
+    crate::canvas::blend_over(0xffff_ffff, c)
+}
+
 fn samples(canvas: &Canvas) -> Option<Vec<[f32; 3]>> {
     if !is_consistent_canvas(canvas) {
         return None;
     }
     let total = canvas.pixels.len();
-    let stride = (total / MAX_QUANT_SAMPLES).max(1);
+    let stride = total.div_ceil(MAX_QUANT_SAMPLES).max(1);
     let mut out = Vec::new();
     let mut i = 0;
     while i < total {
         let px = canvas.pixels[i];
         if (px >> 24) & 0xff >= 128 {
+            // Display colour (over white), not straight RGB:
+            // alpha-128 red is pink, not opaque red.
+            let px = opaque_swatch(px);
             out.push([
                 ((px >> 16) & 0xff) as f32,
                 ((px >> 8) & 0xff) as f32,
@@ -129,9 +139,10 @@ pub struct KMeansResult {
 }
 
 /// k-means palette extraction with k-means++ seeding.
-/// `k` clamps to `1..=256` and to the number of distinct
-/// sampled colours; `max_iterations` clamps to
-/// `1..=`[`MAX_KMEANS_ITERATIONS`]. Empty clusters are
+/// `k` in `1..=256` (capped by the number of distinct
+/// sampled colours, reported in the palette) and
+/// `max_iterations` in `1..=`[`MAX_KMEANS_ITERATIONS`],
+/// else refused (proof20). Empty clusters are
 /// re-seeded at the worst-served sample. `None` when the
 /// canvas is inconsistent or has no sufficiently opaque
 /// pixels.
@@ -141,14 +152,18 @@ pub fn kmeans_palette(
     seed: u64,
     max_iterations: usize,
 ) -> Option<KMeansResult> {
+    if !(1..=MAX_QUANT_COLORS).contains(&k)
+        || !(1..=MAX_KMEANS_ITERATIONS).contains(&max_iterations)
+    {
+        return None;
+    }
     let data = samples(canvas)?;
-    let max_iterations = max_iterations.clamp(1, MAX_KMEANS_ITERATIONS);
     // Distinct cap: asking for more clusters than colours
     // just returns the colours.
     let mut distinct: Vec<u32> = data.iter().map(|&c| to_argb(c)).collect();
     distinct.sort_unstable();
     distinct.dedup();
-    let k = k.clamp(1, MAX_QUANT_COLORS).min(distinct.len());
+    let k = k.min(distinct.len());
     // Work cap: samples x k x iterations bounded, so a
     // hostile (k=256, iterations=100) request on a full
     // sample cannot run for minutes; iterations shrink
@@ -239,11 +254,25 @@ pub fn kmeans_palette(
             break;
         }
     }
-    let mut counts = vec![0usize; k];
-    let mut inertia_sum = 0f64;
+    // Final reassignment against the returned centres:
+    // counts/inertia tallied from the pre-final-update
+    // assignment described a palette that was not the one
+    // returned (proof26).
     for (i, &p) in data.iter().enumerate() {
-        counts[assignments[i]] += 1;
-        inertia_sum += dist2(p, centres[assignments[i]]) as f64;
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (ci, &c) in centres.iter().enumerate() {
+            let d = dist2(p, c);
+            if d < best_d {
+                best_d = d;
+                best = ci;
+            }
+        }
+        assignments[i] = best;
+    }
+    let mut counts = vec![0usize; k];
+    for &a in &assignments {
+        counts[a] += 1;
     }
     let mut entries: Vec<(u32, usize)> = centres
         .iter()
@@ -251,13 +280,58 @@ pub fn kmeans_palette(
         .filter(|(_, &n)| n > 0)
         .map(|(&c, &n)| (to_argb(c), n))
         .collect();
+    // Distinct centres can round to the same ARGB; merge.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut merged: Vec<(u32, usize)> = Vec::new();
+    for e in entries {
+        if let Some(last) = merged.last_mut().filter(|l| l.0 == e.0) {
+            last.1 += e.1;
+        } else {
+            merged.push(e);
+        }
+    }
+    let mut entries = merged;
+    // Counts/inertia must describe the returned (rounded,
+    // merged) palette, not the float centres: reassign
+    // every sample to its nearest palette colour and
+    // tally that (proof26). Entries no sample chooses
+    // after rounding are dropped.
+    let palette_rgb: Vec<[f32; 3]> = entries
+        .iter()
+        .map(|&(c, _)| {
+            [
+                ((c >> 16) & 0xff) as f32,
+                ((c >> 8) & 0xff) as f32,
+                (c & 0xff) as f32,
+            ]
+        })
+        .collect();
+    let mut palette_counts = vec![0usize; entries.len()];
+    let mut palette_inertia = 0f64;
+    for &p in &data {
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (ci, &c) in palette_rgb.iter().enumerate() {
+            let d = dist2(p, c);
+            if d < best_d {
+                best_d = d;
+                best = ci;
+            }
+        }
+        palette_counts[best] += 1;
+        palette_inertia += best_d as f64;
+    }
+    for (entry, &n) in entries.iter_mut().zip(&palette_counts) {
+        entry.1 = n;
+    }
+    entries.retain(|&(_, n)| n > 0);
     entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Some(KMeansResult {
         palette: entries.iter().map(|e| e.0).collect(),
         counts: entries.iter().map(|e| e.1).collect(),
         iterations,
         converged,
-        inertia: (inertia_sum / data.len() as f64) as f32,
+        inertia: (palette_inertia / data.len() as f64) as f32,
         samples: data.len(),
     })
 }
@@ -282,14 +356,16 @@ impl OctreeNode {
 
 /// Octree palette extraction (Gervautz–Purgathofer): colours
 /// are inserted into an octree keyed by RGB bits; when the
-/// leaf count exceeds `max_colors` (clamped `1..=256`), the
+/// leaf count exceeds `max_colors` (`1..=256`, else refused), the
 /// deepest reducible nodes are merged into their parent,
 /// which becomes a leaf averaging its subtree. Returns
 /// colours sorted by population descending. `None` under
 /// the same conditions as [`kmeans_palette`].
 pub fn octree_palette(canvas: &Canvas, max_colors: usize) -> Option<Vec<u32>> {
+    if !(1..=MAX_QUANT_COLORS).contains(&max_colors) {
+        return None;
+    }
     let data = samples(canvas)?;
-    let max_colors = max_colors.clamp(1, MAX_QUANT_COLORS);
     const DEPTH: usize = 8;
     let mut nodes: Vec<OctreeNode> = vec![OctreeNode::new()];
     let mut leaves = 0usize;
@@ -355,8 +431,19 @@ pub fn octree_palette(canvas: &Canvas, max_colors: usize) -> Option<Vec<u32>> {
             (0xff00_0000 | (ch(0) << 16) | (ch(1) << 8) | ch(2), n.count)
         })
         .collect();
+    // Dedup by colour wherever it sits in count order
+    // (adjacent-only dedup kept separated duplicates).
+    colours.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut merged: Vec<(u32, u64)> = Vec::new();
+    for e in colours {
+        if let Some(last) = merged.last_mut().filter(|l| l.0 == e.0) {
+            last.1 += e.1;
+        } else {
+            merged.push(e);
+        }
+    }
+    let mut colours = merged;
     colours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    colours.dedup_by(|a, b| a.0 == b.0);
     if colours.is_empty() {
         None
     } else {
@@ -419,8 +506,10 @@ fn reduce_octree(nodes: &mut Vec<OctreeNode>, leaves: &mut usize) -> bool {
 /// (ties by colour). Exact for images that already use few
 /// colours.
 pub fn popularity_palette(canvas: &Canvas, k: usize) -> Option<Vec<(u32, usize)>> {
+    if !(1..=MAX_QUANT_COLORS).contains(&k) {
+        return None;
+    }
     let data = samples(canvas)?;
-    let k = k.clamp(1, MAX_QUANT_COLORS);
     let mut counts: HashMap<u32, usize> = HashMap::new();
     for &px in &data {
         *counts.entry(to_argb(px)).or_insert(0) += 1;
@@ -447,13 +536,16 @@ pub struct PaletteQuality {
 }
 
 /// Measure `palette` against `canvas` over the standard
-/// sample. Palette entries past [`MAX_QUANT_COLORS`] are
-/// ignored; alpha is ignored (colours treated opaque).
+/// sample. Palettes past [`MAX_QUANT_COLORS`] are refused
+/// whole (proof20); alpha is ignored (colours opaque).
 /// `None` on inconsistent canvas, empty palette, or no
 /// opaque pixels.
 pub fn palette_quality(canvas: &Canvas, palette: &[u32]) -> Option<PaletteQuality> {
+    if palette.len() > MAX_QUANT_COLORS {
+        return None;
+    }
     let data = samples(canvas)?;
-    let palette: Vec<u32> = palette.iter().take(MAX_QUANT_COLORS).copied().collect();
+    let palette: Vec<u32> = palette.iter().map(|&c| opaque_swatch(c)).collect();
     if palette.is_empty() {
         return None;
     }
@@ -509,13 +601,16 @@ pub fn palette_quality(canvas: &Canvas, palette: &[u32]) -> Option<PaletteQualit
 /// `u16`. `None` on inconsistent/oversized canvas or empty
 /// palette.
 pub fn index_map(canvas: &Canvas, palette: &[u32]) -> Option<(Vec<u16>, u32, u32)> {
-    if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_QUANT_PIXELS {
+    if !is_consistent_canvas(canvas)
+        || canvas.pixels.len() > MAX_QUANT_PIXELS
+        || palette.len() > MAX_QUANT_COLORS
+    {
         return None;
     }
     let palette: Vec<[f32; 3]> = palette
         .iter()
-        .take(MAX_QUANT_COLORS)
-        .map(|&c| {
+        .map(|&c| opaque_swatch(c))
+        .map(|c| {
             [
                 ((c >> 16) & 0xff) as f32,
                 ((c >> 8) & 0xff) as f32,
@@ -534,6 +629,9 @@ pub fn index_map(canvas: &Canvas, palette: &[u32]) -> Option<(Vec<u16>, u32, u32
         .pixels
         .iter()
         .map(|&px| {
+            // Transparent pixels index by display colour
+            // (white), never by hidden RGB.
+            let px = opaque_swatch(px);
             let rgb = [
                 ((px >> 16) & 0xff) as f32,
                 ((px >> 8) & 0xff) as f32,
@@ -555,18 +653,17 @@ pub fn index_map(canvas: &Canvas, palette: &[u32]) -> Option<(Vec<u16>, u32, u32
 }
 
 /// Collapse palette entries within `threshold` ΔE2000 of an
-/// earlier kept entry (greedy, order-preserving). Threshold
-/// sanitised to `0..=100`; non-finite keeps everything
-/// except exact duplicates. Input capped at 1024 entries.
+/// earlier kept entry (greedy, order-preserving).
+/// Threshold outside `0..=100` or input past 1024 entries
+/// is an empty refusal, never clamped/truncated (proof20).
 pub fn merge_close_colors(palette: &[u32], threshold: f32) -> Vec<u32> {
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
+    if !(0.0..=100.0).contains(&threshold) || palette.len() > 1024 {
+        return Vec::new();
+    }
     let mut kept: Vec<u32> = Vec::new();
     let mut kept_lab = Vec::new();
-    for &colour in palette.iter().take(1024) {
+    for &raw in palette {
+        let colour = opaque_swatch(raw);
         let lab = argb_to_lab(colour);
         let close = kept_lab
             .iter()
@@ -612,10 +709,14 @@ impl PaletteSort {
     }
 }
 
-/// Sorted copy of `palette` (input capped at 4096 entries,
-/// duplicates kept).
+/// Sorted copy of `palette` (duplicates kept). Input past
+/// 4096 entries is an empty refusal, not a truncation
+/// (proof20).
 pub fn sort_palette(palette: &[u32], sort: PaletteSort) -> Vec<u32> {
-    let mut out: Vec<u32> = palette.iter().take(4096).copied().collect();
+    if palette.len() > 4096 {
+        return Vec::new();
+    }
+    let mut out: Vec<u32> = palette.iter().map(|&c| opaque_swatch(c)).collect();
     let luma = |c: u32| {
         0.299 * ((c >> 16) & 0xff) as f32
             + 0.587 * ((c >> 8) & 0xff) as f32
@@ -667,9 +768,11 @@ pub fn compare_quantizers(canvas: &Canvas, k: usize, seed: u64) -> QuantizerComp
         popularity: quality_of(
             popularity_palette(canvas, k).map(|v| v.into_iter().map(|e| e.0).collect()),
         ),
-        median_cut: quality_of(Some(
-            crate::palette::extract_palette(canvas, k.clamp(1, MAX_QUANT_COLORS)).colors,
-        )),
+        median_cut: if (1..=MAX_QUANT_COLORS).contains(&k) {
+            quality_of(Some(crate::palette::extract_palette(canvas, k).colors))
+        } else {
+            None
+        },
     }
 }
 
@@ -765,7 +868,7 @@ mod tests {
         let palette = vec![0xffff_0000, 0xfffe_0101, 0xff00_00ff, 0xffff_0000];
         let merged = merge_close_colors(&palette, 2.0);
         assert_eq!(merged.len(), 2);
-        assert_eq!(merge_close_colors(&palette, f32::NAN).len(), 3);
+        assert!(merge_close_colors(&palette, f32::NAN).is_empty());
         let sorted = sort_palette(&[0xffff_ffff, 0xff00_0000, 0xff80_8080], PaletteSort::Luma);
         assert_eq!(sorted[0], 0xff00_0000);
         assert_eq!(sorted[2], 0xffff_ffff);
@@ -800,10 +903,8 @@ mod tests {
         assert!(kmeans_palette(&bad, 4, 1, 10).is_none());
         assert!(octree_palette(&bad, 4).is_none());
         assert!(index_map(&bad, &[0xff00_0000]).is_none());
-        // Absurd k/iterations clamp, not hang.
+        // Absurd k/iterations refused, not clamped.
         let c = gradient(16, 16);
-        let r = kmeans_palette(&c, usize::MAX, 0, usize::MAX).unwrap();
-        assert!(r.palette.len() <= MAX_QUANT_COLORS);
-        assert!(r.iterations <= MAX_KMEANS_ITERATIONS);
+        assert!(kmeans_palette(&c, usize::MAX, 0, usize::MAX).is_none());
     }
 }
