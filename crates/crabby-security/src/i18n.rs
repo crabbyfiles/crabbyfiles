@@ -55,7 +55,17 @@ impl Locale {
         for var in ["CRABBY_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(var) {
                 let value = value.trim();
-                if !value.is_empty() {
+                if value.is_empty() {
+                    continue;
+                }
+                // An unknown tag in an override var must not
+                // block fallback to the system locale vars.
+                let primary = value
+                    .split(['-', '_', '.', '@'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(primary.as_str(), "en" | "es" | "fr" | "de") {
                     return Locale::from_tag(value);
                 }
             }

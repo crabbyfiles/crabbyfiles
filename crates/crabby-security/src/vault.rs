@@ -828,9 +828,16 @@ impl VaultEntry {
             }
         }
         if let Some(totp) = &self.totp_secret_base32 {
+            // Wipe the decoded secret copy before dropping it:
+            // validate() runs on every add/update/seal/unlock.
+            let decoded_len = crate::totp::base32_decode(totp).map(|mut s| {
+                let len = s.len();
+                wipe(&mut s);
+                len
+            });
             if totp.len() > 512
-                || crate::totp::base32_decode(totp)
-                    .map(|s| !(10..=crate::totp::MAX_SECRET_LEN).contains(&s.len()))
+                || decoded_len
+                    .map(|len| !(10..=crate::totp::MAX_SECRET_LEN).contains(&len))
                     .unwrap_or(true)
             {
                 return Err(VaultError::Validation(
@@ -3079,7 +3086,10 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     if password.len() > 4096 {
         return estimate_strength_oversized(password);
     }
-    let mut lower = password.to_lowercase();
+    // Reserved up front: to_lowercase() realloc-copies the
+    // secret through freed buffers, only the last wiped.
+    let mut lower = String::with_capacity(password.len().saturating_mul(4));
+    lower.extend(password.chars().flat_map(|c| c.to_lowercase()));
     // Leet-normalized copy for common-password matching
     // (p@ssw0rd is still "password"). Reserved up front so
     // building it does not copy the secret through a series
@@ -3296,7 +3306,7 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
     // `fields`/`cur`, so every refusal wipes both before
     // dropping them instead of leaving the secret in freed heap.
     let mut fields = Vec::new();
-    let mut cur = String::new();
+    let mut cur = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
@@ -3321,7 +3331,10 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
                 return None;
             }
             ',' if !in_quotes => {
-                fields.push(std::mem::take(&mut cur));
+                fields.push(std::mem::replace(
+                    &mut cur,
+                    String::with_capacity(line.len()),
+                ));
                 field_started = false;
                 quoted_closed = false;
                 if fields.len() > 64 {

@@ -144,7 +144,26 @@ pub(crate) fn read_probe_text(path: &Path) -> Option<String> {
     if !md.is_file() || md.len() > 1024 * 1024 {
         return None;
     }
-    let mut f = std::fs::File::open(path).ok()?;
+    // O_NONBLOCK: a FIFO swapped in after the stat cannot hang
+    // the open; fstat then re-checks the opened inode is the
+    // regular file the stat described.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0004); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    let opened = f.metadata().ok()?;
+    if !opened.is_file() || opened.len() > 1024 * 1024 {
+        return None;
+    }
     let mut bytes = Vec::new();
     f.by_ref()
         .take(1024 * 1024 + 1)
@@ -1050,6 +1069,24 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
                 || md.permissions().mode() & 0o022 != 0
                 || !trusted_owner(md.uid(), effective_uid())
             {
+                continue;
+            }
+            // Ancestors too: a trusted 0755 dir under an
+            // other-owned/other-writable parent can be swapped
+            // wholesale, binary included. Lexical ancestors are
+            // checked as named (a symlink ancestor's owner can
+            // repoint it) and canonical ancestors as resolved.
+            let chain_ok = |start: &Path| {
+                start.ancestors().skip(1).all(|a| {
+                    std::fs::symlink_metadata(a).is_ok_and(|m| {
+                        m.is_dir()
+                            && trusted_owner(m.uid(), effective_uid())
+                            && (m.permissions().mode() & 0o022 == 0
+                                || m.permissions().mode() & 0o1000 != 0)
+                    })
+                })
+            };
+            if !chain_ok(&dir) || !std::fs::canonicalize(&dir).is_ok_and(|c| chain_ok(&c)) {
                 continue;
             }
         }
@@ -2855,6 +2892,74 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
     }
 }
 
+/// Copy `path` to a private create_new 0600 snapshot whose
+/// hash must equal `expected`; the caller scans the snapshot
+/// and removes it. Any mismatch removes the snapshot and
+/// errors, so a verdict can never pair with other bytes.
+fn make_scan_snapshot(path: &Path, expected: &FileHash) -> Result<PathBuf, String> {
+    use std::io::{Read, Write};
+    let mut source = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open {} for scan snapshot: {e}", path.display()))?;
+    if !source.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("scan target is not a regular file".into());
+    }
+    let mut snapshot: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..16 {
+        let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cand =
+            std::env::temp_dir().join(format!("crabby-scan-{}-{n}.snapshot", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&cand) {
+            Ok(f) => {
+                snapshot = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create scan snapshot: {e}")),
+        }
+    }
+    let (snap_path, mut snap_file) = snapshot.ok_or("cannot allocate a scan snapshot name")?;
+    let copied = (|| -> Result<(), String> {
+        let mut hasher = foundation::crypto::Sha256::new();
+        let mut size = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = source
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            size = size.saturating_add(n as u64);
+            if size > MAX_HASH_FILE_BYTES {
+                return Err("scan target grew past the hash limit".into());
+            }
+            hasher.update(&buf[..n]);
+            snap_file
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write scan snapshot: {e}"))?;
+        }
+        if size != expected.size || hex(&hasher.finalize()) != expected.sha256 {
+            return Err("file changed while snapshotting for scan; verdict discarded".into());
+        }
+        snap_file
+            .sync_all()
+            .map_err(|e| format!("sync scan snapshot: {e}"))
+    })();
+    drop(snap_file);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&snap_path);
+        return Err(e);
+    }
+    Ok(snap_path)
+}
+
 /// Hash a file and, only if a real engine exists, scan it.
 pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String> {
     let hash = hash_file(path)?;
@@ -2868,19 +2973,25 @@ pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String>
                     message: "scan engine path is not an absolute, non-writable executable".into(),
                 }
             } else {
-                // 10-minute cap, bounded output, cleared env.
-                match run_bounded(exe, &["--no-summary", "--stdout", "--"], Some(path), 600) {
-                    Ok((stdout, code)) => {
-                        // Bind verdict to hashed bytes: a swap
-                        // between hash and scan must not pair the
-                        // original hash with another file's verdict.
-                        match hash_file(path) {
-                            Ok(after) if after.sha256 == hash.sha256 && after.size == hash.size => {
-                                parse_clamscan_output(&stdout, code)
-                            }
-                            _ => ScanVerdict::Error {
-                                message: "file changed during scan; verdict discarded".into(),
-                            },
+                // Scan a private snapshot, not the live path:
+                // hash-before/after cannot bind the verdict to
+                // the bytes ClamAV opened (swap clean in during
+                // the scan, malicious back before the re-hash).
+                // The snapshot is create_new 0600 in the temp
+                // dir, hash-verified against the recorded hash
+                // before scanning, and removed after.
+                match make_scan_snapshot(path, &hash) {
+                    Ok(snapshot) => {
+                        let result = run_bounded(
+                            exe,
+                            &["--no-summary", "--stdout", "--"],
+                            Some(&snapshot),
+                            600,
+                        );
+                        let _ = std::fs::remove_file(&snapshot);
+                        match result {
+                            Ok((stdout, code)) => parse_clamscan_output(&stdout, code),
+                            Err(e) => ScanVerdict::Error { message: e },
                         }
                     }
                     Err(e) => ScanVerdict::Error { message: e },
@@ -3407,12 +3518,14 @@ impl QuarantineStore {
                 return 0;
             }
             if let Some(dir) = &self.quarantine_dir {
+                // Canonical equality only: lexical equality
+                // through a swapped-in symlink parent would act
+                // in the symlink target.
                 let parent_ok = stored.parent().is_some_and(|parent| {
-                    normalize_absolute(parent) == normalize_absolute(dir)
-                        || std::fs::canonicalize(parent)
-                            .ok()
-                            .zip(std::fs::canonicalize(dir).ok())
-                            .is_some_and(|(a, b)| a == b)
+                    std::fs::canonicalize(parent)
+                        .ok()
+                        .zip(std::fs::canonicalize(dir).ok())
+                        .is_some_and(|(a, b)| a == b)
                 });
                 if !parent_ok {
                     return 0;
@@ -3467,12 +3580,31 @@ impl QuarantineStore {
             ));
         }
         if let Some(dir) = &self.quarantine_dir {
+            // Canonical equality only, and the quarantine dir
+            // itself must still be a real owned private dir at
+            // touch time (not a symlink swapped in after load).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let dir_ok = std::fs::symlink_metadata(dir).is_ok_and(|m| {
+                    !m.file_type().is_symlink()
+                        && m.is_dir()
+                        && m.uid() == effective_uid()
+                        && m.permissions().mode() & 0o002 == 0
+                });
+                if !dir_ok {
+                    return Err(format!(
+                        "quarantine directory {} is not a real owned private directory; refusing to touch entry {}",
+                        dir.display(),
+                        e.id
+                    ));
+                }
+            }
             let parent_ok = stored.parent().is_some_and(|parent| {
-                normalize_absolute(parent) == normalize_absolute(dir)
-                    || std::fs::canonicalize(parent)
-                        .ok()
-                        .zip(std::fs::canonicalize(dir).ok())
-                        .is_some_and(|(a, b)| a == b)
+                std::fs::canonicalize(parent)
+                    .ok()
+                    .zip(std::fs::canonicalize(dir).ok())
+                    .is_some_and(|(a, b)| a == b)
             });
             if !parent_ok {
                 return Err(format!(
@@ -3540,6 +3672,23 @@ impl QuarantineStore {
                 path.display()
             ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.nlink() != 1 {
+                return Err(format!(
+                    "refusing to quarantine {}: it has {} hard links, so moving one name would leave the same bytes reachable under the others",
+                    path.display(),
+                    md.nlink()
+                ));
+            }
+        }
+        // Record the canonical absolute original path: a
+        // relative path would restore into whatever cwd a later
+        // process happens to have.
+        let canonical_path = std::fs::canonicalize(path)
+            .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+        let path = canonical_path.as_path();
         if md.len() > MAX_HASH_FILE_BYTES {
             return Err(format!(
                 "{} is {} bytes, larger than the {} MiB quarantine limit; refusing to move a file that could never be verified or restored",
@@ -4236,11 +4385,24 @@ impl QuarantineStore {
                 report.tampered.push(e.id);
             }
         }
+        // Total work budget: a registry of many large held
+        // files must not make verify read unbounded bytes.
+        // Past the budget entries are unverifiable, honestly.
+        let mut budget_bytes: u64 = 2 * 1024 * 1024 * 1024;
+        let mut budget_entries: usize = 10_000;
         for e in self
             .entries
             .iter()
             .filter(|e| e.state == QuarantineState::Held)
         {
+            if budget_entries == 0 || e.size > budget_bytes {
+                if e.stored_path.is_some() {
+                    report.unverifiable.push(e.id);
+                    continue;
+                }
+            }
+            budget_entries = budget_entries.saturating_sub(1);
+            budget_bytes = budget_bytes.saturating_sub(e.size);
             let Some(stored) = &e.stored_path else {
                 report.unverifiable.push(e.id);
                 continue;
@@ -4331,7 +4493,7 @@ impl QuarantineStore {
             if store.entries.len() >= MAX_ENTRIES {
                 return Err(format!("quarantine registry exceeds {MAX_ENTRIES} entries"));
             }
-            let f: Vec<&str> = line.split('\t').collect();
+            let f: Vec<&str> = line.splitn(10, '\t').collect();
             if f.len() != 8 {
                 return Err(format!("quarantine line {}: expected 8 fields", i + 1));
             }
@@ -5155,8 +5317,17 @@ impl AgentPolicy {
             &decision,
             decision.reason().to_string(),
         );
+        // Refuse to mint for over-long or control-laden triples:
+        // the token retains the raw strings, and a target that
+        // cannot be shown exactly cannot be confirmed exactly.
+        let triple_ok = [actor, action_id, target].iter().all(|v| {
+            v.len() <= 512
+                && !v
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_format_char(c))
+        });
         let token = match (&decision, action) {
-            (Decision::NeedsConfirmation(_), Some(action)) => Some(Confirmation {
+            (Decision::NeedsConfirmation(_), Some(action)) if triple_ok => Some(Confirmation {
                 actor: actor.to_string(),
                 action: action_id.to_string(),
                 target: target.to_string(),
@@ -5362,9 +5533,18 @@ fn redact_secrets(text: &str) -> String {
     const PATTERNS: &[&str] = &[
         "authorization: bearer ",
         "authorization: basic ",
+        "authorization:bearer ",
+        "authorization:basic ",
         "authorization:",
         "bearer ",
         "basic ",
+        "\"password\":",
+        "\"token\":",
+        "\"secret\":",
+        "password:",
+        "passwd:",
+        "token:",
+        "secret:",
         "--password=",
         "--password ",
         "--passwd=",
@@ -5380,6 +5560,30 @@ fn redact_secrets(text: &str) -> String {
         "access_token=",
     ];
     while i < text.len() {
+        // URL userinfo `scheme://user:pass@host`: redact the
+        // password part, keep scheme/user/host readable.
+        if lower[i..].starts_with("://") {
+            let auth_start = i + 3;
+            let mut auth_end = auth_start;
+            while auth_end < text.len()
+                && !matches!(
+                    bytes[auth_end],
+                    b'/' | b'?' | b'#' | b' ' | b'\t' | b'"' | b'\''
+                )
+            {
+                auth_end += 1;
+            }
+            if let Some(at) = text[auth_start..auth_end].rfind('@') {
+                let at = auth_start + at;
+                if let Some(colon) = text[auth_start..at].find(':') {
+                    let colon = auth_start + colon;
+                    out.push_str(&text[i..=colon]);
+                    out.push_str("[redacted]");
+                    i = at;
+                    continue;
+                }
+            }
+        }
         // -p<value> / -p <value>: only at a word boundary so
         // ordinary words containing -p are untouched, and only
         // when a value actually follows.
@@ -5406,7 +5610,7 @@ fn redact_secrets(text: &str) -> String {
             out.push_str(&text[i..i + pat_len]);
             // Skip optional quote, then the value run.
             let mut j = i + pat_len;
-            while j < text.len() && bytes[j] == b' ' {
+            while j < text.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
             if j < text.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
@@ -5514,11 +5718,24 @@ impl AuditLog {
         // entries are shown in terminals/UIs and persisted;
         // unbounded, escape-laden, or credential-bearing fields
         // are an injection/leak surface.
+        // Pre-cap before redaction: redact_secrets allocates
+        // copies proportional to input, so a multi-GB field
+        // must be bounded before it, not after.
+        fn pre_cap(v: String) -> String {
+            if v.len() <= 8192 {
+                return v;
+            }
+            let mut end = 8192;
+            while !v.is_char_boundary(end) {
+                end -= 1;
+            }
+            v[..end].to_string()
+        }
         let (actor, action, target, detail) = (
-            sanitize_actor(&actor.into()),
-            sanitize_display(&redact_secrets(&action.into()), 128),
-            sanitize_display(&redact_secrets(&target.into()), 512),
-            sanitize_display(&redact_secrets(&detail.into()), MAX_AUDIT_FIELD),
+            sanitize_actor(&pre_cap(actor.into())),
+            sanitize_display(&redact_secrets(&pre_cap(action.into())), 128),
+            sanitize_display(&redact_secrets(&pre_cap(target.into())), 512),
+            sanitize_display(&redact_secrets(&pre_cap(detail.into())), MAX_AUDIT_FIELD),
         );
         // An action that sanitizes to empty would mint an entry
         // parse() rejects as non-writer-canonical.
@@ -9112,5 +9329,53 @@ mod security3_tests {
         assert!(write_render_png(link.join("new/sub/shot.png").to_str().unwrap(), &png).is_err());
         assert!(!real.join("new").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security4_tests {
+    use super::*;
+
+    #[test]
+    fn redaction_covers_auth_json_and_url_userinfo() {
+        for (input, secret) in [
+            ("Authorization:Bearer abcdefghijklmnop", "abcdefghijklmnop"),
+            ("token=\tsupersecretvalue", "supersecretvalue"),
+            ("{\"password\": \"hunter2hunter2\"}", "hunter2hunter2"),
+            ("password: correcthorsebattery", "correcthorsebattery"),
+            ("https://user:p4ssw0rdvalue@example.com/x", "p4ssw0rdvalue"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        // Ordinary prose is not mangled.
+        assert_eq!(redact_secrets("basic checks passed"), "basic checks passed");
+    }
+
+    #[test]
+    fn confirmation_refuses_overlong_or_control_target() {
+        let mut policy = AgentPolicy::new();
+        policy
+            .set_granted(AgentScope::ManageQuarantine, true)
+            .unwrap();
+        let mut audit = AuditLog::new();
+        let long = "x".repeat(600);
+        let (_, token) = policy.request_confirmation(
+            "security.quarantine.delete",
+            true,
+            "agent",
+            &long,
+            &mut audit,
+        );
+        assert!(token.is_none());
+        let (_, token) = policy.request_confirmation(
+            "security.quarantine.delete",
+            true,
+            "agent",
+            "/tmp/a\nb",
+            &mut audit,
+        );
+        assert!(token.is_none());
     }
 }
