@@ -96,7 +96,13 @@ impl ConfigValue {
     }
     fn from_text(text: &str) -> Option<ConfigValue> {
         let (kind, rest) = text.split_once(':')?;
-        match kind {
+        // Kind case is framing too (`Bool:True`, `STR:dark`
+        // from an autocapitalizing editor): only the token
+        // before the colon is folded, so a str:/list:
+        // payload after it stays byte-exact. Paths are not
+        // folded — they stay lowercase-only, so no
+        // protected/reserved key gains an alias.
+        match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
             // have no whitespace-bearing form, so hand-edited
             // space around the scalar payload (`num: 5`,
@@ -105,7 +111,7 @@ impl ConfigValue {
             // fails the parse/match below.
             "str" => Some(ConfigValue::Str(unesc(rest))),
             "num" => rest.trim().parse().ok().map(ConfigValue::Number),
-            "bool" => match rest.trim() {
+            "bool" => match rest.trim().to_ascii_lowercase().as_str() {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -536,13 +542,18 @@ impl ConfigEditorSettings {
             // before it must not make the wrapper line fall
             // through to the tree and flip the pref to default.
             match line.trim().split_once('=').map(|(k, v)| (k.trim_end(), v)) {
-                Some(("config_editor.show_protected", v)) => match v.trim() {
-                    "true" | "false" if !seen_wrapper => {
-                        seen_wrapper = true;
-                        s.show_protected = v.trim() == "true";
+                // Bool case folds here exactly as in
+                // ConfigValue::from_text, or `=False` would
+                // flip the pref back to its default.
+                Some(("config_editor.show_protected", v)) => {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "false" if !seen_wrapper => {
+                            seen_wrapper = true;
+                            s.show_protected = v.trim().eq_ignore_ascii_case("true");
+                        }
+                        _ => skipped += 1,
                     }
-                    _ => skipped += 1,
-                },
+                }
                 _ => rest.push(line),
             }
         }
@@ -979,6 +990,77 @@ mod tests {
             tree.get("ui.size"),
             Some(&ConfigValue::Number(5)),
             "spaced duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 7);
+    }
+
+    #[test]
+    fn chief1841_case_variant_kind_and_bool_round_trip() {
+        // Import already tolerates every neighbouring
+        // hand-edit framing (leading whitespace, whitespace
+        // around `=` and after the kind colon, BOM, lone
+        // CR), but the kind prefix and bool payload are
+        // matched case-sensitively: an editor that
+        // autocapitalizes (`Bool:True`, `STR:dark`) or a
+        // hand-written `TRUE` counted corrupt and the
+        // setting was lost — for the wrapper line, silently
+        // flipping back to the default. Kind/bool case is
+        // unambiguous framing: the str:/list: payload after
+        // the colon is data and stays byte-exact, and paths
+        // stay lowercase-only below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=False\n\
+             ui.theme=STR:Dark\n\
+             ui.recent=List:A|b\n\
+             ui.glass=Bool:True\n\
+             ui.muted=BOOL:FALSE\n\
+             ui.size=Num:5",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "case-variant lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to case");
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("Dark".into())),
+            "str: payload case must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["A".into(), "b".into()])),
+            "list: payload case must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            settings.tree.get("ui.muted"),
+            Some(&ConfigValue::Bool(false))
+        );
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        // Case tolerance must not become a bypass: a
+        // case-variant duplicate still counts (first wins),
+        // case-variant protected/reserved lines still
+        // refuse, an uppercase path stays corrupt (paths
+        // are lowercase-only, so no protected-key alias),
+        // and near-miss kinds/payloads stay corrupt.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.glass=bool:true\n\
+             ui.glass=Bool:False\n\
+             system.version=NUM:1\n\
+             config_editor.show_protected.x=Bool:True\n\
+             UI.theme=str:dark\n\
+             ui.a=bool:Truex\n\
+             ui.b=strue:dark\n\
+             ui.c=bool:yes",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true)),
+            "case-variant duplicate overrode the first value"
         );
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
