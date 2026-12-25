@@ -69,7 +69,7 @@ use crate::signing::{
 use crate::{
     check_case_collisions, check_rel_path, create_symlink, create_unique_temp, ensure_real_dir,
     ensure_rel_dirs, hex, invalid, is_sha256_hex, read_manifest_text, remove_partial_dir,
-    BackupError, Result, SnapshotManifest, MANIFEST_NAME,
+    snapshot_files_ancestor_unsafe, BackupError, Result, SnapshotManifest, MANIFEST_NAME,
 };
 
 pub const BUNDLE_MAGIC: &[u8] = b"CRABBY-BUNDLE 1\n";
@@ -278,6 +278,12 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
         }
         for f in &legacy {
             let path = snapshot_dir.join("files").join(&f.rel_path);
+            if snapshot_files_ancestor_unsafe(snapshot_dir, &f.rel_path) {
+                return invalid(format!(
+                    "legacy file {} passes through a symlink or non-directory inside the snapshot; bundle not written",
+                    f.rel_path
+                ));
+            }
             match fs::symlink_metadata(&path) {
                 Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
                 _ => {
@@ -458,9 +464,15 @@ fn expected_records(
 }
 
 fn valid_component(id: &str) -> bool {
+    // Defense in depth (chief0025, salvaged from chief1725): a
+    // bundle job/snapshot id becomes a path component and a
+    // rendered identity, so control / invisible-format spoofs
+    // refuse here too, not only in the manifest header check.
     !id.is_empty()
         && id.len() <= 255
         && !id.contains(['/', '\\', '\0'])
+        && !id.chars().any(|c| c.is_control())
+        && !crate::has_invisible_format(id)
         && id != "."
         && id != ".."
         && !id.starts_with(".partial-")
@@ -1405,5 +1417,30 @@ mod tests {
         assert!(export_bundle(&snap.dir, &bundle).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief0025_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_valid_component_refuses_format_and_control() {
+        for bad in [
+            "job\u{13430}",
+            "job\u{fdd0}",
+            "job\u{fff0}",
+            "job\u{10ffff}",
+            "job\u{200b}",
+            "job\u{202e}",
+            "job\u{0007}",
+            "job\u{001b}[31m",
+            "job\u{0085}",
+            "job\tname",
+            "job\nname",
+        ] {
+            assert!(!valid_component(bad), "{bad:?}");
+        }
+        assert!(valid_component("job-1_2.3"));
     }
 }

@@ -133,8 +133,10 @@ pub use gift_redeem::{
 };
 pub mod storage_usage;
 pub use storage_usage::{
-    human_bytes, load_usage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
-    ClearTarget, StorageUsage, UsageCategory,
+    category_root, execute_clear_cache, human_bytes, load_usage, measure_and_record,
+    measure_app_storage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
+    ClearReport, ClearTarget, ClearedCategory, MeasuredCategory, StorageUsage, UsageCategory,
+    MAX_MEASURE_DEPTH, MAX_MEASURE_ENTRIES,
 };
 pub mod bundles;
 pub use bundles::{
@@ -276,6 +278,20 @@ pub use uninstall_exec::{
     execute_uninstall_batch, recover_uninstalls, uninstall_txn_path, RemovedApp,
     UninstallExecReport, UninstallTxn, MAX_UNINSTALL_BATCH, UNINSTALL_TXN_FILE,
 };
+#[cfg(test)]
+mod proof100;
+#[cfg(test)]
+mod proof102;
+#[cfg(test)]
+mod proof107;
+#[cfg(test)]
+mod proof114;
+#[cfg(test)]
+mod proof151;
+#[cfg(test)]
+mod proof152;
+#[cfg(test)]
+mod proof76;
 pub mod update_plan;
 pub mod version_range;
 pub use library::{
@@ -303,7 +319,7 @@ pub use version_range::{
     offered_from_manifest, plan_from_manifest, plan_optional, ranged_relations_from_manifest,
     signed_range_blockers, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
     RangedRelation, RelationKind, SignedRangeRelation, SkippedApp, VersionRange,
-    MAX_INTERSECT_ALTERNATIVES, MAX_INTERSECT_COMPARATORS, MAX_OPTIONAL_APPS,
+    MAX_INTERSECT_ALTERNATIVES, MAX_INTERSECT_COMPARATORS, MAX_OPTIONAL_APPS, MAX_OPTIONAL_DEPTH,
     MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN, MAX_UNION_ALTERNATIVES,
 };
 
@@ -414,11 +430,19 @@ impl Ord for Version {
             (false, true) => Less,
             (false, false) => {
                 for (a, b) in self.prerelease.iter().zip(&other.prerelease) {
-                    let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-                        (Ok(x), Ok(y)) => x.cmp(&y),
-                        (Ok(_), Err(_)) => Less,
-                        (Err(_), Ok(_)) => Greater,
-                        (Err(_), Err(_)) => a.cmp(b),
+                    // Numeric identifiers compare numerically
+                    // even wider than u64: no leading zeros are
+                    // allowed, so length then lexical order is
+                    // numeric order. (Parsing to u64 would demote
+                    // a huge numeric identifier to alphanumeric
+                    // and could rank a downgrade as an update.)
+                    let a_num = a.bytes().all(|c| c.is_ascii_digit());
+                    let b_num = b.bytes().all(|c| c.is_ascii_digit());
+                    let ord = match (a_num, b_num) {
+                        (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                        (true, false) => Less,
+                        (false, true) => Greater,
+                        (false, false) => a.cmp(b),
                     };
                     if ord != Equal {
                         return ord;
@@ -1660,8 +1684,86 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
     Err(ManifestError::Invalid(msg.into()))
 }
 
+/// Unicode format/bidi characters that spoof displayed
+/// identity or verdict text (zero-width, bidi controls and
+/// isolates, BOM, soft hyphen, Arabic letter mark).
+pub fn is_format_char(c: char) -> bool {
+    // Canonical extended set (proof93-98 parity, proof100):
+    // soft hyphen, combining grapheme joiner, Arabic letter
+    // mark, Hangul fillers, Khmer inherent, Mongolian
+    // separators, line/paragraph separators, bidi controls,
+    // invisible operators incl. unassigned U+2065, braille
+    // blank, Hangul/halfwidth fillers, variation selectors,
+    // interlinear annotation, object replacement, shorthand
+    // and musical format chars, tag characters and the
+    // variation-selector supplement. Proof114 parity
+    // completion: Egyptian format controls, unassigned
+    // specials and plane noncharacters (the proof106-113
+    // canonical additions) were still missing.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Canonical unsigned decimal: the only spelling `encode`/
+/// spec writers emit. Refuses "+1", "001" and padded forms,
+/// which are second spellings of one recorded value.
+pub fn parse_canonical_u64(text: &str) -> Option<u64> {
+    let value: u64 = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
+/// Canonical signed decimal, same rule as above.
+pub fn parse_canonical_i64(text: &str) -> Option<i64> {
+    let value: i64 = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
+/// Strict inverse of the store modules' `esc`: only the exact
+/// uppercase escapes `esc` emits decode (`%25 %7C %0A %0D`, plus
+/// `%2C` where the module escapes commas). Any other `%XX` —
+/// identity rewrites like `%41`, lowercase hex, foreign escapes —
+/// is a record the writer could not have minted; refuse it
+/// rather than silently rewriting the stored identity.
+pub(crate) fn unesc_canonical(text: &str, comma: bool) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text
+                .get(i + 1..i + 3)
+                .ok_or_else(|| "bad escape at end of file".to_string())?;
+            let byte = match hex {
+                "25" => b'%',
+                "7C" => b'|',
+                "0A" => b'\n',
+                "0D" => b'\r',
+                "2C" if comma => b',',
+                _ => return Err(format!("non-canonical escape %{hex} in file")),
+            };
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+}
+
 fn field_ok(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['|', '\n', '\r'])
+    !s.is_empty()
+        && !s.contains(['|', '\n', '\r'])
+        && !s.chars().any(|c| c.is_control() || is_format_char(c))
 }
 
 /// The strict app-id charset shared by `app:` ids and signed
@@ -1693,59 +1795,124 @@ fn app_id_ok(id: &str) -> bool {
 /// even inside a signed manifest. Relative paths must stay
 /// relative on every OS: no `..`, backslashes, or drive colon.
 fn artifact_url_ok(url: &str) -> bool {
-    if !field_ok(url) || url.len() > 2048 || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    if !field_ok(url)
+        || url.len() > 2048
+        || url.bytes().any(|b| b <= b' ' || b == 0x7f)
+        // Backslash is a path separator to some URL parsers
+        // (WHATWG) and a literal to others: a signed artifact
+        // URL must name the same path under every parser.
+        || url.contains('\\')
+    {
         return false;
     }
     if let Some(rest) = url.strip_prefix("https://") {
         // Authority must be a bare host[:port]: no userinfo (it
-        // would leak into markers/logs), no empty host.
+        // would leak into markers/logs), no empty host, and a
+        // canonical port/host spelling so the audited bytes
+        // name exactly one endpoint.
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return !authority.is_empty()
-            && !authority.contains('@')
-            && authority.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let (host, port, bracketed) = if let Some(v6) = authority.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((host, "")) => (host, None, true),
+                Some((host, rest)) => match rest.strip_prefix(':') {
+                    Some(port) => (host, Some(port), true),
+                    None => return false,
+                },
+                None => return false,
+            }
+        } else {
+            match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port), false),
+                None => (authority, None, false),
+            }
+        };
+        if let Some(port) = port {
+            let canonical = !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (port.len() == 1 || !port.starts_with('0'))
+                && port.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
+            if !canonical {
+                return false;
+            }
+        }
+        if bracketed {
+            // Bracketed host: a real IPv6 literal only. A
+            // shape check accepted [:::], nine groups, and
+            // [::ffff:999.1.1.1] as signed endpoints no fetcher
+            // could dial as written.
+            return host.parse::<std::net::Ipv6Addr>().is_ok();
+        }
+        return !host.is_empty()
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             });
     }
     if let Some(rest) = url.strip_prefix("http://") {
         // Loopback only, exact host: a prefix check would accept
         // http://127.0.0.1.evil.example and
-        // http://localhost.evil.example as "loopback".
+        // http://localhost.evil.example as "loopback". The port
+        // gets the same canonical rule as https (1..=65535, no
+        // leading zeros, exactly one colon): the old digit-only
+        // check signed localhost:99999 and [::1]:80:90.
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = if let Some(v6) = authority.strip_prefix('[') {
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             match v6.split_once(']') {
-                Some((host, "")) => host,
-                Some((host, port)) if port.starts_with(':') => host,
-                _ => return false,
+                Some((host, "")) => (host, None),
+                Some((host, rest)) => match rest.strip_prefix(':') {
+                    Some(port) => (host, Some(port)),
+                    None => return false,
+                },
+                None => return false,
             }
         } else {
-            authority.split(':').next().unwrap_or("")
+            match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            }
         };
-        let port_ok = authority.rsplit(':').next().is_none_or(|port| {
-            authority == host || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-        });
-        let loopback = host == "localhost"
+        if let Some(port) = port {
+            let canonical = !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (port.len() == 1 || !port.starts_with('0'))
+                && port.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
+            if !canonical {
+                return false;
+            }
+        }
+        return host == "localhost"
             || host == "::1"
-            || host
-                .split('.')
-                .collect::<Vec<_>>()
-                .as_slice()
-                .first()
-                .is_some_and(|first| {
-                    *first == "127"
-                        && host.split('.').count() == 4
-                        && host.split('.').all(|o| {
-                            // Canonical octets only (see remote.rs):
-                            // 127.999.1.1 is a DNS name to some
-                            // resolvers, not a loopback literal.
-                            !o.is_empty()
-                                && o.bytes().all(|b| b.is_ascii_digit())
-                                && (o.len() == 1 || !o.starts_with('0'))
-                                && o.parse::<u16>().is_ok_and(|n| n <= 255)
-                        })
-                });
-        return port_ok && loopback && !authority.contains('@');
+            || (host.split('.').count() == 4
+                && host.split('.').next() == Some("127")
+                && host.split('.').all(|o| {
+                    // Canonical octets only (see remote.rs):
+                    // 127.999.1.1 is a DNS name to some
+                    // resolvers, not a loopback literal.
+                    !o.is_empty()
+                        && o.bytes().all(|b| b.is_ascii_digit())
+                        && (o.len() == 1 || !o.starts_with('0'))
+                        && o.parse::<u16>().is_ok_and(|n| n <= 255)
+                }));
     }
-    !url.contains("://")
+    // Percent-encoded dot/separator/NUL segments decode to
+    // traversal (or a truncated name) in downstream path
+    // handling; the literal-component check below cannot see
+    // them, so refuse the encodings outright.
+    !["%2e", "%2f", "%5c", "%00"]
+        .iter()
+        .any(|enc| url.to_ascii_lowercase().contains(enc))
+        && !url.contains("://")
         && !url.starts_with('/')
         && !url.contains('\\')
         && !url.contains(':')
@@ -1768,24 +1935,14 @@ impl Manifest {
         // Fixed-width UTC so lexical comparison is chronological;
         // the agent facade uses it for anti-rollback (a replayed
         // older signed manifest must not downgrade anyone).
-        let stamp_ok = |stamp: &str| {
-            let g = stamp.as_bytes();
-            g.len() == 20
-                && g[4] == b'-'
-                && g[7] == b'-'
-                && g[10] == b'T'
-                && g[13] == b':'
-                && g[16] == b':'
-                && g[19] == b'Z'
-                && g.iter()
-                    .enumerate()
-                    .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit())
-        };
-        if !stamp_ok(&self.generated_at) {
+        // Real calendar stamps only: a shape-only check would
+        // sign/verify Feb 31 at 99:99:99 and leave freshness
+        // to refuse a manifest validate() called good.
+        if generated_at_epoch(&self.generated_at).is_none() {
             return invalid("generated-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
         }
         if let Some(expires_at) = &self.expires_at {
-            if !stamp_ok(expires_at) {
+            if generated_at_epoch(expires_at).is_none() {
                 return invalid("expires-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
             }
             let (Some(generated), Some(expires)) = (
@@ -1823,7 +1980,10 @@ impl Manifest {
             if !app_id_ok(&e.app_id) {
                 return invalid(format!("bad app id {:?}", e.app_id));
             }
-            if !seen.insert(e.app_id.clone()) {
+            // Case-insensitive: app ids become directory
+            // names, and case variants are one app on
+            // case-insensitive filesystems.
+            if !seen.insert(e.app_id.to_ascii_lowercase()) {
                 return invalid(format!("duplicate app id {}", e.app_id));
             }
             if e.size_bytes == 0 || e.size_bytes > MAX_ARTIFACT_BYTES {
@@ -1941,7 +2101,7 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut dep_seen: Vec<&str> = Vec::new();
+            let mut dep_seen: Vec<String> = Vec::new();
             for dep in &e.depends_on {
                 if !app_id_ok(&dep.app_id) {
                     return invalid(format!(
@@ -1949,35 +2109,35 @@ impl Manifest {
                         dep.app_id, e.app_id
                     ));
                 }
-                if dep.app_id == e.app_id {
+                if dep.app_id.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} depends on itself", e.app_id));
                 }
-                if dep_seen.contains(&dep.app_id.as_str()) {
+                if dep_seen.contains(&dep.app_id.to_ascii_lowercase()) {
                     return invalid(format!(
                         "duplicate dependency {} for {}",
                         dep.app_id, e.app_id
                     ));
                 }
-                dep_seen.push(dep.app_id.as_str());
+                dep_seen.push(dep.app_id.to_ascii_lowercase());
             }
-            let mut conflict_seen: Vec<&str> = Vec::new();
+            let mut conflict_seen: Vec<String> = Vec::new();
             for conflict in &e.conflicts_with {
                 if !app_id_ok(conflict) {
                     return invalid(format!("bad conflict id {conflict:?} for {}", e.app_id));
                 }
-                if conflict == &e.app_id {
+                if conflict.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} conflicts with itself", e.app_id));
                 }
-                if dep_seen.contains(&conflict.as_str()) {
+                if dep_seen.contains(&conflict.to_ascii_lowercase()) {
                     return invalid(format!(
                         "{} both depends on and conflicts with {conflict}",
                         e.app_id
                     ));
                 }
-                if conflict_seen.contains(&conflict.as_str()) {
+                if conflict_seen.contains(&conflict.to_ascii_lowercase()) {
                     return invalid(format!("duplicate conflict {conflict} for {}", e.app_id));
                 }
-                conflict_seen.push(conflict.as_str());
+                conflict_seen.push(conflict.to_ascii_lowercase());
             }
             if e.range_relations.len() > MAX_RANGE_RELATIONS_PER_APP {
                 return invalid(format!(
@@ -1985,7 +2145,7 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut range_seen: Vec<&str> = Vec::new();
+            let mut range_seen: Vec<String> = Vec::new();
             for rel in &e.range_relations {
                 if !app_id_ok(&rel.dependency) {
                     return invalid(format!(
@@ -1993,26 +2153,26 @@ impl Manifest {
                         rel.dependency, e.app_id
                     ));
                 }
-                if rel.dependency == e.app_id {
+                if rel.dependency.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} range-depends on itself", e.app_id));
                 }
-                if range_seen.contains(&rel.dependency.as_str()) {
+                if range_seen.contains(&rel.dependency.to_ascii_lowercase()) {
                     return invalid(format!(
                         "duplicate ranged relation {} for {}",
                         rel.dependency, e.app_id
                     ));
                 }
-                range_seen.push(rel.dependency.as_str());
+                range_seen.push(rel.dependency.to_ascii_lowercase());
                 // One relation per target: a plain depends or a
                 // conflict on the same app would make the
                 // signed intent ambiguous.
-                if dep_seen.contains(&rel.dependency.as_str()) {
+                if dep_seen.contains(&rel.dependency.to_ascii_lowercase()) {
                     return invalid(format!(
                         "{} both depends on and range-depends on {}",
                         e.app_id, rel.dependency
                     ));
                 }
-                if conflict_seen.contains(&rel.dependency.as_str()) {
+                if conflict_seen.contains(&rel.dependency.to_ascii_lowercase()) {
                     return invalid(format!(
                         "{} both conflicts with and range-depends on {}",
                         e.app_id, rel.dependency
@@ -2025,7 +2185,11 @@ impl Manifest {
                     ));
                 }
             }
-            if e.release_notes.contains(['|', '\n', '\r']) || e.release_notes.chars().count() > 500
+            if e.release_notes.contains(['|', '\n', '\r'])
+                || e.release_notes
+                    .chars()
+                    .any(|c| c.is_control() || is_format_char(c))
+                || e.release_notes.chars().count() > 500
             {
                 return invalid(format!(
                     "release notes for {} must be single-line, at most 500 chars",
@@ -2222,6 +2386,14 @@ impl SignedManifest {
         if text.len() > MAX_MANIFEST_BYTES {
             return invalid("manifest too large");
         }
+        // Writer grammar only, as with staged markers: LF
+        // endings and a final LF. `str::lines` would otherwise
+        // silently accept CRLF and a missing final newline, so
+        // the audited file bytes would differ from the
+        // canonical bytes the signature covers.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return invalid("manifest must use LF line endings and end with a newline");
+        }
         let mut lines = text.lines();
         if lines.next() != Some(MANIFEST_HEADER) {
             return invalid("missing manifest header");
@@ -2240,7 +2412,10 @@ impl SignedManifest {
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
-                continue;
+                // No blank lines in writer grammar: silently
+                // skipping them lets a second, unsigned-looking
+                // document hide inside the signed envelope.
+                return invalid("blank line in manifest");
             }
             if signature.is_some() {
                 // The signature line ends the envelope; anything
@@ -2295,6 +2470,12 @@ impl SignedManifest {
                 {
                     return invalid(format!("app line is not canonical: {line:?}"));
                 }
+                if entries.len() >= 1024 {
+                    // Refuse during the scan, not after it: a
+                    // 1 MiB file of app lines must not build an
+                    // unbounded entry list before validate().
+                    return invalid("manifest lists too many apps");
+                }
                 entries.push(ManifestEntry {
                     app_id: f[0].to_string(),
                     version,
@@ -2323,6 +2504,9 @@ impl SignedManifest {
                 if floor.raw != f[1] {
                     return invalid(format!("security floor must be canonical: {line:?}"));
                 }
+                if pending_floors.len() >= 1024 {
+                    return invalid("manifest lists too many floors lines");
+                }
                 pending_floors.push((f[0].to_string(), floor));
             } else if let Some(v) = line.strip_prefix("revoked: ") {
                 let f: Vec<&str> = v.split('|').collect();
@@ -2335,6 +2519,9 @@ impl SignedManifest {
                 // Canonical form only, as with floor lines.
                 if version.raw != f[1] {
                     return invalid(format!("revoked version must be canonical: {line:?}"));
+                }
+                if pending_revoked.len() >= 1024 * MAX_REVOKED_PER_APP {
+                    return invalid("manifest lists too many revoked lines");
                 }
                 pending_revoked.push((
                     f[0].to_string(),
@@ -2360,6 +2547,9 @@ impl SignedManifest {
                     }
                     Some(version)
                 };
+                if pending_depends.len() >= 1024 * MAX_DEPENDS_PER_APP {
+                    return invalid("manifest lists too many depends lines");
+                }
                 pending_depends.push((
                     f[0].to_string(),
                     deps::Dependency {
@@ -2371,6 +2561,9 @@ impl SignedManifest {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 2 {
                     return invalid(format!("conflicts line needs 2 fields: {line:?}"));
+                }
+                if pending_conflicts.len() >= 1024 * MAX_CONFLICTS_PER_APP {
+                    return invalid("manifest lists too many conflicts lines");
                 }
                 pending_conflicts.push((f[0].to_string(), f[1].to_string()));
             } else if let Some(v) = line.strip_prefix("range-depends: ") {
@@ -2387,6 +2580,9 @@ impl SignedManifest {
                     return invalid(format!(
                         "range-depends range must be canonical signed encoding: {line:?}"
                     ));
+                }
+                if pending_range.len() >= 1024 * MAX_RANGE_RELATIONS_PER_APP {
+                    return invalid("manifest lists too many range lines");
                 }
                 pending_range.push((
                     f[0].to_string(),
@@ -2414,6 +2610,9 @@ impl SignedManifest {
                 {
                     return invalid(format!("delta line is not canonical: {line:?}"));
                 }
+                if pending_deltas.len() >= 1024 * 64 {
+                    return invalid("manifest lists too many deltas lines");
+                }
                 pending_deltas.push((
                     f[0].to_string(),
                     DeltaEntry {
@@ -2438,8 +2637,18 @@ impl SignedManifest {
                 return invalid(format!("unknown manifest line: {line:?}"));
             }
         }
+        // First index per app id (duplicates are refused by
+        // validate below): attaching pending lines by linear
+        // scan is O(pending * entries), which a crafted 1 MiB
+        // manifest could drive to hundreds of millions of
+        // comparisons before any cap in validate() runs.
+        let mut entry_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            entry_index.entry(entry.app_id.clone()).or_insert(i);
+        }
         for (app_id, floor) in pending_floors {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("security floor for unknown app {app_id}"));
             };
             if entry.security_floor.is_some() {
@@ -2448,31 +2657,31 @@ impl SignedManifest {
             entry.security_floor = Some(floor);
         }
         for (app_id, revoked) in pending_revoked {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("revoked version for unknown app {app_id}"));
             };
             entry.revoked.push(revoked);
         }
         for (app_id, dep) in pending_depends {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("dependency for unknown app {app_id}"));
             };
             entry.depends_on.push(dep);
         }
         for (app_id, conflict) in pending_conflicts {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("conflict for unknown app {app_id}"));
             };
             entry.conflicts_with.push(conflict);
         }
         for (app_id, rel) in pending_range {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("ranged relation for unknown app {app_id}"));
             };
             entry.range_relations.push(rel);
         }
         for (app_id, delta) in pending_deltas {
-            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+            let Some(entry) = entry_index.get(&app_id).and_then(|&i| entries.get_mut(i)) else {
                 return invalid(format!("delta for unknown app {app_id}"));
             };
             entry.deltas.push(delta);
@@ -2951,13 +3160,23 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
+    // Byte-wise, never str slicing: a malformed signature or
+    // public-key field holding multi-byte UTF-8 at an odd byte
+    // offset ("a\u{e9}a...") used to panic on a char boundary
+    // instead of refusing as non-hex. Parsers of untrusted
+    // catalog text must refuse by name, never panic.
+    let s = s.trim().as_bytes();
     if s.len() % 2 != 0 {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    s.chunks_exact(2)
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
 
@@ -3064,6 +3283,53 @@ mod tests {
     }
 
     #[test]
+    fn chief2141_version_ordering_hostile_chain() {
+        // Semver precedence chain, including numeric vs
+        // alphanumeric identifiers and identifier-count order:
+        // a downgrade must never sort as an update.
+        let chain = [
+            "1.0.0-1",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.1",
+            "1.1.0",
+            "2.0.0",
+            "10.0.0",
+        ];
+        for pair in chain.windows(2) {
+            assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+            assert!(v(pair[1]) > v(pair[0]));
+        }
+        // Hostile spellings never parse as a version.
+        for bad in [
+            "1.0.0+build",
+            "1.0.0-",
+            "1.0.0-alpha..1",
+            "-1.0.0",
+            "+1.0.0",
+            "1.0.0-alpha_1",
+            "1.0.0-alpha/beta",
+            "18446744073709551616.0.0",
+            "1.0.0-\u{200b}rc1",
+            "V1.0.0",
+            "1.0.0-rc.01",
+            "01.0.0",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad:?}");
+        }
+        // Equal versions compare equal across accepted
+        // spellings, so neither is offered over the other.
+        assert_eq!(v("1.2"), v("1.2.0"));
+        assert_eq!(v("v1.2.0"), v("1.2.0"));
+    }
+
+    #[test]
     fn generated_at_epoch_rejects_impossible_dates() {
         assert!(generated_at_epoch("2026-02-31T00:00:00Z").is_none());
         assert!(generated_at_epoch("2025-02-29T00:00:00Z").is_none());
@@ -3071,6 +3337,96 @@ mod tests {
         assert!(generated_at_epoch("2026/12/15T00:00:00Z").is_none());
         assert!(generated_at_epoch("2026-12-15T00:00:60Z").is_none());
         assert!(generated_at_epoch("1969-12-31T23:59:59Z").is_none());
+    }
+
+    #[test]
+    fn proof51_prerelease_huge_numeric_identifiers_order_numerically() {
+        // Numeric identifiers wider than u64 are still numeric:
+        // lexical order would rank the 21-digit value below the
+        // 20-digit one and could offer a downgrade as an update.
+        assert!(v("1.0.0-100000000000000000000") > v("1.0.0-99999999999999999999"));
+        assert!(v("1.0.0-99999999999999999999") > v("1.0.0-2"));
+        assert!(v("1.0.0-99999999999999999999") < v("1.0.0-alpha"));
+    }
+
+    #[test]
+    fn proof51_manifest_validate_rejects_impossible_generated_at() {
+        // Shape-only stamp validation would sign/verify a
+        // manifest dated Feb 31 at 99:99:99; freshness refuses
+        // it later, but validate() is the documented gate.
+        for stamp in [
+            "2026-02-31T00:00:00Z",
+            "2026-12-15T99:99:99Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            let mut m = demo_manifest();
+            m.generated_at = stamp.into();
+            assert!(m.validate().is_err(), "{stamp}");
+            assert!(SignedManifest::sign(m, &TEST_SEED).is_err(), "{stamp}");
+        }
+    }
+
+    #[test]
+    fn proof51_manifest_case_variant_app_ids_are_duplicates() {
+        // App ids become directory names; on case-insensitive
+        // filesystems Com.Example and com.example are one app,
+        // so a manifest must not carry both (or a case-variant
+        // self-dependency that evades the self check).
+        let mut m = demo_manifest();
+        let mut twin = m.entries[0].clone();
+        twin.app_id = "Com.CrabbyFiles.Files".into();
+        m.entries.push(twin);
+        assert!(m.validate().is_err());
+        let mut m = demo_manifest();
+        m.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "COM.CRABBYFILES.FILES".into(),
+            min_version: None,
+        }];
+        assert!(m.validate().is_err());
+        let mut m = demo_manifest();
+        m.entries[0].conflicts_with = vec!["Com.Crabbyfiles.Terminal".into()];
+        m.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "com.crabbyfiles.terminal".into(),
+            min_version: None,
+        }];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn proof51_manifest_notes_and_reasons_reject_format_and_control_chars() {
+        // Release notes and revocation reasons are printed to
+        // terminals/dialogs: ESC sequences and bidi overrides
+        // must not ride inside a signed manifest.
+        for bad in ["Bug\u{1b}[2Jfixes", "Bug\u{202e}fixes", "Bug\u{200b}fixes"] {
+            let mut m = demo_manifest();
+            m.entries[0].release_notes = bad.into();
+            assert!(m.validate().is_err(), "{bad:?}");
+        }
+        let mut m = demo_manifest();
+        m.entries[0].revoked = vec![RevokedVersion {
+            version: v("0.1.3"),
+            reason: "yanked\u{202e}safe".into(),
+        }];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn proof51_https_authority_port_and_host_are_canonical() {
+        for bad in [
+            "https://example.com:99999/a.zip",
+            "https://example.com:/a.zip",
+            "https://example.com:0443/a.zip",
+            "https://example.com:+443/a.zip",
+            "https://../a.zip",
+            "https://.example.com/a.zip",
+            "https://example..com/a.zip",
+            "https://-example.com/a.zip",
+            "https://example-.com/a.zip",
+        ] {
+            assert!(!artifact_url_ok(bad), "{bad}");
+        }
+        assert!(artifact_url_ok("https://example.com:443/a.zip"));
+        assert!(artifact_url_ok("https://sub.example.co.uk/a.zip"));
     }
 
     #[test]
@@ -3089,6 +3445,51 @@ mod tests {
         assert!(!artifact_url_ok("https:///a.zip"));
         assert!(artifact_url_ok("artifacts/a.zip"));
         assert!(!artifact_url_ok("../a.zip"));
+    }
+
+    #[test]
+    fn chief0025_store_artifact_url_hostile_authority_and_encoded_paths() {
+        // Loopback http got a weaker port check than https: an
+        // out-of-range / leading-zero / doubled port is not an
+        // endpoint any fetcher would dial as written.
+        for bad in [
+            "http://localhost:99999/a.zip",
+            "http://localhost:0/a.zip",
+            "http://localhost:08080/a.zip",
+            "http://localhost:80:90/a.zip",
+            "http://127.0.0.1:99999/a.zip",
+            "http://[::1]:80:90/a.zip",
+            "http://[::1]:99999/a.zip",
+            // Bracketed https hosts were shape-checked only:
+            // none of these is an IPv6 literal.
+            "https://[:::]/a.zip",
+            "https://[1:2:3:4:5:6:7:8:9]/a.zip",
+            "https://[::ffff:999.1.1.1]/a.zip",
+            "https://[12345::]/a.zip",
+            "https://[1.2.3.4]/a.zip",
+            // Backslash is a separator to some URL parsers; a
+            // signed artifact URL must name one path everywhere.
+            "https://example.com/a\\b.zip",
+            "http://localhost/a\\b.zip",
+            // Percent-encoded dot/separator segments in a local
+            // relative path decode to traversal downstream.
+            "%2e%2e/a.zip",
+            "artifacts/%2E%2E/secret.zip",
+            "artifacts/%2e%2e%2fsecret.zip",
+            "artifacts/a%5cb.zip",
+            "artifacts/a%2Fb.zip",
+        ] {
+            assert!(!artifact_url_ok(bad), "{bad}");
+        }
+        for good in [
+            "https://[::1]/a.zip",
+            "https://[2001:db8::1]:443/a.zip",
+            "https://[::ffff:127.0.0.1]/a.zip",
+            "http://[::1]:9000/a.zip",
+            "artifacts/a%20b.zip",
+        ] {
+            assert!(artifact_url_ok(good), "{good}");
+        }
     }
 
     #[test]
@@ -4306,5 +4707,43 @@ mod tests {
         assert!(m.validate().is_err());
         m.entries[0].app_id = "console".into();
         assert!(m.validate().is_ok());
+    }
+
+    #[test]
+    fn malformed_hex_and_manifest_grammar_refuse_without_panic() {
+        // Multi-byte UTF-8 at an odd byte offset used to panic
+        // hex_decode on a char boundary (reachable from a
+        // crafted signature line and --pubkey value).
+        assert_eq!(hex_decode("a\u{e9}a"), None);
+        assert_eq!(hex_decode("\u{e9}\u{e9}"), None);
+        assert_eq!(hex_decode("0g"), None);
+        assert_eq!(hex_decode("0aFF"), Some(vec![0x0a, 0xff]));
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        let text = signed.to_text();
+        assert!(SignedManifest::parse(&text).is_ok());
+        // CRLF, blank lines and a missing final newline are
+        // not writer grammar, even though the canonical bytes
+        // (and signature) would recompute identically.
+        assert!(SignedManifest::parse(&text.replace('\n', "\r\n")).is_err());
+        assert!(SignedManifest::parse(&text.replacen('\n', "\n\n", 1)).is_err());
+        assert!(SignedManifest::parse(text.trim_end_matches('\n')).is_err());
+        // Crafted non-ASCII signature refuses, never panics.
+        let bad_sig = format!(
+            "{}signature: a\u{e9}{}\n",
+            &text[..text.find("signature: ").unwrap()],
+            "a".repeat(125)
+        );
+        assert!(SignedManifest::parse(&bad_sig).is_err());
+        // Entry cap refuses during the scan.
+        let mut many = String::from(MANIFEST_HEADER);
+        many.push_str("\nchannel: stable\ngenerated-at: 2026-12-15T00:00:00Z\n");
+        for i in 0..1025 {
+            many.push_str(&format!(
+                "app: com.example.a{i}|1.0.0|1|{}|https://example.invalid/a.zip|\n",
+                "a".repeat(64)
+            ));
+        }
+        many.push_str(&format!("signature: {}\n", "b".repeat(128)));
+        assert!(SignedManifest::parse(&many).is_err());
     }
 }

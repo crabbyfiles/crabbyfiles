@@ -423,6 +423,7 @@ impl App {
             return;
         };
         let result = execute_plan(&plan, true);
+        let mut audit_save_error: Option<String> = None;
         if !self.demo {
             let (outcome, detail) = match &result {
                 Ok(msg) => ("executed", msg.as_str()),
@@ -433,13 +434,18 @@ impl App {
             if !self.audit_load_failed {
                 if let Some(path) = bundle::audit_path() {
                     let (anchor_seq, anchor_hash) = self.audit.audit_anchor();
-                    let _ = bundle::save_audit_checkpoint(
+                    // A failed audit save must be visible: the
+                    // change happened, but its record did not
+                    // persist, and silence would claim otherwise.
+                    if let Err(e) = bundle::save_audit_checkpoint(
                         &path,
                         self.audit.audit_log(),
                         self.audit.audit_dropped(),
                         anchor_seq,
                         anchor_hash,
-                    );
+                    ) {
+                        audit_save_error = Some(e);
+                    }
                 }
             }
         }
@@ -447,6 +453,9 @@ impl App {
             Ok(msg) => msg,
             Err(e) => e,
         };
+        if let Some(e) = audit_save_error {
+            self.status = format!("{} (audit log NOT saved: {e})", self.status);
+        }
         self.refresh();
     }
 }

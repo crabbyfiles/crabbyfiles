@@ -370,6 +370,59 @@ pub struct WhatIfModel {
 }
 
 impl WhatIfModel {
+    /// Whole-model validation: a model assembled by direct
+    /// field writes (or decoded) must satisfy every name,
+    /// formula, variable and scenario rule before it may
+    /// mutate or save. Names/formulas admit no credential
+    /// markers (`password=` etc. fail the name/formula
+    /// grammar), unknown override variables and duplicate
+    /// scenarios refuse, and base/scenario results must be
+    /// finite.
+    pub fn validate(&self) -> Result<(), String> {
+        valid_name(&self.name, "model name")?;
+        let expr = parse_formula(&self.formula)?;
+        if self.variables.len() > MAX_VARIABLES {
+            return Err(format!(
+                "what-if model over {MAX_VARIABLES} variables; refusing"
+            ));
+        }
+        for (var, value) in &self.variables {
+            valid_var(var)?;
+            finite(*value, "variable value")?;
+        }
+        let mut used = Vec::new();
+        collect_vars(&expr, &mut used);
+        for var in &used {
+            if !self.variables.contains_key(var) {
+                return Err(format!(
+                    "what-if formula uses {var:?} but no base value was given; refusing"
+                ));
+            }
+        }
+        self.evaluate()?;
+        if self.scenarios.len() > MAX_SCENARIOS {
+            return Err(format!(
+                "what-if model already has {MAX_SCENARIOS} scenarios; refusing"
+            ));
+        }
+        for (i, scenario) in self.scenarios.iter().enumerate() {
+            valid_name(&scenario.name, "scenario name")?;
+            if self.scenarios[..i].iter().any(|s| s.name == scenario.name) {
+                return Err(format!(
+                    "what-if scenario {:?} repeats; refusing a duplicate",
+                    scenario.name
+                ));
+            }
+            if scenario.overrides.is_empty() {
+                return Err("what-if scenario overrides nothing; refusing".into());
+            }
+            // Checks override names/values/known variables
+            // and that the scenario result is finite.
+            self.evaluate_with(&scenario.overrides)?;
+        }
+        Ok(())
+    }
+
     pub fn new(
         name: &str,
         formula: &str,
@@ -425,6 +478,18 @@ impl WhatIfModel {
     }
 
     pub fn add_scenario(
+        &mut self,
+        name: &str,
+        overrides: BTreeMap<String, f64>,
+    ) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.add_scenario_candidate(name, overrides)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn add_scenario_candidate(
         &mut self,
         name: &str,
         overrides: BTreeMap<String, f64>,
@@ -521,6 +586,14 @@ impl WhatIfModel {
     }
 
     pub fn apply_scenario(&mut self, scenario_name: &str) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.apply_scenario_candidate(scenario_name)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn apply_scenario_candidate(&mut self, scenario_name: &str) -> Result<String, String> {
         let scenario = self
             .scenarios
             .iter()
@@ -816,6 +889,7 @@ impl WhatIfModel {
             }
             built.add_scenario(&scenario_name, overrides)?;
         }
+        built.validate()?;
         Ok(built)
     }
 }
@@ -935,6 +1009,7 @@ pub fn load_what_if(dir: &Path) -> Result<Option<WhatIfModel>, String> {
 }
 
 pub fn save_what_if(dir: &Path, model: &WhatIfModel) -> Result<PathBuf, String> {
+    model.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = what_if_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1083,6 +1158,31 @@ mod tests {
             assert!(load_what_if(&dir).is_err());
             assert!(save_what_if(&dir, &model).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut model = WhatIfModel::demo();
+        model.name = " Margin ".into();
+        let mut rogue = BTreeMap::new();
+        rogue.insert("nope".into(), 1.0);
+        model.scenarios.push(Scenario {
+            name: "Growth".into(),
+            overrides: rogue,
+        });
+        let snapshot = model.clone();
+        let mut fresh = BTreeMap::new();
+        fresh.insert("units".into(), 500.0);
+        assert!(model.add_scenario("Fresh", fresh).is_err());
+        assert_eq!(model, snapshot);
+        assert!(model.apply_scenario("Growth").is_err());
+        assert_eq!(model, snapshot);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-office-what-if-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_what_if(&dir, &model).is_err());
+        assert!(!what_if_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
