@@ -167,6 +167,8 @@ struct VssParser {
     provider_ok: bool,
     kind: SnapshotKind,
     attributes_ok: bool,
+    shadow_number: Option<String>,
+    seen_shadow_numbers: std::collections::HashSet<String>,
 }
 
 impl VssParser {
@@ -198,6 +200,8 @@ impl VssParser {
             provider_ok: false,
             kind: SnapshotKind::Unknown,
             attributes_ok: false,
+            shadow_number: None,
+            seen_shadow_numbers: std::collections::HashSet::new(),
         }
     }
 
@@ -213,6 +217,7 @@ impl VssParser {
         self.provider_ok = false;
         self.kind = SnapshotKind::Unknown;
         self.attributes_ok = false;
+        self.shadow_number = None;
     }
 
     fn reset_set(&mut self) {
@@ -278,7 +283,21 @@ impl VssParser {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
         };
-        let verified = self.set_header_valid
+        // Duplicate shadow-device numbers: two copies cannot
+        // both be HarddiskVolumeShadowCopyN; neither verifies.
+        let duplicate_shadow_number = match &self.shadow_number {
+            Some(n) => !self.seen_shadow_numbers.insert(n.clone()),
+            None => false,
+        };
+        if duplicate_shadow_number {
+            // Poison every earlier copy: the duplicate means
+            // device identity in this listing is unreliable.
+            for point in &mut self.points {
+                point.verified = false;
+            }
+        }
+        let verified = !duplicate_shadow_number
+            && self.set_header_valid
             && !self.set_poison
             && !self.copy_poison
             && self.contained_seen
@@ -377,6 +396,19 @@ fn parse_original_volume(rest: &str) -> Option<String> {
     is_guid(guid).then(|| rest[1..3].to_string())
 }
 
+fn shadow_volume_number(rest: &str) -> Option<String> {
+    let rest = rest.trim();
+    let num = rest
+        .to_ascii_lowercase()
+        .strip_prefix(r"\\?\globalroot\device\harddiskvolumeshadowcopy")?
+        .to_string();
+    (!num.is_empty()
+        && num.len() <= 6
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(num)
+}
+
 fn shadow_volume_ok(rest: &str) -> bool {
     let rest = rest.trim();
     let Some(num) = rest
@@ -420,6 +452,13 @@ fn attributes_ok(rest: &str) -> bool {
     let tokens: Vec<&str> = rest.trim().split(", ").collect();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     tokens.iter().all(|t| KNOWN.contains(t) && seen.insert(t))
+        // A Partial copy is incomplete by definition, and a
+        // Transportable/remotely-exposed copy is not bound to
+        // this machine: neither verifies as a local restore
+        // point, however complete the rest looks.
+        && !seen.contains("Partial")
+        && !seen.contains("Transportable")
+        && !seen.contains("Exposed remotely")
         && seen.contains("Persistent")
         && seen.contains("Client-accessible")
         && seen.contains("No auto release")
@@ -543,7 +582,10 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                         parser.copy_poison = true;
                     }
                 }
-                2 => parser.shadow_volume_ok = shadow_volume_ok(rest),
+                2 => {
+                    parser.shadow_volume_ok = shadow_volume_ok(rest);
+                    parser.shadow_number = shadow_volume_number(rest);
+                }
                 3 => {
                     let v = rest.trim();
                     parser.originating = machine_name_ok(v).then(|| v.to_string());
@@ -697,6 +739,14 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             seen_location = true;
         }
     }
+    if !seen_status && !seen_location && text.lines().any(|l| !l.trim().is_empty()) {
+        // Garbage with no recognized field is unknown, not a
+        // clean absence.
+        info.partial = true;
+    }
+    if text.starts_with('\u{feff}') {
+        info.partial = true;
+    }
     if info.partial {
         // Truncated/conflicting output proves neither state.
         info.winre_enabled = None;
@@ -768,6 +818,7 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
         }
     }
     let mut first: Option<TmDestination> = None;
+    let mut configured_blocks = 0usize;
     for block in &blocks {
         let mut dest = parse_tm_destination_block(block);
         if partial {
@@ -775,7 +826,19 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
             dest.partial = true;
         }
         if dest.configured {
-            return dest;
+            configured_blocks += 1;
+            if configured_blocks > 1 {
+                // Multiple destinations: silently reporting
+                // the first omits the rest; state is partial
+                // until every destination is represented.
+                dest.configured = false;
+                dest.partial = true;
+                return dest;
+            }
+            // A complete block wins over an earlier partial
+            // one; a second complete block is partial above.
+            first = Some(dest);
+            continue;
         }
         if first.is_none()
             && (dest.name.is_some()
@@ -789,6 +852,15 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
     }
     let mut dest = first.unwrap_or_default();
     if partial {
+        dest.configured = false;
+        dest.partial = true;
+    }
+    if !dest.configured && !dest.partial && text.lines().any(|l| !l.trim().is_empty()) {
+        // Non-empty garbage with no recognized destination is
+        // unknown, not "none configured".
+        dest.partial = true;
+    }
+    if text.starts_with('\u{feff}') {
         dest.configured = false;
         dest.partial = true;
     }
@@ -898,11 +970,7 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
             })
             .unwrap_or(false)
         && dest.id.as_deref().map(is_guid).unwrap_or(false);
-    dest.partial = ambiguous
-        && (dest.name.is_some()
-            || dest.kind.is_some()
-            || dest.mount_point.is_some()
-            || dest.id.is_some());
+    dest.partial = ambiguous;
     dest
 }
 
@@ -926,7 +994,7 @@ pub(crate) fn parse_tmutil_listbackups_for(
     // hunting for points. Past the caps the inventory is
     // partial, so nothing read stays verified — a truncated
     // listing must not present as a complete, clean one.
-    let mut truncated = text.contains('\0');
+    let mut truncated = text.contains('\0') || text.starts_with('\u{feff}');
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (n, line) in text.lines().enumerate() {
         if n >= 65_536 {
@@ -934,7 +1002,11 @@ pub(crate) fn parse_tmutil_listbackups_for(
             break;
         }
         let path = line.trim();
-        if path.is_empty() || path.len() > 1024 {
+        if path.is_empty() {
+            continue;
+        }
+        if path.len() > 1024 {
+            truncated = true;
             continue;
         }
         if points.len() >= MAX_PARSED_POINTS {
@@ -949,6 +1021,10 @@ pub(crate) fn parse_tmutil_listbackups_for(
         // hidden volume, or outside /Volumes is not a backup,
         // however well-formed its leaf looks.
         let Some(stamp) = tm_backup_stamp(path, mount_point) else {
+            // A non-empty line that is not a backup path is
+            // unrecognized output: the listing is partial,
+            // not a clean empty/complete inventory.
+            truncated = true;
             continue;
         };
         // APFS/Time Machine volumes are case- and
@@ -1151,6 +1227,14 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
             }
         }
     }
+    if !seen_running && !seen_percent && text.lines().any(|l| !l.trim().is_empty()) {
+        // Garbage with no Running field is unknown, not idle.
+        // (Header/brace-only output likewise proves nothing.)
+        status.partial = true;
+    }
+    if text.starts_with('\u{feff}') {
+        status.partial = true;
+    }
     if status.partial {
         // Truncated/conflicting output: unknown, not idle.
         status.running = None;
@@ -1272,14 +1356,28 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<(String, bool), String> {
         }
     };
     let collect = |rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>| {
+        // Short post-exit grace: a grandchild holding the
+        // pipe must not stall collection to the full deadline
+        // or discard data already read. Timeout here marks
+        // truncated but keeps whatever arrived via the
+        // channel's final send only if it beat the grace;
+        // otherwise partial is the honest verdict.
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        rx.recv_timeout(remaining.max(std::time::Duration::from_secs(1)))
+        let grace = remaining.min(std::time::Duration::from_secs(2));
+        rx.recv_timeout(grace.max(std::time::Duration::from_millis(1)))
             .unwrap_or_else(|_| (Vec::new(), true))
     };
     let (out_buf, out_truncated) = collect(out_thread);
+    let invalid_utf8 =
+        std::str::from_utf8(&out_buf).is_err() || out_buf.starts_with(&[0xef, 0xbb, 0xbf]);
     let stdout = String::from_utf8_lossy(&out_buf).to_string();
     if status.success() {
-        Ok((stdout, out_truncated))
+        // Stderr on success is partial evidence (permission
+        // warnings, skipped items): never present the
+        // inventory as complete beside it.
+        let (err_buf, err_truncated) = collect(err_thread);
+        let stderr_partial = err_truncated || err_buf.iter().any(|b| !b.is_ascii_whitespace());
+        Ok((stdout, out_truncated || invalid_utf8 || stderr_partial))
     } else {
         let (err_buf, _) = collect(err_thread);
         let stderr = String::from_utf8_lossy(&err_buf).to_string();
@@ -1362,6 +1460,8 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
                 ),
                 executable: Some(r"C:\Windows\System32\vssadmin.exe".into()),
                 store_path: winre.winre_location,
+            configs: Vec::new(),
+            configs_truncated: false,
             }
         }
         Err(e) => Provider {
@@ -1376,6 +1476,8 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
             ),
             executable: Some(r"C:\Windows\System32\vssadmin.exe".into()),
             store_path: winre.winre_location,
+        configs: Vec::new(),
+        configs_truncated: false,
         },
     }
 }
@@ -1405,6 +1507,8 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 ),
                 executable: Some("/usr/bin/tmutil".into()),
                 store_path: None,
+                configs: Vec::new(),
+                configs_truncated: false,
             };
         }
     };
@@ -1419,6 +1523,8 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
             },
             executable: Some("/usr/bin/tmutil".into()),
             store_path: None,
+            configs: Vec::new(),
+            configs_truncated: false,
         };
     }
     let (status, status_err) = match run_capture("/usr/bin/tmutil", &["status"]) {
@@ -1472,6 +1578,8 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 ),
                 executable: Some("/usr/bin/tmutil".into()),
                 store_path: dest.mount_point,
+            configs: Vec::new(),
+            configs_truncated: false,
             }
         }
         Err(e) => Provider {
@@ -1487,6 +1595,8 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
             ),
             executable: Some("/usr/bin/tmutil".into()),
             store_path: dest.mount_point,
+        configs: Vec::new(),
+        configs_truncated: false,
         },
     }
 }
@@ -1753,13 +1863,12 @@ mod proof49_tests {
         // banner are two destinations, not one assembled identity.
         let assembled = "====================================================\nName : Backup\nKind : Local\n====================================================\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n";
         assert!(!parse_tmutil_destinationinfo(assembled).configured);
-        // Two complete blocks: the first coherent destination is
-        // reported whole, never merged with the second.
+        // Two complete blocks: multiple destinations are
+        // partial evidence, never silently just the first.
         let two = "====================================================\nName : First\nKind : Local\nMount Point : /Volumes/First\nID : 12345678-1234-1234-1234-1234567890AB\n====================================================\nName : Second\nKind : Network\nMount Point : /Volumes/Second\nID : 87654321-4321-4321-4321-BA0987654321\n";
         let dest = parse_tmutil_destinationinfo(two);
-        assert!(dest.configured);
-        assert_eq!(dest.name.as_deref(), Some("First"));
-        assert_eq!(dest.mount_point.as_deref(), Some("/Volumes/First"));
+        assert!(!dest.configured);
+        assert!(dest.partial);
         // A partial block before a complete one does not poison it.
         let partial_first = "====================================================\nName : Stray\n====================================================\nName : Real\nKind : Local\nMount Point : /Volumes/Real\nID : 12345678-1234-1234-1234-1234567890AB\n";
         let dest = parse_tmutil_destinationinfo(partial_first);
@@ -2112,5 +2221,34 @@ mod resume2_tests {
         let pts = parse_tmutil_listbackups(&text);
         assert_eq!(pts.len(), 1);
         assert!(!pts[0].verified, "{pts:?}");
+    }
+}
+
+#[cfg(test)]
+mod recovery4_tests {
+    use super::*;
+
+    #[test]
+    fn garbage_output_is_partial_not_clean_absence() {
+        assert!(parse_tmutil_destinationinfo("garbage\nmore garbage\n").partial);
+        assert!(parse_reagentc_info("garbage\n").partial);
+        assert!(parse_tmutil_status("garbage\n").partial);
+        // Garbage line in listbackups unverifies the listing.
+        let pts = parse_tmutil_listbackups("/Volumes/Backup/2026-12-15-101500.backup\ngarbage\n");
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified);
+    }
+
+    #[test]
+    fn vss_partial_attribute_never_verifies() {
+        assert!(!attributes_ok(
+            "Persistent, Client-accessible, No auto release, Partial"
+        ));
+        assert!(!attributes_ok(
+            "Persistent, Client-accessible, No auto release, Transportable"
+        ));
+        assert!(attributes_ok(
+            "Persistent, Client-accessible, No auto release, Differential"
+        ));
     }
 }

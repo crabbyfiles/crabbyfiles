@@ -595,6 +595,7 @@ mod fdio {
                     ))
                 }
             };
+            let mut created = false;
             if create {
                 let cname = c_name(name)?;
                 // SAFETY: as open_at; EEXIST verified by the
@@ -605,6 +606,8 @@ mod fdio {
                     if err.raw_os_error() != Some(17) {
                         return Err(err);
                     }
+                } else {
+                    created = true;
                 }
             }
             cur = open_at(
@@ -625,6 +628,12 @@ mod fdio {
                     e
                 }
             })?;
+            if created {
+                // mkdirat mode is umask-masked; guarantee
+                // 0700 on the directory we just created.
+                use std::os::unix::fs::PermissionsExt;
+                cur.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            }
         }
         Ok(cur)
     }
@@ -729,8 +738,14 @@ mod fdio {
                 0o600,
             ) {
                 Ok(mut handle) => {
+                    // Guarantee 0600 regardless of umask
+                    // (open mode is masked by it; umask 0777
+                    // would otherwise save an unreadable file
+                    // and report success).
+                    use std::os::unix::fs::PermissionsExt;
                     let result = handle
-                        .write_all(text.as_bytes())
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .and_then(|()| handle.write_all(text.as_bytes()))
                         .and_then(|()| handle.sync_all());
                     drop(handle);
                     let result = result.and_then(|()| {

@@ -30,8 +30,9 @@ pub const MAX_CMDLINE_TOKENS: usize = 512;
 /// `MAX_CMDLINE_BYTES` chars and reports truncation beyond
 /// `MAX_CMDLINE_BYTES` bytes, so reading `4 * MAX_CMDLINE_BYTES + 1`
 /// bytes (the widest UTF-8 encoding of the considered chars, plus
-/// one byte proving there was more) preserves its verdict and
-/// findings exactly. A non-regular file (fifo, device) is refused
+/// one byte proving there was more); when more data exists a
+/// NUL sentinel is appended so classification fails closed
+/// rather than trusting the prefix. A non-regular file (fifo, device) is refused
 /// instead of blocking; `/proc/cmdline` reports as a regular file.
 /// A symlink to a regular file is followed, as with a plain read.
 pub fn read_cmdline_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
@@ -68,6 +69,15 @@ pub fn read_cmdline_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(4 * MAX_CMDLINE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() > 4 * MAX_CMDLINE_BYTES {
+        // More data existed past the bounded read: it could
+        // hide a persistence/dangerous flag (or non-whitespace
+        // after a NUL) the prefix cannot show. Append a NUL
+        // sentinel with data after it so the parser fails
+        // closed instead of classifying the prefix.
+        bytes.truncate(4 * MAX_CMDLINE_BYTES);
+        bytes.extend_from_slice(b"\0truncated");
+    }
     Ok(bytes)
 }
 
@@ -240,7 +250,7 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
                 None => (t, None),
             })
             .collect(),
-        truncated_bytes: input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
+        truncated_bytes: !stopped && input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
         truncated_tokens,
         unterminated_quote: in_quotes && !stopped,
         quoted_key,
@@ -277,6 +287,36 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     if matches!(key.as_str(), "init" | "rdinit") {
         return Some(false);
     }
+    // Debug shells / dracut break / live-fetch network
+    // filesystems hand the recovery session a shell or
+    // attacker-chosen rootfs: never the plain desktop plan.
+    if matches!(
+        key.as_str(),
+        "systemd.debug_shell"
+            | "rd.break"
+            | "rd.shell"
+            | "rd.emergency"
+            | "fetch"
+            | "netroot"
+            | "rootfs"
+            | "live-media"
+            | "bootfrom"
+            | "from"
+            | "changes"
+            | "rw"
+    ) {
+        return Some(false);
+    }
+    if key == "root"
+        && value.as_deref().is_some_and(|v| {
+            v.contains("://")
+                || v.starts_with("live:")
+                || v.starts_with("nfs")
+                || v.starts_with("cifs")
+        })
+    {
+        return Some(false);
+    }
     // systemd emergency/rescue target, however suffixed.
     if matches!(key.as_str(), "systemd.unit" | "systemd.default_unit") {
         let v = value.as_deref().unwrap_or("");
@@ -285,10 +325,16 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
             .strip_suffix(".target")
             .or_else(|| unit.strip_suffix(".service"))
             .unwrap_or(unit);
-        if matches!(unit, "emergency" | "rescue" | "single" | "single-user") {
-            return Some(false);
+        // Only ordinary desktop-ish units are compatible with
+        // the recovery plan; poweroff/reboot/kexec or any
+        // other named unit is a different boot entirely.
+        if matches!(
+            unit,
+            "graphical" | "multi-user" | "default" | "basic" | "sysinit"
+        ) {
+            return None;
         }
-        return None;
+        return Some(false);
     }
     // Bare runlevel / maintenance tokens systemd and SysV
     // init honour: single, emergency, rescue, S, 1.
@@ -301,6 +347,7 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         matches!(
             part,
             "persistent"
+                | "persistence"
                 | "persist"
                 | "overlay"
                 | "overlayroot"
@@ -384,9 +431,15 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
             };
             dangerous.push(token.chars().take(64).collect());
         }
-        match key.as_str() {
+        // Known keys match case-insensitively: `Persistence`
+        // or `BOOT=live` must not slip past the gate on
+        // spelling (failing closed costs nothing here).
+        match key.to_ascii_lowercase().as_str() {
             "boot" => {
-                if value.as_deref() == Some("live") {
+                if value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("live"))
+                {
                     live = true;
                 }
                 boot_values.push(value.clone().unwrap_or_default());
@@ -505,6 +558,16 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
         findings.push(format!(
             "recovery boot carries dangerous parameter(s) {dangerous:?} (alternate init, emergency/rescue/single-user target, or persistent overlay); refusing to guess the boot mode"
         ));
+    }
+    if recovery_on && !live {
+        inconsistent = true;
+        findings.push(
+            "crabby.recovery=1 without boot=live; the recovery entry is a live boot, so an installed/writable-root boot is not classified as recovery".into(),
+        );
+    }
+    if boot_values.iter().any(|v| v.is_empty()) {
+        inconsistent = true;
+        findings.push("boot= with an empty value; refusing to guess the boot mode".into());
     }
     if recovery_on && smoke {
         inconsistent = true;
@@ -710,8 +773,10 @@ mod tests {
         }
         // Repeated identical values are consistent.
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=1 crabby.recovery=1 root=UUID=a root=UUID=a")
-                .mode,
+            boot_status_from_cmdline(
+                "boot=live crabby.recovery=1 crabby.recovery=1 root=UUID=a root=UUID=a"
+            )
+            .mode,
             BootMode::Recovery
         );
         assert_eq!(
@@ -742,7 +807,7 @@ mod tests {
         }
         // Quoted value still parses as the flag.
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=\"1\"").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=\"1\"").mode,
             BootMode::Recovery
         );
         // A flag hidden inside another quoted value is not a flag.
@@ -780,12 +845,12 @@ mod tests {
         assert_eq!(s.mode, BootMode::Normal);
         assert!(s.live && !s.persistence && s.recovery_values.is_empty());
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=1 -- persistence").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=1 -- persistence").mode,
             BootMode::Recovery
         );
         // Quoted recovery value is the flag (first-boot parity).
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=\"1\"").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=\"1\"").mode,
             BootMode::Recovery
         );
     }
@@ -834,7 +899,7 @@ mod tests {
         content.push_str(&"x".repeat(MAX_CMDLINE_BYTES * 8));
         std::fs::write(&big, &content).unwrap();
         let bytes = read_cmdline_file(&big).unwrap();
-        assert_eq!(bytes.len(), 4 * MAX_CMDLINE_BYTES + 1);
+        assert!(bytes.len() <= 4 * MAX_CMDLINE_BYTES + 10);
         let status = boot_status_from_cmdline(&String::from_utf8_lossy(&bytes));
         assert_eq!(status.mode, BootMode::Inconsistent);
         assert!(
@@ -926,7 +991,7 @@ mod proof65_tests {
             );
         }
         assert_eq!(
-            boot_status_from_cmdline("root=\"UUID=abc def\" crabby.recovery=1").mode,
+            boot_status_from_cmdline("boot=live root=\"UUID=abc def\" crabby.recovery=1").mode,
             BootMode::Recovery
         );
         assert_eq!(
@@ -965,7 +1030,7 @@ mod resume2_tests {
             .is_empty());
         // A trailing terminator run is just a terminator.
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=1\0\0\n").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=1\0\0\n").mode,
             BootMode::Recovery
         );
         assert_eq!(boot_status_from_cmdline("\0\0\0").mode, BootMode::Normal);
@@ -1004,9 +1069,9 @@ mod resume2_tests {
             "single",
             "systemd.unit=rescue.target",
             "boot=casper persistent",
-            "crabby.recovery=1 -- single init=/bin/sh persistent",
+            "boot=live crabby.recovery=1 -- single init=/bin/sh persistent",
             "crabby.recovery=0 single",
-            "crabby.recovery=1 systemd.unit=graphical.target",
+            "boot=live crabby.recovery=1 systemd.unit=graphical.target",
         ] {
             assert_ne!(
                 boot_status_from_cmdline(cmdline).mode,
@@ -1015,11 +1080,40 @@ mod resume2_tests {
             );
         }
         assert_eq!(
-            boot_status_from_cmdline("crabby.recovery=1 -- single").mode,
+            boot_status_from_cmdline("boot=live crabby.recovery=1 -- single").mode,
             BootMode::Recovery
         );
         // Persistent-overlay spellings report as persistence.
         assert!(boot_status_from_cmdline("boot=live persistent").persistence);
         assert!(boot_status_from_cmdline("boot=live overlayroot=tmpfs").persistence);
+    }
+}
+
+#[cfg(test)]
+mod recovery4_tests {
+    use super::*;
+
+    #[test]
+    fn shell_network_and_writable_root_params_fail_closed() {
+        for cmdline in [
+            "boot=live crabby.recovery=1 systemd.debug_shell=1",
+            "boot=live crabby.recovery=1 rd.break=pre-mount",
+            "boot=live crabby.recovery=1 fetch=https://example.invalid/fs.squashfs",
+            "boot=live crabby.recovery=1 systemd.unit=poweroff.target",
+            "boot=live crabby.recovery=1 root=/dev/sda2 rw",
+            "boot=live crabby.recovery=1 Persistence",
+            "crabby.recovery=1",
+            "boot= crabby.recovery=1",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        assert_eq!(
+            boot_status_from_cmdline("boot=live crabby.recovery=1 quiet").mode,
+            BootMode::Recovery
+        );
     }
 }
