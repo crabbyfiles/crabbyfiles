@@ -291,6 +291,22 @@ fn fold_for_sensitivity(text: &str) -> String {
             '\u{249c}'..='\u{24b5}' => {
                 char::from_u32('a' as u32 + (c as u32 - 0x249c)).unwrap_or(c)
             }
+            // Enclosed Alphanumeric Supplement (lock5):
+            // squared / negative-circled / negative-squared
+            // letters and regional indicators render as the
+            // plain keyword.
+            '\u{1f130}'..='\u{1f149}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x1f130)).unwrap_or(c)
+            }
+            '\u{1f150}'..='\u{1f169}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x1f150)).unwrap_or(c)
+            }
+            '\u{1f170}'..='\u{1f189}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x1f170)).unwrap_or(c)
+            }
+            '\u{1f1e6}'..='\u{1f1ff}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x1f1e6)).unwrap_or(c)
+            }
             // Cyrillic homoglyphs.
             'а' | 'А' => 'a',
             'е' | 'Е' => 'e',
@@ -544,10 +560,10 @@ fn fold_for_sensitivity(text: &str) -> String {
             '\u{1d21}' => 'w',
             '\u{28f}' => 'y',
             '\u{1d22}' => 'z',
-            // Leet symbols that split the word form otherwise:
-            // p@ssword / pa$$word display as the keyword.
-            '@' => 'a',
-            '$' => 's',
+            // Leet symbols are folded contextually in
+            // notification_is_sensitive (lock5), not here:
+            // unconditional folding glued a trailing `!`/`@`
+            // onto short keywords ("code!" -> "codei").
             _ => c,
         };
         // Same extended format set the display sanitiser
@@ -597,14 +613,34 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     }
     // Leet symbols fold to letters before word splitting,
     // so `p@ssword`/`$ecret`/`pa!!word` are one word, not
-    // fragments (proof8).
-    let folded: String = folded
-        .chars()
-        .map(|c| match c {
-            '@' => 'a',
-            '$' => 's',
-            '!' => 'i',
-            _ => c,
+    // fragments (proof8) — but only when the leet run is
+    // followed by a letter (lock5). A trailing `!`/`@`/`$`
+    // is punctuation: folding it glued it onto short
+    // keywords ("Your code! 1234" -> "codei") and leaked
+    // the code under HideBody.
+    let chars: Vec<char> = folded.chars().collect();
+    let folded: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let leet = match c {
+                '@' => 'a',
+                '$' => 's',
+                '!' => 'i',
+                _ => return c,
+            };
+            // Followed by a letter, possibly through a
+            // digit-leet run ("p@55w0rd"); a trailing digit
+            // run ("code!1234") is a code, not a letter.
+            let followed_by_letter = chars[i + 1..]
+                .iter()
+                .find(|n| !matches!(n, '@' | '$' | '!') && !n.is_ascii_digit())
+                .is_some_and(|n| n.is_alphabetic());
+            if followed_by_letter {
+                leet
+            } else {
+                c
+            }
         })
         .collect();
     // Word form: leet-folded, punctuation as separators.
@@ -1524,6 +1560,29 @@ pub fn caps_lock_hint(caps_lock_on: bool, kind: CredentialKind) -> Option<&'stat
     }
 }
 
+/// Bound the user list a controller will carry (lock5):
+/// snapshot/submit/reconcile scan it per call, so a hostile
+/// or merely huge directory feed must not make each call
+/// linear in an unbounded list. Ids/names are length-capped
+/// too (truncating an id can only create duplicates, which
+/// submit refuses — fail-closed).
+fn cap_users(mut users: Vec<UserAccount>) -> Vec<UserAccount> {
+    const MAX_CONTROLLER_USERS: usize = 512;
+    users.truncate(MAX_CONTROLLER_USERS);
+    for u in &mut users {
+        if u.id.chars().count() > 256 {
+            u.id = u.id.chars().take(256).collect();
+        }
+        if u.display_name.chars().count() > 512 {
+            u.display_name = u.display_name.chars().take(512).collect();
+        }
+        if u.session_hint.chars().count() > 512 {
+            u.session_hint = u.session_hint.chars().take(512).collect();
+        }
+    }
+    users
+}
+
 /// Owns the selected user, the masked entry and per-user lockout
 /// counters. Switching users clears the entry but preserves each
 /// user's lockout state, so switching away and back cannot reset
@@ -1562,7 +1621,7 @@ pub struct LockController {
 impl LockController {
     pub fn new(users: Vec<UserAccount>, kind: CredentialKind) -> Self {
         Self {
-            users,
+            users: cap_users(users),
             selected: 0,
             entry: CredentialEntry::new(kind),
             secure_entry: None,
@@ -1672,11 +1731,47 @@ impl LockController {
     /// counted and discarded; with it, it enters the secure
     /// buffer and only its length reaches the UI mirror.
     pub fn entry_push(&mut self, c: char) -> bool {
+        self.entry_push_inner(c, None)
+    }
+
+    /// `entry_push` with the current time: also refuses to
+    /// collect a secret during lockout or a family block
+    /// (lock5), where submit is guaranteed to refuse and
+    /// wipe it — parking it until the block lifts lets the
+    /// next person at the screen submit it.
+    pub fn entry_push_at(&mut self, c: char, now_unix: i64) -> bool {
+        self.entry_push_inner(c, Some(now_unix))
+    }
+
+    fn entry_push_inner(&mut self, c: char, now_unix: Option<i64>) -> bool {
         // Entry only while locked with a user to authenticate
         // (proof24): after unlock, or with nobody selected,
         // a typed secret must not park in the buffer.
-        if self.phase != LockPhase::Locked || self.current_user().is_none() {
+        let Some(user) = self.current_user() else {
             return false;
+        };
+        if self.phase != LockPhase::Locked {
+            return false;
+        }
+        // Ambiguous identity collects nothing (lock5):
+        // submit refuses duplicate/empty ids, so a secret
+        // typed for one would only park.
+        if user.id.is_empty() || self.users.iter().filter(|u| u.id == user.id).count() > 1 {
+            return false;
+        }
+        // Secure mode verifies a password for a real user
+        // only; a sample user or PIN entry there is refused
+        // at submit, so refuse collection too (lock5).
+        if self.secure_entry.is_some() && (user.sample || self.entry.kind() == CredentialKind::Pin)
+        {
+            return false;
+        }
+        if let Some(now) = now_unix {
+            if self.lockout_state(&user.id).remaining_secs(now) > 0
+                || self.family_blocked_reason(now).is_some()
+            {
+                return false;
+            }
         }
         // An unconfigured kind collects nothing: a secret
         // typed into a field the policy never offered must
@@ -1748,6 +1843,9 @@ impl LockController {
             self.family_gate_error = None;
         }
         self.family_gate = gate;
+        // Relock must not leave a stale "unlocked"
+        // announcement for the screen reader (lock5).
+        self.announcement = self.locked_announcement();
         // Clamp to real timezone offsets (-12h..=+14h): an
         // absurd offset (CLI/env) would shift the gate's
         // civil date/hour by days and evaluate bedtime /
@@ -1772,6 +1870,7 @@ impl LockController {
         if error.is_some() {
             self.family_gate_error = error;
         }
+        self.announcement = self.locked_announcement();
         // Clamp to real timezone offsets (-12h..=+14h): an
         // absurd offset (CLI/env) would shift the gate's
         // civil date/hour by days and evaluate bedtime /
@@ -1868,6 +1967,7 @@ impl LockController {
     /// person never inherits them. Returns true when the
     /// selected identity changed.
     pub fn reconcile_users(&mut self, users: Vec<UserAccount>) -> bool {
+        let users = cap_users(users);
         let selected_id = self.current_user().map(|u| u.id.clone());
         let selected_flags = self.current_user().map(|u| (u.sample, u.signed_in));
         let selected_index = self.selected;
@@ -1928,20 +2028,23 @@ impl LockController {
         if let Some(pos) = self.lockouts.iter().position(|(id, _)| id == user_id) {
             return &mut self.lockouts[pos].1;
         }
-        // Soft cap: idle entries (no failures, no lockout
-        // deadline — the only state a success leaves) are
-        // evictable, but a failing/locked-out entry is
-        // never evicted, since dropping it would reset
-        // throttling. If every entry is failing, the new
-        // user is still tracked past the cap: tracking a
-        // fresh identity matters more than the bound, and
-        // each retained entry cost real failed attempts.
+        // Soft cap: idle entries are evictable, and so are
+        // entries still within the free allowance with no
+        // active lockout (lock5): evicting one only resets
+        // free attempts, while never evicting them let 128
+        // cycled identities with one failure each deny
+        // every later identity forever. An entry past the
+        // free allowance or actively locked out is never
+        // evicted. If none is evictable the new user is
+        // still tracked past the cap (submit's hard cap
+        // check is what fails closed).
         const MAX_LOCKOUT_ENTRIES: usize = 128;
         if self.lockouts.len() >= MAX_LOCKOUT_ENTRIES {
+            let free = self.policy.free_attempts.min(20);
             if let Some(pos) = self
                 .lockouts
                 .iter()
-                .position(|(_, s)| s.consecutive_failures == 0 && s.locked_until_unix.is_none())
+                .position(|(_, s)| s.consecutive_failures <= free && s.locked_until_unix.is_none())
             {
                 self.lockouts.remove(pos);
             }
@@ -1973,9 +2076,10 @@ impl LockController {
     /// bound; submit fails closed instead.
     fn lockout_trackable(&self, user_id: &str) -> bool {
         const MAX_LOCKOUT_ENTRIES: usize = 128;
+        let free = self.policy.free_attempts.min(20);
         self.lockouts.len() < MAX_LOCKOUT_ENTRIES
             || self.lockouts.iter().any(|(id, s)| {
-                id == user_id || (s.consecutive_failures == 0 && s.locked_until_unix.is_none())
+                id == user_id || (s.consecutive_failures <= free && s.locked_until_unix.is_none())
             })
     }
 
@@ -1996,7 +2100,7 @@ impl LockController {
             attempts_before_lockout: self
                 .policy
                 .free_attempts
-                .min(100)
+                .min(20)
                 .saturating_add(1)
                 .saturating_sub(state.consecutive_failures),
         }
@@ -4427,7 +4531,7 @@ mod audit_lock3_tests {
         let mut c = LockController::new(vec![sample], CredentialKind::Password);
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            assert!(c.entry_push(ch));
+            assert!(!c.entry_push(ch), "lock5: refused at collection");
         }
         assert_eq!(
             c.submit_secure(&mut NeverSecure, 0),
@@ -4447,7 +4551,7 @@ mod audit_lock3_tests {
         let mut c = LockController::new(vec![real("roshan", "Roshan")], CredentialKind::Pin);
         c.enable_secure_entry();
         for ch in "1234".chars() {
-            assert!(c.entry_push(ch));
+            assert!(!c.entry_push(ch), "lock5: refused at collection");
         }
         assert_eq!(
             c.submit_secure(&mut NeverSecure, 0),
@@ -4619,8 +4723,9 @@ mod audit_lock3_tests {
         );
         assert!(all.pin && all.password && all.other);
 
-        // Lockout cap evicts only idle entries; a failing
-        // entry is never dropped to make room.
+        // Lockout cap evicts idle entries; entries within
+        // the free allowance also evict (lock5) so cycled
+        // one-failure identities cannot deny newcomers.
         let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
         for i in 0..130 {
             c.lockout_mut(&format!("user{i}"));
@@ -4631,7 +4736,7 @@ mod audit_lock3_tests {
         }
         let before = c.lockouts.len();
         c.lockout_mut("newcomer").consecutive_failures = 1;
-        assert_eq!(c.lockouts.len(), before + 1, "new user still tracked");
+        assert_eq!(c.lockouts.len(), before, "free-allowance entry evicted");
         assert_eq!(c.lockout_state("newcomer").consecutive_failures, 1);
     }
 }
@@ -4743,7 +4848,11 @@ mod lock4_tests {
     fn lockout_hard_cap_fails_closed_for_new_identity() {
         let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
         for i in 0..128 {
-            c.lockout_mut(&format!("user{i}")).consecutive_failures = 1;
+            // Past the free allowance and actively locked:
+            // never evictable (lock5 evicts only free/idle).
+            let state = c.lockout_mut(&format!("user{i}"));
+            state.consecutive_failures = 4;
+            state.locked_until_unix = Some(100);
         }
         assert!(!c.lockout_trackable("alice"));
         assert!(c.lockout_trackable("user0"));
@@ -4783,5 +4892,87 @@ mod lock4_tests {
         };
         let dbg = format!("{m:?}");
         assert!(!dbg.contains("Secret"));
+    }
+
+    #[test]
+    fn lock5_trailing_leet_punctuation_does_not_hide_short_keyword() {
+        for title in [
+            "Your code! 1234",
+            "PIN! 1234",
+            "Secret! hunter2",
+            "auth! 1234",
+            "reset! 1234",
+            "bank! 1234",
+            "code@ 1234",
+            "code1234!",
+            "code!1234",
+        ] {
+            assert!(
+                notification_is_sensitive("App", title, "", ""),
+                "{title} must be sensitive"
+            );
+        }
+        // Internal/leading leet still folds.
+        for title in ["p@ssword", "$ecret", "p@55w0rd"] {
+            assert!(notification_is_sensitive("App", title, "", ""), "{title}");
+        }
+        // Enclosed-supplement letters spell the keyword.
+        assert!(notification_is_sensitive(
+            "App",
+            "\u{1f17f}\u{1f130}\u{1f182}\u{1f182}\u{1f186}\u{1f17e}\u{1f181}\u{1f173}: hunter2",
+            "",
+            ""
+        ));
+    }
+
+    #[test]
+    fn lock5_free_allowance_lockouts_evict_for_new_identity() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        for i in 0..128 {
+            c.lockout_mut(&format!("user{i}")).consecutive_failures = 1;
+        }
+        assert!(
+            c.lockout_trackable("alice"),
+            "one-failure entries must evict"
+        );
+    }
+
+    #[test]
+    fn lock5_entry_refused_during_lockout_and_for_sample_secure() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        let state = c.lockout_mut("alice");
+        state.consecutive_failures = 4;
+        state.locked_until_unix = Some(1_000);
+        assert!(!c.entry_push_at('x', 900), "no parking during lockout");
+        assert!(c.entry_push_at('x', 1_001));
+        let mut sample = UserAccount::new("demo", "Demo", "Sample", true);
+        sample.sample = true;
+        let mut c2 = LockController::new(vec![sample], CredentialKind::Password);
+        c2.enable_secure_entry();
+        assert!(!c2.entry_push('x'), "secure sample entry refused");
+        // Duplicate identity collects nothing.
+        let mut c3 = LockController::new(
+            vec![real("alice", "Alice"), real("alice", "Alice Two")],
+            CredentialKind::Password,
+        );
+        assert!(!c3.entry_push('x'));
+    }
+
+    #[test]
+    fn lock5_user_list_capped_and_feedback_clamped() {
+        let users: Vec<UserAccount> = (0..600)
+            .map(|i| real(&format!("user{i}"), "User"))
+            .collect();
+        let mut c = LockController::new(users, CredentialKind::Password);
+        assert_eq!(c.users.len(), 512);
+        c.policy.free_attempts = 100;
+        c.lockout_mut("user0").consecutive_failures = 10;
+        match c.feedback(0) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => assert_eq!(attempts_before_lockout, 11),
+            other => panic!("expected WrongEntry, got {other:?}"),
+        }
     }
 }

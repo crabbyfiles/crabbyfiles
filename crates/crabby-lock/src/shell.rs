@@ -63,7 +63,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // selectors, tag characters, object replacement
                     // and Hangul fillers: all invisible spoofing kit.
                     | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180B}'..='\u{180F}'
-                    | '\u{1D17B}'..='\u{1D182}' | '\u{13430}'..='\u{1343F}'
+                    | '\u{1D17B}'..='\u{1D182}' | '\u{13430}'..='\u{13442}'
                     | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
@@ -262,6 +262,14 @@ pub fn accessibility_tree(
 ) -> Vec<AccessNode> {
     let feedback = controller.feedback(now_unix);
     let locked_out = matches!(feedback, EntryFeedback::LockedOut { .. });
+    // Submit refusals the tree must not overstate (lock5):
+    // family block, unconfigured kind, sample user under
+    // secure entry.
+    let family_blocked = controller.family_blocked_reason(now_unix).is_some();
+    let method_refused = controller.method_refusal().is_some();
+    let sample_secure =
+        controller.secure_entry_enabled() && controller.current_user().is_some_and(|u| u.sample);
+    let entry_refused = family_blocked || method_refused || sample_secure;
     let unlocked = controller.phase != LockPhase::Locked;
     let mut nodes = vec![node(
         "status:lock".into(),
@@ -307,7 +315,9 @@ pub fn accessibility_tree(
             } else {
                 "not selected".into()
             },
-            if !policy.allow_user_switching && !selected {
+            if user.sample {
+                "Sample user (demo data)".into()
+            } else if !policy.allow_user_switching && !selected {
                 "User switching is turned off".into()
             } else if user.signed_in {
                 "Signed in".into()
@@ -351,7 +361,7 @@ pub fn accessibility_tree(
             "entered".into()
         },
         credential_detail,
-        !locked_out && !unlocked && controller.current_user().is_some(),
+        !locked_out && !unlocked && !entry_refused && controller.current_user().is_some(),
         true,
     ));
     nodes.push(node(
@@ -364,6 +374,12 @@ pub fn accessibility_tree(
             "already unlocked (demo)".into()
         } else if locked_out {
             "locked out".into()
+        } else if family_blocked {
+            "blocked by family limits".into()
+        } else if method_refused {
+            "credential kind not configured".into()
+        } else if sample_secure {
+            "sample user".into()
         } else if controller.current_user().is_none() {
             "no user selected".into()
         } else if controller.entry.is_submittable() {
@@ -374,6 +390,7 @@ pub fn accessibility_tree(
         "Preview only: this does not lock your session".into(),
         !locked_out
             && !unlocked
+            && !entry_refused
             && controller.current_user().is_some()
             && controller.entry.is_submittable(),
         true,
@@ -489,14 +506,14 @@ pub fn initial_focus(nodes: &[AccessNode], a11y: &AccessibilitySettings) -> Opti
         && nodes
             .iter()
             .take(MAX_FOCUS_NODES)
-            .any(|n| n.id == "credential" && n.focusable)
+            .any(|n| n.id == "credential" && n.focusable && n.enabled)
     {
         return Some("credential".to_string());
     }
     nodes
         .iter()
         .take(MAX_FOCUS_NODES)
-        .find(|n| n.focusable && is_valid_node_id(&n.id))
+        .find(|n| n.focusable && n.enabled && is_valid_node_id(&n.id))
         .map(|n| n.id.clone())
 }
 
@@ -511,7 +528,7 @@ pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) ->
     let focusable: Vec<&AccessNode> = nodes
         .iter()
         .take(MAX_FOCUS_NODES)
-        .filter(|n| n.focusable && is_valid_node_id(&n.id))
+        .filter(|n| n.focusable && n.enabled && is_valid_node_id(&n.id))
         .filter(|n| seen.insert(n.id.as_str()))
         .collect();
     if focusable.is_empty() {
@@ -1066,7 +1083,8 @@ mod proof21_tests {
             .map(|i| UserAccount::new(format!("u{i}"), format!("User {i}"), "", false))
             .collect();
         users[599].id = users[0].id.clone();
-        let c = LockController::new(users, CredentialKind::Pin);
+        let mut c = LockController::new(vec![], CredentialKind::Pin);
+        c.users = users;
         let diags = diagnose(
             &c,
             None,
@@ -1219,7 +1237,8 @@ mod hardening_tests {
         let users: Vec<UserAccount> = (0..600)
             .map(|i| UserAccount::new(format!("u{i}"), format!("Name {i}"), "", true))
             .collect();
-        let mut controller = LockController::new(users, CredentialKind::Pin);
+        let mut controller = LockController::new(vec![], CredentialKind::Pin);
+        controller.users = users;
         controller.selected = 599;
         let nodes = tree(&controller);
         let selected = nodes.iter().find(|n| n.id == "user:599").unwrap();
@@ -1301,7 +1320,8 @@ mod lock4_tests {
         let users: Vec<UserAccount> = (0..9000)
             .map(|i| UserAccount::new(format!("u{i}"), format!("User {i}"), "", true))
             .collect();
-        let c = LockController::new(users, CredentialKind::Pin);
+        let mut c = LockController::new(vec![], CredentialKind::Pin);
+        c.users = users;
         let diags = diagnose(
             &c,
             None,
