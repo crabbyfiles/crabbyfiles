@@ -77,9 +77,13 @@ const MAX_TABLE_CELLS: usize = 100_000;
 /// an ODF table cell repeated across columns and rows clones
 /// one long string into every repeated cell, so a ~16 KiB
 /// part could otherwise expand to gigabytes of cloned text
-/// while staying under `MAX_TABLE_CELLS`. Charged before the
-/// clones are made, cumulative across every table in the
-/// document (nested and slide tables included), never after.
+/// while staying under `MAX_TABLE_CELLS`; a DOCX table's
+/// `gridSpan` cells and rectangle padding likewise
+/// materialise cells that were never declared, and many
+/// tables each under the per-table cap add up the same way.
+/// Charged before the clones are made, cumulative across
+/// every table in the document (nested and slide tables
+/// included), never after.
 const MAX_TABLE_TEXT_BYTES: usize = 64 * 1024 * 1024;
 /// Overhead charged per materialised table cell on top of its
 /// text (String header plus allocator rounding), so repeated
@@ -2149,9 +2153,18 @@ fn docx_paragraph(p: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Paragraph {
     para
 }
 
-fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table> {
+fn docx_table(
+    tbl: &Xml,
+    styles: &DocxStyles,
+    w: &mut Warnings,
+    table_text: &mut usize,
+) -> Result<Table> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut max_cols = 0usize;
+    // Cells materialised from declared `tc` elements (span
+    // included); the padding to the widest row is charged
+    // separately before it is materialised below.
+    let mut declared_cells = 0usize;
     let mut header_row = false;
     for (ri, tr) in tbl.children_named("tr").enumerate() {
         if ri == 0
@@ -2177,7 +2190,7 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
                 .unwrap_or(1)
                 .clamp(1, 64) as usize;
             let mut cell_blocks = Vec::new();
-            docx_blocks(tc, styles, w, &mut cell_blocks)?;
+            docx_blocks(tc, styles, w, &mut cell_blocks, table_text)?;
             let text = cell_blocks
                 .iter()
                 .map(|b| b.plain_text())
@@ -2189,6 +2202,20 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
             // many narrow rows otherwise pad to far more
             // cells than were ever declared.
             check_table_rectangle(rows.len() + 1, max_cols.max(row.len() + span))?;
+            // Charge the cell text plus per-cell overhead for
+            // the whole span against the cumulative document
+            // table budget (as the ODF importer does) before
+            // materialising the span cells: the per-table
+            // rectangle cap alone lets many tables, or one
+            // wide row padding many narrow ones, materialise
+            // far more cells than the budget allows.
+            charge_table_text(
+                table_text,
+                0,
+                text.len()
+                    .saturating_add(span.saturating_mul(TABLE_CELL_OVERHEAD_BYTES)),
+            )?;
+            declared_cells += span;
             row.push(text);
             for _ in 1..span {
                 row.push(String::new());
@@ -2199,6 +2226,20 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
         rows.push(row);
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+    // Charge the rectangle padding (every row padded to the
+    // widest row, plus the placeholder row of an empty
+    // table) before materialising it: a wide row over many
+    // narrow rows pads to far more cells than were declared,
+    // and that amplification must stop at the byte budget,
+    // not only at the per-table rectangle cap.
+    let rectangle_cells = rows.len().max(1).saturating_mul(cols);
+    charge_table_text(
+        table_text,
+        0,
+        rectangle_cells
+            .saturating_sub(declared_cells)
+            .saturating_mul(TABLE_CELL_OVERHEAD_BYTES),
+    )?;
     for row in &mut rows {
         row.resize(cols, String::new());
     }
@@ -2231,6 +2272,7 @@ fn docx_blocks(
     styles: &DocxStyles,
     w: &mut Warnings,
     out: &mut Vec<Block>,
+    table_text: &mut usize,
 ) -> Result<()> {
     for child in container.elements() {
         if out.len() > MAX_BLOCKS {
@@ -2240,13 +2282,13 @@ fn docx_blocks(
         }
         match child.local() {
             "p" => out.push(Block::Para(docx_paragraph(child, styles, w))),
-            "tbl" => out.push(Block::Table(docx_table(child, styles, w)?)),
+            "tbl" => out.push(Block::Table(docx_table(child, styles, w, table_text)?)),
             "sdt" => {
                 if let Some(content) = child.child("sdtContent") {
-                    docx_blocks(content, styles, w, out)?;
+                    docx_blocks(content, styles, w, out, table_text)?;
                 }
             }
-            "customXml" | "ins" => docx_blocks(child, styles, w, out)?,
+            "customXml" | "ins" => docx_blocks(child, styles, w, out, table_text)?,
             "sectPr" => {
                 if child.has_descendant("headerReference")
                     || child.has_descendant("footerReference")
@@ -2269,7 +2311,8 @@ fn import_docx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
         message: "no w:body element".into(),
     })?;
     let mut blocks = Vec::new();
-    docx_blocks(body, &styles, w, &mut blocks)?;
+    let mut table_text = 0usize;
+    docx_blocks(body, &styles, w, &mut blocks, &mut table_text)?;
     // A trailing section-properties-only tail can leave the doc
     // with a single empty paragraph; that is a real empty doc.
     Ok(finish_document(
@@ -8273,6 +8316,65 @@ mod tests {
             matches!(import_docx_bytes(&bytes), Err(ImportError::TooLarge(_))),
             "DOCX table padding past the cell cap must refuse"
         );
+    }
+
+    #[test]
+    fn docx_table_cells_are_charged_before_materialising() {
+        // The ODF table importer charges every materialised
+        // table cell (text plus per-cell overhead) against the
+        // cumulative 64 MiB document budget; the DOCX importer
+        // charged nothing, only the per-table rectangle cap.
+        // One table here declares a 1024-wide row (16 cells of
+        // gridSpan 64) plus 96 narrow rows: the rectangle is
+        // 97 x 1024 = 99,328 cells, under MAX_TABLE_CELLS, but
+        // padding materialises ~99k strings per table from
+        // ~6 KiB of XML. Twenty-four such tables materialise
+        // ~2.4M cells (well past the byte budget at the
+        // per-cell overhead alone) from a ~150 KiB part, so
+        // the cumulative budget must refuse them by name
+        // instead of materialising first.
+        let mut table = String::from("<w:tbl><w:tr>");
+        for _ in 0..16 {
+            table.push_str(
+                "<w:tc><w:tcPr><w:gridSpan w:val=\"64\"/></w:tcPr>\
+                 <w:p><w:r><w:t>wide</w:t></w:r></w:p></w:tc>",
+            );
+        }
+        table.push_str("</w:tr>");
+        for _ in 0..96 {
+            table.push_str("<w:tr><w:tc><w:p><w:r><w:t>n</w:t></w:r></w:p></w:tc></w:tr>");
+        }
+        table.push_str("</w:tbl>");
+        let wrap = |tables: String| {
+            let document = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="urn:x"><w:body>{tables}</w:body></w:document>"#
+            );
+            zip(&[("[Content_Types].xml", DOCX_TYPES), ("word/document.xml", &document)])
+        };
+        let bytes = wrap(table.repeat(24));
+        match import_docx_bytes(&bytes) {
+            Err(ImportError::TooLarge(message)) => assert!(
+                message.contains("table cell text"),
+                "refusal must name the table byte budget, got {message:?}"
+            ),
+            other => panic!(
+                "DOCX table amplification past the byte budget must refuse, got {:?}",
+                other.map(|(doc, _)| doc.blocks.len())
+            ),
+        }
+
+        // A single such table is well inside the budget and
+        // still imports, padding intact.
+        let (doc, _) = import_docx_bytes(&wrap(table)).unwrap();
+        match &doc.blocks[0] {
+            Block::Table(t) => {
+                assert_eq!(t.cells.len(), 97);
+                assert_eq!(t.cells[0].len(), 1024);
+                assert_eq!(t.get(96, 0), Some("n"));
+                assert_eq!(t.get(96, 1023), Some(""));
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
     }
 
     #[test]
