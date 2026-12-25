@@ -74,9 +74,9 @@ pub fn char_width(c: char, ambiguous: Ambiguous) -> usize {
 /// and combining marks add nothing. This is the number a grid
 /// column budget should be checked against.
 pub fn str_width(text: &str, ambiguous: Ambiguous) -> usize {
-    clusters(text)
-        .iter()
-        .map(|&(start, end)| cluster_width(&text[start..end], ambiguous))
+    // Streaming ranges (proof28): no whole-input Vec.
+    cluster_ranges(text)
+        .map(|(start, end)| cluster_width(&text[start..end], ambiguous))
         .sum()
 }
 
@@ -90,20 +90,37 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
     let Some(base) = chars.next() else {
         return 0;
     };
-    let rest: Vec<char> = chars.collect();
-    let has_vs16 = rest.iter().any(|&c| c == '\u{FE0F}');
-    let has_zwj = rest.iter().any(|&c| c == '\u{200D}');
-    let has_modifier = rest
-        .iter()
-        .any(|&c| (0x1F3FB..=0x1F3FF).contains(&(c as u32)));
+    // Iterator checks, no collected Vec (proof28).
+    let mut has_vs16 = false;
+    let mut has_zwj = false;
+    let mut has_modifier = false;
+    let mut is_keycap = false;
+    let mut widest_rest = 0usize;
+    let mut prev_zwj = false;
+    for c in chars {
+        if prev_zwj {
+            has_zwj = true;
+        }
+        prev_zwj = c == '\u{200D}';
+        has_vs16 |= c == '\u{FE0F}';
+        has_modifier |= (0x1F3FB..=0x1F3FF).contains(&(c as u32));
+        is_keycap |= c == '\u{20E3}';
+        widest_rest = widest_rest.max(char_width(c, ambiguous));
+    }
     let is_flag = is_regional_indicator(base as u32);
-    let is_keycap = rest.iter().any(|&c| c == '\u{20E3}');
     if is_flag || is_keycap || has_zwj || has_modifier {
         return 2;
     }
     let base_width = char_width(base, ambiguous);
     if has_vs16 && base_width == 1 && is_emoji_capable(base as u32) {
         return 2;
+    }
+    if base_width == 0 {
+        // A leading ZWJ/combining mark joins the following
+        // glyph into its cluster; the visible glyph still
+        // occupies its cells (proof15). Measure the widest
+        // scalar in the cluster instead of swallowing it.
+        return widest_rest;
     }
     base_width
 }
@@ -123,67 +140,117 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
 /// Concatenating the ranges reproduces the input exactly, always —
 /// reflow and truncation rely on that round-trip.
 pub fn clusters(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut chars = text.char_indices().peekable();
-    let mut ri_pending = false; // last base was an unpaired regional indicator
-    let mut join_next = false; // previous scalar was ZWJ
-    while let Some((idx, c)) = chars.next() {
-        let cp = c as u32;
-        let end = idx + c.len_utf8();
-        let attaches = is_combining(cp)
-            || is_variation_selector(cp)
-            || (0x1F3FB..=0x1F3FF).contains(&cp)
-            || cp == 0x20E3
-            || cp == 0x200D;
-        if idx == start {
-            // First scalar of a cluster.
-            ri_pending = is_regional_indicator(cp);
-            join_next = cp == 0x200D;
+    cluster_ranges(text).collect()
+}
+
+/// Streaming form of [`clusters`] (proof22, chief-call:
+/// new pub API): yields the same ranges without
+/// materialising the whole input first, so a caller with
+/// a row/output cap can stop early.
+pub fn cluster_ranges(text: &str) -> ClusterRanges<'_> {
+    ClusterRanges {
+        chars: text.char_indices().peekable(),
+        text_len: text.len(),
+        start: None,
+        ri_pending: false,
+        join_next: false,
+        queued: None,
+        done: false,
+    }
+}
+
+/// Iterator returned by [`cluster_ranges`].
+pub struct ClusterRanges<'a> {
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    text_len: usize,
+    start: Option<usize>,
+    ri_pending: bool,
+    join_next: bool,
+    queued: Option<(usize, usize)>,
+    done: bool,
+}
+
+impl Iterator for ClusterRanges<'_> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(range) = self.queued.take() {
+            return Some(range);
+        }
+        if self.done {
+            return None;
+        }
+        while let Some((idx, c)) = self.chars.next() {
+            let cp = c as u32;
+            let end = idx + c.len_utf8();
+            let attaches = is_combining(cp)
+                || is_variation_selector(cp)
+                || (0x1F3FB..=0x1F3FF).contains(&cp)
+                || cp == 0x20E3
+                || cp == 0x200D;
+            let Some(start) = self.start else {
+                // First scalar of a cluster.
+                self.start = Some(idx);
+                self.ri_pending = is_regional_indicator(cp);
+                self.join_next = cp == 0x200D;
+                if c == '\r' {
+                    if let Some(&(_, '\n')) = self.chars.peek() {
+                        let _ = self.chars.next();
+                        self.start = None;
+                        self.ri_pending = false;
+                        self.join_next = false;
+                        return Some((idx, end + 1));
+                    }
+                }
+                continue;
+            };
+            if attaches || self.join_next {
+                self.join_next = cp == 0x200D;
+                if !attaches {
+                    self.ri_pending = is_regional_indicator(cp);
+                }
+                continue;
+            }
+            if self.ri_pending && is_regional_indicator(cp) {
+                self.ri_pending = false;
+                continue;
+            }
+            // Boundary before this scalar.
+            self.start = Some(idx);
+            self.ri_pending = is_regional_indicator(cp);
+            self.join_next = false;
             if c == '\r' {
-                if let Some(&(_, '\n')) = chars.peek() {
-                    let _ = chars.next();
-                    out.push((start, end + 1));
-                    start = end + 1;
-                    ri_pending = false;
-                    join_next = false;
+                if let Some(&(_, '\n')) = self.chars.peek() {
+                    let _ = self.chars.next();
+                    self.queued = Some((idx, end + 1));
+                    self.start = None;
+                    self.ri_pending = false;
                 }
             }
-            continue;
+            return Some((start, idx));
         }
-        if attaches || join_next {
-            join_next = cp == 0x200D;
-            if !attaches {
-                // The scalar after a ZWJ is a new base; it may
-                // itself be a regional indicator starting a pair.
-                ri_pending = is_regional_indicator(cp);
-            }
-            continue;
+        self.done = true;
+        match self.start.take() {
+            Some(start) if start < self.text_len => Some((start, self.text_len)),
+            _ => None,
         }
-        if ri_pending && is_regional_indicator(cp) {
-            ri_pending = false;
-            continue;
-        }
-        // Boundary before this scalar.
-        out.push((start, idx));
-        start = idx;
-        ri_pending = is_regional_indicator(cp);
-        join_next = false;
-        if c == '\r' {
-            if let Some(&(_, '\n')) = chars.peek() {
-                let _ = chars.next();
-                out.push((start, end + 1));
-                start = end + 1;
-                ri_pending = false;
-            }
-        }
-        let _ = bytes;
     }
-    if start < text.len() {
-        out.push((start, text.len()));
+}
+
+/// Longest prefix of `text` within `max_chars` scalars
+/// that does not split a cluster (proof22, chief-call:
+/// new pub API). A scalar cap alone kept half a flag.
+pub fn truncate_chars_cluster_safe(text: &str, max_chars: usize) -> &str {
+    let mut kept = 0usize;
+    let mut end = 0usize;
+    for (s, e) in cluster_ranges(text) {
+        let n = text[s..e].chars().count();
+        if kept + n > max_chars {
+            break;
+        }
+        kept += n;
+        end = e;
     }
-    out
+    &text[..end]
 }
 
 /// Truncate to at most `max_cells` cells, appending `ellipsis`
@@ -197,16 +264,25 @@ pub fn truncate_to_width(
     ellipsis: &str,
     ambiguous: Ambiguous,
 ) -> String {
-    if str_width(text, ambiguous) <= max_cells {
-        return text.to_string();
-    }
     let ellipsis_width = str_width(ellipsis, ambiguous);
     if max_cells <= ellipsis_width {
+        // Still need to know whether the text fits whole:
+        // bounded scan, stop past the budget (proof28).
+        let mut total = 0usize;
+        for (s, e) in cluster_ranges(text) {
+            total += cluster_width(&text[s..e], ambiguous);
+            if total > max_cells {
+                break;
+            }
+        }
+        if total <= max_cells {
+            return text.to_string();
+        }
         // No room for content + ellipsis: show a prefix of the
         // ellipsis that fits, so the truncation is still signalled.
         let mut out = String::new();
         let mut used = 0;
-        for (s, e) in clusters(ellipsis) {
+        for (s, e) in cluster_ranges(ellipsis) {
             let w = cluster_width(&ellipsis[s..e], ambiguous);
             if used + w > max_cells {
                 break;
@@ -216,17 +292,32 @@ pub fn truncate_to_width(
         }
         return out;
     }
+    // Single pass (proof28): build the budget prefix
+    // while counting total width, stopping once the
+    // text is known not to fit.
     let budget = max_cells - ellipsis_width;
     let mut out = String::new();
-    let mut used = 0;
-    for (s, e) in clusters(text) {
+    let mut used = 0usize;
+    let mut total = 0usize;
+    let mut prefix_open = true;
+    for (s, e) in cluster_ranges(text) {
         let cluster = &text[s..e];
         let w = cluster_width(cluster, ambiguous);
-        if used + w > budget {
+        total += w;
+        if prefix_open {
+            if used + w > budget {
+                prefix_open = false;
+            } else {
+                out.push_str(cluster);
+                used += w;
+            }
+        }
+        if total > max_cells && !prefix_open {
             break;
         }
-        out.push_str(cluster);
-        used += w;
+    }
+    if total <= max_cells {
+        return text.to_string();
     }
     out.push_str(ellipsis);
     out
@@ -234,8 +325,12 @@ pub fn truncate_to_width(
 
 /// Pad with spaces to exactly `cells` cell width (no-op when the
 /// text is already that wide or wider). `align_right` pads on the
-/// left, for numeric columns.
+/// left, for numeric columns. `cells` is capped at
+/// [`MAX_LINE_CHARS`]: a geometry value from a hostile config or
+/// protocol field must not become an unbounded `repeat`
+/// allocation (proof round 7).
 pub fn pad_to_width(text: &str, cells: usize, align_right: bool, ambiguous: Ambiguous) -> String {
+    let cells = cells.min(MAX_LINE_CHARS);
     let width = str_width(text, ambiguous);
     if width >= cells {
         return text.to_string();
@@ -250,17 +345,27 @@ pub fn pad_to_width(text: &str, cells: usize, align_right: bool, ambiguous: Ambi
 
 /// Expand tabs to spaces at `tab_stop` columns (measured in cells,
 /// wide characters counted). A tab at a stop advances a full stop,
-/// as terminals do. `tab_stop == 0` is treated as 8.
+/// as terminals do. `tab_stop == 0` is treated as 8. The stop and
+/// the total expansion are capped (proof round 7): one tab at a
+/// hostile stop, or many tabs at a large stop, must not amplify a
+/// short input into an unbounded allocation. Non-tab content is
+/// never truncated; only tab advance is budgeted, to at most
+/// `max(MAX_LINE_CHARS, text.len())` output bytes.
 pub fn expand_tabs(text: &str, tab_stop: usize, ambiguous: Ambiguous) -> String {
-    let stop = if tab_stop == 0 { 8 } else { tab_stop };
+    let stop = if tab_stop == 0 {
+        8
+    } else {
+        tab_stop.min(MAX_LINE_CHARS)
+    };
+    let budget = MAX_LINE_CHARS.max(text.len());
     let mut out = String::with_capacity(text.len());
     let mut col = 0usize;
     for (s, e) in clusters(text) {
         let cluster = &text[s..e];
         if cluster == "\t" {
-            let advance = stop - (col % stop);
+            let advance = (stop - (col % stop)).min(budget.saturating_sub(out.len()));
             out.extend(std::iter::repeat(' ').take(advance));
-            col += advance;
+            col = col.saturating_add(advance);
         } else if cluster == "\n" || cluster == "\r\n" || cluster == "\r" {
             out.push_str(cluster);
             col = 0;
@@ -275,7 +380,7 @@ pub fn expand_tabs(text: &str, tab_stop: usize, ambiguous: Ambiguous) -> String 
 /// One wrapped row: the text plus whether it soft-wraps into the
 /// next row (the distinction reflow needs to rejoin logical
 /// lines, and copy needs to avoid inserting phantom newlines).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WrappedRow {
     pub text: String,
     pub soft_wrap: bool,
@@ -352,7 +457,10 @@ pub fn wrap_line(text: &str, width: usize, ambiguous: Ambiguous) -> Vec<WrappedR
         }
         rows.push(WrappedRow {
             text: cluster_list[start..break_at].concat(),
-            soft_wrap: true,
+            // A break that consumed the trailing space run
+            // to end-of-line is the final row, not a soft
+            // wrap into a row that does not exist (proof24).
+            soft_wrap: next_start < cluster_list.len(),
         });
         start = next_start;
     }
@@ -671,6 +779,17 @@ fn is_ambiguous(cp: u32) -> bool {
         | 0x3000 | 0x302E..=0x3037 | 0x303E..=0x303F | 0x309B..=0x309C
         | 0xFFFD
     )
+}
+
+// Debug carries length only: row text is screen content
+// (proof27).
+impl std::fmt::Debug for WrappedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrappedRow")
+            .field("text_len", &self.text.len())
+            .field("soft_wrap", &self.soft_wrap)
+            .finish()
+    }
 }
 
 #[cfg(test)]
