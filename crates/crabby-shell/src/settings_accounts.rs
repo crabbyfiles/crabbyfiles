@@ -2933,4 +2933,33 @@ mod proof26_tests {
         assert_eq!(reloaded.email_accounts.len(), 1);
         assert_eq!(reloaded.email_accounts[0].address, "a@example.com");
     }
+
+    #[test]
+    fn proof31_passwd_status_truncated_or_garbage_user_not_set() {
+        assert_eq!(parse_passwd_status("ros P"), None, "truncated passwd -S read as set");
+        assert_eq!(
+            parse_passwd_status("../../etc P 01/01/2026 0 99999 7 -1"),
+            None,
+            "garbage username read as set"
+        );
+        assert_eq!(
+            parse_passwd_status("ros P 01/01/2026 0 99999 7 -1 extra"),
+            None,
+            "extra field ignored"
+        );
+        assert!(parse_passwd_status("ros P 01/01/2026 0 99999 7 -1").is_some());
+    }
+
+    #[test]
+    fn proof31_fprintd_no_fingers_sentence_not_enrolled() {
+        assert!(
+            parse_fprintd_list("User ros has no fingers enrolled.\n").is_empty(),
+            "no-fingers sentence reported as an enrolled finger"
+        );
+        assert!(
+            parse_fprintd_list("found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nFingerprints for user ros on Synaptics:\n - #0: right-index-finger\n")
+                == vec!["right-index-finger".to_string()]
+        );
+    }
+
 }

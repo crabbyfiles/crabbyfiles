@@ -4148,4 +4148,20 @@ mod proof26_tests {
                        camera_privacy_indicator=false\n";
         assert!(DevicesConfig::parse(aliased).camera_privacy_indicator);
     }
+
+    #[test]
+    fn proof31_bluetooth_removed_device_not_discovered() {
+        let out = "[DEL] Device AA:BB:CC:DD:EE:FF OldKeyboard\n[CHG] Device 11:22:33:44:55:66 Changed\n[NEW] Device 22:33:44:55:66:77 NewKeyboard\nDevice 33:44:55:66:77:88 Plain\n";
+        let found = parse_bluetooth_scan(out);
+        assert!(
+            !found.iter().any(|(m, _)| m.contains("AA:BB")),
+            "removed device reported discovered: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|(m, _)| m.contains("11:22")),
+            "changed-only device reported discovered: {found:?}"
+        );
+        assert_eq!(found.len(), 2, "NEW + plain forms still parse: {found:?}");
+    }
+
 }

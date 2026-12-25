@@ -4291,4 +4291,17 @@ mod proof28_tests {
         assert_eq!(os["PRETTY_NAME"], "Debian", "duplicate spoofed distro name");
         assert_eq!(os["VERSION_ID"], "13", "duplicate spoofed distro version");
     }
+
+    #[test]
+    fn proof31_system_update_uptime_and_meminfo_hostile_not_ready() {
+        assert_eq!(parse_uptime_secs("inf 1.0"), 0, "inf uptime saturated to MAX");
+        assert_eq!(parse_uptime_secs("1e30 1.0"), 0, "absurd uptime saturated");
+        let (total, avail) = parse_meminfo("MemTotal:       1000 kB\nMemAvailable:   999999 kB\n");
+        assert!(
+            avail <= total,
+            "available > total accepted: total={total} avail={avail}"
+        );
+        assert_eq!(parse_cpu_cores("processor\t: banana\nprocessor\t: 0\n"), 1, "garbage processor line counted as a core");
+    }
+
 }

@@ -1015,4 +1015,43 @@ mod proof12_tests {
         }
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn proof31_desktop_uptime_nonfinite_negative_huge_not_ready() {
+        assert_eq!(parse_uptime_secs("inf 1.0"), None, "inf uptime saturated to MAX");
+        assert_eq!(parse_uptime_secs("NaN 1.0"), None, "NaN uptime read as 0");
+        assert_eq!(parse_uptime_secs("-5 1.0"), None, "negative uptime read as 0");
+        assert_eq!(parse_uptime_secs("1e30 1.0"), None, "absurd uptime saturated");
+        assert_eq!(parse_uptime_secs("90061.5 123.4"), Some(90061));
+    }
+
+    #[test]
+    fn proof31_proc_stat_garbage_field_and_overflow_not_ready() {
+        assert_eq!(
+            parse_proc_stat_cpu("cpu  100 garbage 100 800 100 0 0 0\n"),
+            None,
+            "garbage field dropped, shifting idle index"
+        );
+        assert_eq!(
+            parse_proc_stat_cpu(&format!(
+                "cpu  {} {} 0 0 0\n",
+                u64::MAX,
+                u64::MAX
+            )),
+            None,
+            "overflowing counters wrapped/panicked"
+        );
+        assert!(parse_proc_stat_cpu("cpu  100 0 100 800 100 0 0 0\n").is_some());
+    }
+
+    #[test]
+    fn proof31_battery_label_over_100_not_ready() {
+        assert_eq!(battery_label(Some(255), "Charging"), None, "255% battery shown");
+        assert_eq!(battery_label(Some(101), "Full"), None, "101% battery shown");
+        assert_eq!(
+            battery_label(Some(100), "Full").as_deref(),
+            Some("100% full")
+        );
+    }
+
 }

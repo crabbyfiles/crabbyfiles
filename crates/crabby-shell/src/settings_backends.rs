@@ -2518,4 +2518,35 @@ mod proof24_tests {
         );
         assert_eq!(st.keymap.as_deref(), Some("us"), "duplicate changed keymap");
     }
+
+    #[test]
+    fn proof31_host_value_matches_rejects_nonfinite_and_empty() {
+        assert!(!host_value_matches("NaN", "NaN"), "NaN verified");
+        assert!(!host_value_matches("inf", "inf"), "inf verified");
+        assert!(!host_value_matches("-inf", "-inf"), "-inf verified");
+        assert!(!host_value_matches("", ""), "empty verified empty");
+        assert!(!host_value_matches("", "@as "), "empty verified empty read-back");
+        assert!(host_value_matches("0.5", "0.5"));
+    }
+
+    #[test]
+    fn proof31_timedatectl_garbage_is_unknown_not_definite() {
+        let st = parse_timedatectl_show("Timezone=../../etc/passwd\nNTP=maybe\n");
+        assert_eq!(st.timezone, None, "path-traversal timezone accepted");
+        assert_eq!(st.ntp, None, "garbage NTP read as definite off");
+        let st = parse_timedatectl_show("Timezone=America/New_York\nNTP=no\n");
+        assert_eq!(st.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(st.ntp, Some(false));
+    }
+
+    #[test]
+    fn proof31_localectl_garbage_is_unknown_not_definite() {
+        let st = parse_localectl("System Locale: LANG=\nVC Keymap: ../../evil\n");
+        assert_eq!(st.locale, None, "empty LANG accepted as a locale");
+        assert_eq!(st.keymap, None, "path-traversal keymap accepted");
+        let st = parse_localectl("System Locale: LANG=en_US.UTF-8\nVC Keymap: us\n");
+        assert_eq!(st.locale.as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(st.keymap.as_deref(), Some("us"));
+    }
+
 }

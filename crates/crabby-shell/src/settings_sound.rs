@@ -7300,4 +7300,18 @@ mod proof26_tests {
             "duplicate mic app across indices flipped deny to allow"
         );
     }
+
+    #[test]
+    fn proof31_wpctl_status_unmuted_and_huge_volume_not_ready() {
+        let readings = parse_wpctl_status(
+            "Audio\n \u{251c}\u{2500} Sinks:\n \u{2502}  *   51. Evil [vol: 999.99 UNMUTED]\n \u{2502}      52. Real [vol: 0.60]\n",
+        );
+        let evil = readings.iter().find(|r| r.name == "Evil").expect("evil listed");
+        assert_ne!(evil.muted, Some(true), "UNMUTED read as muted");
+        assert_eq!(evil.volume, None, "999.99 clamped to a plausible 150%");
+        let real = readings.iter().find(|r| r.name == "Real").expect("real listed");
+        assert_eq!(real.volume, Some(Volume::new(60)));
+        assert_eq!(real.muted, Some(false));
+    }
+
 }

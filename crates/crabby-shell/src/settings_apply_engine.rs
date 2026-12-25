@@ -3165,4 +3165,95 @@ mod proof25_tests {
         journal.record(&report, -5);
         assert!(journal.entries.is_empty());
     }
+
+    fn plan_via(id: &'static str, via: &'static str, steps: &[&[&str]]) -> BackendPlan {
+        BackendPlan {
+            id,
+            label: id.to_string(),
+            alternatives: vec![(
+                via,
+                steps
+                    .iter()
+                    .map(|argv| argv.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+            )],
+            confirmation_required: false,
+        }
+    }
+
+    #[test]
+    fn proof31_rfkill_garbage_hard_block_and_contradiction_never_verify_unblock() {
+        let garbage = "0: phy0: Wireless LAN\n\tSoft blocked: maybe\n\tHard blocked: no\n";
+        assert!(!rfkill_matches("wlan", false, garbage), "garbage soft state verified unblock");
+        let hard = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes\n";
+        assert!(!rfkill_matches("wlan", false, hard), "hard-blocked device verified unblock");
+        let contra = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert!(!rfkill_matches("wlan", false, contra), "contradictory soft lines verified unblock");
+        let ok = "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: no\n";
+        assert!(rfkill_matches("wlan", false, ok));
+    }
+
+    #[test]
+    fn proof31_pactl_contradictory_channels_and_mute_never_verify() {
+        assert!(!volume_matches(
+            VolumeTool::PactlVolume,
+            Some(60),
+            None,
+            "Volume: front-left: 39321 / 60% / -13.29 dB, front-right: 0 / 0% / -inf dB"
+        ), "first channel hid a 0% second channel");
+        assert!(!volume_matches(
+            VolumeTool::PactlMute,
+            None,
+            Some(true),
+            "Mute: yes\nMute: no\n"
+        ), "contradictory mute lines verified muted");
+        assert!(volume_matches(
+            VolumeTool::PactlVolume,
+            Some(60),
+            None,
+            "Volume: front-left: 39321 / 60% / -13.29 dB, front-right: 39321 / 60% / -13.29 dB"
+        ));
+    }
+
+    #[test]
+    fn proof31_powercfg_huge_minutes_derive_no_check() {
+        let p = plan_via(
+            "power.sleep_timeout",
+            "powercfg",
+            &[&["powercfg", "/change", "standby-timeout-ac", "71582789"]],
+        );
+        assert!(
+            read_back_checks(&p, "powercfg").is_empty(),
+            "overflowing minutes derived a wrapped-seconds check"
+        );
+    }
+
+    #[test]
+    fn proof31_contains_read_back_rejects_numeric_prefix_collisions() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        let p = plan_via("power.sleep", "pmset", &[&["pmset", "-a", "sleep", "1"]]);
+        let r = MockRunner::new().on(&["pmset", "-g"], CommandOutput::ok(" sleep 10\n"));
+        assert!(
+            matches!(verify_plan(&r, &p, "pmset"), VerifyOutcome::Mismatch { .. }),
+            "sleep 10 verified a sleep 1 write"
+        );
+        let p = plan_via("display.dpms", "xset", &[&["xset", "dpms", "0", "0", "6"]]);
+        let r = MockRunner::new().on(
+            &["xset", "q"],
+            CommandOutput::ok("DPMS (Energy Star):\n  Standby: 0  Suspend: 0  Off: 60\n"),
+        );
+        assert!(
+            matches!(verify_plan(&r, &p, "xset"), VerifyOutcome::Mismatch { .. }),
+            "Off: 60 verified an Off: 6 write"
+        );
+        let r = MockRunner::new().on(
+            &["xset", "q"],
+            CommandOutput::ok("DPMS (Energy Star):\n  Standby: 0  Suspend: 0  Off: 6\n"),
+        );
+        assert!(matches!(
+            verify_plan(&r, &p, "xset"),
+            VerifyOutcome::Verified { .. }
+        ));
+    }
+
 }
