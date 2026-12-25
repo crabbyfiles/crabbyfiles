@@ -441,7 +441,17 @@ pub fn read_chunk_plain(store: &Path, sha256_hex: &str, plain_len: u32) -> Optio
     if md.file_type().is_symlink() || !md.is_file() || md.len() > u64::from(plain_len) {
         return None;
     }
-    let raw = fs::read(&path).ok()?;
+    // Bounded no-follow read: metadata length was checked
+    // above, but a grown/swapped file must not force a huge
+    // allocation before decode rejects it.
+    let file = crate::open_regular_no_follow(&path).ok()?;
+    let mut raw = Vec::new();
+    file.take(u64::from(plain_len) + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > u64::from(plain_len) {
+        return None;
+    }
     decode_stored_chunk(&raw, sha256_hex, plain_len)
 }
 
@@ -451,6 +461,21 @@ pub fn read_chunk_plain(store: &Path, sha256_hex: &str, plain_len: u32) -> Optio
 /// overwritten (overwriting could mask the corruption verify
 /// should catch). Returns (newly written, stored byte count).
 pub fn store_chunk_plain(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<(bool, u64)> {
+    // Content-addressed means the bytes must hash to the name:
+    // storing mismatched bytes poisons the store and later
+    // ingest reuses them by size alone.
+    if chunk.len() > CHUNK_MAX_LEN {
+        return invalid(format!(
+            "chunk of {} bytes exceeds the {}-byte chunk cap; refusing to store",
+            chunk.len(),
+            CHUNK_MAX_LEN
+        ));
+    }
+    if hex(&foundation::crypto::sha256(chunk)) != sha256_hex {
+        return invalid(
+            "chunk bytes do not hash to their chunk name; refusing to poison the store",
+        );
+    }
     let path = chunk_path(store, sha256_hex)?;
     match fs::symlink_metadata(&path) {
         Ok(md) => {
@@ -1391,5 +1416,14 @@ mod tests {
         let (chunks, invalid) = store_chunks(tmp.path()).unwrap();
         assert!(!chunks.contains_key(&hash), "{chunks:?}");
         assert_eq!(invalid.len(), 1, "{invalid:?}");
+    }
+
+    #[test]
+    fn store_chunk_refuses_bytes_that_do_not_hash_to_name() {
+        let dir = TempDir::new("poison");
+        let store = dir.path().join("chunks");
+        let wrong = hex(&foundation::crypto::sha256(b"other chunk"));
+        assert!(store_chunk_plain(&store, b"actual bytes", &wrong).is_err());
+        assert!(!chunk_present(&store, &wrong, 12));
     }
 }

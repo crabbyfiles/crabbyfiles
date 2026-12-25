@@ -1349,8 +1349,34 @@ pub fn reseal_envelope(
 }
 
 fn scrub_remove(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+    // Never scrub through a symlink/hardlink: the temp name
+    // is predictable, and following a planted link would
+    // zero an arbitrary victim file. A link is just unlinked.
+    let meta = fs::symlink_metadata(path).ok().filter(|m| {
+        m.is_file() && !m.file_type().is_symlink() && {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                m.nlink() <= 1
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+    });
+    if let Some(meta) = meta {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "linux")]
+            opts.custom_flags(0o400000); // O_NOFOLLOW
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        if let Ok(mut f) = opts.open(path) {
             let zeros = [0u8; 64 * 1024];
             let mut left = meta.len();
             while left > 0 {

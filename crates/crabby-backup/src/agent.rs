@@ -74,6 +74,10 @@ pub struct AgentPermissions {
     /// Allow creating/editing/enabling/deleting jobs in the
     /// facade's list. Deleting a job removes no snapshot data.
     pub can_manage_jobs: bool,
+    /// Allow recording AND executing job hooks (arbitrary
+    /// program execution). Separate from can_control: a
+    /// backup/restore grant must not imply code execution.
+    pub can_execute_hooks: bool,
     pub require_confirmation: bool,
 }
 
@@ -85,6 +89,7 @@ impl Default for AgentPermissions {
             can_overwrite: false,
             can_prune: false,
             can_manage_jobs: false,
+            can_execute_hooks: false,
             require_confirmation: true,
         }
     }
@@ -2773,15 +2778,15 @@ impl AgentApi {
             ),
             mk(
                 "job_hooks_record",
-                "Record one job hook (id|phase|program|timeout|abort|continue|enabled|env-names) in the job directory; shell metacharacters and secret material refuse, nothing is executed",
-                self.permissions.can_control,
+                "Record one job hook (id|phase|program|timeout|abort|continue|enabled|env-names) in the job directory; shell metacharacters and secret material refuse, nothing is executed; needs can_execute_hooks",
+                self.permissions.can_control && self.permissions.can_execute_hooks,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
             ),
             mk(
                 "job_hooks_run",
-                "Execute one phase (pre|post|on-failure) of enabled recorded job hooks for real: no shell, absolute program path, env-name allowlist from the caller environment, timeout kill, abort/continue policy; reports per-hook status and bounded output",
-                self.permissions.can_control,
+                "Execute one phase (pre|post|on-failure) of enabled recorded job hooks for real: no shell, absolute program path, env-name allowlist from the caller environment, timeout kill, abort/continue policy; reports per-hook status and bounded output; needs can_execute_hooks",
+                self.permissions.can_control && self.permissions.can_execute_hooks,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
             ),
@@ -3829,6 +3834,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         self.gate("job_hooks_record", confirmed, now)?;
+        if !self.permissions.can_execute_hooks {
+            self.log(
+                now,
+                "job_hooks_record",
+                "refused: hook execution needs can_execute_hooks".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: job hooks need the can_execute_hooks grant".into());
+        }
         let job = self.job(job_id)?.clone();
         let hook = crate::Hook::parse_spec(hook_spec)?;
         let mut book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
@@ -3863,6 +3878,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         self.gate("job_hooks_run", confirmed, now)?;
+        if !self.permissions.can_execute_hooks {
+            self.log(
+                now,
+                "job_hooks_run",
+                "refused: hook execution needs can_execute_hooks".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: job hooks need the can_execute_hooks grant".into());
+        }
         let job = self.job(job_id)?.clone();
         let book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
         let report = book.execute_phase(phase, Some(&job.job_dir()), &|name| {
@@ -5267,6 +5292,7 @@ mod tests {
             can_overwrite: false,
             can_prune: false,
             can_manage_jobs: false,
+            can_execute_hooks: false,
             require_confirmation: true,
         };
         let mut api = AgentApi::new(vec![job], perms);

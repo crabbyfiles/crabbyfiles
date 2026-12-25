@@ -510,7 +510,9 @@ pub enum SharedStoreMarker {
 pub fn shared_store_marker(job_dir: &Path) -> SharedStoreMarker {
     let path = job_dir.join(SHARED_STORE_MARKER);
     let mut bytes = Vec::new();
-    match fs::File::open(&path) {
+    // No-follow: a copied-in job folder must not aim the
+    // marker read at a FIFO (hang) or another file.
+    match crate::open_regular_no_follow(&path) {
         Ok(f) => {
             if f.take(MAX_MARKER_BYTES + 1)
                 .read_to_end(&mut bytes)
@@ -579,6 +581,19 @@ pub fn shared_store_for_job_dir(job_dir: &Path) -> Option<PathBuf> {
 
 fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>> {
     let snapshots = job_dir.join("snapshots");
+    // A symlinked snapshots/ would feed GC/migration a
+    // foreign catalog (live chunks look unreferenced).
+    match fs::symlink_metadata(&snapshots) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+        Ok(_) => {
+            return invalid(format!(
+                "{} is not a real directory; refusing to read a foreign catalog",
+                snapshots.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
     let mut out = Vec::new();
     let entries = match fs::read_dir(&snapshots) {
         Ok(entries) => entries,

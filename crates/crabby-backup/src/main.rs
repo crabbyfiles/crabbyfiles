@@ -10394,7 +10394,20 @@ fn orch_policy(args: &Args, now: u64) -> OrchestrationPolicy {
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    // args_os: non-UTF-8 argv must refuse cleanly, not panic
+    // inside env::args().
+    let raw_args: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(a) => a,
+        Err(_) => {
+            eprintln!("crabby-backup: arguments must be valid UTF-8");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(raw_args.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-backup: {e}");
@@ -13076,7 +13089,46 @@ fn main() {
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        std::fs::write(&path, png).expect("write screenshot png");
+        // No-follow, singly-linked regular file only: a
+        // planted symlink/hardlink/FIFO at the render path
+        // must not truncate a victim or hang. Errors exit
+        // cleanly instead of panicking.
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(target_os = "linux")]
+                opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW|O_NONBLOCK
+                #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+                opts.custom_flags(0x0100 | 0x0004);
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&path)?;
+            let md = f.metadata()?;
+            #[cfg(unix)]
+            let singly_linked = {
+                use std::os::unix::fs::MetadataExt;
+                md.nlink() <= 1
+            };
+            #[cfg(not(unix))]
+            let singly_linked = true;
+            if !md.is_file() || !singly_linked {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "render path is not a singly-linked regular file",
+                ));
+            }
+            f.set_len(0)?;
+            f.write_all(&png)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_result {
+            eprintln!("crabby-backup: could not write screenshot png: {e}");
+            std::process::exit(1);
+        }
         println!("rendered {path} ({w}x{h})");
         return;
     }

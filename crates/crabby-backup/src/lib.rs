@@ -1787,9 +1787,14 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
     {
         return invalid(format!("unsafe relative path {rel:?}"));
     }
-    if rel
-        .split('/')
-        .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > 1024)
+    // Depth cap: ancestor/case-collision checks materialize
+    // path prefixes, so a hostile manifest of ~8 KiB paths with
+    // thousands of 1-char components amplifies ~1000x in memory
+    // on mere inspect. Real trees are far shallower.
+    if rel.split('/').count() > 128
+        || rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > 1024)
     {
         return invalid(format!("unsafe relative path {rel:?}"));
     }
@@ -2121,10 +2126,17 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
     for (index, source) in job.sources.iter().enumerate() {
         let md = fs::symlink_metadata(source)
             .map_err(|e| BackupError::NotFound(format!("source {}: {e}", source.display())))?;
-        let base = source
+        // Non-UTF-8 names must not lossy-collide into one
+        // rel_path (two distinct files landing as duplicates
+        // the manifest parser then rejects, invisibly).
+        let Some(base) = source
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "root".into());
+            .map(|n| n.to_str().map(str::to_owned))
+            .unwrap_or_else(|| Some("root".into()))
+        else {
+            scan.skipped_special += 1;
+            continue;
+        };
         let prefix = format!("{index}-{base}");
         if md.file_type().is_symlink() {
             if excludes.is_excluded(&base, false) {
@@ -2312,7 +2324,13 @@ fn walk_dir(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            // Non-UTF-8 name: lossy conversion collides distinct
+            // files into duplicate rel_paths and lands an
+            // unparseable snapshot. Skip counted, like specials.
+            scan.skipped_special += 1;
+            continue;
+        };
         let ft = entry.file_type()?;
         let rel = format!("{prefix}/{name}");
         let inside = if rel_inside.is_empty() {
@@ -2913,6 +2931,17 @@ pub struct SnapshotInfo {
 /// directories and folders without a parseable manifest are ignored.
 pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let mut out = Vec::new();
+    // The job dir and snapshots/ themselves must be real
+    // directories: a planted symlink there would list (and
+    // retention would recursively delete) snapshot trees
+    // outside the chosen destination. Fail closed: list
+    // nothing rather than follow it.
+    for dir in [job.job_dir(), job.snapshots_dir()] {
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            _ => return out,
+        }
+    }
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
         return out;
     };
@@ -9150,7 +9179,15 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// size is not a concern for a QA artifact.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
-    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    // Hostile dimensions must not overflow/OOM: cap at 64 Mpx
+    // (house pattern) and refuse with an empty encoding.
+    let Some(raw_len) = h.checked_mul(1 + w.saturating_mul(3)) else {
+        return Vec::new();
+    };
+    if w.checked_mul(h).is_none_or(|px| px > 64 * 1024 * 1024) {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     for y in 0..h {
         raw.push(0); // filter: none
         for x in 0..w {
