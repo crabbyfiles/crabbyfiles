@@ -467,13 +467,23 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     // Bounded: drained stdout+stderr, byte cap, deadline kill,
     // pinned PATH / cleared env (journalctl/dmesg need neither).
+    const CAPTURE_CAP: usize = 8 * 1024 * 1024;
     match run_bounded_cmd(
         program,
         args,
         std::time::Duration::from_secs(15),
-        8 * 1024 * 1024,
+        CAPTURE_CAP,
     ) {
         Ok(o) if o.timed_out => Err(format!("{program} timed out after 15s")),
+        // Truncated output is a partial log: surface it as an
+        // error rather than silently presenting it as complete.
+        // (The flag covers stdout or stderr hitting the cap;
+        // either way the capture cannot be trusted as whole.)
+        Ok(o) if o.truncated => Err(format!(
+            "{program} output exceeded the {} MiB capture cap and was truncated; \
+             refusing partial output",
+            CAPTURE_CAP / (1024 * 1024)
+        )),
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1004,40 +1014,53 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
         raw: raw.clone(),
     };
 
-    // ISO timestamp prefix.
-    if line.len() > 19
-        && line.as_bytes().get(4) == Some(&b'-')
-        && line.as_bytes().get(7) == Some(&b'-')
-        && (line.as_bytes().get(10) == Some(&b'T') || line.as_bytes().get(10) == Some(&b' '))
-    {
-        let date = &line[..10];
-        let time = &line[11..19];
-        let date_ok = crate::winmac::parse_iso8601_epoch(&format!("{date}T{time}Z")).is_some();
-        if let (true, Some(secs)) = (date_ok, hms_to_secs(time)) {
-            let rest = line[19..].trim_start_matches(|c: char| {
-                c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':' | 'Z' | ' ')
-            });
-            // rest is usually "host unit[pid]: msg"; some writers
-            // omit the host, so retry without the first token.
-            let (provider, pid, message) = match split_provider(rest) {
-                (p, pid, m) if !p.is_empty() => (p, pid, m),
-                _ => match rest.split_once(char::is_whitespace) {
-                    Some((_, after_host)) => split_provider(after_host.trim_start()),
-                    None => split_provider(rest),
-                },
-            };
-            let ymd: i64 = date.replace('-', "").parse().unwrap_or(0);
-            return Event {
-                id,
-                time: format!("{date} {time}"),
-                sort_key: ymd * 86_400 + secs,
-                level: infer_level(&message),
-                source: source_id.into(),
-                provider,
-                pid,
-                message,
-                raw,
-            };
+    // ISO timestamp prefix. Every fixed position must hold the
+    // expected ASCII digit/separator and slicing goes through
+    // `get`, so a multi-byte char straddling byte 19 (e.g.
+    // "2026-12-15T1234567é …") falls back instead of panicking
+    // on a non-char-boundary slice.
+    let bytes = line.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_digit());
+    let iso_shape = line.len() > 19
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| digit(i))
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && (bytes.get(10) == Some(&b'T') || bytes.get(10) == Some(&b' '))
+        && bytes.get(13) == Some(&b':')
+        && bytes.get(16) == Some(&b':');
+    if iso_shape {
+        if let (Some(date), Some(time), Some(after_time)) =
+            (line.get(..10), line.get(11..19), line.get(19..))
+        {
+            let date_ok = crate::winmac::parse_iso8601_epoch(&format!("{date}T{time}Z")).is_some();
+            if let (true, Some(secs)) = (date_ok, hms_to_secs(time)) {
+                let rest = after_time.trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':' | 'Z' | ' ')
+                });
+                // rest is usually "host unit[pid]: msg"; some writers
+                // omit the host, so retry without the first token.
+                let (provider, pid, message) = match split_provider(rest) {
+                    (p, pid, m) if !p.is_empty() => (p, pid, m),
+                    _ => match rest.split_once(char::is_whitespace) {
+                        Some((_, after_host)) => split_provider(after_host.trim_start()),
+                        None => split_provider(rest),
+                    },
+                };
+                let ymd: i64 = date.replace('-', "").parse().unwrap_or(0);
+                return Event {
+                    id,
+                    time: format!("{date} {time}"),
+                    sort_key: ymd * 86_400 + secs,
+                    level: infer_level(&message),
+                    source: source_id.into(),
+                    provider,
+                    pid,
+                    message,
+                    raw,
+                };
+            }
         }
     }
 
@@ -3242,5 +3265,52 @@ mod proof150_tests {
                 "mac {line}: {ev:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn iso_syslog_non_ascii_time_falls_back_not_panics() {
+        // 'é' occupies bytes 18..20, so the old &line[11..19]
+        // slice split it and panicked.
+        let e = parse_syslog_line("2026-12-15T1234567é rest", "file:/x", 7);
+        assert_eq!(e.sort_key, 7, "fallback event: {e:?}");
+        assert!(e.time.is_empty(), "{e:?}");
+        assert!(e.message.contains("1234567é"), "{e:?}");
+        // Non-digit / non-colon in any fixed time position, and
+        // non-digit date positions, likewise fall back.
+        for bad in [
+            "2026-12-15T21:33:3é host unit: boom",
+            "2026-12-15T21x33:33 host unit: boom",
+            "2026-12-15T21:33x33 host unit: boom",
+            "202é-12-15T21:33:33 host unit: boom",
+            "2026-12-15 21:33:33é host unit: boom",
+        ] {
+            let e = parse_syslog_line(bad, "file:/x", 3);
+            // The last case has a valid HH:MM:SS prefix; the 'é'
+            // is in the rest, so it may parse — but never panic
+            // and never mint a time from a split char.
+            assert!(
+                e.sort_key == 3 || e.time == "2026-12-15 21:33:33",
+                "{bad}: {e:?}"
+            );
+        }
+        // A well-formed ISO line still parses.
+        let ok = parse_syslog_line("2026-12-15T21:33:33 host unit: boom", "file:/x", 0);
+        assert_eq!(ok.time, "2026-12-15 21:33:33");
+        assert_eq!(ok.provider, "unit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_capture_truncation_is_an_error_not_silent_ok() {
+        // >8 MiB of stdout: previously Ok(partial text).
+        let err = run_capture("sh", &["-c", "head -c 9000000 /dev/zero | tr '\\0' x"]).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+        // Small output still succeeds.
+        assert_eq!(run_capture("sh", &["-c", "printf hi"]).unwrap(), "hi");
     }
 }

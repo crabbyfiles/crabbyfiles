@@ -45,6 +45,18 @@ fn level_row_h() -> f32 {
     34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
 }
 
+/// Table shows HH:MM:SS when the full stamp has a date part.
+/// Boundary-safe: a non-ASCII `time` whose byte 19 splits a
+/// multi-byte char falls back to the whole string (the caller's
+/// `fit` truncates for display) instead of panicking on slicing.
+fn time_short(time: &str) -> &str {
+    if time.len() > 11 && time.as_bytes().get(10) == Some(&b' ') {
+        time.get(11..19.min(time.len())).unwrap_or(time)
+    } else {
+        time
+    }
+}
+
 fn level_color(level: Level, t: &Theme) -> Color {
     match level {
         Level::Debug => t.text_faint,
@@ -1322,12 +1334,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
             level_color(e.level, t),
         );
         text.draw(p, e.level.label(), level_x + 26.0, base, 13.0, t.text);
-        // Table shows HH:MM:SS when the full stamp has a date part.
-        let time_short = if e.time.len() > 11 && e.time.as_bytes().get(10) == Some(&b' ') {
-            &e.time[11..19.min(e.time.len())]
-        } else {
-            e.time.as_str()
-        };
+        let time_short = time_short(&e.time);
         text.draw(
             p,
             &text.fit(time_short, 13.0, 160.0),
@@ -2044,5 +2051,23 @@ mod export_out_tests {
             assert!(!dir.join("nope.txt").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod time_short_tests {
+    use super::time_short;
+
+    #[test]
+    fn time_short_non_ascii_falls_back_not_panics() {
+        assert_eq!(time_short("2026-12-15 21:33:33"), "21:33:33");
+        assert_eq!(time_short("21:33:33"), "21:33:33");
+        assert_eq!(time_short(""), "");
+        // 'é' occupies bytes 18..20: &time[11..19] split it and
+        // panicked. Whole-string fallback instead.
+        let weird = "2026-12-15 1234567é rest";
+        assert_eq!(time_short(weird), weird);
+        // Multi-byte chars wholly inside the window are fine.
+        assert_eq!(time_short("2026-12-15 éééé tail"), "éééé");
     }
 }

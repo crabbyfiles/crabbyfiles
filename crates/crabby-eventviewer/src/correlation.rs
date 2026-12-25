@@ -12,20 +12,49 @@ use std::collections::BTreeMap;
 
 use crate::{civil_from_days, Event, Level};
 
+/// Hard cap on fingerprint length, in bytes.
+const MAX_FINGERPRINT: usize = 512;
+
+/// Longest prefix of `s` of at most `max` bytes that ends on a
+/// char boundary.
+fn truncate_to(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Normalise a message into a fingerprint template: numbers, hex
 /// blobs, UUIDs, IPs and paths collapse to placeholders so the same
 /// recurring failure groups together despite varying details.
+/// Output is capped at [`MAX_FINGERPRINT`] bytes.
 pub fn fingerprint(message: &str) -> String {
-    let mut out = String::with_capacity(message.len().min(512));
+    let mut out = String::with_capacity(message.len().min(MAX_FINGERPRINT));
     for token in message.split_whitespace().take(128) {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(&fingerprint_token(token));
-        if out.len() > 512 {
+        if out.len() >= MAX_FINGERPRINT {
             break;
         }
+        let separator = usize::from(!out.is_empty());
+        let remaining = MAX_FINGERPRINT - out.len() - separator;
+        if remaining == 0 {
+            break;
+        }
+        // Enforce the cap during token processing, not just on
+        // the output: a single huge token is truncated to a
+        // bounded prefix before fingerprint_token allocates /
+        // scans it, and the resulting piece is truncated to the
+        // remaining budget (placeholders like `<n>` can expand).
+        let piece = fingerprint_token(truncate_to(token, MAX_FINGERPRINT));
+        if separator == 1 {
+            out.push(' ');
+        }
+        out.push_str(truncate_to(&piece, remaining));
     }
+    debug_assert!(out.len() <= MAX_FINGERPRINT);
     out
 }
 
@@ -291,12 +320,19 @@ pub fn correlate(events: &[Event]) -> CorrelationReport {
 
 fn csv_cell(s: &str) -> String {
     // Spreadsheet formula-injection guard plus RFC 4180 quoting.
-    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Leading spaces/tabs do not disarm a formula in common
+    // spreadsheets (" =cmd" still evaluates), so probe past them.
+    let probe = s.trim_start_matches([' ', '\t']);
+    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || probe.starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_string()
     };
-    if guarded.contains([',', '"', '\n']) {
+    // A bare '\r' also forces quoting: unquoted it can be read
+    // as a row terminator, splitting one cell into two rows.
+    if guarded.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
         guarded
@@ -507,6 +543,50 @@ mod tests {
         let csv = correlate(&events).groups_csv();
         assert!(csv.contains("'=cmd"), "{csv}");
         assert!(csv.contains("\"hello \"\"world\"\"\""), "{csv}");
+    }
+
+    #[test]
+    fn fingerprint_single_huge_token_capped_during_processing() {
+        // One token far past the cap: output is at most 512
+        // bytes (previously the whole token was processed and
+        // returned, the >512 check only breaking afterwards).
+        let fp = fingerprint(&"a".repeat(100_000));
+        assert_eq!(fp.len(), 512);
+        // Multi-byte token: cap lands on a char boundary.
+        let fp = fingerprint(&"€".repeat(100_000));
+        assert!(fp.len() <= 512, "{}", fp.len());
+        assert!(fp.chars().all(|c| c == '€'));
+        // Huge digit run still collapses to the placeholder.
+        assert_eq!(fingerprint(&"9".repeat(100_000)), "<n>");
+        // Many tokens likewise stay within the cap, separator
+        // included.
+        let fp = fingerprint(&"word ".repeat(10_000));
+        assert!(fp.len() <= 512, "{}", fp.len());
+        // Ordinary messages are unchanged.
+        assert_eq!(fingerprint("disk full"), "disk full");
+    }
+
+    #[test]
+    fn csv_cr_quoted_and_leading_space_formula_guarded() {
+        // Bare '\r' must be quoted, not read as a row break.
+        assert_eq!(csv_cell("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_cell("\r"), "\"'\r\"");
+        // Leading space/tab does not disarm a formula.
+        assert_eq!(csv_cell(" =cmd"), "' =cmd");
+        assert_eq!(csv_cell("  +cmd"), "'  +cmd");
+        assert_eq!(csv_cell("\t@cmd"), "'\t@cmd");
+        assert_eq!(csv_cell(" -cmd"), "' -cmd");
+        // Plain cells are untouched.
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell(" spaced"), " spaced");
+        // End-to-end through groups_csv: provider with a
+        // leading-space formula and an embedded '\r'.
+        let events = vec![ev(1, T0, Level::Info, " =cmd", "boom")];
+        let csv = correlate(&events).groups_csv();
+        assert!(csv.contains("' =cmd"), "{csv}");
+        let events = vec![ev(1, T0, Level::Info, "a\rb", "boom")];
+        let csv = correlate(&events).groups_csv();
+        assert!(csv.contains("\"a\rb\""), "{csv}");
     }
 }
 
