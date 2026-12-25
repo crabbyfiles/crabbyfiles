@@ -42,6 +42,8 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
             label: "Wi-Fi",
             detail: if s.airplane_mode {
                 "Off (airplane mode)".into()
+            } else if s.wifi && interfaces_up == 0 {
+                "On, no interface up".into()
             } else if s.wifi {
                 format!("{interfaces_up} interface(s) up")
             } else {
@@ -200,5 +202,18 @@ mod proof25_tests {
         assert_eq!(bt.detail, "Off (airplane mode)");
         let mute = t.iter().find(|x| x.tile == Tile::Muted).unwrap();
         assert_eq!(mute.detail, "Volume 100%");
+    }
+}
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    #[test]
+    fn proof33_legacy_wifi_no_interface_not_connected() {
+        let s = Settings::default();
+        let t = tiles(&s, 0);
+        let wifi = t.iter().find(|x| x.tile == Tile::Wifi).unwrap();
+        assert!(wifi.on);
+        assert_eq!(wifi.detail, "On, no interface up");
     }
 }

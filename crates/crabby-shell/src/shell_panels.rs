@@ -2494,7 +2494,7 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                     "{name} widget refresh={refresh} is out of bounds (0..=1440); refusing, not clamping"
                 ));
             }
-            Ok(item.to_string())
+            Ok(format!("{}:{}:{refresh}", parts[0], parts[1]))
         }
         PanelKind::Clipboard => {
             // id:kind:bytes:pinned:sensitive:age_days:preview
@@ -2665,7 +2665,11 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                     "{name} device refused: malformed flyout device record"
                 ));
             }
-            Ok(item.to_string())
+            let level: u32 = parts[3].parse().unwrap_or(0);
+            Ok(format!(
+                "{}:{}:{}:{level}:{}",
+                parts[0], parts[1], parts[2], parts[4]
+            ))
         }
         PanelKind::DesktopMenu => {
             // id:label:kind:state
@@ -2723,7 +2727,11 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
             {
                 return Err(format!("{name} icon refused: malformed tray/jump-list record (counts only, never jump-list paths)"));
             }
-            Ok(item.to_string())
+            let badge: u32 = parts[5].parse().unwrap_or(0);
+            Ok(format!(
+                "{}:{}:{}:{}:{}:{badge}",
+                parts[0], parts[1], parts[2], parts[3], parts[4]
+            ))
         }
         PanelKind::NotifGroups => {
             // id:app:priority:count:state:breakthrough:banner_actions (no contents)
@@ -3058,8 +3066,15 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             seen_header = true;
         } else if key == kind.item_key() {
             state.items.push(validate_item(kind, value)?);
-            if state.items.len() > 512 {
-                return Err(format!("{name} state refused: more than 512 items"));
+            let cap = match kind {
+                PanelKind::Widgets => 24,
+                PanelKind::QuickEdit => 12,
+                PanelKind::Flyout => 32,
+                PanelKind::TrayOverflow => 64,
+                _ => 512,
+            };
+            if state.items.len() > cap {
+                return Err(format!("{name} state refused: more than {cap} items"));
             }
         } else {
             if seen_prefs.contains(&key) {
@@ -3082,6 +3097,7 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             kind,
             PanelKind::TaskView
                 | PanelKind::Greeter
+                | PanelKind::QuickEdit
                 | PanelKind::Flyout
                 | PanelKind::Oobe
                 | PanelKind::SearchProviders
@@ -3124,6 +3140,49 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             return Err(format!("{name} state refused: duplicate item {scoped}"));
         }
         ids.push(scoped);
+    }
+    // Cross-field coherence (proof33): incoherent stored state
+    // must not load as ready.
+    let has_item = |id: &str| state.items.iter().any(|i| i.split(':').next() == Some(id));
+    let incoherent = match kind {
+        PanelKind::Widgets => {
+            (state.pref("location_mode") == "none" && !state.pref("city").is_empty())
+                || (state.pref("show_news") != "true" && has_item("news"))
+                || (state.pref("weather_source") == "none" && has_item("weather"))
+        }
+        PanelKind::QuickEdit => {
+            let on = |id: &str| state.items.iter().any(|i| i == &format!("{id}:on"));
+            on("airplane")
+                && ["wifi", "bluetooth", "hotspot", "vpn", "location"]
+                    .iter()
+                    .any(|id| on(id))
+        }
+        PanelKind::TrayOverflow => {
+            (state.pref("jump_lists_enabled") != "true"
+                && state
+                    .items
+                    .iter()
+                    .any(|i| i.split(':').nth(1) == Some("jump")))
+                || (state.pref("overflow_enabled") != "true"
+                    && state
+                        .items
+                        .iter()
+                        .any(|i| i.split(':').nth(3) == Some("overflow")))
+        }
+        PanelKind::Flyout => {
+            let vol: i64 = state.pref("volume_pct").parse().unwrap_or(0);
+            let cap: i64 = state.pref("volume_cap_pct").parse().unwrap_or(100);
+            vol > cap
+                || (state.pref("airplane_mode") == "true"
+                    && (state.pref("vpn_enabled") == "true"
+                        || state.pref("network_discoverable") == "true"))
+        }
+        _ => false,
+    };
+    if incoherent {
+        return Err(format!(
+            "{name} state refused: incoherent preferences and items"
+        ));
     }
     Ok(state)
 }
@@ -5203,6 +5262,7 @@ impl PanelSurface {
                     kind,
                     PanelKind::TaskView
                         | PanelKind::Greeter
+                        | PanelKind::QuickEdit
                         | PanelKind::Flyout
                         | PanelKind::Oobe
                         | PanelKind::SearchProviders
@@ -5219,7 +5279,7 @@ impl PanelSurface {
                 ) {
                     return Err(format!(
                         "{name} clear refused: at least one {} must remain; remove entries one at a time or reset",
-                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::SearchProviders => "provider (disable providers instead)", PanelKind::InputMethod => "input method (disable methods instead)", PanelKind::Kiosk => "kiosk app (kiosk cannot be cleared)", PanelKind::Diagnostics => "component (diagnostics cannot be cleared)", PanelKind::A11yShortcuts => "shortcut (disable shortcuts instead)", PanelKind::Extensions => "extension (inventory cannot be cleared)", PanelKind::HostLegs => "host leg (registry cannot be cleared)", PanelKind::StateRepair => "state file (repair inventory cannot be cleared)", PanelKind::Consistency => "surface (audit inventory cannot be cleared)", PanelKind::PerfBudget => "budget (budgets cannot be cleared)", PanelKind::GuestSession => "account (accounts cannot be cleared)", _ => "step" }
+                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::QuickEdit => "tile", PanelKind::SearchProviders => "provider (disable providers instead)", PanelKind::InputMethod => "input method (disable methods instead)", PanelKind::Kiosk => "kiosk app (kiosk cannot be cleared)", PanelKind::Diagnostics => "component (diagnostics cannot be cleared)", PanelKind::A11yShortcuts => "shortcut (disable shortcuts instead)", PanelKind::Extensions => "extension (inventory cannot be cleared)", PanelKind::HostLegs => "host leg (registry cannot be cleared)", PanelKind::StateRepair => "state file (repair inventory cannot be cleared)", PanelKind::Consistency => "surface (audit inventory cannot be cleared)", PanelKind::PerfBudget => "budget (budgets cannot be cleared)", PanelKind::GuestSession => "account (accounts cannot be cleared)", _ => "step" }
                     ));
                 }
                 let n = match kind {
@@ -5324,6 +5384,39 @@ fn apply_set(
     if let Some((scope, target)) = key.split_once(':') {
         match (kind, scope) {
             (PanelKind::Widgets, "size") | (PanelKind::Widgets, "refresh") => {
+                if !allow_loosen {
+                    // Tighten-only (proof33): smaller size,
+                    // slower refresh (0 = manual = slowest).
+                    let old = state
+                        .items
+                        .iter()
+                        .find(|i| i.split(':').next() == Some(target));
+                    if let Some(old) = old {
+                        let p: Vec<&str> = old.split(':').collect();
+                        let loosens = if scope == "size" {
+                            let rank = |v: &str| match v {
+                                "small" => 0,
+                                "medium" => 1,
+                                "large" => 2,
+                                _ => -1,
+                            };
+                            rank(value) > rank(p[1])
+                        } else {
+                            let rank = |v: &str| match v.parse::<i64>() {
+                                Ok(0) => i64::MAX,
+                                Ok(n) => n,
+                                Err(_) => -1,
+                            };
+                            rank(value) < rank(p[2])
+                        };
+                        if loosens {
+                            return Err(refuse_loosen(
+                                name,
+                                "enlarging a widget or refreshing it more often",
+                            ));
+                        }
+                    }
+                }
                 let item = state
                     .items
                     .iter_mut()
@@ -5390,6 +5483,15 @@ fn apply_set(
                 if !allow_loosen && value == "on" {
                     return Err(refuse_loosen(name, "turning a tile on"));
                 }
+                const RADIOS: [&str; 5] = ["wifi", "bluetooth", "hotspot", "vpn", "location"];
+                if value == "on"
+                    && RADIOS.contains(&target)
+                    && state.items.iter().any(|i| i == "airplane:on")
+                {
+                    return Err(format!(
+                        "{name} state refused: {target} cannot turn on under airplane mode"
+                    ));
+                }
                 let item = state
                     .items
                     .iter_mut()
@@ -5398,6 +5500,14 @@ fn apply_set(
                         format!("{name} state refused: no tile {target:?} on the grid")
                     })?;
                 *item = validate_item(kind, &format!("{target}:{value}"))?;
+                if target == "airplane" && value == "on" {
+                    for item in state.items.iter_mut() {
+                        let id = item.split(':').next().unwrap_or("");
+                        if RADIOS.contains(&id) {
+                            *item = format!("{id}:off");
+                        }
+                    }
+                }
                 return Ok(format!("{name} tile {target} state stored: {value}"));
             }
             (PanelKind::Share, "target") => {
@@ -5559,6 +5669,22 @@ fn apply_set(
                     .find(|i| i.split(':').next() == Some(target))
                     .ok_or_else(|| format!("{name} {scope} refused: no tray icon {target:?}"))?;
                 let p: Vec<&str> = item.split(':').collect();
+                if !allow_loosen && scope == "visibility" {
+                    // Exposure rank (proof33): agents may only
+                    // demote, never expose more.
+                    let rank = |v: &str| match v {
+                        "hidden" | "recent" => 0,
+                        "overflow" | "pinned" => 1,
+                        "always" => 2,
+                        _ => -1,
+                    };
+                    if rank(value) > rank(p[3]) {
+                        return Err(refuse_loosen(
+                            name,
+                            "exposing a tray icon or pinning a jump list",
+                        ));
+                    }
+                }
                 if !allow_loosen && scope == "visibility" && value == "always" && p[4] == "true" {
                     return Err(refuse_loosen(
                         name,
@@ -6312,6 +6438,7 @@ fn apply_set(
             || (matches!(
                 key,
                 "combine_mode"
+                    | "tile_columns"
                     | "alignment"
                     | "multi_monitor"
                     | "group_by"
@@ -6498,7 +6625,51 @@ fn apply_set(
             "{name} probe_mode refused: manual probes need confirm-before-execute"
         ));
     }
+    // Cross-field gates (proof33).
+    if kind == PanelKind::Widgets
+        && key == "city"
+        && !canonical.is_empty()
+        && state.pref("location_mode") != "city"
+    {
+        return Err(format!(
+            "{name} city refused: set location_mode to city first"
+        ));
+    }
+    if kind == PanelKind::Flyout
+        && matches!(key, "vpn_enabled" | "network_discoverable")
+        && canonical == "true"
+        && state.pref("airplane_mode") == "true"
+    {
+        return Err(format!("{name} {key} refused: airplane mode is on"));
+    }
     state.set_pref(key, canonical.clone());
+    // Cascades keep stored state coherent/loadable (proof33).
+    match (kind, key, canonical.as_str()) {
+        (PanelKind::Widgets, "location_mode", "none") => state.set_pref("city", String::new()),
+        (PanelKind::Widgets, "show_news", "false") => {
+            state.items.retain(|i| i.split(':').next() != Some("news"))
+        }
+        (PanelKind::Widgets, "weather_source", "none") => state
+            .items
+            .retain(|i| i.split(':').next() != Some("weather")),
+        (PanelKind::TrayOverflow, "jump_lists_enabled", "false") => {
+            state.items.retain(|i| i.split(':').nth(1) != Some("jump"))
+        }
+        (PanelKind::TrayOverflow, "overflow_enabled", "false") => {
+            for item in state.items.iter_mut() {
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                if p.len() == 6 && p[3] == "overflow" {
+                    p[3] = "hidden".into();
+                    *item = p.join(":");
+                }
+            }
+        }
+        (PanelKind::Flyout, "airplane_mode", "true") => {
+            state.set_pref("vpn_enabled", "false".into());
+            state.set_pref("network_discoverable", "false".into());
+        }
+        _ => {}
+    }
     let shown = if matches!(
         key,
         "city" | "save_folder" | "desktop_folder" | "default_printer"
@@ -6515,6 +6686,14 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
     let name = kind.name();
     match kind {
         PanelKind::Widgets => {
+            if value == "news" && state.pref("show_news") != "true" {
+                return Err(format!(
+                    "{name} add refused: enable show_news before adding the news widget"
+                ));
+            }
+            if value == "weather" && state.pref("weather_source") == "none" {
+                return Err(format!("{name} add refused: weather_source is none"));
+            }
             let Some((_, _, _, refresh)) = WIDGET_CATALOGUE.iter().find(|(id, ..)| *id == value)
             else {
                 return Err(format!(
@@ -7446,6 +7625,11 @@ fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<
                 return Err(format!("{name} remove refused: job {value} is printing in the model; pause it first (cancel is a CUPS-leg plan)"));
             }
         }
+    }
+    if kind == PanelKind::QuickEdit && state.items.len() <= 1 {
+        return Err(format!(
+            "{name} remove refused: the last tile cannot be removed"
+        ));
     }
     if kind == PanelKind::TaskView && state.items.len() <= 1 {
         return Err(format!(
@@ -8540,7 +8724,8 @@ mod tests {
         assert!(!a
             .apply(set("visibility:microphone", "always"), false)
             .is_applied());
-        assert!(a
+        // proof33: agents may only demote visibility, never expose.
+        assert!(!a
             .apply(set("visibility:bluetooth", "always"), false)
             .is_applied());
         assert!(a
@@ -9851,5 +10036,270 @@ mod proof28_tests {
                 "header-only {kind:?} state parsed ready"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+    fn add(value: &str) -> PanelAction {
+        PanelAction::Add {
+            value: value.into(),
+        }
+    }
+    #[test]
+    fn proof33_widgets_agent_refresh_and_size_tighten_only() {
+        let mut w = PanelSurface::in_memory(PanelKind::Widgets);
+        assert!(
+            !w.apply(set("refresh:calendar", "1"), false).is_applied(),
+            "agent made refresh more frequent"
+        );
+        assert!(
+            w.apply(set("refresh:calendar", "60"), false).is_applied(),
+            "agent could not slow refresh"
+        );
+        assert!(
+            w.apply(set("refresh:calendar", "0"), false).is_applied(),
+            "manual-only is tightening"
+        );
+        assert!(
+            !w.apply(set("refresh:calendar", "15"), false).is_applied(),
+            "agent re-enabled refresh from manual"
+        );
+        assert!(
+            !w.apply(set("size:clock", "large"), false).is_applied(),
+            "agent enlarged widget"
+        );
+        assert!(w.apply(set("size:clock", "small"), false).is_applied());
+    }
+    #[test]
+    fn proof33_widgets_news_weather_location_gates_and_cascades() {
+        let mut w = PanelSurface::in_memory(PanelKind::Widgets);
+        assert!(
+            !w.apply(add("news"), true).is_applied(),
+            "news widget added while show_news off"
+        );
+        assert!(w.apply(set("show_news", "true"), true).is_applied());
+        assert!(w.apply(add("news"), true).is_applied());
+        assert!(
+            w.apply(set("show_news", "false"), false).is_applied(),
+            "agent could not turn news off"
+        );
+        assert!(
+            !w.state.items.iter().any(|i| i.starts_with("news:")),
+            "news widget survived show_news off"
+        );
+        assert!(w.apply(add("weather"), true).is_applied());
+        assert!(w.apply(set("weather_source", "none"), false).is_applied());
+        assert!(
+            !w.state.items.iter().any(|i| i.starts_with("weather:")),
+            "weather widget survived source none"
+        );
+        assert!(
+            !w.apply(add("weather"), true).is_applied(),
+            "weather added with source none"
+        );
+        assert!(
+            !w.apply(set("city", "Springfield"), true).is_applied(),
+            "city stored while location none"
+        );
+        assert!(w.apply(set("location_mode", "city"), true).is_applied());
+        assert!(w.apply(set("city", "Springfield"), true).is_applied());
+        assert!(w.apply(set("location_mode", "none"), false).is_applied());
+        assert_eq!(w.state.pref("city"), "", "city retained after location off");
+        assert!(PanelState::parse_checked(
+            PanelKind::Widgets,
+            "panel=widgets\nlocation_mode=none\ncity=Springfield\nwidget=clock:medium:1\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::Widgets,
+            "panel=widgets\nshow_news=false\nwidget=news:medium:120\n"
+        )
+        .is_err());
+    }
+    #[test]
+    fn proof33_quickedit_airplane_coherence() {
+        let mut q = PanelSurface::in_memory(PanelKind::QuickEdit);
+        assert!(q.apply(set("state:airplane", "on"), true).is_applied());
+        assert!(
+            q.state.items.iter().any(|i| i == "wifi:off"),
+            "airplane left wifi on: {:?}",
+            q.state.items
+        );
+        assert!(
+            !q.apply(set("state:wifi", "on"), true).is_applied(),
+            "wifi turned on under airplane"
+        );
+        assert!(PanelState::parse_checked(
+            PanelKind::QuickEdit,
+            "panel=quickedit\ntile=wifi:on\ntile=airplane:on\n"
+        )
+        .is_err());
+    }
+    #[test]
+    fn proof33_quickedit_empty_grid_and_agent_columns() {
+        assert!(
+            PanelState::parse_checked(PanelKind::QuickEdit, "panel=quickedit\n").is_err(),
+            "empty tile grid parsed ready"
+        );
+        let mut q = PanelSurface::in_memory(PanelKind::QuickEdit);
+        assert!(
+            !q.apply(
+                PanelAction::Clear {
+                    value: String::new()
+                },
+                true
+            )
+            .is_applied(),
+            "clear emptied tile grid"
+        );
+        for id in ["wifi", "bluetooth", "night-light", "focus", "dnd"] {
+            assert!(
+                q.apply(PanelAction::Remove { value: id.into() }, true)
+                    .is_applied(),
+                "{id}"
+            );
+        }
+        assert!(
+            !q.apply(
+                PanelAction::Remove {
+                    value: "airplane".into()
+                },
+                true
+            )
+            .is_applied(),
+            "last tile removed"
+        );
+        assert!(
+            !q.apply(set("tile_columns", "4"), false).is_applied(),
+            "agent changed tile columns"
+        );
+    }
+    #[test]
+    fn proof33_trayoverflow_agent_visibility_exposure_rank() {
+        let mut t = PanelSurface::in_memory(PanelKind::TrayOverflow);
+        // Microphone defaults to overflow; user hides it first.
+        assert!(t
+            .apply(set("visibility:microphone", "hidden"), true)
+            .is_applied());
+        assert!(
+            !t.apply(set("visibility:microphone", "overflow"), false)
+                .is_applied(),
+            "agent exposed sensitive hidden icon to overflow"
+        );
+        assert!(
+            !t.apply(set("visibility:bluetooth", "always"), false)
+                .is_applied(),
+            "agent always-showed overflow icon"
+        );
+        assert!(
+            !t.apply(set("visibility:jump-files", "pinned"), false)
+                .is_applied(),
+            "agent pinned jump list"
+        );
+        assert!(
+            t.apply(set("visibility:network", "overflow"), false)
+                .is_applied(),
+            "agent could not demote always icon"
+        );
+        assert!(
+            t.apply(set("visibility:jump-browser", "recent"), false)
+                .is_applied(),
+            "agent could not unpin jump list"
+        );
+    }
+    #[test]
+    fn proof33_trayoverflow_jump_and_overflow_coherence() {
+        assert!(PanelState::parse_checked(PanelKind::TrayOverflow, "panel=trayoverflow\njump_lists_enabled=false\nicon=jump-files:jump:Files:recent:false:6\n").is_err());
+        assert!(PanelState::parse_checked(PanelKind::TrayOverflow, "panel=trayoverflow\noverflow_enabled=false\nicon=bluetooth:tray:Bluetooth:overflow:false:0\n").is_err());
+        let mut t = PanelSurface::in_memory(PanelKind::TrayOverflow);
+        assert!(t
+            .apply(set("jump_lists_enabled", "false"), false)
+            .is_applied());
+        assert!(
+            !t.state
+                .items
+                .iter()
+                .any(|i| i.split(':').nth(1) == Some("jump")),
+            "jump entries survived jump lists off"
+        );
+        assert!(t
+            .apply(set("overflow_enabled", "false"), false)
+            .is_applied());
+        assert!(
+            !t.state
+                .items
+                .iter()
+                .any(|i| i.split(':').nth(3) == Some("overflow")),
+            "overflow icons survived overflow off"
+        );
+    }
+    #[test]
+    fn proof33_flyout_volume_cap_and_airplane_coherence() {
+        assert!(PanelState::parse_checked(PanelKind::Flyout, "panel=flyout\nvolume_pct=90\nvolume_cap_pct=80\ndevice=laptop:battery:Laptop:82:on\n").is_err(), "volume over cap parsed ready");
+        assert!(PanelState::parse_checked(PanelKind::Flyout, "panel=flyout\nairplane_mode=true\nvpn_enabled=true\ndevice=laptop:battery:Laptop:82:on\n").is_err());
+        let mut f = PanelSurface::in_memory(PanelKind::Flyout);
+        assert!(f.apply(set("vpn_enabled", "true"), true).is_applied());
+        assert!(f
+            .apply(set("network_discoverable", "true"), true)
+            .is_applied());
+        assert!(f.apply(set("airplane_mode", "true"), true).is_applied());
+        assert_eq!(f.state.pref("vpn_enabled"), "false", "airplane left VPN on");
+        assert_eq!(
+            f.state.pref("network_discoverable"),
+            "false",
+            "airplane left discoverable on"
+        );
+        assert!(
+            !f.apply(set("vpn_enabled", "true"), true).is_applied(),
+            "VPN turned on under airplane"
+        );
+    }
+    #[test]
+    fn proof33_panel_item_numbers_canonicalised() {
+        let w = PanelState::parse_checked(
+            PanelKind::Widgets,
+            "panel=widgets\nwidget=clock:medium:015\n",
+        )
+        .unwrap();
+        assert_eq!(w.items, ["clock:medium:15"]);
+        let f = PanelState::parse_checked(
+            PanelKind::Flyout,
+            "panel=flyout\ndevice=laptop:battery:Laptop:+82:on\n",
+        )
+        .unwrap();
+        assert_eq!(f.items, ["laptop:battery:Laptop:82:on"]);
+        let t = PanelState::parse_checked(
+            PanelKind::TrayOverflow,
+            "panel=trayoverflow\nicon=sync:tray:Sync:hidden:false:002\n",
+        )
+        .unwrap();
+        assert_eq!(t.items, ["sync:tray:Sync:hidden:false:2"]);
+    }
+    #[test]
+    fn proof33_panel_parse_item_caps() {
+        let mut text = String::from("panel=trayoverflow\n");
+        for i in 0..65 {
+            text.push_str(&format!("icon=icon{i}:tray:Icon{i}:overflow:false:0\n"));
+        }
+        assert!(
+            PanelState::parse_checked(PanelKind::TrayOverflow, &text).is_err(),
+            "65 tray entries parsed over 64 cap"
+        );
+        let mut text = String::from("panel=flyout\n");
+        for i in 0..33 {
+            text.push_str(&format!("device=dev{i}:app:App{i}:10:on\n"));
+        }
+        assert!(
+            PanelState::parse_checked(PanelKind::Flyout, &text).is_err(),
+            "33 flyout devices parsed over 32 cap"
+        );
     }
 }
