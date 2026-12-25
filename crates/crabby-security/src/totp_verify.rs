@@ -45,7 +45,10 @@
 //!   the incremented failure count is persisted first, then
 //!   settled (reset on acceptance, kept as the single count
 //!   on rejection/replay, refunded only when verification
-//!   errored before any wrong guess could be evaluated), so
+//!   errored before any guess could be evaluated — never when
+//!   a correct code was consumed but its acceptance could not
+//!   be persisted, which is reported distinctly as consumed
+//!   but not accepted with the reservation still counted), so
 //!   a crash mid-verify cannot hand out a free guess. The
 //!   price is that a crash after reserving a would-be-correct
 //!   attempt counts it as a failure.
@@ -87,8 +90,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::totp::{TotpAccount, VerifyOutcome};
-use crate::vault::{self, UnlockedVault, VaultEntry};
+use crate::totp::{TotpAccount, TotpError, VerifyOutcome};
+use crate::vault::{self, EntryKind, UnlockedVault, VaultEntry};
 
 /// Drift window for verification: one step either side, the
 /// usual authenticator tolerance. Wider windows are a guessing
@@ -118,6 +121,23 @@ pub enum TotpVerifyOutcome {
     LockedOut { retry_after_secs: u64 },
 }
 
+fn wipe_string(text: &mut String) {
+    // SAFETY: overwriting in place; cleared immediately after
+    // and never read as UTF-8 again.
+    unsafe {
+        for b in text.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    text.clear();
+    let mut v = std::mem::take(text).into_bytes();
+    for slot in v.spare_capacity_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn replay_state_path(state_dir: &Path, entry_id: u64) -> PathBuf {
     state_dir.join(format!("totp-replay-{entry_id}.state"))
 }
@@ -130,6 +150,19 @@ fn throttle_state_path(state_dir: &Path, entry_id: u64) -> PathBuf {
 /// parameters (otpauth defaults for legacy secret-only
 /// entries). Errors never echo the secret.
 fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
+    // Only a login entry may carry a TOTP second factor; a
+    // secure note / passkey reference with a secret planted in
+    // the field must not enroll or verify as one, however it
+    // was constructed (public fields bypass `add`/`update`).
+    if entry.kind != EntryKind::Login {
+        return Err("only login entries may enroll or verify TOTP".into());
+    }
+    // The whole entry must satisfy vault validation (title/
+    // username identity shape, URL, TOTP secret/params, kind
+    // coherence, timestamps): verifying an entry the vault
+    // itself would refuse to store could bind replay/throttle
+    // state to an identity that can never be saved back.
+    entry.validate().map_err(|e| e.to_string())?;
     // Id 0 is the unassigned sentinel: every unsaved entry
     // would share the same state files.
     if entry.id == 0 {
@@ -140,12 +173,9 @@ fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
         .clone()
         .ok_or_else(|| "vault entry has no TOTP secret enrolled".to_string())?;
     let decoded = crate::totp::base32_decode(&secret_b32);
-    // Best-effort wipe of the printed-secret copy.
-    unsafe {
-        for b in secret_b32.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
+    // Best-effort wipe of the printed-secret copy, spare
+    // capacity included.
+    wipe_string(&mut secret_b32);
     let secret = decoded.map_err(|e| e.to_string())?;
     // Only an exactly-empty username falls back to the title:
     // a whitespace-only username is a distinct padded identity
@@ -410,11 +440,66 @@ pub fn enroll_entry(state_dir: &Path, entry: &VaultEntry) -> Result<(), String> 
     initialize_throttle(&account, entry.id, &throttle_path)?;
     if let Err(e) = account.initialize_replay_state(&replay_path) {
         // Do not leave a half-enrollment behind: the throttle
-        // file we just created would block a retry.
-        let _ = std::fs::remove_file(&throttle_path);
-        return Err(e.to_string());
+        // file we just created would block a retry. A cleanup
+        // failure is surfaced with the original error, never
+        // swallowed — the operator must remove the half-created
+        // throttle state by hand before retrying.
+        return Err(rollback_throttle(&throttle_path, &e.to_string()));
     }
     Ok(())
+}
+
+/// Remove the throttle file enrollment just created after a
+/// later enrollment step failed. Returns the error to report:
+/// the original failure, plus the cleanup failure when the
+/// rollback itself could not remove the file (a file already
+/// gone is a completed rollback, not a failure).
+fn rollback_throttle(throttle_path: &Path, original: &str) -> String {
+    match std::fs::remove_file(throttle_path) {
+        Ok(()) => original.to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => original.to_string(),
+        Err(e) => format!(
+            "{original}; additionally the half-created TOTP throttle state could not be \
+             removed ({e}) and will block re-enrollment — remove it manually, then retry"
+        ),
+    }
+}
+
+/// Settle a `verify_persistent` error against the reserved
+/// throttle attempt and return the error to report.
+///
+/// - `AcceptedNotPersisted`: the code matched and was
+///   consumed, only acceptance was withheld. The reservation
+///   is *not* refunded — refunding would erase the attempt
+///   accounting for a consumed correct code and hand back a
+///   free guess to whoever broke persistence. The error says
+///   distinctly that the code was consumed but not accepted.
+/// - Any other error was raised before a guess was evaluated
+///   (lock/state failures): no wrong guess was judged, so the
+///   reservation is refunded exactly as before. If the refund
+///   itself cannot be persisted, the reservation stands (fail
+///   closed) and both errors surface.
+fn settle_verify_error(
+    e: TotpError,
+    account: &TotpAccount,
+    entry_id: u64,
+    throttle_path: &Path,
+    throttle: &Throttle,
+) -> String {
+    if matches!(e, TotpError::AcceptedNotPersisted(_)) {
+        return format!(
+            "TOTP code consumed but not accepted; the reserved throttle attempt \
+             remains counted and a fresh code is required: {e}"
+        );
+    }
+    match crate::write_atomic_private(throttle_path, &encode_throttle(account, entry_id, throttle))
+    {
+        Ok(()) => e.to_string(),
+        Err(refund) => format!(
+            "{e}; additionally the reserved throttle attempt could not be \
+             refunded and remains counted: {refund}"
+        ),
+    }
 }
 
 /// Verify a user-supplied code for a vault entry. See the
@@ -449,7 +534,8 @@ pub fn verify_entry(
     // checking or consuming the code. The reservation is
     // settled below: reset on acceptance (a success never
     // counts), kept as-is on rejection/replay (counts exactly
-    // once), refunded only on a verification error.
+    // once), refunded only on a pre-evaluation verification
+    // error (never for a consumed-but-not-persisted code).
     let mut reserved = throttle;
     reserved.record_failure(now_unix);
     crate::write_atomic_private(
@@ -462,28 +548,16 @@ pub fn verify_entry(
     let outcome = match account.verify_persistent(&replay_path, code, now_unix, VERIFY_WINDOW_STEPS)
     {
         Ok(outcome) => outcome,
+        // A crash before this settlement leaves the reservation
+        // counted, which is the point of reserving first.
         Err(e) => {
-            // `verify_persistent` errors only before evaluating
-            // a guess (lock/state failures) or while persisting
-            // an acceptance it then withholds; no wrong guess
-            // was judged on this path, so refunding the
-            // reservation cannot hand one back. A crash before
-            // this refund leaves the reservation counted, which
-            // is the point of reserving first. If the refund
-            // itself cannot be persisted, the reservation
-            // stands (fail closed) and both errors surface.
-            match crate::write_atomic_private(
+            return Err(settle_verify_error(
+                e,
+                &account,
+                entry.id,
                 &throttle_path,
-                &encode_throttle(&account, entry.id, &throttle),
-            ) {
-                Ok(()) => return Err(e.to_string()),
-                Err(refund) => {
-                    return Err(format!(
-                        "{e}; additionally the reserved throttle attempt could not be \
-                             refunded and remains counted: {refund}"
-                    ))
-                }
-            }
+                &throttle,
+            ))
         }
     };
     match outcome {
@@ -498,7 +572,14 @@ pub fn verify_entry(
             crate::write_atomic_private(
                 &throttle_path,
                 &encode_throttle(&account, entry.id, &settled),
-            )?;
+            )
+            .map_err(|e| {
+                format!(
+                    "TOTP code consumed but not accepted; persisting the throttle \
+                     reset failed and the reserved throttle attempt remains counted \
+                     — a fresh code is required: {e}"
+                )
+            })?;
             Ok(TotpVerifyOutcome::Accepted)
         }
         // Rejection/replay: the persisted reservation already
@@ -1121,5 +1202,149 @@ mod proof138_tests {
             },
         );
         assert!(decode_throttle(&account, 7, &bytes).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const NOW: u64 = 1_700_000_010;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-verify-s3-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entry() -> VaultEntry {
+        let mut e = VaultEntry::new_login("Example Bank", "user@example.com", "pw", NOW);
+        e.id = 7;
+        e.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        e
+    }
+
+    #[test]
+    fn consumed_code_error_does_not_refund_throttle_but_pre_evaluation_does() {
+        let dir = temp_dir("refund");
+        let e = entry();
+        enroll_entry(&dir, &e).unwrap();
+        let account = account_for_entry(&e).unwrap();
+        let throttle_path = throttle_state_path(&dir, e.id);
+        // Simulate the persisted reservation for one attempt.
+        let reserved = Throttle {
+            consecutive_failures: 1,
+            locked_until_unix: None,
+        };
+        crate::write_atomic_private(&throttle_path, &encode_throttle(&account, e.id, &reserved))
+            .unwrap();
+        let original = Throttle::default();
+        // Accepted-but-not-persisted: no refund, distinct error.
+        let err = settle_verify_error(
+            TotpError::AcceptedNotPersisted("disk full".into()),
+            &account,
+            e.id,
+            &throttle_path,
+            &original,
+        );
+        assert!(err.contains("consumed but not accepted"), "{err}");
+        assert!(err.contains("remains counted"), "{err}");
+        assert_eq!(
+            load_throttle(&account, e.id, &throttle_path)
+                .unwrap()
+                .consecutive_failures,
+            1,
+            "consumed code must not refund the reservation"
+        );
+        // Pre-evaluation error: refund behavior unchanged.
+        let err = settle_verify_error(
+            TotpError::ReplayState("corrupt".into()),
+            &account,
+            e.id,
+            &throttle_path,
+            &original,
+        );
+        assert!(err.contains("corrupt"), "{err}");
+        assert_eq!(
+            load_throttle(&account, e.id, &throttle_path)
+                .unwrap()
+                .consecutive_failures,
+            0,
+            "pre-evaluation error still refunds"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enroll_replay_failure_rolls_back_throttle_and_retry_works() {
+        let dir = temp_dir("enroll-rollback");
+        let e = entry();
+        // A pre-existing replay file makes the second enroll
+        // step fail after the throttle file was created.
+        let replay_path = replay_state_path(&dir, e.id);
+        std::fs::write(&replay_path, b"garbage\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&replay_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(enroll_entry(&dir, &e).is_err());
+        assert!(
+            !throttle_state_path(&dir, e.id).exists(),
+            "half-enrollment throttle file left behind"
+        );
+        assert_eq!(std::fs::read(&replay_path).unwrap(), b"garbage\n");
+        // Retry after removing the blocker enrolls cleanly.
+        std::fs::remove_file(&replay_path).unwrap();
+        enroll_entry(&dir, &e).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enroll_rollback_cleanup_failure_is_surfaced() {
+        let dir = temp_dir("rollback-cleanup");
+        // A non-empty directory at the throttle path makes
+        // remove_file fail even for root (permission bits do
+        // not stop uid 0).
+        let throttle_path = dir.join("throttle.state");
+        std::fs::create_dir_all(&throttle_path).unwrap();
+        std::fs::write(throttle_path.join("child"), b"x").unwrap();
+        let err = rollback_throttle(&throttle_path, "original failure");
+        assert!(err.contains("original failure"), "{err}");
+        assert!(err.contains("could not be"), "{err}");
+        assert!(err.contains("manually"), "{err}");
+        assert!(throttle_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_for_entry_requires_login_kind_and_valid_entry() {
+        let dir = temp_dir("kind-validate");
+        for kind in [EntryKind::SecureNote, EntryKind::PasskeyReference] {
+            let mut e = entry();
+            e.kind = kind;
+            e.secret = String::new();
+            let err = enroll_entry(&dir, &e).unwrap_err();
+            assert!(err.contains("only login"), "{kind:?}: {err}");
+            assert!(!replay_state_path(&dir, e.id).exists());
+        }
+        // Invalid entry (dangerous URL) refuses before state.
+        let mut e = entry();
+        e.url = "javascript:alert(1)".into();
+        assert!(enroll_entry(&dir, &e).is_err());
+        assert!(!replay_state_path(&dir, e.id).exists());
+        // Padded identity refuses instead of binding trimmed.
+        let mut e = entry();
+        e.title = "Example Bank ".into();
+        assert!(enroll_entry(&dir, &e).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

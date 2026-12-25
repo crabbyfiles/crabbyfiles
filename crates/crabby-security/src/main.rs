@@ -73,6 +73,11 @@ impl Text {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
+                // Bounded cache: hostile text (paths, evidence)
+                // must not grow glyph memory without limit.
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
                 cache.insert(key, (font.rasterize(gid, ds), adv));
@@ -200,7 +205,10 @@ enum Dialog {
         title: String,
         body: String,
     },
-    ConfirmGrant(AgentScope),
+    /// Write-scope grant confirmation, expiring 120 seconds
+    /// after it was opened (unix seconds): a dialog left open
+    /// must not become a standing approval.
+    ConfirmGrant(AgentScope, u64),
     /// In-window TOTP enroll/verify entry (see `totp_gui`):
     /// masked fields, wiped on submit/cancel/drop, verified
     /// through the same core as the headless path.
@@ -240,9 +248,36 @@ struct App {
     /// file exists there. Header only: no password is asked for
     /// and nothing is decrypted to show this page.
     vault_header: Option<Result<vault::VaultHeader, String>>,
+    /// Persisted state failed verification at load (or on a
+    /// refresh reload): the vault page must not claim "no vault
+    /// yet" or offer Create over state it could not read.
+    state_load_failed: bool,
+    /// In-memory state has changes that are not durably saved
+    /// (a persist failed, or session-only). `refresh` only
+    /// reloads persisted state when this is false, so a reload
+    /// can never discard unsaved mutations.
+    state_dirty: bool,
     /// Last password from the generator card (in memory only,
-    /// never persisted).
+    /// never persisted), and when it was generated (unix
+    /// seconds) for the 120-second auto-wipe.
     generated_password: Option<String>,
+    generated_password_at: Option<u64>,
+    /// Armed quarantine: (path, sha256, size, expiry unix).
+    /// The first Quarantine click arms for 120 seconds showing
+    /// the path; only a second click on the same unchanged
+    /// file inside the window moves it.
+    quarantine_arm: Option<(std::path::PathBuf, String, u64, u64)>,
+    /// Held-entry count maintained on mutation, so redraws do
+    /// not rescan the registry.
+    held_count: usize,
+    /// Audit chain verification cached by (entry count, head
+    /// hash): verifying is O(n) hashes and must not run per
+    /// redraw.
+    audit_verify_cache: RefCell<Option<(usize, String, bool)>>,
+    /// Generation fingerprint of the persisted state as loaded
+    /// (or last saved by this window): save refuses if another
+    /// writer changed the on-disk generation since.
+    loaded_fingerprint: Option<String>,
 }
 
 /// Read only the sealed vault header from the state dir, if a
@@ -286,24 +321,31 @@ impl App {
         // registry and the hash-chained audit log survive restarts.
         // A verification failure keeps the app session-only and
         // says so; it never silently resets the evidence.
-        let (state, state_dir, load_note) = match state_dir() {
+        let (state, state_dir, load_note, state_load_failed) = match state_dir() {
             Some(dir) => match PersistedState::load(&dir) {
-                Ok(state) => (state, Some(dir), None),
+                Ok(state) => (state, Some(dir), None, false),
                 Err(e) => (
                     PersistedState::default(),
                     None,
                     Some(format!(
                         "Saved security state failed verification ({e}); running session-only, nothing overwritten."
                     )),
+                    true,
                 ),
             },
             None => (
                 PersistedState::default(),
                 None,
                 Some("No state directory found; running session-only.".into()),
+                false,
             ),
         };
-        let report = probe_all(&state.policy, &engine);
+        let agent_api_enabled = state
+            .privacy
+            .get("agent-api")
+            .map(|t| t.enabled)
+            .unwrap_or(false);
+        let report = probe_all_with_agent_api(&state.policy, &engine, agent_api_enabled);
         let mut audit = state.audit;
         audit.append_local(
             "security.center.opened",
@@ -311,7 +353,13 @@ impl App {
             "session audit started; agent scopes deny-by-default unless granted",
         );
         let vault_header = read_vault_header(state_dir.as_deref());
-        Self {
+        let held_count = state
+            .quarantine
+            .entries
+            .iter()
+            .filter(|e| e.state == QuarantineState::Held)
+            .count();
+        let mut app = Self {
             theme,
             locale: Locale::from_env(),
             a11y: SuiteA11y::load(),
@@ -332,29 +380,164 @@ impl App {
             dialog: None,
             state_dir,
             vault_header,
+            state_load_failed,
+            state_dirty: false,
             generated_password: None,
+            generated_password_at: None,
+            quarantine_arm: None,
+            held_count,
+            audit_verify_cache: RefCell::new(None),
+            loaded_fingerprint: state.loaded_fingerprint.clone(),
+        };
+        // Persist the session-open audit entry immediately: a
+        // crash before the first mutation must not leave the
+        // session unrecorded. Failure is surfaced in the
+        // status line by persist() and marks the state dirty
+        // (so refresh will not reload over it).
+        if app.state_dir.is_some() {
+            app.persist();
+        } else {
+            app.state_dirty = true;
         }
+        app
+    }
+    fn clear_generated_password(&mut self) {
+        if let Some(mut old) = self.generated_password.take() {
+            wipe_string(&mut old);
+        }
+        self.generated_password_at = None;
+    }
+    /// Open a dialog: any generated password on screen is
+    /// wiped first, so a modal never leaves it displayed
+    /// behind/above the dialog.
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.clear_generated_password();
+        self.dialog = Some(dialog);
+    }
+    /// Switch pages: leaving the vault page wipes the generated
+    /// password; leaving the scan page disarms quarantine.
+    fn set_page(&mut self, page: Page) {
+        if page != self.page {
+            self.clear_generated_password();
+            self.quarantine_arm = None;
+            self.page = page;
+        }
+    }
+    fn recount_held(&mut self) {
+        self.held_count = self
+            .quarantine
+            .entries
+            .iter()
+            .filter(|e| e.state == QuarantineState::Held)
+            .count();
+    }
+    /// Audit chain validity, cached by (len, head hash).
+    fn audit_chain_valid(&self) -> bool {
+        let len = self.audit.entries().len();
+        let head = self
+            .audit
+            .entries()
+            .last()
+            .map(|e| e.hash.clone())
+            .unwrap_or_else(|| "genesis".into());
+        if let Some((cached_len, cached_head, valid)) = &*self.audit_verify_cache.borrow() {
+            if *cached_len == len && *cached_head == head {
+                return *valid;
+            }
+        }
+        let valid = self.audit.verify().is_ok();
+        *self.audit_verify_cache.borrow_mut() = Some((len, head, valid));
+        valid
+    }
+    /// Wipe the generated password 120 seconds after it was
+    /// generated, even if the vault page sits untouched.
+    fn password_tick(&mut self) -> bool {
+        if let Some(at) = self.generated_password_at {
+            if now_unix() >= at.saturating_add(120) {
+                self.clear_generated_password();
+                self.status =
+                    "Generated password wiped after 120 seconds. Generate a new one if needed."
+                        .into();
+                return true;
+            }
+        }
+        false
     }
     /// Persist privacy/policy/quarantine/audit after a mutation.
     /// Failure is surfaced in the status line, never swallowed.
-    fn persist(&mut self) {
+    /// Returns whether the state is durably saved. Failure is
+    /// surfaced in the status line and marks the state dirty.
+    fn persist(&mut self) -> bool {
         let Some(dir) = self.state_dir.clone() else {
-            return;
+            self.state_dirty = true;
+            return false;
         };
         let state = PersistedState {
             privacy: self.privacy.clone(),
             policy: self.policy.clone(),
             quarantine: self.quarantine.clone(),
             audit: self.audit.clone(),
+            loaded_fingerprint: self.loaded_fingerprint.clone(),
         };
-        if let Err(e) = state.save(&dir) {
-            self.status = format!("Could not save security state: {e}");
+        match state.save(&dir) {
+            Ok(()) => {
+                // Adopt the generation just written (covers the
+                // legacy first-save case where no fingerprint was
+                // loaded) so the next save is stale-checked
+                // against it.
+                if let Ok(saved) = PersistedState::load(&dir) {
+                    self.loaded_fingerprint = saved.loaded_fingerprint;
+                }
+                self.state_dirty = false;
+                true
+            }
+            Err(e) => {
+                self.state_dirty = true;
+                self.status = format!("Could not save security state: {e}");
+                false
+            }
         }
     }
     fn refresh(&mut self) {
+        // Reload persisted state (policy/privacy/quarantine/
+        // audit/vault header) when clean, so changes saved by
+        // another window are picked up instead of being
+        // overwritten by this window's stale copy on its next
+        // persist. Dirty state (unsaved mutations) is never
+        // reloaded over.
+        let mut note = None;
+        if let Some(dir) = self.state_dir.clone() {
+            if !self.state_dirty && self.dialog.is_none() {
+                match PersistedState::load(&dir) {
+                    Ok(state) => {
+                        self.loaded_fingerprint = state.loaded_fingerprint.clone();
+                        self.policy = state.policy;
+                        self.privacy = state.privacy;
+                        self.quarantine = state.quarantine;
+                        self.audit = state.audit;
+                        self.recount_held();
+                        *self.audit_verify_cache.borrow_mut() = None;
+                        self.quarantine_arm = None;
+                        self.vault_header = read_vault_header(Some(&dir));
+                    }
+                    Err(e) => {
+                        // Same contract as startup: session-only,
+                        // overwrite nothing.
+                        self.state_load_failed = true;
+                        self.state_dir = None;
+                        self.state_dirty = true;
+                        note = Some(format!(
+                            "Saved security state failed verification on refresh ({e}); running session-only, nothing overwritten."
+                        ));
+                    }
+                }
+            }
+        }
         self.engine = detect_scan_engine();
-        self.report = probe_all(&self.policy, &self.engine);
-        self.status = "Re-checked. Probes are read-only; nothing was changed.".into();
+        self.report =
+            probe_all_with_agent_api(&self.policy, &self.engine, self.agent_api_enabled());
+        self.status =
+            note.unwrap_or_else(|| "Re-checked. Probes are read-only; nothing was changed.".into());
     }
     fn agent_api_enabled(&self) -> bool {
         self.privacy
@@ -363,6 +546,7 @@ impl App {
             .unwrap_or(false)
     }
     fn hash_self(&mut self, scan: bool) {
+        self.quarantine_arm = None;
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -400,7 +584,8 @@ impl App {
         }
     }
     fn scan_dropped(&mut self, path: std::path::PathBuf) {
-        self.page = Page::Scan;
+        self.set_page(Page::Scan);
+        self.quarantine_arm = None;
         match scan_file(&path, &self.engine) {
             Ok(r) => {
                 self.audit.append_local(
@@ -413,6 +598,161 @@ impl App {
                 self.persist();
             }
             Err(e) => self.status = e,
+        }
+    }
+    /// Quarantine button: two-step arm (120s, path shown),
+    /// re-hash compared against the last scan before any move,
+    /// own executable refused. Persist ordering: the intent
+    /// audit entry is persisted BEFORE the move (a save failure
+    /// refuses the move); after the move the registry+audit
+    /// persist is retried once and a failure is surfaced
+    /// prominently. Residual: a crash between the move and the
+    /// post-move save leaves held bytes in the quarantine
+    /// directory with an intent audit entry (path+hash) but no
+    /// registry entry — an orphan to recover manually, never
+    /// silently deleted.
+    fn quarantine_last_scan(&mut self) {
+        let Some(r) = &self.last_scan else {
+            return;
+        };
+        let (path, expected_hash, expected_size) =
+            (r.hash.path.clone(), r.hash.sha256.clone(), r.hash.size);
+        // Never quarantine our own executable (Hash/Scan this
+        // app makes it the tempting last_scan target).
+        if let Ok(exe) = std::env::current_exe() {
+            let same = path == exe
+                || std::fs::canonicalize(&path)
+                    .ok()
+                    .zip(std::fs::canonicalize(&exe).ok())
+                    .is_some_and(|(a, b)| a == b);
+            if same {
+                self.quarantine_arm = None;
+                self.open_dialog(Dialog::Info {
+                    title: "Quarantine refused".into(),
+                    body: "That is this app's own executable; quarantining it would break the Security Center. Drop a different file to quarantine it.".into(),
+                });
+                return;
+            }
+        }
+        let Some(dir) = self
+            .state_dir
+            .as_deref()
+            .map(PersistedState::quarantine_dir)
+        else {
+            self.open_dialog(Dialog::Info {
+                title: "Quarantine unavailable".into(),
+                body: "No private state directory is available, so quarantined files have nowhere safe to be held. Crabby will not use a shared temporary directory for malware bytes.".into(),
+            });
+            return;
+        };
+        // Re-hash and compare: the file checked is the file
+        // moved, or nothing moves.
+        match hash_file(&path) {
+            Ok(h) if h.sha256 == expected_hash && h.size == expected_size => {}
+            Ok(_) => {
+                self.quarantine_arm = None;
+                self.last_scan = None;
+                self.status = format!(
+                    "{} changed since it was checked; nothing was quarantined. Check it again first.",
+                    sanitize_display(&path.to_string_lossy(), 256)
+                );
+                return;
+            }
+            Err(e) => {
+                self.quarantine_arm = None;
+                self.status = e;
+                return;
+            }
+        }
+        let now = now_unix();
+        let armed = self
+            .quarantine_arm
+            .as_ref()
+            .is_some_and(|(p, h, size, expiry)| {
+                *p == path && *h == expected_hash && *size == expected_size && now < *expiry
+            });
+        if !armed {
+            self.quarantine_arm = Some((
+                path.clone(),
+                expected_hash.clone(),
+                expected_size,
+                now + 120,
+            ));
+            self.status = format!(
+                "Click Confirm quarantine within 120 seconds to quarantine {} (SHA-256 {}).",
+                sanitize_display(&path.to_string_lossy(), 256),
+                short_hash(&expected_hash)
+            );
+            return;
+        }
+        self.quarantine_arm = None;
+        if self.audit.entries().len() >= MAX_AUDIT_ENTRIES {
+            self.open_dialog(Dialog::Info {
+                title: "Quarantine refused".into(),
+                body: "The audit log is full, so this quarantine could not be recorded; nothing was moved.".into(),
+            });
+            return;
+        }
+        self.audit.append_local(
+            "security.quarantine.intent",
+            &path.to_string_lossy(),
+            &format!("sha256 {expected_hash} size {expected_size}"),
+        );
+        if !self.persist() {
+            let why = self.status.clone();
+            self.open_dialog(Dialog::Info {
+                title: "Quarantine refused".into(),
+                body: format!(
+                    "Security state could not be saved before the move, so the file was not quarantined. {why}"
+                ),
+            });
+            return;
+        }
+        match self
+            .quarantine
+            .quarantine_file(&path, &dir, "quarantined from Security Center")
+        {
+            Ok(id) => {
+                self.recount_held();
+                self.audit.append_local(
+                    "security.quarantine.add",
+                    &path.to_string_lossy(),
+                    &format!("entry {id}"),
+                );
+                self.status = format!(
+                    "Quarantined as entry {id} in {}.",
+                    sanitize_display(&dir.to_string_lossy(), 256)
+                );
+                if !self.persist() && !self.persist() {
+                    // Registry re-save attempted; surface the
+                    // residual prominently (see method doc).
+                    let why = self.status.clone();
+                    self.status = format!(
+                        "WARNING: quarantined as entry {id} but the registry save failed; the file is held in {} and may be orphaned on restart. {why}",
+                        sanitize_display(&dir.to_string_lossy(), 256)
+                    );
+                    self.open_dialog(Dialog::Info {
+                        title: "Quarantined, but registry save failed".into(),
+                        body: format!(
+                            "The file was moved into quarantine as entry {id} ({}), but saving the quarantine registry failed twice, so a restart may not list it. Do not delete the quarantine directory; the intent and hash are in the audit log. {why}",
+                            sanitize_display(&dir.to_string_lossy(), 256)
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                // Some errors record an entry first (original
+                // could not be removed, sync failure): persist
+                // whatever registry state resulted.
+                self.recount_held();
+                self.audit
+                    .append_local("security.quarantine.failed", &path.to_string_lossy(), &e);
+                self.persist();
+                self.open_dialog(Dialog::Info {
+                    title: "Quarantine refused".into(),
+                    body: e,
+                });
+            }
         }
     }
     fn toggle_privacy(&mut self, id: &'static str) {
@@ -438,12 +778,16 @@ impl App {
                     )
                 };
                 if id == "agent-api" {
-                    self.report = probe_all(&self.policy, &self.engine);
+                    self.report = probe_all_with_agent_api(
+                        &self.policy,
+                        &self.engine,
+                        self.agent_api_enabled(),
+                    );
                 }
                 self.persist();
             }
             Err(e) => {
-                self.dialog = Some(Dialog::Info {
+                self.open_dialog(Dialog::Info {
                     title: "Locked setting".into(),
                     body: e,
                 });
@@ -451,17 +795,31 @@ impl App {
         }
     }
     fn toggle_scope(&mut self, scope: AgentScope) {
-        if self.policy.is_granted(scope) {
+        // Non-delegable scope: explain in the status line; no
+        // confirmation dialog for something that can never be
+        // granted.
+        if !scope.delegable() {
+            self.status = format!(
+                "{} ({}) can never be delegated to an agent; it stays under your direct control.",
+                scope.label(),
+                scope.id()
+            );
+            return;
+        }
+        let now = now_unix() as i64;
+        if self.policy.is_granted_at(scope, now) {
             let _ = self.policy.set_granted(scope, false);
             self.audit
                 .append_local("security.permissions.revoke", scope.id(), "revoked by user");
             self.status = format!("Revoked agent scope {}.", scope.id());
-            self.report = probe_all(&self.policy, &self.engine);
+            self.report =
+                probe_all_with_agent_api(&self.policy, &self.engine, self.agent_api_enabled());
             self.persist();
         } else if scope.is_write() {
-            // Granting write access always goes through an opaque
-            // confirmation dialog first.
-            self.dialog = Some(Dialog::ConfirmGrant(scope));
+            // Granting (or re-granting an expired) write access
+            // always goes through an opaque confirmation dialog
+            // first, expiring in 120 seconds.
+            self.open_dialog(Dialog::ConfirmGrant(scope, now_unix() + 120));
         } else {
             match self.policy.set_granted(scope, true) {
                 Ok(()) => {
@@ -474,15 +832,17 @@ impl App {
                         "Granted {}. It takes effect only while the Agent API privacy toggle is on.",
                         scope.id()
                     );
-                    self.report = probe_all(&self.policy, &self.engine);
+                    self.report = probe_all_with_agent_api(
+                        &self.policy,
+                        &self.engine,
+                        self.agent_api_enabled(),
+                    );
                     self.persist();
                 }
-                Err(e) => {
-                    self.dialog = Some(Dialog::Info {
-                        title: "Cannot grant".into(),
-                        body: e,
-                    })
-                }
+                Err(e) => self.open_dialog(Dialog::Info {
+                    title: "Cannot grant".into(),
+                    body: e,
+                }),
             }
         }
     }
@@ -509,8 +869,8 @@ impl App {
             &entry_label,
             message.audit_label(),
         );
-        self.persist();
         self.status = totp_message_text(&message);
+        self.persist();
         if message.is_success() {
             self.dialog = None;
         }
@@ -537,8 +897,8 @@ impl App {
             "vault",
             message.audit_label(),
         );
-        self.persist();
         self.status = vault_message_text(&message);
+        self.persist();
         if message.is_success() {
             self.vault_header = read_vault_header(self.state_dir.as_deref());
         }
@@ -573,8 +933,8 @@ impl App {
             &target,
             message.audit_label(),
         );
-        self.persist();
         self.status = vault_message_text(&message);
+        self.persist();
         if message.is_success() {
             self.vault_header = read_vault_header(self.state_dir.as_deref());
         }
@@ -602,8 +962,8 @@ impl App {
                 &format!("entry {id}"),
                 message.audit_label(),
             );
-            self.persist();
             self.status = vault_message_text(&message);
+            self.persist();
         }
     }
     fn begin_edit_vault_entry(&mut self) {
@@ -633,8 +993,8 @@ impl App {
             .unwrap_or_else(|| "vault".into());
         self.audit
             .append_local("security.vault.delete", &target, message.audit_label());
-        self.persist();
         self.status = vault_message_text(&message);
+        self.persist();
         if message.is_success()
             || !matches!(&self.dialog, Some(Dialog::Vault(f)) if f.is_unlocked())
         {
@@ -648,6 +1008,14 @@ impl App {
     /// redraws). Auto-lock keeps the dialog open as a fresh
     /// unlock form; both events audit fixed labels only.
     fn vault_tick(&mut self) -> bool {
+        if let Some(Dialog::Totp(form)) = &mut self.dialog {
+            if form.tick(now_unix()) {
+                self.status =
+                    "Typed authenticator secrets expired after 120 seconds and were wiped.".into();
+                return true;
+            }
+            return false;
+        }
         let Some(Dialog::Vault(form)) = &mut self.dialog else {
             return false;
         };
@@ -669,8 +1037,8 @@ impl App {
             }
             _ => {}
         }
-        self.persist();
         self.status = vault_message_text(&message);
+        self.persist();
         true
     }
     /// Lock the open vault and close its dialog. Dropping the
@@ -683,13 +1051,20 @@ impl App {
         let message = form.lock();
         self.audit
             .append_local("security.vault.lock", "vault", message.audit_label());
-        self.persist();
         self.status = vault_message_text(&message);
+        self.persist();
         self.dialog = None;
         self.vault_header = read_vault_header(self.state_dir.as_deref());
     }
     fn confirm_dialog(&mut self) {
-        if let Some(Dialog::ConfirmGrant(scope)) = self.dialog.take() {
+        if let Some(Dialog::ConfirmGrant(scope, expires_at)) = self.dialog.take() {
+            if now_unix() >= expires_at {
+                self.status = format!(
+                    "Grant confirmation for {} expired after 120 seconds; nothing was granted. Click the scope again to retry.",
+                    scope.id()
+                );
+                return;
+            }
             match self.policy.set_granted(scope, true) {
                 Ok(()) => {
                     self.audit.append_local(
@@ -701,7 +1076,11 @@ impl App {
                         "Granted write scope {}. Each agent action still needs your confirmation.",
                         scope.id()
                     );
-                    self.report = probe_all(&self.policy, &self.engine);
+                    self.report = probe_all_with_agent_api(
+                        &self.policy,
+                        &self.engine,
+                        self.agent_api_enabled(),
+                    );
                     self.persist();
                 }
                 Err(e) => self.status = e,
@@ -1365,14 +1744,23 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
                 "scan:scan",
                 HitMeta::button("Scan this app").disabled(!app.engine.is_available()),
             );
+            let armed = app
+                .quarantine_arm
+                .as_ref()
+                .is_some_and(|(_, _, _, expiry)| now_unix() < *expiry);
             app.hits.push_semantic(
                 sl.quarantine_btn,
                 "scan:quarantine",
-                HitMeta::button("Quarantine last file").disabled(app.last_scan.is_none()),
+                HitMeta::button(if armed {
+                    "Confirm quarantine"
+                } else {
+                    "Quarantine checked file"
+                })
+                .disabled(app.last_scan.is_none()),
             );
         }
         Page::Privacy => {
-            for (i, tog) in app.privacy.toggles.iter().enumerate() {
+            for (i, tog) in app.privacy.toggles().iter().enumerate() {
                 app.hits.push_semantic(
                     privacy_row(&l, i),
                     format!("privacy:{}", tog.id),
@@ -1381,25 +1769,35 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
             }
         }
         Page::Agent => {
-            for (i, perm) in app.policy.permissions.iter().enumerate() {
+            // Rows from AgentScope::ALL, expiry-aware checked.
+            let now = now_unix() as i64;
+            for (i, scope) in AgentScope::ALL.into_iter().enumerate() {
+                let perm = app.policy.permission(scope);
+                let expired = perm.map(|p| p.is_expired_at(now)).unwrap_or(false);
                 app.hits.push_semantic(
                     agent_scope_row(&l, i),
-                    format!("scope:{}", perm.scope.id()),
-                    HitMeta::button(perm.scope.label()).checked(perm.granted),
+                    format!("scope:{}", scope.id()),
+                    HitMeta::button(if expired {
+                        format!("{} (expired)", scope.label())
+                    } else {
+                        scope.label().to_string()
+                    })
+                    .checked(app.policy.is_granted_at(scope, now)),
                 );
             }
         }
         Page::Vault => {
             let vl = vault_layout(&l);
+            let vault_unavailable = app.state_load_failed || app.state_dir.is_none();
             app.hits.push_semantic(
                 vl.create_btn,
                 "vault:create",
-                HitMeta::button("Create vault"),
+                HitMeta::button("Create vault").disabled(vault_unavailable),
             );
             app.hits.push_semantic(
                 vl.unlock_btn,
                 "vault:unlock",
-                HitMeta::button("Unlock vault"),
+                HitMeta::button("Unlock vault").disabled(vault_unavailable),
             );
             app.hits.push_semantic(
                 vl.totp_enroll_btn,
@@ -1440,7 +1838,35 @@ fn activate_a11y(app: &mut App, id: &str, w: f32, h: f32) {
     }
 }
 
+/// Minimum window size the layout supports. Below it, draw a
+/// warning and ignore clicks instead of rendering overlapping
+/// controls that can be mis-clicked.
+const MIN_WINDOW_W: f32 = 1000.0;
+const MIN_WINDOW_H: f32 = 720.0;
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    if w < MIN_WINDOW_W || h < MIN_WINDOW_H {
+        app.hits.clear();
+        app.a11y.sync_hits(&app.hits);
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        suite::draw_background(
+            &mut p,
+            w,
+            h,
+            app.theme.kind,
+            &suite::palette(app.theme.kind),
+        );
+        text.draw_center(
+            &mut p,
+            "Window too small — enlarge it to use Crabby Security Center safely.",
+            w / 2.0,
+            h / 2.0,
+            15.0,
+            app.theme.text,
+        );
+        return;
+    }
     register_a11y(app, w, h);
     let t = &app.theme;
     let l = layout(w, h);
@@ -1585,7 +2011,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Footer status.
     text.draw(
         &mut p,
-        &text.fit(&app.status, 12.5, l.footer.width()),
+        &text.fit(&sanitize_display(&app.status, 512), 12.5, l.footer.width()),
         l.footer.x(),
         l.footer.center().y + 4.0,
         12.5,
@@ -1601,8 +2027,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.a11y.draw_focus_ring(&mut p, &pal);
     if app.status != app.last_announced {
         let at_ms = now_unix().saturating_mul(1000);
-        app.a11y
-            .announce(app.status.clone(), LiveRegion::Polite, at_ms);
+        app.a11y.announce(
+            sanitize_display(&app.status, 512),
+            LiveRegion::Polite,
+            at_ms,
+        );
         app.last_announced = app.status.clone();
     }
 }
@@ -1785,11 +2214,22 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             (15.0, 12.5, -6.0, 14.0)
         };
-        text.draw(p, &check.title, tx, cy + title_dy, title_size, t.text);
+        text.draw(
+            p,
+            &sanitize_display(&check.title, 256),
+            tx,
+            cy + title_dy,
+            title_size,
+            t.text,
+        );
         let detail_w = list.width() - 76.0 - 190.0;
         text.draw(
             p,
-            &text.fit(&check.detail, detail_size, detail_w),
+            &text.fit(
+                &sanitize_display(&check.detail, 1024),
+                detail_size,
+                detail_w,
+            ),
             tx,
             cy + detail_dy,
             detail_size,
@@ -1891,7 +2331,11 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Some(r) => {
             text.draw(
                 p,
-                &text.fit(&r.hash.path.to_string_lossy(), 13.0, actions.width() - 40.0),
+                &text.fit(
+                    &sanitize_display(&r.hash.path.to_string_lossy(), 512),
+                    13.0,
+                    actions.width() - 40.0,
+                ),
                 actions.x() + 20.0,
                 actions.y() + 86.0,
                 13.0,
@@ -1931,13 +2375,21 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         true,
         app.engine.is_available(),
     );
+    let armed = app
+        .quarantine_arm
+        .as_ref()
+        .is_some_and(|(_, _, _, expiry)| now_unix() < *expiry);
     button(
         app,
         text,
         p,
         sl.quarantine_btn,
-        "Quarantine checked file",
-        false,
+        if armed {
+            "Confirm quarantine"
+        } else {
+            "Quarantine checked file"
+        },
+        armed,
         app.last_scan.is_some(),
     );
 
@@ -1947,14 +2399,10 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     pill(
         text,
         p,
-        &format!("{} held", app.quarantine.held().len()),
+        &format!("{} held", app.held_count),
         q.right() - 20.0,
         q.y() + 28.0,
-        if app.quarantine.held().is_empty() {
-            GREY
-        } else {
-            AMBER
-        },
+        if app.held_count == 0 { GREY } else { AMBER },
     );
     if app.quarantine.entries.is_empty() {
         text.draw(
@@ -2006,11 +2454,14 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 &text.fit(
-                    &format!(
-                        "{} · {} · {}",
-                        e.original_path.display(),
-                        short_hash(&e.sha256),
-                        e.state.label()
+                    &sanitize_display(
+                        &format!(
+                            "{} · {} · {}",
+                            e.original_path.display(),
+                            short_hash(&e.sha256),
+                            e.state.label()
+                        ),
+                        512,
                     ),
                     13.0,
                     q.width() - 80.0,
@@ -2035,7 +2486,7 @@ fn privacy_row(l: &Layout, i: usize) -> Rect {
 
 fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
-    for (i, tog) in app.privacy.toggles.iter().enumerate() {
+    for (i, tog) in app.privacy.toggles().iter().enumerate() {
         let r = privacy_row(l, i);
         panel(app, p, r, t.radius_md);
         text.draw(p, tog.label, r.x() + 20.0, r.y() + 28.0, 15.0, t.text);
@@ -2134,23 +2585,21 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
-    for (i, perm) in app.policy.permissions.iter().enumerate() {
+    let now = now_unix() as i64;
+    for (i, scope) in AgentScope::ALL.into_iter().enumerate() {
         let r = agent_scope_row(l, i);
         panel(app, p, r, t.radius_md);
-        text.draw(
-            p,
-            perm.scope.label(),
-            r.x() + 16.0,
-            r.y() + 24.0,
-            14.0,
-            t.text,
-        );
+        text.draw(p, scope.label(), r.x() + 16.0, r.y() + 24.0, 14.0, t.text);
+        let perm = app.policy.permission(scope);
+        let expired = perm.map(|p| p.is_expired_at(now)).unwrap_or(false);
         let meta = format!(
             "{}{}",
-            perm.scope.id(),
-            if !perm.scope.delegable() {
+            scope.id(),
+            if !scope.delegable() {
                 " · never delegable"
-            } else if perm.scope.is_write() {
+            } else if expired {
+                " · expired — click to re-grant"
+            } else if scope.is_write() {
                 " · write, confirms each time"
             } else {
                 " · read-only"
@@ -2161,8 +2610,8 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             r.right() - 16.0,
             r.center().y,
-            perm.granted,
-            !perm.scope.delegable(),
+            app.policy.is_granted_at(scope, now),
+            !scope.delegable() || expired,
             if t.is_glass() { BRAND } else { t.accent },
             if t.is_glass() {
                 Color::rgb(0x2c, 0x44, 0x63)
@@ -2176,7 +2625,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let ax = c.x() + 486.0;
     let audit = Rect::new(ax, 212.0, c.right() - ax, 58.0 * 7.0 - 8.0);
     panel(app, p, audit, t.radius_md);
-    let valid = app.audit.verify().is_ok();
+    let valid = app.audit_chain_valid();
     pill(
         text,
         p,
@@ -2223,7 +2672,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             &text.fit(
-                &format!("#{} {} · {}", e.seq, e.actor, e.action),
+                &sanitize_display(&format!("#{} {} · {}", e.seq, e.actor, e.action), 256),
                 12.5,
                 audit.width() - 60.0,
             ),
@@ -2235,7 +2684,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             &text.fit(
-                &format!("{} · {}", e.decision, e.detail),
+                &sanitize_display(&format!("{} · {}", e.decision, e.detail), 512),
                 11.5,
                 audit.width() - 60.0,
             ),
@@ -2531,8 +2980,14 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text,
     );
     let vault_open = matches!(&app.dialog, Some(Dialog::Vault(form)) if form.is_unlocked());
+    // State load failure (or no state directory) is not "no
+    // vault yet": the vault may exist in state we could not
+    // read, and Create must not be offered over it.
+    let vault_unavailable = app.state_load_failed || app.state_dir.is_none();
     let (pill_label, pill_color) = if vault_open {
         ("Unlocked", GREEN)
+    } else if vault_unavailable {
+        ("State unavailable", RED)
     } else {
         match &app.vault_header {
             Some(Ok(_)) => ("Locked", AMBER),
@@ -2548,7 +3003,10 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card.y() + 32.0,
         pill_color,
     );
-    let body = match &app.vault_header {
+    let body = if vault_unavailable {
+        "Saved security state could not be loaded (or no state directory is available), so whether a vault exists here is unknown. Creating a vault is disabled until the state problem is resolved; nothing has been overwritten.".to_string()
+    } else {
+        match &app.vault_header {
         Some(Ok(header)) => format!(
             "A sealed vault file exists in the Security Center state folder ({}). Unlock it here to add, reveal, edit or delete entries; secrets stay masked unless you reveal one for 15 seconds, and there is no export. Key derivation: {}.{}",
             human_bytes(header.file_len as u64),
@@ -2562,7 +3020,8 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Some(Err(e)) => format!(
             "A vault file exists but its header could not be read ({e}). It was left untouched; investigate before creating a new vault over it."
         ),
-        None => "No vault file exists yet. Create one here: entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
+            None => "No vault file exists yet. Create one here: entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
+        }
     };
     for (i, line) in text
         .wrap(&body, 13.0, card.width() - 96.0, 3)
@@ -2600,8 +3059,8 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         vl.create_btn,
         tr(app.locale, "vault.create"),
-        !has_vault,
-        true,
+        !has_vault && !vault_unavailable,
+        !vault_unavailable,
     );
     button(
         app,
@@ -2610,7 +3069,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         vl.unlock_btn,
         tr(app.locale, "vault.unlock"),
         has_vault,
-        true,
+        !vault_unavailable,
     );
     text.draw(
         p,
@@ -3316,10 +3775,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(d, 16.0, 1.0, t.border);
     let (title, body, confirm_label) = match &app.dialog {
         Some(Dialog::Info { title, body }) => (title.clone(), body.clone(), "Got it"),
-        Some(Dialog::ConfirmGrant(scope)) => (
+        Some(Dialog::ConfirmGrant(scope, _expires_at)) => (
             format!("Grant {}?", scope.label()),
             format!(
-                "This is a write scope ({}). Agents will still need your confirmation for every single action, and each decision is audit-logged. You can revoke it here at any time.",
+                "This is a write scope ({}). Agents will still need your confirmation for every single action, and each decision is audit-logged. You can revoke it here at any time. This confirmation expires in 120 seconds.",
                 scope.id()
             ),
             "Grant scope",
@@ -3353,7 +3812,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     let (cancel, confirm) = dialog_buttons(w, h);
-    if matches!(app.dialog, Some(Dialog::ConfirmGrant(_))) {
+    if matches!(app.dialog, Some(Dialog::ConfirmGrant(_, _))) {
         button(app, text, p, cancel, "Cancel", false, true);
     }
     button(app, text, p, confirm, confirm_label, true, true);
@@ -3361,6 +3820,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    if w < MIN_WINDOW_W || h < MIN_WINDOW_H {
+        return;
+    }
     let pt = Point::new(x, y);
     if app.dialog.is_some() {
         if let Some(Dialog::Totp(form)) = &app.dialog {
@@ -3482,12 +3944,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     for (i, page) in Page::ALL.into_iter().enumerate() {
         if l.nav[i].contains(pt) {
-            app.page = page;
+            app.set_page(page);
             return;
         }
     }
     if l.about_btn.contains(pt) {
-        app.dialog = Some(Dialog::Info {
+        app.open_dialog(Dialog::Info {
             title: "What this tool does".into(),
             body: "Crabby Security Center reports protection status from read-only probes and labels anything it cannot verify as \"not verified\" instead of guessing. It hashes and quarantines files, runs ClamAV only when it is installed, and gates AI-agent access behind scopes you grant, with a tamper-evident audit log. It is not an antivirus, it does not change system settings, and it sends no telemetry.".into(),
         });
@@ -3503,50 +3965,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 if app.engine.is_available() {
                     app.hash_self(true);
                 } else {
-                    app.dialog = Some(Dialog::Info {
+                    app.open_dialog(Dialog::Info {
                         title: "No scan engine".into(),
                         body: "ClamAV was not found on this system, so there is nothing honest to run. Crabby will not simulate a scan or call a file clean. Install ClamAV (or your platform antivirus) and re-check; hashing and quarantine work without it.".into(),
                     });
                 }
             } else if sl.quarantine_btn.contains(pt) {
-                if let Some(r) = &app.last_scan {
-                    let path = r.hash.path.clone();
-                    // No shared-temp fallback: quarantine bytes
-                    // only ever live in private state.
-                    let Some(dir) = app.state_dir.as_deref().map(PersistedState::quarantine_dir)
-                    else {
-                        app.dialog = Some(Dialog::Info {
-                            title: "Quarantine unavailable".into(),
-                            body: "No private state directory is available, so quarantined files have nowhere safe to be held. Crabby will not use a shared temporary directory for malware bytes.".into(),
-                        });
-                        return;
-                    };
-                    match app.quarantine.quarantine_file(
-                        &path,
-                        &dir,
-                        "quarantined from Security Center",
-                    ) {
-                        Ok(id) => {
-                            app.audit.append_local(
-                                "security.quarantine.add",
-                                &path.to_string_lossy(),
-                                &format!("entry {id}"),
-                            );
-                            app.status = format!("Quarantined as entry {id} in {}.", dir.display());
-                            app.persist();
-                        }
-                        Err(e) => {
-                            app.dialog = Some(Dialog::Info {
-                                title: "Quarantine refused".into(),
-                                body: e,
-                            });
-                        }
-                    }
-                }
+                app.quarantine_last_scan();
             }
         }
         Page::Privacy => {
-            for (i, tog) in app.privacy.toggles.iter().enumerate() {
+            for (i, tog) in app.privacy.toggles().iter().enumerate() {
                 if privacy_row(&l, i).contains(pt) {
                     let id = tog.id;
                     app.toggle_privacy(id);
@@ -3555,9 +3984,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         Page::Agent => {
-            for (i, perm) in app.policy.permissions.iter().enumerate() {
+            for (i, scope) in AgentScope::ALL.into_iter().enumerate() {
                 if agent_scope_row(&l, i).contains(pt) {
-                    let scope = perm.scope;
                     app.toggle_scope(scope);
                     return;
                 }
@@ -3569,16 +3997,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 let opts = vault::GeneratorOptions::default();
                 match vault::generate_password(&opts, &mut vault::OsRandom) {
                     Ok(password) => {
-                        if let Some(old) = &mut app.generated_password {
-                            wipe_secret(old);
-                        }
+                        app.clear_generated_password();
                         app.generated_password = Some(password);
+                        app.generated_password_at = Some(now_unix());
                         app.status =
-                            "Generated locally from the OS random source. Not stored anywhere."
+                            "Generated locally from the OS random source. Not stored anywhere; wiped after 120 seconds or when you leave this page."
                                 .into();
                     }
                     Err(e) => {
-                        app.dialog = Some(Dialog::Info {
+                        app.open_dialog(Dialog::Info {
                             title: "Generator unavailable".into(),
                             body: format!(
                                 "The OS random source could not be read ({e}), so no password was generated. Crabby will not fall back to a predictable generator."
@@ -3587,23 +4014,33 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     }
                 }
             } else if vl.create_btn.contains(pt) {
-                app.dialog = Some(Dialog::Vault(vault_gui::VaultForm::new(
-                    vault_gui::VaultFormMode::Create,
-                )));
+                if app.state_load_failed || app.state_dir.is_none() {
+                    app.status = "Vault creation is disabled: saved security state could not be loaded, so whether a vault exists is unknown.".into();
+                } else {
+                    app.open_dialog(Dialog::Vault(vault_gui::VaultForm::new(
+                        vault_gui::VaultFormMode::Create,
+                    )));
+                }
             } else if vl.unlock_btn.contains(pt) {
-                app.dialog = Some(Dialog::Vault(vault_gui::VaultForm::new(
-                    vault_gui::VaultFormMode::Unlock,
-                )));
+                if app.state_load_failed || app.state_dir.is_none() {
+                    app.status =
+                        "Vault unlock is disabled: saved security state could not be loaded."
+                            .into();
+                } else {
+                    app.open_dialog(Dialog::Vault(vault_gui::VaultForm::new(
+                        vault_gui::VaultFormMode::Unlock,
+                    )));
+                }
             } else if vl.totp_enroll_btn.contains(pt) {
-                app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+                app.open_dialog(Dialog::Totp(totp_gui::TotpEntryForm::new(
                     totp_gui::TotpFormMode::Enroll,
                 )));
             } else if vl.totp_verify_btn.contains(pt) {
-                app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+                app.open_dialog(Dialog::Totp(totp_gui::TotpEntryForm::new(
                     totp_gui::TotpFormMode::Verify,
                 )));
             } else if vl.passkey_btn.contains(pt) {
-                app.dialog = Some(Dialog::Info {
+                app.open_dialog(Dialog::Info {
                     title: "Passkeys not available yet".into(),
                     body: "The WebAuthn ceremony model, credential registry, clone detection and assertion signature verification (ES256/EdDSA/RS256) are implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android integration) to create or use a credential. Adding a passkey is therefore not offered yet; nothing here can fake a successful sign-in.".into(),
                 });
@@ -3620,37 +4057,94 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
-fn print_once() {
-    let policy = AgentPolicy::new();
+/// Single-line, control/bidi-stripped text for terminal
+/// output: paths, evidence, and errors are attacker-influenced
+/// strings and must not inject escape sequences or extra lines
+/// into a terminal or log.
+fn term(text: &str) -> String {
+    sanitize_display(text, 1024)
+}
+
+/// Load persisted policy+privacy for headless modes. Failure
+/// is an honest error: fabricating an empty policy would
+/// report "no scopes granted, agent API off" for a system
+/// where the real state could not be read.
+fn load_persisted_for_cli() -> Result<PersistedState, String> {
+    let dir = state_dir().ok_or_else(|| {
+        "no state directory found; refusing to report a fabricated empty policy".to_string()
+    })?;
+    PersistedState::load(&dir).map_err(|e| format!("saved security state failed verification: {e}"))
+}
+
+fn print_once() -> i32 {
+    let state = match load_persisted_for_cli() {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("crabby-security: {}", term(&e.to_string()));
+            return 1;
+        }
+    };
     let engine = detect_scan_engine();
-    let report = probe_all(&policy, &engine);
+    let agent_api_enabled = state
+        .privacy
+        .get("agent-api")
+        .map(|t| t.enabled)
+        .unwrap_or(false);
+    let report = probe_all_with_agent_api(&state.policy, &engine, agent_api_enabled);
     println!(
         "Crabby Security Center — {} ({}) · score {}/100 ({})",
-        report.hostname,
-        report.os,
+        term(&report.hostname),
+        term(&report.os),
         report.score.value,
         report.score.grade()
     );
-    println!("{}", report.score.summary());
+    println!("{}", term(&report.score.summary()));
     println!(
         "Scan engine: {} · this tool is not an antivirus",
-        engine.label()
+        term(&engine.label())
     );
     for c in &report.checks {
-        println!("\n[{}] {}", c.status.label(), c.title);
-        println!("  {}", c.detail);
-        println!("  evidence: {}", c.evidence);
+        println!("\n[{}] {}", c.status.label(), term(&c.title));
+        println!("  {}", term(&c.detail));
+        println!("  evidence: {}", term(&c.evidence));
         if let Some(r) = &c.recommendation {
-            println!("  next: {r}");
+            println!("  next: {}", term(r));
         }
     }
     let recs = report.recommendations();
     if !recs.is_empty() {
         println!("\nRecommendations (worst first):");
         for r in recs {
-            println!("  - {}: {}", r.category.label(), r.action);
+            println!("  - {}: {}", r.category.label(), term(&r.action));
         }
     }
+    0
+}
+
+/// `--json`: one JSON document wrapping status/checks/actions,
+/// with the persisted policy and the real agent-api toggle.
+fn print_json() -> i32 {
+    let state = match load_persisted_for_cli() {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("crabby-security: {}", term(&e.to_string()));
+            return 1;
+        }
+    };
+    let engine = detect_scan_engine();
+    let agent_api_enabled = state
+        .privacy
+        .get("agent-api")
+        .map(|t| t.enabled)
+        .unwrap_or(false);
+    let report = probe_all_with_agent_api(&state.policy, &engine, agent_api_enabled);
+    println!(
+        "{{\"status\":{},\"checks\":{},\"actions\":{}}}",
+        api_status(&report, &state.policy, &engine),
+        api_list_checks(&report),
+        api_list_actions(&state.policy, agent_api_enabled)
+    );
+    0
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
@@ -3663,21 +4157,17 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
+    if png.is_empty() {
+        eprintln!("crabby-security: render encoding failed; nothing written");
+        std::process::exit(1);
+    }
     // Never panic on a render path; never follow a symlink
     // (destination or any parent component).
     if let Err(e) = write_render_png(path, &png) {
-        eprintln!("{e}");
+        eprintln!("crabby-security: {}", term(&e.to_string()));
         std::process::exit(1);
     }
-    println!("rendered {path} ({w}x{h})");
-}
-
-fn wipe_secret(s: &mut String) {
-    let cap = s.capacity();
-    unsafe {
-        std::ptr::write_bytes(s.as_mut_ptr(), 0, cap);
-    }
-    s.clear();
+    println!("rendered {} ({w}x{h})", term(path));
 }
 
 // ---------- headless TOTP enroll/verify (see totp_verify) ----------
@@ -3692,19 +4182,25 @@ fn wipe_secret(s: &mut String) {
 /// pipe from a password manager.
 fn read_secret_line(reader: &mut impl std::io::BufRead, what: &str) -> Result<String, String> {
     use std::io::{BufRead, Read};
-    let mut line = String::new();
+    // Reserve the full bounded capacity upfront so the secret
+    // never reallocates (leaving copies in freed heap blocks).
+    let mut line = String::with_capacity(4098);
     // Bounded: an unbounded stdin must not grow memory without
     // limit on a secret-entry path. The cap is 4096 bytes of
     // content plus a CRLF line ending, and the ending is
     // stripped before the length check, so a maximal
     // 4096-byte password followed by a newline is accepted
     // rather than rejected for its terminator.
-    let read = reader
-        .by_ref()
-        .take(4098)
-        .read_line(&mut line)
-        .map_err(|e| format!("cannot read {what} from stdin: {e}"))?;
+    let read = match reader.by_ref().take(4098).read_line(&mut line) {
+        Ok(n) => n,
+        Err(e) => {
+            // Partial secret bytes may sit in the buffer.
+            wipe_string(&mut line);
+            return Err(format!("cannot read {what} from stdin: {e}"));
+        }
+    };
     if read == 0 {
+        wipe_string(&mut line);
         return Err(format!("{what} missing on stdin"));
     }
     if line.ends_with('\n') {
@@ -3720,10 +4216,14 @@ fn read_secret_line(reader: &mut impl std::io::BufRead, what: &str) -> Result<St
     Ok(line)
 }
 
+/// Wipe a secret string's whole allocation (capacity, not
+/// just length: popped/reserved bytes can hold secret
+/// remnants) with volatile writes the compiler cannot elide.
 fn wipe_string(s: &mut String) {
+    let cap = s.capacity();
     unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
+        for i in 0..cap {
+            std::ptr::write_volatile(s.as_mut_ptr().add(i), 0);
         }
     }
     s.clear();
@@ -3750,7 +4250,7 @@ fn run_totp_enroll(entry_id: u64) -> i32 {
     let mut password = match read_secret_line(&mut reader, "master password") {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             return 2;
         }
     };
@@ -3762,7 +4262,7 @@ fn run_totp_enroll(entry_id: u64) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             1
         }
     }
@@ -3778,7 +4278,7 @@ fn run_totp_verify(entry_id: u64) -> i32 {
     let mut password = match read_secret_line(&mut reader, "master password") {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             return 2;
         }
     };
@@ -3786,7 +4286,7 @@ fn run_totp_verify(entry_id: u64) -> i32 {
         Ok(c) => c,
         Err(e) => {
             wipe_string(&mut password);
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             return 2;
         }
     };
@@ -3830,9 +4330,22 @@ fn run_totp_verify(entry_id: u64) -> i32 {
             4
         }
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             1
         }
+    }
+}
+
+/// `--scan` exit codes: only a real no-detection verdict is
+/// 0; detected 3, not scanned 4, scan error 5 (hash/IO error
+/// is 1, usage error 2). "Not scanned" must never read as
+/// success to a script.
+fn scan_exit_code(verdict: &ScanVerdict) -> i32 {
+    match verdict {
+        ScanVerdict::NoDetection { .. } => 0,
+        ScanVerdict::Detected { .. } => 3,
+        ScanVerdict::NotScanned { .. } => 4,
+        ScanVerdict::Error { .. } => 5,
     }
 }
 
@@ -3840,14 +4353,14 @@ fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             std::process::exit(2);
         }
     };
     let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             std::process::exit(2);
         }
     };
@@ -3866,11 +4379,11 @@ fn main() {
             Ok(h) => println!(
                 "{}  {}  ({})",
                 h.sha256,
-                h.path.display(),
+                term(&h.path.to_string_lossy()),
                 human_bytes(h.size)
             ),
             Err(e) => {
-                eprintln!("crabby-security: {e}");
+                eprintln!("crabby-security: {}", term(&e.to_string()));
                 std::process::exit(1);
             }
         }
@@ -3880,31 +4393,29 @@ fn main() {
         let engine = detect_scan_engine();
         match scan_file(std::path::Path::new(file), &engine) {
             Ok(r) => {
-                println!("{}  {}", r.hash.sha256, r.hash.path.display());
-                println!("{}", r.verdict.label());
-                if matches!(r.verdict, ScanVerdict::Detected { .. }) {
-                    std::process::exit(3);
+                println!(
+                    "{}  {}",
+                    r.hash.sha256,
+                    term(&r.hash.path.to_string_lossy())
+                );
+                println!("{}", term(&r.verdict.label()));
+                let code = scan_exit_code(&r.verdict);
+                if code != 0 {
+                    std::process::exit(code);
                 }
             }
             Err(e) => {
-                eprintln!("crabby-security: {e}");
+                eprintln!("crabby-security: {}", term(&e.to_string()));
                 std::process::exit(1);
             }
         }
         return;
     }
     if args.once {
-        print_once();
-        return;
+        std::process::exit(print_once());
     }
     if args.json {
-        let policy = AgentPolicy::new();
-        let engine = detect_scan_engine();
-        let report = probe_all(&policy, &engine);
-        println!("{}", api_status(&report, &policy, &engine));
-        println!("{}", api_list_checks(&report));
-        println!("{}", api_list_actions(&policy, false));
-        return;
+        std::process::exit(print_json());
     }
 
     let choice = args
@@ -3920,7 +4431,7 @@ fn main() {
         app.locale = Locale::from_tag(locale);
     }
     if let Some(page) = &args.page {
-        app.page = Page::from_id(page);
+        app.set_page(Page::from_id(page));
     }
     let text = Text::load();
 
@@ -3941,7 +4452,7 @@ fn main() {
     let mut window = match create_window(&config) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("crabby-security: {e}");
+            eprintln!("crabby-security: {}", term(&e.to_string()));
             std::process::exit(1);
         }
     };
@@ -3969,8 +4480,23 @@ fn main() {
                 click(&mut app, x as f32, y as f32, w as f32, h as f32)
             }
             Some(Event::DropFiles { paths, .. }) => {
-                if let Some(first) = paths.into_iter().next() {
-                    app.scan_dropped(first);
+                if app.dialog.is_some() {
+                    // Modal: dropped files are ignored while a
+                    // dialog is open, never scanned behind it.
+                    app.status =
+                        "Dropped file ignored while a dialog is open; close it and drop again."
+                            .into();
+                } else {
+                    let extra = paths.len().saturating_sub(1);
+                    if let Some(first) = paths.into_iter().next() {
+                        app.scan_dropped(first);
+                        if extra > 0 {
+                            app.status = format!(
+                                "{} ({extra} extra dropped file(s) ignored; drop them one at a time)",
+                                app.status
+                            );
+                        }
+                    }
                 }
             }
             Some(Event::Key {
@@ -4119,6 +4645,15 @@ fn main() {
                         }
                         _ => {}
                     }
+                } else if app.dialog.is_some() {
+                    // Info/ConfirmGrant modal: page shortcuts
+                    // (1-5, r) are ignored while it is open;
+                    // Escape cancels, Enter confirms.
+                    match key {
+                        Key::Escape => app.dialog = None,
+                        Key::Enter => app.confirm_dialog(),
+                        _ => dirty = false,
+                    }
                 } else {
                     // Accessibility keyboard first: Tab/arrows move
                     // focus, Enter/Space activate the focused control
@@ -4151,11 +4686,11 @@ fn main() {
                     if !handled {
                         match key {
                             Key::Escape => app.dialog = None,
-                            Key::Char('1') => app.page = Page::Overview,
-                            Key::Char('2') => app.page = Page::Scan,
-                            Key::Char('3') => app.page = Page::Privacy,
-                            Key::Char('4') => app.page = Page::Agent,
-                            Key::Char('5') => app.page = Page::Vault,
+                            Key::Char('1') => app.set_page(Page::Overview),
+                            Key::Char('2') => app.set_page(Page::Scan),
+                            Key::Char('3') => app.set_page(Page::Privacy),
+                            Key::Char('4') => app.set_page(Page::Agent),
+                            Key::Char('5') => app.set_page(Page::Vault),
                             Key::Char('r') | Key::F(5) => app.refresh(),
                             _ => dirty = false,
                         }
@@ -4168,6 +4703,9 @@ fn main() {
         // every wake (the 250ms event timeout included) so
         // both fire even if the dialog is left untouched.
         if app.vault_tick() {
+            dirty = true;
+        }
+        if app.password_tick() {
             dirty = true;
         }
         if dirty {
@@ -4226,5 +4764,60 @@ mod totp_cli_tests {
         // survive; only the line ending is stripped.
         assert_eq!(read(b" pass word \n".to_vec()).unwrap(), " pass word ");
         assert!(read(Vec::new()).is_err(), "missing line is an error");
+    }
+    #[test]
+    fn terminal_text_is_single_line_and_escape_free() {
+        // Paths/evidence are attacker-influenced: newlines,
+        // ANSI escapes, and bidi overrides must not reach the
+        // terminal.
+        let out = term("/tmp/a\nb\x1b[31mred\u{202e}evil\u{2028}x");
+        assert!(!out.contains('\n') && !out.contains('\x1b'));
+        assert!(!out.contains('\u{202e}') && !out.contains('\u{2028}'));
+        assert!(out.contains("/tmp/a"));
+        assert!(term(&"x".repeat(5000)).chars().count() <= 1024);
+    }
+
+    #[test]
+    fn scan_exit_codes_distinguish_not_scanned_and_error() {
+        assert_eq!(
+            scan_exit_code(&ScanVerdict::NoDetection {
+                engine: "ClamAV".into()
+            }),
+            0
+        );
+        assert_eq!(
+            scan_exit_code(&ScanVerdict::Detected {
+                engine: "ClamAV".into(),
+                signature: "Eicar".into()
+            }),
+            3
+        );
+        assert_eq!(
+            scan_exit_code(&ScanVerdict::NotScanned {
+                reason: "no engine".into()
+            }),
+            4
+        );
+        assert_eq!(
+            scan_exit_code(&ScanVerdict::Error {
+                message: "boom".into()
+            }),
+            5
+        );
+    }
+
+    #[test]
+    fn wipe_string_zeroes_capacity_and_clears() {
+        let mut secret = String::with_capacity(64);
+        secret.push_str("hunter2");
+        secret.pop();
+        wipe_string(&mut secret);
+        assert!(secret.is_empty());
+        // Capacity bytes were volatile-zeroed: re-extending
+        // the length (test-only) shows no secret remnants.
+        unsafe {
+            secret.as_mut_vec().set_len(64);
+        }
+        assert!(secret.bytes().all(|b| b == 0));
     }
 }

@@ -66,7 +66,7 @@ fn oversized_unknown(id: &'static str, cat: Category, title: &str, evidence: &st
         title.to_string(),
         Status::Unknown,
         "The tool output exceeds the bounded parse limit, so the state past the cap is not verified.",
-        evidence.to_string(),
+        crate::sanitize_display(evidence, 256),
         None,
     )
 }
@@ -111,61 +111,77 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
     }
     let text = bounded(text);
     let mut states: Vec<(String, Option<bool>)> = Vec::new();
-    // Evidence past the parse caps is unread, not absent: a
-    // profile/state beyond them must bar Protected.
-    let mut conflict = text.lines().count() > 1000;
+    // Evidence past the parse caps, duplicate profiles/State
+    // lines, and malformed State lines are conflicting evidence,
+    // not last-wins: they bar every claim except a verified OFF
+    // on one of the three real profiles.
+    let mut conflict: Option<String> = None;
+    if text.lines().count() > 1000 {
+        conflict = Some("output exceeds the 1000-line parse cap".into());
+    }
     for line in text.lines().take(1000) {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
         if lower.ends_with("profile settings:") {
-            states.push((line.trim_end_matches(':').to_string(), None));
-        } else if line.starts_with("State") && line[5..].starts_with(char::is_whitespace) {
-            if let Some(cur) = states.last_mut() {
-                let v = line[5..].trim();
-                let value = if v.eq_ignore_ascii_case("ON") {
-                    Some(true)
-                } else if v.eq_ignore_ascii_case("OFF") {
-                    Some(false)
-                } else {
-                    None
-                };
-                // Duplicate State lines in one profile are
-                // conflicting evidence, not last-wins.
-                if cur.1.is_some() {
-                    conflict = true;
+            let name = line.trim_end_matches(':').trim().to_string();
+            if states.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                conflict = Some(format!(
+                    "duplicate profile header {}",
+                    crate::sanitize_display(&name, 64)
+                ));
+            }
+            states.push((name, None));
+        } else if lower == "state" || lower.starts_with("state ") || lower.starts_with("state\t") {
+            let mut tokens = line.split_whitespace();
+            let _ = tokens.next();
+            let value = match (tokens.next(), tokens.next()) {
+                (Some(v), None) if v.eq_ignore_ascii_case("ON") => Some(true),
+                (Some(v), None) if v.eq_ignore_ascii_case("OFF") => Some(false),
+                _ => None,
+            };
+            match states.last_mut() {
+                None => {
+                    conflict = Some("State line before any profile header".into());
                 }
-                cur.1 = value;
+                Some(cur) => {
+                    if cur.1.is_some() {
+                        conflict = Some(format!(
+                            "duplicate State lines for {}",
+                            crate::sanitize_display(&cur.0, 64)
+                        ));
+                    } else if value.is_none() {
+                        conflict = Some(format!(
+                            "malformed State line for {}",
+                            crate::sanitize_display(&cur.0, 64)
+                        ));
+                    }
+                    if cur.1.is_none() {
+                        cur.1 = value;
+                    }
+                }
             }
         }
     }
-    let known: Vec<bool> = states.iter().filter_map(|(_, s)| *s).collect();
-    if known.is_empty() {
-        return Check::new(
-            "firewall",
-            Category::Firewall,
-            "Firewall (Windows Defender)",
-            Status::Unknown,
-            "netsh answered but no profile state could be read (localized output is not parsed yet).",
-            "netsh advfirewall show allprofiles",
-            Some("Confirm the firewall is on in Windows Security > Firewall & network protection.".into()),
-        );
-    }
-    let summary = states
-        .iter()
-        .take(8)
-        .map(|(name, s)| {
-            format!(
-                "{} {}",
-                crate::sanitize_display(name, 64),
-                match s {
-                    Some(true) => "ON",
-                    Some(false) => "OFF",
-                    None => "unknown",
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    let summary = if states.is_empty() {
+        "no profiles reported".to_string()
+    } else {
+        states
+            .iter()
+            .take(8)
+            .map(|(name, s)| {
+                format!(
+                    "{} {}",
+                    crate::sanitize_display(name, 64),
+                    match s {
+                        Some(true) => "ON",
+                        Some(false) => "OFF",
+                        None => "unknown",
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let exact_profiles = {
         let mut names: Vec<String> = states.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
         names.sort();
@@ -176,7 +192,21 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
                 "public profile settings",
             ]
     };
-    if !conflict && exact_profiles && known.len() == states.len() && known.iter().all(|on| *on) {
+    let real_off = states.iter().any(|(name, s)| {
+        *s == Some(false)
+            && [
+                "domain profile settings",
+                "private profile settings",
+                "public profile settings",
+            ]
+            .iter()
+            .any(|real| name.eq_ignore_ascii_case(real))
+    });
+    let all_on =
+        exact_profiles && states.len() == 3 && states.iter().all(|(_, s)| *s == Some(true));
+    let all_off =
+        exact_profiles && states.len() == 3 && states.iter().all(|(_, s)| *s == Some(false));
+    if conflict.is_none() && all_on {
         // Profiles on is not verified filtering: individual
         // rules and the default inbound/outbound policy were
         // not inspected, so this caps at Attention.
@@ -191,17 +221,7 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
             "netsh advfirewall show allprofiles: State ON for every profile",
             Some("Review inbound rules and default policy in Windows Security > Firewall & network protection.".into()),
         )
-    } else if known.iter().any(|on| *on) || known.len() != states.len() {
-        Check::new(
-            "firewall",
-            Category::Firewall,
-            "Firewall (Windows Defender)",
-            Status::Attention,
-            format!("Some firewall profiles are off ({summary}); traffic on those networks is not filtered."),
-            "netsh advfirewall show allprofiles",
-            Some("Turn on every profile in Windows Security > Firewall & network protection.".into()),
-        )
-    } else {
+    } else if conflict.is_none() && all_off {
         Check::new(
             "firewall",
             Category::Firewall,
@@ -211,12 +231,99 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
             "netsh advfirewall show allprofiles: State OFF",
             Some("Turn the firewall on now in Windows Security.".into()),
         )
+    } else if real_off {
+        // A verified OFF on a real profile stands even when the
+        // rest of the output is duplicate/fake/incomplete; the
+        // detail says exactly that and no more.
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            Status::Attention,
+            format!(
+                "At least one real firewall profile is off ({summary}); traffic on that network is not filtered.{}",
+                conflict
+                    .as_ref()
+                    .map(|c| format!(" The remaining profile evidence is conflicting ({c})."))
+                    .unwrap_or_default()
+            ),
+            "netsh advfirewall show allprofiles",
+            Some("Turn on every profile in Windows Security > Firewall & network protection.".into()),
+        )
+    } else {
+        // Duplicate, fake, missing, or stateless profiles: the
+        // honest verdict is Unknown, never "some profiles are
+        // off" when none reported OFF.
+        let why = conflict.unwrap_or_else(|| {
+            if states.is_empty() {
+                "no profile state could be read (localized output is not parsed yet)".into()
+            } else if !exact_profiles {
+                "the reported profiles are not exactly the Domain, Private and Public profiles"
+                    .into()
+            } else {
+                "a profile did not report exactly one readable State".into()
+            }
+        });
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            Status::Unknown,
+            format!("Firewall profile state is not verified: {why} ({summary})."),
+            "netsh advfirewall show allprofiles",
+            Some(
+                "Confirm the firewall is on in Windows Security > Firewall & network protection."
+                    .into(),
+            ),
+        )
     }
 }
 
 /// PowerShell `Get-MpComputerStatus | Format-List ...` -> malware check.
 /// This reports Defender's own state; it never claims "clean".
 pub fn check_from_defender_status(text: &str) -> Check {
+    check_from_defender_status_at(text, crate::now_unix())
+}
+
+/// Parse a Defender `AntivirusSignatureLastUpdated` date
+/// (`12/14/2026 8:00:00 AM`, ISO `2026-12-14T...`) to epoch
+/// days. Ambiguous slash dates are read month-first (the
+/// Format-List fixture culture), swapping only when the first
+/// field cannot be a month.
+fn defender_updated_epoch_days(raw: &str) -> Option<i64> {
+    let token = raw.trim().split([' ', 'T']).next()?;
+    let (y, m, d) = if token.contains('-') {
+        let mut parts = token.split('-');
+        let y: i64 = parts.next()?.parse().ok()?;
+        let m: u32 = parts.next()?.parse().ok()?;
+        let d: u32 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (y, m, d)
+    } else if token.contains('/') {
+        let mut parts = token.split('/');
+        let a: u32 = parts.next()?.parse().ok()?;
+        let b: u32 = parts.next()?.parse().ok()?;
+        let y: i64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if a > 12 && b <= 12 {
+            (y, b, a)
+        } else {
+            (y, a, b)
+        }
+    } else {
+        return None;
+    };
+    if !(2000..=2100).contains(&y) || !valid_date(y, m, d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+fn check_from_defender_status_at(text: &str, now_unix: u64) -> Check {
     if text.len() > MAX_TOOL_TEXT || text.lines().count() > 10_000 {
         return oversized_unknown(
             "malware-scan",
@@ -226,9 +333,41 @@ pub fn check_from_defender_status(text: &str) -> Check {
         );
     }
     let fields = kv_fields(text);
-    let av = truthy(field(&fields, "AntivirusEnabled"));
-    let rt = truthy(field(&fields, "RealTimeProtectionEnabled"));
-    let service = truthy(field(&fields, "AMServiceEnabled"));
+    // Every protection component Defender reports must be on:
+    // behavior monitoring, IOAV (download scanning), network
+    // inspection, antispyware, and tamper protection are not
+    // implied by AntivirusEnabled alone.
+    let required: [(&str, Option<bool>); 8] = [
+        (
+            "AMServiceEnabled",
+            truthy(field(&fields, "AMServiceEnabled")),
+        ),
+        (
+            "AntivirusEnabled",
+            truthy(field(&fields, "AntivirusEnabled")),
+        ),
+        (
+            "RealTimeProtectionEnabled",
+            truthy(field(&fields, "RealTimeProtectionEnabled")),
+        ),
+        (
+            "BehaviorMonitorEnabled",
+            truthy(field(&fields, "BehaviorMonitorEnabled")),
+        ),
+        (
+            "IoavProtectionEnabled",
+            truthy(field(&fields, "IoavProtectionEnabled")),
+        ),
+        ("NISEnabled", truthy(field(&fields, "NISEnabled"))),
+        (
+            "AntispywareEnabled",
+            truthy(field(&fields, "AntispywareEnabled")),
+        ),
+        (
+            "IsTamperProtected",
+            truthy(field(&fields, "IsTamperProtected")),
+        ),
+    ];
     // Canonical decimal only: "+0"/"0001"/"1.0" is not
     // Format-List output and must not verify as fresh.
     let canonical_u64 = |v: &str| {
@@ -246,11 +385,14 @@ pub fn check_from_defender_status(text: &str) -> Check {
     let sig_updated_raw = field(&fields, "AntivirusSignatureLastUpdated").unwrap_or("");
     let sig_updated = crate::sanitize_display(sig_updated_raw, 64);
     let evidence = format!(
-        "Get-MpComputerStatus: AntivirusEnabled={:?} RealTimeProtectionEnabled={:?} AMServiceEnabled={:?} QuickScanAge={:?} signatures {}",
-        av,
-        rt,
-        service,
+        "Get-MpComputerStatus: {} QuickScanAge={:?} AntivirusSignatureAge={:?} signatures {}",
+        required
+            .iter()
+            .map(|(name, v)| format!("{name}={v:?}"))
+            .collect::<Vec<_>>()
+            .join(" "),
         quick_scan_age,
+        sig_age,
         if sig_updated.is_empty() {
             "unknown".into()
         } else {
@@ -261,11 +403,6 @@ pub fn check_from_defender_status(text: &str) -> Check {
     // unverified, not "reports OFF": only an explicit false is
     // a verified bad state. (Duplicate conflicting fields read
     // as None via `field`, so they land here too.)
-    let required = [
-        ("AntivirusEnabled", av),
-        ("RealTimeProtectionEnabled", rt),
-        ("AMServiceEnabled", service),
-    ];
     let off: Vec<&str> = required
         .iter()
         .filter(|(_, v)| *v == Some(false))
@@ -305,9 +442,9 @@ pub fn check_from_defender_status(text: &str) -> Check {
         );
     }
     // All required fields report on. Freshness still caps the
-    // verdict: stale/unreadable signatures, or a quick scan
-    // that is stale, never-run (Defender's huge sentinel), or
-    // present but unparseable.
+    // verdict: stale/unreadable signatures, a missing or stale
+    // quick scan, or a signature age that contradicts the
+    // last-updated date.
     let mut reasons: Vec<String> = Vec::new();
     match sig_age {
         None => {
@@ -315,6 +452,31 @@ pub fn check_from_defender_status(text: &str) -> Check {
         }
         Some(d) if d > 7 => reasons.push(format!("signatures are {d} day(s) old")),
         Some(_) => {}
+    }
+    // Cross-check the two freshness fields against each other
+    // and the clock: an age of 0 beside a last-updated date
+    // months ago (or in the future) is contradictory evidence,
+    // not fresh signatures.
+    match defender_updated_epoch_days(sig_updated_raw) {
+        None => reasons.push(
+            "AntivirusSignatureLastUpdated could not be read, so signature freshness is not cross-checked"
+                .into(),
+        ),
+        Some(updated_days) => {
+            let age_days = (now_unix / 86_400) as i64 - updated_days;
+            if age_days < -1 {
+                reasons.push(format!(
+                    "AntivirusSignatureLastUpdated ({sig_updated}) is in the future, contradicting the signature age"
+                ));
+            } else if let Some(reported) = sig_age {
+                if (reported as i64 - age_days.max(0)).abs() > 2 {
+                    reasons.push(format!(
+                        "AntivirusSignatureAge ({reported} day(s)) contradicts AntivirusSignatureLastUpdated ({sig_updated}, about {} day(s) ago)",
+                        age_days.max(0)
+                    ));
+                }
+            }
+        }
     }
     match quick_scan_age {
         // 4294967295 (u32::MAX) is Defender's never-scanned
@@ -327,7 +489,11 @@ pub fn check_from_defender_status(text: &str) -> Check {
         None if quick_scan_present => {
             reasons.push("QuickScanAge could not be read, so scan recency is not verified".into())
         }
-        None => {}
+        // QuickScanAge is requested explicitly; its absence is
+        // unverified scan recency, not a fresh scan.
+        None => {
+            reasons.push("QuickScanAge was not reported, so scan recency is not verified".into())
+        }
     }
     if reasons.is_empty() {
         Check::new(
@@ -335,7 +501,7 @@ pub fn check_from_defender_status(text: &str) -> Check {
             Category::MalwareScan,
             "Malware protection (Microsoft Defender)",
             Status::Protected,
-            "Defender antivirus and real-time protection report on. That is Defender's own status, not a guarantee the system is clean.",
+            "Defender antivirus, real-time, behavior, IOAV, network-inspection and antispyware protection report on, tamper protection is on, and signatures and the last quick scan are fresh. That is Defender's own status, not a guarantee the system is clean.",
             evidence,
             None,
         )
@@ -346,7 +512,7 @@ pub fn check_from_defender_status(text: &str) -> Check {
             "Malware protection (Microsoft Defender)",
             Status::Attention,
             format!(
-                "Defender antivirus and real-time protection are on, but {}.",
+                "Defender protection components are on, but {}.",
                 reasons.join("; ")
             ),
             evidence,
@@ -356,8 +522,16 @@ pub fn check_from_defender_status(text: &str) -> Check {
 }
 
 /// `manage-bde -status` (all volumes or one) -> disk-encryption check.
+///
+/// Per-volume block parsing in one linear pass: a volume is
+/// verified only by its own exact `Conversion Status: Fully
+/// Encrypted`, `Protection Status: Protection On`, and
+/// `Percentage Encrypted: 100%` lines. Good phrases in stray
+/// notes, other volumes, or negated/qualified values
+/// ("Not Fully Encrypted", "Protection On (example)") never
+/// count, and a missing percentage is not complete encryption.
 pub fn check_from_bitlocker_status(text: &str) -> Check {
-    if text.len() > MAX_TOOL_TEXT {
+    if text.len() > MAX_TOOL_TEXT || text.lines().count() > 10_000 {
         return oversized_unknown(
             "disk-encryption",
             Category::DiskEncryption,
@@ -365,93 +539,177 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             "manage-bde -status",
         );
     }
-    let lower = bounded(text).to_ascii_lowercase();
-    // Multi-volume output: one decrypted/protection-off volume
-    // must not be masked by another volume that is encrypted.
-    // Negated/unknown states contain the good substrings
-    // ("Not Fully Encrypted", "Protection Unknown"): they are
-    // findings, never Protected evidence.
-    // Canonical percentage only: "NaN%"/"inf%"/"100.1%"/a missing
-    // '%' are incoherent evidence (NaN comparisons are all false,
-    // so a naive `< 100.0` check blessed it as complete).
-    let pct_partial = lower.match_indices("percentage encrypted:").any(|(i, _)| {
-        let rest = lower[i + "percentage encrypted:".len()..].trim_start();
-        let Some((token, _)) = rest.split_once('%') else {
-            return true;
-        };
-        let token = token.trim();
-        let canonical = {
-            let (int, frac) = match token.split_once('.') {
-                Some((int, frac)) => (int, Some(frac)),
-                None => (token, None),
-            };
-            !int.is_empty()
-                && int.bytes().all(|b| b.is_ascii_digit())
-                && (int.len() == 1 || !int.starts_with('0'))
-                && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
-        };
-        !canonical
-            || token
-                .parse::<f64>()
-                .is_ok_and(|v| !v.is_finite() || !(0.0..=100.0).contains(&v) || v < 100.0)
-            || token.parse::<f64>().is_err()
-    });
-    if lower.contains("fully decrypted")
-        || lower.contains("protection off")
-        || lower.contains("not fully encrypted")
-        || lower.contains("protection unknown")
-        || lower.contains("conversion status: unknown")
-        || lower.contains("encryption method: none")
-    {
-        return Check::new(
-            "disk-encryption",
-            Category::DiskEncryption,
-            "Disk encryption (BitLocker)",
-            Status::Attention,
-            "BitLocker protection is off or a volume is decrypted; a removed disk can be read elsewhere.",
-            "manage-bde -status",
-            Some("Turn on BitLocker for the system drive and back up the recovery key.".into()),
-        );
+    #[derive(Default)]
+    struct Volume {
+        id: String,
+        conversion: Option<String>,
+        protection: Option<String>,
+        percentage: Option<String>,
+        method: Option<String>,
+        conflict: bool,
     }
-    if pct_partial
-        || lower.contains("encryption in progress")
-        || lower.contains("used space only")
-        || lower.contains("partially encrypted")
-    {
-        return Check::new(
-            "disk-encryption",
-            Category::DiskEncryption,
-            "Disk encryption (BitLocker)",
-            Status::Attention,
-            "BitLocker encryption is partial or still in progress on at least one volume.",
-            "manage-bde -status",
-            Some("Let encryption finish, then confirm protection is on.".into()),
-        );
+    let mut volumes: Vec<Volume> = Vec::new();
+    for line in bounded(text).lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Volume ") {
+            if let Some((id, _)) = rest.split_once(':') {
+                let id = id.trim().to_string();
+                if !id.is_empty() && id.len() <= 32 {
+                    if volumes.iter().any(|v| v.id.eq_ignore_ascii_case(&id)) {
+                        // A repeated volume block is fake or
+                        // conflicting evidence, not a second vote.
+                        volumes.push(Volume {
+                            id,
+                            conflict: true,
+                            ..Volume::default()
+                        });
+                    } else {
+                        volumes.push(Volume {
+                            id,
+                            ..Volume::default()
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let slot = if key.eq_ignore_ascii_case("Conversion Status") {
+            0
+        } else if key.eq_ignore_ascii_case("Protection Status") {
+            1
+        } else if key.eq_ignore_ascii_case("Percentage Encrypted") {
+            2
+        } else if key.eq_ignore_ascii_case("Encryption Method") {
+            3
+        } else {
+            continue;
+        };
+        if volumes.is_empty() {
+            // Field lines with no Volume header: one implicit
+            // volume (single-volume invocation shape).
+            volumes.push(Volume {
+                id: "(unnamed volume)".into(),
+                ..Volume::default()
+            });
+        }
+        let volume = volumes.last_mut().expect("volume just pushed");
+        let field = match slot {
+            0 => &mut volume.conversion,
+            1 => &mut volume.protection,
+            2 => &mut volume.percentage,
+            _ => &mut volume.method,
+        };
+        if field.is_some() {
+            volume.conflict = true;
+        } else {
+            *field = Some(value.trim().to_string());
+        }
     }
-    // Every encrypted volume needs its own Protection On: a
-    // second volume with no protection line is unverified.
-    if lower.contains("fully encrypted")
-        && lower.contains("protection on")
-        && lower.matches("fully encrypted").count() == lower.matches("protection on").count()
-    {
+    // Canonical percentage: "100", "100.0", "100.00" are
+    // complete; "0100.0", "+100", "NaN", "100.1", a missing '%'
+    // are malformed; a canonical value below 100 is partial.
+    // Parsed digit-wise in the same single pass over blocks.
+    enum Pct {
+        Complete,
+        Partial,
+        Malformed,
+    }
+    let judge_pct = |raw: &str| -> Pct {
+        let Some(number) = raw.strip_suffix('%') else {
+            return Pct::Malformed;
+        };
+        let number = number.trim();
+        let (int, frac) = match number.split_once('.') {
+            Some((int, frac)) => (int, Some(frac)),
+            None => (number, None),
+        };
+        let canonical = !int.is_empty()
+            && int.bytes().all(|b| b.is_ascii_digit())
+            && (int.len() == 1 || !int.starts_with('0'))
+            && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+        if !canonical {
+            return Pct::Malformed;
+        }
+        let int_value: u64 = match int.parse() {
+            Ok(v) => v,
+            Err(_) => return Pct::Malformed,
+        };
+        let frac_nonzero = frac.is_some_and(|f| f.bytes().any(|b| b != b'0'));
+        if int_value == 100 && !frac_nonzero {
+            Pct::Complete
+        } else if int_value < 100 {
+            Pct::Partial
+        } else {
+            Pct::Malformed
+        }
+    };
+    let mut bad: Vec<String> = Vec::new();
+    let mut incomplete: Vec<String> = Vec::new();
+    for volume in &volumes {
+        let id = crate::sanitize_display(&volume.id, 32);
+        let conversion_bad = matches!(
+            volume.conversion.as_deref(),
+            Some(v) if [
+                "Fully Decrypted",
+                "Encryption in Progress",
+                "Decryption in Progress",
+                "Used Space Only Encrypted",
+                "Not Fully Encrypted",
+            ]
+            .iter()
+            .any(|bad| v.eq_ignore_ascii_case(bad))
+        );
+        let protection_bad = matches!(
+            volume.protection.as_deref(),
+            Some(v) if v.eq_ignore_ascii_case("Protection Off")
+                || v.eq_ignore_ascii_case("Protection Unknown")
+        );
+        let method_none = matches!(
+            volume.method.as_deref(),
+            Some(v) if v.eq_ignore_ascii_case("None")
+        );
+        let pct = volume.percentage.as_deref().map(&judge_pct);
+        if conversion_bad || protection_bad || method_none || matches!(pct, Some(Pct::Partial)) {
+            bad.push(id);
+            continue;
+        }
+        let verified = !volume.conflict
+            && matches!(volume.conversion.as_deref(), Some(v) if v.eq_ignore_ascii_case("Fully Encrypted"))
+            && matches!(volume.protection.as_deref(), Some(v) if v.eq_ignore_ascii_case("Protection On"))
+            && matches!(pct, Some(Pct::Complete));
+        if !verified {
+            incomplete.push(id);
+        }
+    }
+    if !volumes.is_empty() && bad.is_empty() && incomplete.is_empty() {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
             "Disk encryption (BitLocker)",
             Status::Protected,
-            "BitLocker reports the volume fully encrypted with protection on. Recovery-key backup was not verified.",
-            "manage-bde -status: Conversion Status Fully Encrypted, Protection Status Protection On",
+            format!(
+                "BitLocker reports {} volume(s) fully encrypted (100%) with protection on. Recovery-key backup was not verified.",
+                volumes.len()
+            ),
+            "manage-bde -status: per-volume Conversion Status Fully Encrypted, Percentage Encrypted 100%, Protection Status Protection On",
             None,
         )
-    } else if lower.contains("encryption in progress") || lower.contains("used space only") {
+    } else if !bad.is_empty() {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
             "Disk encryption (BitLocker)",
             Status::Attention,
-            "BitLocker encryption is partial or still in progress.",
+            format!(
+                "BitLocker protection is off, partial, or still converting on volume(s): {}; a removed disk can be read elsewhere.",
+                bad.join(", ")
+            ),
             "manage-bde -status",
-            Some("Let encryption finish, then confirm protection is on.".into()),
+            Some("Turn on BitLocker for the system drive, let encryption finish, and back up the recovery key.".into()),
         )
     } else {
         Check::new(
@@ -459,7 +717,15 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Category::DiskEncryption,
             "Disk encryption (BitLocker)",
             Status::Unknown,
-            "BitLocker state could not be read (manage-bde usually needs administrator rights).",
+            if volumes.is_empty() {
+                "BitLocker state could not be read (manage-bde usually needs administrator rights)."
+                    .into()
+            } else {
+                format!(
+                    "BitLocker state is not verified: volume(s) {} did not each report exact Fully Encrypted, Protection On, and Percentage Encrypted 100%.",
+                    incomplete.join(", ")
+                )
+            },
             "manage-bde -status",
             Some(
                 "Run as administrator or check Settings > Privacy & security > Device encryption."
@@ -470,61 +736,20 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
 }
 
 /// Latest `InstalledOn` date from `Get-HotFix` JSON-ish output.
-/// Accepts ISO dates anywhere in the text (ConvertTo-Json emits
-/// "\/Date(...)\/" on old PowerShell and ISO strings on new).
+///
+/// The key must match exactly: a JSON `"InstalledOn"` key
+/// (structural boundary before it, `:` after it) or a bare
+/// `InstalledOn` token at line start (Format-List shape).
+/// `InstalledOnExtra`, `XInstalledOn`, and mentions inside a
+/// description string are not install dates. One linear pass
+/// line by line; no prefix rescans per match.
 pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
     if text.len() > MAX_TOOL_TEXT {
         return None;
     }
-    // Bind each date to an InstalledOn *value*: the date must
-    // follow the key through only a `:`/`=` separator run (JSON
-    // `"InstalledOn":"..."`, Format-List `InstalledOn : ...`).
-    // A date elsewhere on the line, or after a bare mention of
-    // the word in a description, is not install time.
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut best: Option<i64> = None;
-    for (key_at, _) in lower.match_indices("installedon") {
-        let mut i = key_at + "installedon".len();
-        let mut saw_separator = false;
-        while i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b':' | b'=' | b' ' | b'\t') {
-            if matches!(bytes[i], b':' | b'=') {
-                saw_separator = true;
-            }
-            i += 1;
-        }
-        if !saw_separator {
-            // Bare form ("InstalledOn 2026-12-01", the shape
-            // older fixtures/tool output use) counts only at
-            // line start: a bare mention inside a description
-            // string is not a field. The date may follow other
-            // text on that line, but not cross into the next.
-            let line_start = lower[..key_at].rfind('\n').map_or(0, |n| n + 1);
-            if !lower[line_start..key_at].trim().is_empty() {
-                continue;
-            }
-            let line_end = lower[i..].find('\n').map_or(bytes.len(), |n| i + n);
-            let mut found = None;
-            let mut j = i;
-            while j + 10 <= line_end {
-                let w = &bytes[j..j + 10];
-                if w[4] == b'-'
-                    && w[7] == b'-'
-                    && w[..4].iter().all(|c| c.is_ascii_digit())
-                    && (j == 0 || !bytes[j - 1].is_ascii_digit())
-                {
-                    found = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            match found {
-                Some(j) => i = j,
-                None => continue,
-            }
-        }
+    fn date_at(bytes: &[u8], i: usize) -> Option<i64> {
         if i + 10 > bytes.len() {
-            continue;
+            return None;
         }
         let b = &bytes[i..i + 10];
         if b[4] != b'-'
@@ -533,18 +758,81 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
             || !b[5..7].iter().all(|c| c.is_ascii_digit())
             || !b[8..10].iter().all(|c| c.is_ascii_digit())
         {
-            continue;
+            return None;
         }
-        if i + 10 < bytes.len() && bytes[i + 10].is_ascii_digit() {
-            continue;
+        if (i > 0 && bytes[i - 1].is_ascii_digit())
+            || (i + 10 < bytes.len() && bytes[i + 10].is_ascii_digit())
+        {
+            return None;
         }
         let num = |s: &[u8]| s.iter().fold(0i64, |a, c| a * 10 + i64::from(c - b'0'));
         let (y, m, d) = (num(&b[..4]), num(&b[5..7]) as u32, num(&b[8..10]) as u32);
         if !(2000..=2100).contains(&y) || !valid_date(y, m, d) {
-            continue;
+            return None;
         }
-        let epoch = days_from_civil(y, m, d) * 86_400;
-        best = Some(best.map_or(epoch, |cur| cur.max(epoch)));
+        Some(days_from_civil(y, m, d) * 86_400)
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut best: Option<i64> = None;
+    let mut record = |epoch: Option<i64>| {
+        if let Some(epoch) = epoch {
+            best = Some(best.map_or(epoch, |cur| cur.max(epoch)));
+        }
+    };
+    for line in lower.lines() {
+        let bytes = line.as_bytes();
+        // Bare form: exact `InstalledOn` token at line start.
+        // The date is the first valid ISO date later on that
+        // same line, found in one forward scan.
+        let start = line.len() - line.trim_start().len();
+        if line[start..].starts_with("installedon") {
+            let after = start + "installedon".len();
+            let boundary = after >= bytes.len()
+                || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+            if boundary {
+                let mut j = after;
+                while j + 10 <= bytes.len() {
+                    if bytes[j].is_ascii_digit() {
+                        if let Some(epoch) = date_at(bytes, j) {
+                            record(Some(epoch));
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+        }
+        // JSON form: exact quoted key anywhere on the line,
+        // cursor only moves forward.
+        let mut cursor = 0usize;
+        while let Some(rel) = line[cursor..].find("\"installedon\"") {
+            let key_at = cursor + rel;
+            // Structural boundary: an escaped quote inside a
+            // description string is not a JSON key.
+            let structural =
+                key_at == 0 || matches!(bytes[key_at - 1], b'{' | b',' | b'[' | b' ' | b'\t');
+            let mut i = key_at + "\"installedon\"".len();
+            if !structural {
+                cursor = i;
+                continue;
+            }
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b':' {
+                cursor = i.max(key_at + 1);
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'"') {
+                i += 1;
+            }
+            record(date_at(bytes, i));
+            cursor = (i + 10).min(bytes.len()).max(key_at + 1);
+            if cursor >= bytes.len() {
+                break;
+            }
+        }
     }
     best
 }
@@ -639,6 +927,12 @@ pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
 }
 
 /// `socketfilterfw --getglobalstate` -> firewall check.
+///
+/// Only the tool's exact state line counts
+/// (`Firewall is enabled. (State = 1|2)` /
+/// `Firewall is disabled. (State = 0)`): a bare `State = 1`,
+/// a qualified mention, or a second conflicting state line is
+/// unverified evidence, not a firewall state.
 pub fn check_from_socketfilterfw(text: &str) -> Check {
     if text.len() > MAX_TOOL_TEXT {
         return oversized_unknown(
@@ -649,51 +943,24 @@ pub fn check_from_socketfilterfw(text: &str) -> Check {
         );
     }
     let lower = bounded(text).to_ascii_lowercase();
-    // Exact state values: "State = 10" is not "State = 1", and
-    // "State = 1junk" / "01" / "2.0" are malformed evidence,
-    // not state 1/2. Duplicate State lines are ambiguous.
-    let mut state_values: Vec<i64> = Vec::new();
-    let mut malformed_state = false;
+    let mut states: Vec<i64> = Vec::new();
+    let mut malformed = false;
     for line in lower.lines() {
-        let Some((_, v)) = line.split_once("state =") else {
-            continue;
-        };
-        let v = v.trim();
-        let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let rest = &v[digits.len()..];
-        let canonical = !digits.is_empty()
-            && (digits.len() == 1 || !digits.starts_with('0'))
-            && (rest.is_empty() || rest.starts_with([' ', '\t', ')']));
-        match canonical.then(|| digits.parse::<i64>().ok()).flatten() {
-            Some(n) => state_values.push(n),
-            None => malformed_state = true,
+        match line.trim() {
+            "firewall is enabled. (state = 1)" => states.push(1),
+            "firewall is enabled. (state = 2)" => states.push(2),
+            "firewall is disabled. (state = 0)" => states.push(0),
+            other
+                if other.contains("state =")
+                    || other.starts_with("firewall is enabled")
+                    || other.starts_with("firewall is disabled") =>
+            {
+                malformed = true;
+            }
+            _ => {}
         }
     }
-    if state_values.len() > 1 {
-        malformed_state = true;
-    }
-    let state_value = if malformed_state {
-        None
-    } else {
-        state_values.first().copied()
-    };
-    // Phrase evidence must be the canonical sentence, not a
-    // qualified substring ("Firewall is enabled: false").
-    let phrase_on = lower.lines().any(|line| {
-        let line = line.trim();
-        line == "firewall is enabled."
-            || line == "firewall is enabled"
-            || line.starts_with("firewall is enabled. (")
-    });
-    let phrase_off = lower.lines().any(|line| {
-        let line = line.trim();
-        line == "firewall is disabled."
-            || line == "firewall is disabled"
-            || line.starts_with("firewall is disabled. (")
-    });
-    let on = !malformed_state && (matches!(state_value, Some(1 | 2)) || phrase_on);
-    let off = !malformed_state && (state_value == Some(0) || phrase_off);
-    if on && !off {
+    if !malformed && states.len() == 1 && matches!(states[0], 1 | 2) {
         // Global state on is not verified filtering: per-app
         // rules and pf were not inspected, so this caps at
         // Attention (including block-all state 2).
@@ -702,7 +969,7 @@ pub fn check_from_socketfilterfw(text: &str) -> Check {
             Category::Firewall,
             "Firewall (macOS Application Firewall)",
             Status::Attention,
-            if state_value == Some(2) {
+            if states[0] == 2 {
                 "Application Firewall is on and blocking all incoming connections. pf rules were not inspected here, so filtering is not verified here."
             } else {
                 "Application Firewall is on. Per-app rules and pf were not inspected here, so filtering is not verified here."
@@ -710,7 +977,7 @@ pub fn check_from_socketfilterfw(text: &str) -> Check {
             "socketfilterfw --getglobalstate",
             Some("Review per-app firewall rules in System Settings > Network > Firewall.".into()),
         )
-    } else if off && !on {
+    } else if !malformed && states == [0] {
         Check::new(
             "firewall",
             Category::Firewall,
@@ -726,7 +993,13 @@ pub fn check_from_socketfilterfw(text: &str) -> Check {
             Category::Firewall,
             "Firewall (macOS Application Firewall)",
             Status::Unknown,
-            "Application Firewall state could not be read.",
+            if states.len() > 1 {
+                "Application Firewall state is not verified: multiple exact state lines conflict."
+            } else if malformed {
+                "Application Firewall state is not verified: the output contains a qualified or malformed state line, not the tool's exact state line."
+            } else {
+                "Application Firewall state could not be read."
+            },
             "socketfilterfw --getglobalstate",
             Some("Check System Settings > Network > Firewall.".into()),
         )
@@ -745,14 +1018,41 @@ pub fn check_from_fdesetup(text: &str) -> Check {
     }
     let lower = bounded(text).to_ascii_lowercase();
     // Encryption still running/deferred is not a protected disk
-    // even when the headline says On.
-    let incomplete = ["in progress", "deferred", "paused", "not yet encrypted"]
-        .iter()
-        .any(|phrase| lower.contains(phrase));
-    if exact_state_line(&lower, "filevault is on")
-        && !exact_state_line(&lower, "filevault is off")
-        && !incomplete
-    {
+    // even when the headline says On: that is Attention with
+    // the reason, not Unknown and never Protected.
+    let incomplete = [
+        "in progress",
+        "deferred",
+        "paused",
+        "not yet encrypted",
+        "encryption is incomplete",
+        "encrypting",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    let on = exact_state_line(&lower, "filevault is on");
+    let off = exact_state_line(&lower, "filevault is off");
+    if on && off {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            Status::Unknown,
+            "FileVault state is not verified: the output claims both On and Off.",
+            "fdesetup status",
+            Some("Check System Settings > Privacy & Security > FileVault.".into()),
+        )
+    } else if on && incomplete {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            Status::Attention,
+            "FileVault is on but encryption is incomplete, deferred, paused, or still in progress, so the disk is not yet fully protected.",
+            "fdesetup status: FileVault is On, encryption incomplete",
+            Some("Keep the Mac plugged in and let FileVault finish, then re-check.".into()),
+        )
+    } else if on {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -762,9 +1062,7 @@ pub fn check_from_fdesetup(text: &str) -> Check {
             "fdesetup status: FileVault is On",
             None,
         )
-    } else if exact_state_line(&lower, "filevault is off")
-        && !exact_state_line(&lower, "filevault is on")
-    {
+    } else if off {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -788,6 +1086,10 @@ pub fn check_from_fdesetup(text: &str) -> Check {
 }
 
 /// `csrutil status` -> SIP check (Account category: system integrity).
+///
+/// Only the exact SIP status line counts; the word "disabled"
+/// in a note or in a per-feature configuration line is not SIP
+/// being off, and a custom configuration is Attention.
 pub fn check_from_csrutil(text: &str) -> Check {
     if text.len() > MAX_TOOL_TEXT {
         return oversized_unknown(
@@ -798,8 +1100,46 @@ pub fn check_from_csrutil(text: &str) -> Check {
         );
     }
     let lower = bounded(text).to_ascii_lowercase();
-    if lower.contains("custom configuration") {
-        return Check::new(
+    let enabled = exact_state_line(&lower, "system integrity protection status: enabled");
+    let disabled = exact_state_line(&lower, "system integrity protection status: disabled");
+    let custom = exact_state_line(
+        &lower,
+        "system integrity protection status: enabled (custom configuration)",
+    ) || exact_state_line(
+        &lower,
+        "system integrity protection status: disabled (custom configuration)",
+    );
+    // Per-feature lines under a custom configuration
+    // ("Kext Signing: disabled") mean some protection is off
+    // individually even beside an enabled headline.
+    let feature_disabled = lower.lines().any(|line| {
+        let line = line.trim().trim_end_matches('.');
+        line.ends_with(": disabled")
+            && line.matches(':').count() == 1
+            && !line.starts_with("system integrity protection status")
+    });
+    if enabled && disabled {
+        Check::new(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            Status::Unknown,
+            "SIP state is not verified: the output claims both enabled and disabled.",
+            "csrutil status",
+            None,
+        )
+    } else if disabled && !custom {
+        Check::new(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            Status::AtRisk,
+            "SIP is disabled, so malware or a mistaken command can modify protected system locations.",
+            "csrutil status: disabled",
+            Some("Re-enable SIP from macOS Recovery (csrutil enable) unless you deliberately turned it off.".into()),
+        )
+    } else if custom || feature_disabled {
+        Check::new(
             "sip",
             Category::Account,
             "System Integrity Protection (SIP)",
@@ -810,11 +1150,8 @@ pub fn check_from_csrutil(text: &str) -> Check {
                 "Review csrutil status output; re-enable SIP fully unless deliberately customized."
                     .into(),
             ),
-        );
-    }
-    if exact_state_line(&lower, "system integrity protection status: enabled")
-        && !lower.contains("disabled")
-    {
+        )
+    } else if enabled {
         Check::new(
             "sip",
             Category::Account,
@@ -823,16 +1160,6 @@ pub fn check_from_csrutil(text: &str) -> Check {
             "SIP is enabled; system files and protected locations cannot be modified by ordinary processes.",
             "csrutil status: enabled",
             None,
-        )
-    } else if lower.contains("disabled") {
-        Check::new(
-            "sip",
-            Category::Account,
-            "System Integrity Protection (SIP)",
-            Status::AtRisk,
-            "SIP is disabled, so malware or a mistaken command can modify protected system locations.",
-            "csrutil status: disabled",
-            Some("Re-enable SIP from macOS Recovery (csrutil enable) unless you deliberately turned it off.".into()),
         )
     } else {
         Check::new(
@@ -1007,18 +1334,87 @@ fn unknown(id: &'static str, cat: Category, title: &str, why: String, evidence: 
         cat,
         title.to_string(),
         Status::Unknown,
-        format!("Could not verify: {why}"),
-        evidence.to_string(),
+        format!("Could not verify: {}", crate::sanitize_display(&why, 512)),
+        crate::sanitize_display(evidence, 256),
         None,
+    )
+}
+
+/// Validate a `SystemRoot` value as an absolute drive path
+/// (`C:\Windows`). Relative, drive-relative (`C:Windows`), UNC,
+/// unexpanded-variable, or control/format-bearing values are
+/// refused: a guessed `C:\Windows` on a system installed
+/// elsewhere would run (or fail to find) the wrong tool, so
+/// absent/invalid means Unknown, never a guess.
+#[allow(dead_code)] // exercised by tests off Windows; used by probes on Windows
+fn validated_system_root(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty()
+        || value.len() > 260
+        || value
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_char(c) || matches!(c, '"' | '%' | ';'))
+    {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    // One trailing separator is fine; doubled separators
+    // (UNC-style or empty components) are not.
+    let rest = value[3..].strip_suffix(['\\', '/']).unwrap_or(&value[3..]);
+    let mut components: Vec<&str> = Vec::new();
+    if !rest.is_empty() {
+        for component in rest.split(['\\', '/']) {
+            if component.is_empty() || component == "." || component == ".." {
+                return None;
+            }
+            components.push(component);
+        }
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    if components.is_empty() {
+        Some(format!("{drive}:\\"))
+    } else {
+        Some(format!("{drive}:\\{}", components.join("\\")))
+    }
+}
+
+/// Absolute path of a fixed Windows system tool under the
+/// validated `SystemRoot`, or `None` (probe reports Unknown).
+#[cfg(windows)]
+fn windows_tool_path(relative: &str) -> Option<String> {
+    let root = validated_system_root(std::env::var("SystemRoot").ok().as_deref())?;
+    Some(format!("{}\\{relative}", root.trim_end_matches('\\')))
+}
+
+#[cfg(windows)]
+fn windows_tool_unknown(id: &'static str, cat: Category, title: &str, evidence: &str) -> Check {
+    unknown(
+        id,
+        cat,
+        title,
+        "SystemRoot is absent or not a valid absolute drive path, so the system tool path is not verified (refusing to guess C:\\Windows)".into(),
+        evidence,
     )
 }
 
 #[cfg(windows)]
 pub(crate) fn probe_firewall_windows() -> Check {
-    match run_capture(
-        r"C:\Windows\System32\netsh.exe",
-        &["advfirewall", "show", "allprofiles"],
-    ) {
+    let Some(prog) = windows_tool_path(r"System32\netsh.exe") else {
+        return windows_tool_unknown(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            "netsh advfirewall show allprofiles",
+        );
+    };
+    match run_capture(&prog, &["advfirewall", "show", "allprofiles"]) {
         Ok(text) => check_from_netsh_profiles(&text),
         Err(e) => unknown(
             "firewall",
@@ -1032,8 +1428,16 @@ pub(crate) fn probe_firewall_windows() -> Check {
 
 #[cfg(windows)]
 pub(crate) fn probe_updates_windows() -> Check {
+    let Some(prog) = windows_tool_path(r"System32\WindowsPowerShell\v1.0\powershell.exe") else {
+        return windows_tool_unknown(
+            "updates",
+            Category::Updates,
+            "System updates (Windows Update)",
+            "powershell Get-HotFix",
+        );
+    };
     match run_capture(
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        &prog,
         &[
             "-NoProfile",
             "-NonInteractive",
@@ -1054,7 +1458,15 @@ pub(crate) fn probe_updates_windows() -> Check {
 
 #[cfg(windows)]
 pub(crate) fn probe_encryption_windows() -> Check {
-    match run_capture(r"C:\Windows\System32\manage-bde.exe", &["-status"]) {
+    let Some(prog) = windows_tool_path(r"System32\manage-bde.exe") else {
+        return windows_tool_unknown(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            "manage-bde -status",
+        );
+    };
+    match run_capture(&prog, &["-status"]) {
         Ok(text) => check_from_bitlocker_status(&text),
         Err(e) => unknown(
             "disk-encryption",
@@ -1068,13 +1480,21 @@ pub(crate) fn probe_encryption_windows() -> Check {
 
 #[cfg(windows)]
 pub(crate) fn probe_malware_windows() -> Check {
+    let Some(prog) = windows_tool_path(r"System32\WindowsPowerShell\v1.0\powershell.exe") else {
+        return windows_tool_unknown(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            "powershell Get-MpComputerStatus",
+        );
+    };
     match run_capture(
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        &prog,
         &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-MpComputerStatus | Format-List AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureAge,AntivirusSignatureLastUpdated,QuickScanAge",
+            "Get-MpComputerStatus | Format-List AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,NISEnabled,AntispywareEnabled,IsTamperProtected,AntivirusSignatureAge,AntivirusSignatureLastUpdated,QuickScanAge",
         ],
     ) {
         Ok(text) => check_from_defender_status(&text),
@@ -1179,10 +1599,22 @@ mod tests {
 AMServiceEnabled              : True
 AntivirusEnabled              : True
 RealTimeProtectionEnabled     : True
+BehaviorMonitorEnabled        : True
+IoavProtectionEnabled         : True
+NISEnabled                    : True
+AntispywareEnabled            : True
+IsTamperProtected             : True
 AntivirusSignatureAge         : 1
 AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
+QuickScanAge                  : 3
 ";
-        assert_eq!(check_from_defender_status(good).status, Status::Protected);
+        // Fixed clock one day after the signature update, so the
+        // age/last-updated cross-check agrees.
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        assert_eq!(
+            check_from_defender_status_at(good, now).status,
+            Status::Protected
+        );
         let stale = good.replace(": 1\n", ": 21\n");
         assert_eq!(check_from_defender_status(&stale).status, Status::Attention);
         let off = good.replace(
@@ -1221,18 +1653,29 @@ AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
         // QuickScanAge: recent keeps Protected; stale (>30d),
         // never-scanned sentinel, and present-but-unparseable
         // cap at Attention.
-        let scanned = format!("{good}QuickScanAge                  : 3\n");
         assert_eq!(
-            check_from_defender_status(&scanned).status,
+            check_from_defender_status_at(good, now).status,
             Status::Protected
         );
         for age in ["31", "4294967295", "never"] {
-            let text = format!("{good}QuickScanAge                  : {age}\n");
-            let c = check_from_defender_status(&text);
+            let text = good.replace(
+                "QuickScanAge                  : 3",
+                &format!("QuickScanAge                  : {age}"),
+            );
+            let c = check_from_defender_status_at(&text, now);
             assert_eq!(c.status, Status::Attention, "{age}: {}", c.detail);
         }
-        let stale_scan = format!("{good}QuickScanAge                  : 45\n");
-        assert!(check_from_defender_status(&stale_scan)
+        // Missing QuickScanAge is unverified scan recency.
+        let no_scan = good.replace("QuickScanAge                  : 3\n", "");
+        assert_eq!(
+            check_from_defender_status_at(&no_scan, now).status,
+            Status::Attention
+        );
+        let stale_scan = good.replace(
+            "QuickScanAge                  : 3",
+            "QuickScanAge                  : 45",
+        );
+        assert!(check_from_defender_status_at(&stale_scan, now)
             .detail
             .contains("45 day(s) ago"));
     }
@@ -1344,8 +1787,7 @@ mod hostile_tests {
 
     #[test]
     fn bitlocker_one_bad_volume_wins() {
-        let text =
-            "Volume C: Fully Encrypted Protection On\nVolume D: Fully Decrypted Protection Off\n";
+        let text = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\nVolume D: [Data]\n    Conversion Status:    Fully Decrypted\n    Percentage Encrypted: 0.0%\n    Protection Status:    Protection Off\n";
         assert_eq!(check_from_bitlocker_status(text).status, Status::Attention);
     }
 
@@ -1384,7 +1826,7 @@ mod hostile_tests {
         assert_ne!(check_from_netsh_profiles(dup).status, Status::Protected);
         let fake = "A Profile Settings:\nState ON\nB Profile Settings:\nState ON\nC Profile Settings:\nState ON\n";
         assert_ne!(check_from_netsh_profiles(fake).status, Status::Protected);
-        let partial = "Volume C: Fully Encrypted Protection On\nVolume D: Encryption in Progress\n";
+        let partial = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\nVolume D: [Data]\n    Conversion Status:    Encryption in Progress\n    Percentage Encrypted: 42.0%\n    Protection Status:    Protection On\n";
         assert_eq!(
             check_from_bitlocker_status(partial).status,
             Status::Attention
@@ -1406,7 +1848,7 @@ mod hostile_tests {
     fn proof58_bitlocker_negated_unknown_partial_not_protected() {
         for text in [
             "Conversion Status: Not Fully Encrypted\nProtection Status: Protection On\n",
-            "Volume C: Fully Encrypted Protection On\nVolume D: Fully Encrypted Protection Unknown\n",
+            "Volume C: [Windows]\n    Conversion Status: Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status: Protection On\nVolume D: [Data]\n    Conversion Status: Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status: Protection Unknown\n",
             "Conversion Status: Fully Encrypted\nPercentage Encrypted: 50.0%\nProtection Status: Protection On\n",
         ] {
             assert_ne!(check_from_bitlocker_status(text).status, Status::Protected, "{text}");
@@ -1584,5 +2026,197 @@ mod proof87_tests {
         let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
         let text = "[{\"InstalledOn\":\"2020-01-01T00:00:00\",\"Description\":\"InstalledOn 2026-12-01\"}]";
         assert_ne!(check_from_hotfix(text, now).status, Status::Protected);
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+
+    const DEFENDER_GOOD: &str = "\
+AMServiceEnabled : True
+AntivirusEnabled : True
+RealTimeProtectionEnabled : True
+BehaviorMonitorEnabled : True
+IoavProtectionEnabled : True
+NISEnabled : True
+AntispywareEnabled : True
+IsTamperProtected : True
+AntivirusSignatureAge : 1
+AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
+QuickScanAge : 3
+";
+
+    fn defender_now() -> u64 {
+        (days_from_civil(2026, 12, 15) * 86_400) as u64
+    }
+
+    #[test]
+    fn defender_all_components_and_cross_check() {
+        let now = defender_now();
+        assert_eq!(
+            check_from_defender_status_at(DEFENDER_GOOD, now).status,
+            Status::Protected
+        );
+        // Each extra component off bars Protected; missing is Unknown.
+        for field in [
+            "BehaviorMonitorEnabled",
+            "IoavProtectionEnabled",
+            "NISEnabled",
+            "AntispywareEnabled",
+            "IsTamperProtected",
+        ] {
+            let off =
+                DEFENDER_GOOD.replace(&format!("{field} : True"), &format!("{field} : False"));
+            assert_ne!(
+                check_from_defender_status_at(&off, now).status,
+                Status::Protected,
+                "{field} off"
+            );
+            let missing = DEFENDER_GOOD.replace(&format!("{field} : True\n"), "");
+            assert_eq!(
+                check_from_defender_status_at(&missing, now).status,
+                Status::Unknown,
+                "{field} missing"
+            );
+        }
+        // Signature age contradicting last-updated: age 1 beside
+        // a months-old update date, and a future update date.
+        let contra = DEFENDER_GOOD.replace("12/14/2026", "01/14/2026");
+        let c = check_from_defender_status_at(&contra, now);
+        assert_eq!(c.status, Status::Attention, "{}", c.detail);
+        assert!(c.detail.contains("contradicts"), "{}", c.detail);
+        let future = DEFENDER_GOOD.replace("12/14/2026", "12/14/2027");
+        assert_ne!(
+            check_from_defender_status_at(&future, now).status,
+            Status::Protected
+        );
+        let no_updated = DEFENDER_GOOD.replace(
+            "AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM\n",
+            "",
+        );
+        assert_ne!(
+            check_from_defender_status_at(&no_updated, now).status,
+            Status::Protected
+        );
+    }
+
+    #[test]
+    fn bitlocker_per_volume_exact_fields() {
+        let good = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\nVolume D: [Data]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100%\n    Protection Status:    Protection On\n";
+        assert_eq!(check_from_bitlocker_status(good).status, Status::Protected);
+        for text in [
+            // Missing percentage on one volume.
+            "Volume C: [Windows]\n    Conversion Status: Fully Encrypted\n    Protection Status: Protection On\n",
+            // Stray note phrases are not a volume block.
+            "Note: Conversion Status: Fully Encrypted\nNote: Protection Status: Protection On\nNote: Percentage Encrypted: 100%\n",
+            // Qualified values are not exact values.
+            "Volume C: [Windows]\n    Conversion Status: Fully Encrypted (example)\n    Percentage Encrypted: 100%\n    Protection Status: Protection On\n",
+            "Volume C: [Windows]\n    Conversion Status: Not Fully Encrypted\n    Percentage Encrypted: 100%\n    Protection Status: Protection On\n",
+            // Good volume cannot cover an incomplete second one.
+            "Volume C: [Windows]\n    Conversion Status: Fully Encrypted\n    Percentage Encrypted: 100%\n    Protection Status: Protection On\nVolume D: [Data]\n    Conversion Status: Fully Encrypted\n    Protection Status: Protection On\n",
+            // Duplicate volume block.
+            "Volume C: [Windows]\n    Conversion Status: Fully Encrypted\n    Percentage Encrypted: 100%\n    Protection Status: Protection On\nVolume C: [Fake]\n    Conversion Status: Fully Encrypted\n    Percentage Encrypted: 100%\n    Protection Status: Protection On\n",
+        ] {
+            assert_ne!(
+                check_from_bitlocker_status(text).status,
+                Status::Protected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn hotfix_exact_key_boundary() {
+        assert!(latest_hotfix_epoch(r#"[{"InstalledOn":"2026-12-01T00:00:00"}]"#).is_some());
+        assert!(latest_hotfix_epoch("InstalledOn : 2026-12-01").is_some());
+        for text in [
+            r#"[{"InstalledOnExtra":"2026-12-01"}]"#,
+            r#"[{"XInstalledOn":"2026-12-01"}]"#,
+            r#"[{"Description":"InstalledOn: 2026-12-01"}]"#,
+            "InstalledOnExtra 2026-12-01",
+            "Description InstalledOn 2026-12-01",
+        ] {
+            assert!(latest_hotfix_epoch(text).is_none(), "{text}");
+        }
+        // Many decoy mentions stay a single linear scan and the
+        // real key at the end is still found.
+        let mut text = "InstalledOnExtra 2026-12-01 ".repeat(20_000);
+        text.push_str(r#"{"InstalledOn":"2026-11-01"}"#);
+        assert!(latest_hotfix_epoch(&text).is_some());
+    }
+
+    #[test]
+    fn system_root_validation() {
+        assert_eq!(
+            validated_system_root(Some(r"C:\Windows")).as_deref(),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            validated_system_root(Some("d:/WinNT/")).as_deref(),
+            Some(r"D:\WinNT")
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("Windows"),
+            Some(r"C:Windows"),
+            Some(r"\\server\share\Windows"),
+            Some(r"%SystemRoot%"),
+            Some(r"C:\Windows\..\evil"),
+            Some(r"C:\\Windows"),
+        ] {
+            assert!(validated_system_root(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn netsh_fake_or_duplicate_profiles_unknown_honest_detail() {
+        let fake = "A Profile Settings:\nState ON\nB Profile Settings:\nState ON\nC Profile Settings:\nState ON\n";
+        let c = check_from_netsh_profiles(fake);
+        assert_eq!(c.status, Status::Unknown, "{}", c.detail);
+        assert!(!c.detail.contains("are off"), "{}", c.detail);
+        let dup = "Domain Profile Settings:\nState ON\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n";
+        let c = check_from_netsh_profiles(dup);
+        assert_eq!(c.status, Status::Unknown, "{}", c.detail);
+        assert!(c.detail.contains("duplicate"), "{}", c.detail);
+        // A real OFF still stands beside fake extra profiles.
+        let mixed = "Domain Profile Settings:\nState OFF\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\nFake Profile Settings:\nState ON\n";
+        assert_eq!(check_from_netsh_profiles(mixed).status, Status::Attention);
+    }
+
+    #[test]
+    fn mac_exact_state_lines_and_fdesetup_incomplete() {
+        assert_eq!(
+            check_from_socketfilterfw("Firewall is enabled. (State = 1)").status,
+            Status::Attention
+        );
+        for text in [
+            "State = 1",
+            "Note: Firewall is enabled. (State = 1)",
+            "Firewall is enabled. (State = 1)\nFirewall is disabled. (State = 0)",
+            "Firewall is enabled. (State = 0)",
+        ] {
+            assert_eq!(
+                check_from_socketfilterfw(text).status,
+                Status::Unknown,
+                "{text}"
+            );
+        }
+        // Exact SIP line only: a stray "disabled" is not SIP off.
+        assert_eq!(
+            check_from_csrutil("System Integrity Protection status: enabled.\nNote: kext signing was disabled in the example.")
+                .status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_csrutil("Note: System Integrity Protection status: disabled.").status,
+            Status::Unknown
+        );
+        // FileVault on but incomplete is Attention, not Unknown.
+        let c =
+            check_from_fdesetup("FileVault is On.\nEncryption in progress: Percent completed = 42");
+        assert_eq!(c.status, Status::Attention, "{}", c.detail);
+        assert!(c.detail.contains("incomplete"), "{}", c.detail);
     }
 }
