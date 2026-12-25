@@ -765,9 +765,9 @@ pub fn is_valid_email(email: &str) -> bool {
 /// comma/semicolon, so one broken entry cannot swallow the rest
 /// of the field. An unterminated comment or quote opened after
 /// a complete entry (including after closed trailing tag or
-/// quoted material following a bare mailbox) resyncs the same
-/// way, but only once it is known never to close: a separator
-/// inside a closed
+/// quoted material, or words, following a bare mailbox)
+/// resyncs the same way, but only once it is known never to
+/// close: a separator inside a closed
 /// comment/quote is data, never a resync point. A separator
 /// inside a display tag after a complete entry (including a
 /// bare mailbox inside a tag opened before it, with tag words
@@ -1191,11 +1191,16 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 if in_quotes {
                     // Closed: its separators were data.
                     resync = None;
-                } else if entry_is_complete(&cur, angle_closed) {
-                    // Trailing quote after a complete entry:
-                    // record a resync point in case it never
-                    // closes. The entry itself is refused
-                    // either way, as closed.
+                } else if entry_is_complete(&cur, angle_closed)
+                    || entry_has_bare_mailbox_token(&cur)
+                {
+                    // Trailing quote after a complete entry
+                    // (or after words following a complete
+                    // mailbox token, which refuse the entry
+                    // but earn the same resync as an
+                    // unterminated tag there): record a resync
+                    // point in case it never closes. The entry
+                    // itself is refused either way, as closed.
                     resync = Some((false, false, cur.clone(), String::new()));
                 }
                 in_quotes = !in_quotes;
@@ -1222,12 +1227,16 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 cur.push(ch);
             }
             '(' if !in_quotes && bracket_stack.is_empty() => {
-                if entry_is_complete(&cur, angle_closed) {
-                    // Trailing comment after a complete entry:
-                    // record a resync point in case it never
-                    // closes. A bare mailbox before it parses,
-                    // as with a closed comment; trailing
-                    // comment after an angle-addr is refused.
+                if entry_is_complete(&cur, angle_closed) || entry_has_bare_mailbox_token(&cur) {
+                    // Trailing comment after a complete entry
+                    // (or after words following a complete
+                    // mailbox token, as for a trailing quote
+                    // above): record a resync point in case it
+                    // never closes. A bare mailbox before it
+                    // parses, as with a closed comment; trailing
+                    // comment after an angle-addr, and an entry
+                    // refused for its trailing words, stay
+                    // refused (`Address::parse` decides).
                     resync = Some((!angle_closed, true, cur.clone(), String::new()));
                 }
                 comment_depth = 1;
@@ -13172,5 +13181,136 @@ mod address_list_corpus_912_tests {
         for (raw, expected) in cases {
             assert_eq!(emails(raw), *expected, "input {raw:?}");
         }
+    }
+
+    /// Issue #912 follow-up: words after a complete mailbox
+    /// token (`maya@example.com note`) make the entry itself
+    /// refused, but they do not make a following unterminated
+    /// comment/quote trusted: the same entry with an
+    /// unterminated display tag (`maya@example.com note
+    /// [tag, ...`) already resyncs at the separator and
+    /// recovers its neighbours, and with a closed comment
+    /// the separator after it is a list separator. An
+    /// unterminated comment/quote opened after such an entry
+    /// (bare, in an unterminated angle-addr, or after a
+    /// closed display tag) must resync the same way instead
+    /// of swallowing the rest of the field. The broken entry
+    /// itself stays refused; a comment/quote that closes
+    /// keeps its separators as data, and with no complete
+    /// mailbox token before the words the tail stays
+    /// untrusted.
+    #[test]
+    fn issue912_unterminated_comment_or_quote_after_mailbox_words_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Words after a bare mailbox, then an unterminated
+            // comment or quote: entry refused as closed,
+            // neighbours recovered.
+            (
+                "maya@example.com note (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com note \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "lee@example.com, maya@example.com note (tag, sam@example.com, bob@example.com",
+                &["lee@example.com", "sam@example.com", "bob@example.com"],
+            ),
+            (
+                "Bob <bob@example.com>, maya@example.com note \"tag, sam@example.com",
+                &["bob@example.com", "sam@example.com"],
+            ),
+            // Nested comment / escaped quote inside the
+            // unterminated tail: resync at the outer separator.
+            (
+                "maya@example.com note (nested (inner), sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r#"maya@example.com note "ta\"g, sam@example.com"#,
+                &["sam@example.com"],
+            ),
+            // Words after the mailbox inside an unterminated
+            // angle-addr, and after a closed display tag.
+            (
+                "Maya <maya@example.com note (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com note \"tag; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL] maya@example.com note (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Domain-literal and quoted-local mailboxes, and
+            // comment material attached to the mailbox, are
+            // complete mailbox tokens too.
+            (
+                "maya@[127.0.0.1] note (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "\"a b\"@example.com note (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <\"a b\"@example.com note \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com(note)note (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Group member: ';' is the resync separator.
+            (
+                "Team: maya@example.com note (tag; sam@example.com;",
+                &["sam@example.com"],
+            ),
+            // Pins: the spellings that already resync, and a
+            // plain separator after the words.
+            (
+                "maya@example.com (tag, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com note [tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com note (tag), sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Guards: a comment/quote that closes keeps its
+            // separators as data, never extracted.
+            ("maya@example.com note (tag, sam@example.com)", &[]),
+            ("maya@example.com note \"tag, sam@example.com\"", &[]),
+            // Guards: no complete mailbox token before the
+            // words earns no resync; no separator drops the
+            // tail whole.
+            ("maya@example note (tag, sam@example.com", &[]),
+            ("note (tag, sam@example.com", &[]),
+            ("\"maya@example.com\" note (tag, sam@example.com", &[]),
+            ("maya@example.com note (tag", &[]),
+        ];
+        let failures: Vec<(&str, Vec<String>, &[&str])> = cases
+            .iter()
+            .filter_map(|(raw, expected)| {
+                let got = emails(raw);
+                (got != *expected).then_some((*raw, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
     }
 }
