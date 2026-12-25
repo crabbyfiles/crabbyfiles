@@ -329,6 +329,15 @@ impl PhoneModemSettings {
         if self.modems.iter().any(|m| m.name == modem.name) {
             return Err(PhoneModemError::DuplicateModem(modem.name));
         }
+        // One port is one modem (proof16): a second name on
+        // the same port is conflicting inventory.
+        if self
+            .modems
+            .iter()
+            .any(|m| m.port.eq_ignore_ascii_case(&modem.port))
+        {
+            return Err(PhoneModemError::DuplicateModem(modem.name));
+        }
         if self.modems.len() >= MAX_MODEMS {
             return Err(PhoneModemError::TooManyModems);
         }
@@ -359,7 +368,10 @@ impl PhoneModemSettings {
         }
         for (i, modem) in self.modems.iter().enumerate() {
             modem.validate()?;
-            if self.modems[..i].iter().any(|m| m.name == modem.name) {
+            if self.modems[..i]
+                .iter()
+                .any(|m| m.name == modem.name || m.port.eq_ignore_ascii_case(&modem.port))
+            {
                 return Err(PhoneModemError::DuplicateModem(modem.name.clone()));
             }
         }
@@ -367,19 +379,45 @@ impl PhoneModemSettings {
     }
 
     pub fn to_text(&self) -> String {
+        // Canonical export (proof25): only validate-clean,
+        // first-twin, capped entries are written, so forged
+        // fields cannot inject lines into the policy text.
+        let mut locations: Vec<&DialingLocation> = Vec::new();
+        for l in &self.locations {
+            if l.validate().is_ok()
+                && locations.len() < MAX_LOCATIONS
+                && !locations
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(&l.name))
+            {
+                locations.push(l);
+            }
+        }
+        let mut modems: Vec<&ModemDevice> = Vec::new();
+        for m in &self.modems {
+            if m.validate().is_ok()
+                && modems.len() < MAX_MODEMS
+                && !modems
+                    .iter()
+                    .any(|o| o.name == m.name || o.port.eq_ignore_ascii_case(&m.port))
+            {
+                modems.push(m);
+            }
+        }
+        let current = self
+            .current_location
+            .as_deref()
+            .filter(|name| locations.iter().any(|l| l.name == *name));
         let mut lines = vec![
             "# Phone and Modem: modem inventory is supplied by the backend; \
              no modem hardware is probed by this model."
                 .to_string(),
             format!(
                 "phone.current_location={}",
-                self.current_location
-                    .as_deref()
-                    .map(esc)
-                    .unwrap_or_default()
+                current.map(esc).unwrap_or_default()
             ),
         ];
-        for l in &self.locations {
+        for l in locations {
             lines.push(format!(
                 "phone.location.{}={}:{}:{}:{}:{}:{}",
                 esc(&l.name),
@@ -391,7 +429,7 @@ impl PhoneModemSettings {
                 l.call_waiting_disable_code.as_deref().unwrap_or(""),
             ));
         }
-        for m in &self.modems {
+        for m in modems {
             lines.push(format!(
                 "phone.modem.{}={}:{}:{}",
                 esc(&m.name),
@@ -413,6 +451,7 @@ impl PhoneModemSettings {
             modems: Vec::new(),
         };
         let mut skipped = 0usize;
+        let mut seen_current = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -421,6 +460,10 @@ impl PhoneModemSettings {
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
                 if key == "phone.current_location" {
+                    if seen_current {
+                        return None;
+                    }
+                    seen_current = true;
                     s.current_location = if value.is_empty() {
                         None
                     } else {
@@ -442,6 +485,9 @@ impl PhoneModemSettings {
                         },
                         call_waiting_disable_code: opt_field(it.next()?),
                     };
+                    if it.next().is_some() {
+                        return None;
+                    }
                     s.add_location(location).ok()?;
                     return Some(());
                 }
@@ -453,6 +499,9 @@ impl PhoneModemSettings {
                         max_speed_bps: it.next()?.parse().ok()?,
                         driver_version: unesc(it.next()?),
                     };
+                    if it.next().is_some() {
+                        return None;
+                    }
                     s.record_modem(modem).ok()?;
                     return Some(());
                 }
@@ -501,10 +550,12 @@ fn esc(s: &str) -> String {
         .replace(':', "%3A")
         .replace('=', "%3D")
         .replace('\n', "%0A")
+        .replace('\r', "%0D")
 }
 
 fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n")
+    s.replace("%0D", "\r")
+        .replace("%0A", "\n")
         .replace("%3D", "=")
         .replace("%3A", ":")
         .replace("%25", "%")
@@ -662,5 +713,98 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = PhoneModemSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "phone.current_location"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_trailing_fields_and_duplicate_current_refused() {
+        let (s, skipped) =
+            PhoneModemSettings::from_text("phone.location.Office=44::9:1:tone:*70:EXTRA:JUNK\n")
+                .unwrap();
+        assert!(
+            s.locations.is_empty() && skipped >= 1,
+            "trailing location fields ignored"
+        );
+        let (s, skipped) =
+            PhoneModemSettings::from_text("phone.modem.M=/dev/ttyACM0:115200:1.0:extra\n").unwrap();
+        assert!(
+            s.modems.is_empty() && skipped >= 1,
+            "trailing modem fields ignored"
+        );
+        let (s, skipped) = PhoneModemSettings::from_text("phone.location.Home=44::9:1:tone:*70\nphone.location.Office=44::9:1:tone:*70\nphone.current_location=Home\nphone.current_location=Office\n").unwrap();
+        assert_eq!(s.current_location.as_deref(), Some("Home"));
+        assert!(
+            skipped >= 1,
+            "duplicate current_location last-won uncounted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn modem(name: &str, port: &str) -> ModemDevice {
+        ModemDevice {
+            name: name.into(),
+            port: port.into(),
+            max_speed_bps: 0,
+            driver_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof16_same_port_cannot_be_two_modems() {
+        let mut s = PhoneModemSettings::default();
+        s.record_modem(modem("Modem A", "COM3")).unwrap();
+        assert!(
+            s.record_modem(modem("Modem B", "com3")).is_err(),
+            "same port recorded as second modem"
+        );
+        let mut forged = PhoneModemSettings::default();
+        forged.modems = vec![modem("Modem A", "COM3"), modem("Modem B", "com3")];
+        assert!(
+            forged.validate().is_err(),
+            "forged duplicate port validated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_no_injection_from_forged_fields() {
+        let mut s = PhoneModemSettings::default();
+        s.locations.push(DialingLocation {
+            name: "Evil".into(),
+            country_code: "44\nphone.modem.evil=/dev/x:56000:1".into(),
+            area_code: "20".into(),
+            outside_line_prefix: None,
+            long_distance_prefix: "0".into(),
+            tone_dialing: true,
+            call_waiting_disable_code: None,
+        });
+        // Case-twin duplicate of the default location.
+        let mut twin = s.locations[0].clone();
+        twin.name = twin.name.to_uppercase();
+        s.locations.push(twin);
+        s.modems.push(ModemDevice {
+            name: "m".into(),
+            port: "/dev/x".into(),
+            max_speed_bps: 56_000,
+            driver_version: "1\rphone.modem.evil2=/dev/y:1:1".into(),
+        });
+        let text = s.to_text();
+        assert!(!text.contains("phone.modem.evil"), "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        let (back, skipped) = PhoneModemSettings::from_text(&text).unwrap();
+        assert_eq!(skipped, 0, "{text}");
+        assert_eq!(back.locations.len(), 1);
+        assert!(back.modems.is_empty());
+        assert!(back.validate().is_ok());
     }
 }

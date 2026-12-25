@@ -82,16 +82,49 @@ pub fn short_hash(h: &str) -> String {
 /// Strip control/format characters and cap length for any
 /// peer/system-supplied text that will be displayed or logged
 /// (hostnames, usernames, tool output, file names).
-pub(crate) fn sanitize_display(text: &str, max_chars: usize) -> String {
+/// Invisible/format characters that can split or spoof a
+/// keyword, identity, or label for a human reader while a real
+/// parser sees a different token. One shared set for every
+/// parser/identity check in the crate: a narrower local list is
+/// how a spoof spelling slips past one surface (proof87).
+pub(crate) fn is_invisible_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Format/control characters in judged config text (tab/newline/
+/// carriage return are ordinary config whitespace, not spoofing).
+pub(crate) fn is_format_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || is_invisible_format_char(c)
+}
+
+pub fn sanitize_display(text: &str, max_chars: usize) -> String {
+    // Total output (including the truncation ellipsis) never
+    // exceeds `max_chars`.
+    let truncated = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
+        .take(max_chars.saturating_add(1))
+        .count()
+        > max_chars;
+    let keep = if truncated {
+        max_chars.saturating_sub(1)
+    } else {
+        max_chars
+    };
     let mut out: String = text
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
-        .take(max_chars)
+        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
+        .take(keep)
         .collect();
-    if text.chars().take(max_chars.saturating_add(1)).count() > max_chars {
+    if truncated && max_chars > 0 {
         out.push('…');
     }
     out
@@ -253,28 +286,110 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     parent.join(format!(".{name}.tmp-{}-{n}-{nanos}", std::process::id()))
 }
 
-/// Create `path`'s parent directories if needed. Returns the
-/// parent directory (`.` for a bare file name).
+/// Existing path prefixes of `dir`, shallow to deep. A missing
+/// shallow component does not stop the walk: deeper prefixes
+/// are still listed (they can only exist via `..` spellings,
+/// which the caller normalizes away first where it matters).
+fn path_prefixes(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp.as_os_str());
+        out.push(cur.clone());
+    }
+    if out.is_empty() {
+        out.push(PathBuf::from("."));
+    }
+    out
+}
+
+/// macOS system links (`/tmp` -> `/private/tmp`, …) are the one
+/// symlink-component exemption: they are OS-owned and every
+/// temp/state path on macOS passes through them.
+fn is_exempt_system_link(dir: &Path) -> bool {
+    matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+        && std::fs::canonicalize(dir)
+            .map(|c| c.starts_with("/private/"))
+            .unwrap_or(false)
+}
+
+/// Validate one existing directory component of a private-state
+/// path: real directory (no symlink), and on unix not
+/// other-writable unless sticky (the `/tmp` shape, where other
+/// users cannot rename our entries). Group-writable alone is
+/// tolerated (common private-home umasks; files are `0600`).
+fn check_dir_component(dir: &Path) -> Result<(), String> {
+    let md = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+    if md.file_type().is_symlink() {
+        if is_exempt_system_link(dir) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{} is a symlink; refusing to use it as a private-state directory component",
+            dir.display()
+        ));
+    }
+    if !md.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = md.permissions().mode();
+        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            return Err(format!(
+                "{} is other-writable; refusing to store private state under it",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create `path`'s parent directories if needed, one component
+/// at a time. Every existing component must be a real
+/// directory (symlink components are refused, macOS system
+/// links exempt) and not other-writable (sticky excepted);
+/// `create_dir_all` through a planted symlink is exactly the
+/// redirect this refuses. Directories we create are `0700` on
+/// unix. Returns the parent directory (`.` for a bare name).
+/// Residual: a component swapped for a symlink between check
+/// and create is caught by the post-create re-check of the
+/// final parent, but a same-user attacker racing individual
+/// intermediate components is out of scope (they already run
+/// as the owner).
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        // Directories we create for security state are private
-        // from birth; existing parents are left untouched.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    for prefix in path_prefixes(&parent) {
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(_) => check_dir_component(&prefix)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&prefix) {
+                    Ok(()) => check_dir_component(&prefix)?,
+                    // Lost a create race: whoever won must still
+                    // pass the same component checks.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        check_dir_component(&prefix)?
+                    }
+                    Err(e) => {
+                        return Err(format!("cannot create {}: {e}", prefix.display()));
+                    }
+                }
+            }
+            Err(e) => return Err(format!("cannot stat {}: {e}", prefix.display())),
+        }
     }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(&parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     Ok(parent)
 }
 
@@ -348,8 +463,22 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), String> {
 /// symlink itself, never following it) and fsync the parent
 /// directory so the rename is durable.
 pub(crate) fn commit_staged(tmp: &Path, path: &Path) -> Result<(), String> {
+    // Sync the directory before the rename too, so the staged
+    // temp's directory entry is durable before it becomes the
+    // live name; a failure here means nothing was committed.
+    sync_parent_dir(path)?;
     std::fs::rename(tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
-    sync_parent_dir(path)
+    // Past the rename the new content IS committed. A sync
+    // failure now is reported distinctly — still an error (the
+    // rename may not survive a crash), but callers must not
+    // treat it as "nothing was written" and retry blindly or
+    // roll back over the committed file.
+    sync_parent_dir(path).map_err(|e| {
+        format!(
+            "committed {} but the parent directory sync failed ({e}); the new content is in place but may not survive a crash",
+            path.display()
+        )
+    })
 }
 
 /// Atomically write `bytes` to `path` with private permissions:
@@ -384,24 +513,6 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
             path.display()
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // Group/other-writable state can be tampered by other
-        // local users; a hardlink aliases a file elsewhere.
-        if meta.mode() & 0o022 != 0 {
-            return Err(format!(
-                "{} is group/other-writable; refusing to trust it as security state",
-                path.display()
-            ));
-        }
-        if meta.nlink() > 1 {
-            return Err(format!(
-                "{} has multiple hard links; refusing to read it as security state",
-                path.display()
-            ));
-        }
-    }
     if meta.len() > cap {
         return Err(format!(
             "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
@@ -411,22 +522,74 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
+    // O_NOFOLLOW: no symlink swap after stat. O_NONBLOCK: a
+    // FIFO swapped in after the stat cannot block the open.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400_000); // O_NOFOLLOW: no symlink swap after stat
+        opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
     }
     let file = opts
         .open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    // fstat the opened handle, not the path: every trust check
+    // below judges the inode whose bytes will actually be read,
+    // so a stat-to-open swap cannot substitute a different file
+    // that merely shares the name.
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect opened {}: {e}", path.display()))?;
+    if !opened.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing to read it as security state",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Security state is owner-only by construction (0600,
+        // single link, owned by the effective user). Anything
+        // else — group/other-readable or -writable, hardlinked
+        // to a name elsewhere, owned by another user — was not
+        // written by this app and is not trusted or overwritten.
+        if opened.uid() != effective_uid() {
+            return Err(format!(
+                "{} is owned by uid {}, not the effective user; refusing to trust it as security state",
+                path.display(),
+                opened.uid()
+            ));
+        }
+        if opened.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{} is group/other-accessible (mode {:o}); refusing to trust it as security state",
+                path.display(),
+                opened.mode() & 0o777
+            ));
+        }
+        if opened.nlink() != 1 {
+            return Err(format!(
+                "{} has {} hard links; refusing to read it as security state",
+                path.display(),
+                opened.nlink()
+            ));
+        }
+    }
+    if opened.len() > cap {
+        return Err(format!(
+            "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
+            path.display(),
+            opened.len()
+        ));
+    }
     let mut buf = Vec::new();
     // `take(cap + 1)` bounds memory even if the file grows
-    // between the stat above and the read.
+    // between the fstat above and the read.
     file.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -487,7 +650,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
     Firewall,
     Updates,
@@ -595,24 +758,38 @@ impl Check {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Score {
-    /// 0..=100 over the checks we could actually verify.
+    /// 0..=100 over the checks we could actually verify. The
+    /// value alone never mints a grade or a healthy verdict:
+    /// `grade()` / `healthy()` also require completeness (see
+    /// `missing_categories`), so one Protected check scoring 100
+    /// over itself is not a Strong, healthy system.
     pub value: u32,
     pub protected: usize,
     pub attention: usize,
     pub at_risk: usize,
     pub unverified: usize,
     pub total: usize,
+    /// Expected categories (of [`Category::ALL`]) with no check
+    /// at all in the scored set. A missing category is an
+    /// unexamined part of the system, not a passing one.
+    pub missing_categories: usize,
 }
 
 impl Score {
     pub fn grade(&self) -> &'static str {
-        if self.total == 0 || self.unverified > self.total / 2 {
-            // More than half unverified: a letter grade would be a lie.
+        if self.total == 0
+            || self.unverified > self.total / 2
+            || self.missing_categories > Category::ALL.len() / 2
+        {
+            // More than half unverified or unexamined: a letter
+            // grade would be a lie.
             return "Incomplete";
         }
-        // Any unverified check caps the grade below Strong/Good:
-        // 1 protected + 1 unknown is not a strong system.
-        if self.unverified > 0 {
+        // Any unverified check, any missing category, or any
+        // verified AtRisk finding caps the grade below
+        // Strong/Good: 1 protected + 1 unknown (or 8 protected
+        // + 1 at risk) is not a strong system.
+        if self.unverified > 0 || self.missing_categories > 0 || self.at_risk > 0 {
             return match self.value.min(100) {
                 55..=100 => "Fair",
                 35..=54 => "Weak",
@@ -627,18 +804,62 @@ impl Score {
             _ => "At risk",
         }
     }
+    /// Healthy only when the picture is complete (every expected
+    /// category present) and every check verified Protected.
+    pub fn healthy(&self) -> bool {
+        self.total > 0
+            && self.missing_categories == 0
+            && self.attention == 0
+            && self.at_risk == 0
+            && self.unverified == 0
+            && self.protected == self.total
+    }
     pub fn summary(&self) -> String {
-        format!(
+        let base = format!(
             "{} of {} checks verified protected, {} need attention, {} at risk, {} not verified",
             self.protected, self.total, self.attention, self.at_risk, self.unverified
-        )
+        );
+        if self.missing_categories > 0 {
+            format!(
+                "{base}, {} of {} categories not checked",
+                self.missing_categories,
+                Category::ALL.len()
+            )
+        } else {
+            base
+        }
     }
 }
 
-/// Weighted score. Unknown / not-available checks are excluded from
+/// Weighted, category-normalized score (see below). Unknown /
+/// not-available checks are excluded from
 /// the denominator (we do not punish or reward what we cannot see),
 /// but they are counted and can force an "Incomplete" grade.
+/// Categories with no check at all are counted in
+/// `missing_categories` and likewise cap the grade and bar a
+/// healthy verdict: an incomplete report must not mint Strong.
 pub fn score_checks(checks: &[Check]) -> Score {
+    // Duplicate (id, category) rows are one check, worst status
+    // wins: repeating a Protected row must not dilute an AtRisk
+    // finding into a Strong grade.
+    // Hash-indexed dedupe: a linear scan is quadratic on a
+    // hostile/duplicated check list.
+    let mut deduped: Vec<&Check> = Vec::new();
+    let mut index: std::collections::HashMap<(&'static str, Category), usize> =
+        std::collections::HashMap::new();
+    for c in checks {
+        match index.get(&(c.id, c.category)) {
+            Some(&i) => {
+                if c.status.severity() < deduped[i].status.severity() {
+                    deduped[i] = c;
+                }
+            }
+            None => {
+                index.insert((c.id, c.category), deduped.len());
+                deduped.push(c);
+            }
+        }
+    }
     let (mut earned, mut possible) = (0.0f32, 0.0f32);
     let mut s = Score {
         value: 0,
@@ -646,9 +867,21 @@ pub fn score_checks(checks: &[Check]) -> Score {
         attention: 0,
         at_risk: 0,
         unverified: 0,
-        total: checks.len(),
+        total: deduped.len(),
+        missing_categories: Category::ALL
+            .iter()
+            .filter(|cat| !deduped.iter().any(|c| c.category == **cat))
+            .count(),
     };
-    for c in checks {
+    // Category-normalized scoring: each category contributes at
+    // most its weight, split across its verified checks. Without
+    // this, a category with many easy Protected checks (or a
+    // hostile/duplicated report) dilutes one AtRisk category
+    // into a high score; with it, ten Protected account checks
+    // still cannot outvote a dead firewall.
+    let mut per_category: std::collections::HashMap<Category, (f32, usize)> =
+        std::collections::HashMap::new();
+    for c in deduped {
         match c.status {
             Status::Protected => s.protected += 1,
             Status::Attention => s.attention += 1,
@@ -656,9 +889,14 @@ pub fn score_checks(checks: &[Check]) -> Score {
             Status::Unknown | Status::NotAvailable => s.unverified += 1,
         }
         if let Some(p) = c.status.points() {
-            earned += p * c.category.weight();
-            possible += c.category.weight();
+            let entry = per_category.entry(c.category).or_insert((0.0, 0));
+            entry.0 += p;
+            entry.1 += 1;
         }
+    }
+    for (cat, (points, verified)) in per_category {
+        earned += (points / verified as f32) * cat.weight();
+        possible += cat.weight();
     }
     s.value = if possible > 0.0 {
         (earned / possible * 100.0).round() as u32
@@ -722,9 +960,17 @@ impl ProtectionReport {
         }
     }
     pub fn category_status(&self, cat: Category) -> Status {
-        // Worst verified status wins; unknown only if nothing verified.
+        // Worst status wins, except NotAvailable: it means "no
+        // backend for this check", so it must not mask a sibling
+        // check that was actually verified (or even attempted).
+        // NotAvailable is reported only when the category has no
+        // check at all, or every check in it is NotAvailable.
         let mut worst: Option<Status> = None;
-        for c in self.checks.iter().filter(|c| c.category == cat) {
+        for c in self
+            .checks
+            .iter()
+            .filter(|c| c.category == cat && c.status != Status::NotAvailable)
+        {
             worst = Some(match worst {
                 None => c.status,
                 Some(w) if c.status.severity() < w.severity() => c.status,
@@ -757,6 +1003,28 @@ pub fn hostname() -> String {
 // Read-only, unprivileged, best-effort. A probe that cannot verify
 // returns Unknown with the reason — that is a feature, not a failure.
 
+/// Effective uid of this process (unix). Trust decisions key
+/// off this, never off `$HOME`'s owner: `HOME` is
+/// caller-controlled environment, so pointing it at an
+/// attacker-owned directory must not make that directory (or a
+/// binary in it) trusted.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid is a plain libc getter with no
+    // preconditions and cannot fail.
+    unsafe { geteuid() }
+}
+
+/// A PATH directory or tool binary is trusted only when owned
+/// by root or by the effective user running this process.
+#[cfg(unix)]
+fn trusted_owner(uid: u32, euid: u32) -> bool {
+    uid == 0 || uid == euid
+}
+
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     // Bare program names only, absolute PATH entries only: an
     // empty/relative entry means "current directory", which is
@@ -778,12 +1046,9 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
             let Ok(md) = std::fs::metadata(&dir) else {
                 continue;
             };
-            let home_uid = std::env::var_os("HOME")
-                .and_then(|h| std::fs::metadata(h).ok())
-                .map(|m| m.uid());
             if !md.is_dir()
                 || md.permissions().mode() & 0o022 != 0
-                || !(md.uid() == 0 || Some(md.uid()) == home_uid)
+                || !trusted_owner(md.uid(), effective_uid())
             {
                 continue;
             }
@@ -806,12 +1071,17 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
 fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // Not group/other-writable: a binary another local user
-        // can replace must not be trusted as a security tool.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Owned by root/euid and not group/other-writable: a
+        // binary another local user owns or can replace must
+        // not be trusted as a security tool, even in a trusted
+        // directory. `metadata` follows symlinks, so a link to
+        // a trusted target still works while a link to an
+        // other-owned target is judged by the target.
         std::fs::metadata(p)
             .map(|m| {
                 m.is_file()
+                    && trusted_owner(m.uid(), effective_uid())
                     && m.permissions().mode() & 0o111 != 0
                     && m.permissions().mode() & 0o022 == 0
             })
@@ -843,14 +1113,44 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
     // Last assignment wins (shell/config semantics): returning
     // the first would let an early ENABLED=yes mask a later no.
     let mut found = None;
-    for line in text.lines().take(10_000) {
+    // No line cap: an assignment past an arbitrary cap is still
+    // the effective value (last wins), and ignoring it let an
+    // early ENABLED=yes mask a later no. Callers bound the file
+    // size; scanning lines allocates only for matches.
+    for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line);
+        // Only the canonical `export ` prefix is stripped
+        // cleanly; `export<TAB>KEY=` is a non-canonical
+        // assignment (below), not an unrelated line.
+        let (line, export_noncanonical) = if let Some(rest) = line.strip_prefix("export ") {
+            (rest, false)
+        } else if let Some(rest) = line
+            .strip_prefix("export")
+            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
+        {
+            (rest.trim_start(), true)
+        } else {
+            (line, false)
+        };
         if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
+            let k = k.trim();
+            // A key that only matches after stripping
+            // control/format characters (BOM, ZWSP, ...) is a
+            // non-canonical assignment: ignoring it let an
+            // early ENABLED=yes mask a later no, and accepting
+            // it would mint a value the real parser never saw.
+            // It poisons the result like a spoofed value.
+            let key_noncanonical = export_noncanonical || k != key;
+            let key_matches = k == key
+                || (key_noncanonical
+                    && k.chars()
+                        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
+                        .collect::<String>()
+                        == key);
+            if key_matches {
                 let v = v.trim();
                 let v = if v.len() >= 2
                     && ((v.starts_with('"') && v.ends_with('"'))
@@ -860,7 +1160,21 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
                 } else {
                     v.split(" #").next().unwrap_or(v).trim()
                 };
-                found = Some(sanitize_display(v, 256));
+                // A value carrying control/format characters is
+                // not the canonical value it sanitizes into
+                // ("y<ZWSP>es" is not ENABLED=yes to ufw/gdm):
+                // mark it so exact comparisons fail while a
+                // non-empty check (autologin user) still fires.
+                found = Some(
+                    if key_noncanonical
+                        || v.chars()
+                            .any(|c| c.is_control() || is_invisible_format_char(c))
+                    {
+                        format!("\u{fffd}{}", sanitize_display(v, 255))
+                    } else {
+                        sanitize_display(v, 256)
+                    },
+                );
             }
         }
     }
@@ -935,6 +1249,36 @@ fn probe_firewall() -> Check {
     }
 }
 
+/// `APT::Periodic::Unattended-Upgrade "1";` in apt.conf syntax.
+/// Exact key lines only: a commented-out line, a mention inside
+/// another key/value, or `Unattended-Upgrade::…` sub-keys must
+/// not read as enabled. Last exact assignment wins (apt.conf
+/// semantics); `//` and `#` comment lines are ignored.
+fn unattended_upgrades_enabled(text: &str) -> bool {
+    let mut enabled = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        // Strip a trailing // comment only outside the quoted
+        // value: the exact-shape check below rejects anything
+        // with extra tokens, so a value containing // fails
+        // closed instead of being comment-stripped into "1".
+        let Some(rest) = line.strip_prefix("APT::Periodic::Unattended-Upgrade") else {
+            continue;
+        };
+        let rest = rest.trim();
+        // Exact shape: `"0";` or `"1";` and nothing else.
+        match rest {
+            "\"1\";" => enabled = true,
+            "\"0\";" => enabled = false,
+            _ => {}
+        }
+    }
+    enabled
+}
+
 #[allow(unreachable_code, unused_variables)]
 fn probe_updates() -> Check {
     let cat = Category::Updates;
@@ -974,7 +1318,7 @@ fn probe_updates() -> Check {
     let stamp = "/var/lib/apt/periodic/update-success-stamp";
     if let Some(days) = file_age_days(stamp) {
         let auto = read_probe_text(Path::new("/etc/apt/apt.conf.d/20auto-upgrades"))
-            .map(|t| t.contains("Unattended-Upgrade") && (t.contains("\"1\"") || t.contains(" 1;")))
+            .map(|t| unattended_upgrades_enabled(&t))
             .unwrap_or(false);
         return if days <= 7 {
             Check::new(
@@ -1097,103 +1441,238 @@ fn probe_disk_encryption() -> Check {
 
 /// Map a uid to a username via /etc/passwd text. Pure, tested.
 pub fn user_for_uid(passwd: &str, uid: u32) -> Option<String> {
-    for line in passwd.lines().take(100_000) {
-        let mut f = line.split(':');
-        let (Some(name), Some(_), Some(uid_field)) = (f.next(), f.next(), f.next()) else {
-            continue; // one malformed line must not hide every user
-        };
-        if !name.is_empty() && uid_field.parse::<u32>().ok() == Some(uid) {
-            return Some(sanitize_display(name, 64));
+    // Strict passwd shape: exactly 7 fields, canonical uid, and
+    // a name without control/format spoofing. A duplicate uid
+    // with a different name is ambiguous identity, not
+    // first-wins; a malformed record for this uid bars the claim
+    // rather than letting a later clean line vouch for it.
+    let mut found: Option<String> = None;
+    for line in passwd.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 {
+            // Only a record claiming this uid can poison it; a
+            // malformed unrelated line must not hide every user.
+            if f.get(2).and_then(|v| v.parse::<u32>().ok()) == Some(uid) {
+                return None;
+            }
+            continue;
+        }
+        let (name, uid_field) = (f[0], f[2]);
+        let canonical_uid = !uid_field.is_empty()
+            && uid_field.bytes().all(|b| b.is_ascii_digit())
+            && (uid_field.len() == 1 || !uid_field.starts_with('0'));
+        if !canonical_uid {
+            if uid_field.parse::<u32>().ok() == Some(uid) {
+                return None;
+            }
+            continue;
+        }
+        if uid_field.parse::<u32>().ok() != Some(uid) {
+            continue;
+        }
+        if name.is_empty()
+            || name.len() > 64
+            || name
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format_char(c) || c.is_whitespace())
+        {
+            return None;
+        }
+        match &found {
+            Some(prev) if prev != name => return None,
+            Some(_) => {}
+            None => found = Some(name.to_string()),
         }
     }
-    None
+    found
+}
+
+/// Where a username claim came from. The environment fallback
+/// (`$USER`/`$USERNAME`) is caller-controlled text: it must
+/// never be presented as an effective-uid fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(unix, allow(dead_code))] // Environment is the non-unix fallback
+enum UserSource {
+    EffectiveUid,
+    Environment,
+}
+
+fn current_user_with_source() -> (String, UserSource) {
+    // Unix: the effective uid is the ground truth for rights,
+    // whether or not /proc is mounted to spell it out.
+    #[cfg(unix)]
+    {
+        let uid = effective_uid();
+        if uid == 0 {
+            return ("root".into(), UserSource::EffectiveUid);
+        }
+        if let Some(passwd) = read_probe_text(Path::new("/etc/passwd")) {
+            if let Some(name) = user_for_uid(&passwd, uid) {
+                return (name, UserSource::EffectiveUid);
+            }
+        }
+        return (format!("uid {uid}"), UserSource::EffectiveUid);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(status) = read_probe_text(Path::new("/proc/self/status")) {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    let uid = rest
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<u32>().ok());
+                    if let Some(uid) = uid {
+                        if uid == 0 {
+                            return ("root".into(), UserSource::EffectiveUid);
+                        }
+                        if let Some(passwd) = read_probe_text(Path::new("/etc/passwd")) {
+                            if let Some(name) = user_for_uid(&passwd, uid) {
+                                return (name, UserSource::EffectiveUid);
+                            }
+                        }
+                        return (format!("uid {uid}"), UserSource::EffectiveUid);
+                    }
+                }
+            }
+        }
+        let env_user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "unknown".into());
+        let clean = sanitize_display(env_user.trim(), 64);
+        (
+            if clean.is_empty() {
+                "unknown".into()
+            } else {
+                clean
+            },
+            UserSource::Environment,
+        )
+    }
 }
 
 /// Effective user, from the kernel where possible — `$USER` alone
 /// lies (unset under sudo/containers, stale after `su`).
 pub fn current_user() -> String {
-    if let Some(status) = read_probe_text(Path::new("/proc/self/status")) {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                // real, effective, saved, fs — effective decides rights.
-                let uid = rest
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|v| v.parse::<u32>().ok());
-                if let Some(uid) = uid {
-                    if uid == 0 {
-                        return "root".into();
-                    }
-                    if let Some(passwd) = read_probe_text(Path::new("/etc/passwd")) {
-                        if let Some(name) = user_for_uid(&passwd, uid) {
-                            return name;
-                        }
-                    }
-                    return format!("uid {uid}");
-                }
-            }
+    current_user_with_source().0
+}
+
+/// Value of `key` inside the named INI section only (section
+/// match is case-insensitive; `section` may end in `:*` to
+/// match a family like LightDM's `[Seat:*]` / `[Seat:seat0]`).
+/// A key in the wrong section — or before any section — does
+/// not count: display-manager configs reuse key names across
+/// sections with different meanings.
+fn ini_section_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut section_text = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            let name = &trimmed[1..trimmed.len() - 1];
+            in_section = if let Some(prefix) = section.strip_suffix('*') {
+                name.to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+            } else {
+                name.eq_ignore_ascii_case(section)
+            };
+            continue;
+        }
+        if in_section {
+            section_text.push_str(line);
+            section_text.push('\n');
         }
     }
-    let env_user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".into());
-    let clean = sanitize_display(env_user.trim(), 64);
-    if clean.is_empty() {
-        "unknown".into()
-    } else {
-        clean
-    }
+    parse_kv(&section_text, key)
 }
 
 fn probe_account() -> Check {
     let cat = Category::Account;
-    let user = current_user();
-    if user == "root" {
+    let (user, source) = current_user_with_source();
+    // Root is judged by the effective uid where the platform
+    // exposes it — never by a `$USER=root` environment claim,
+    // and never cleared by a `$USER=alice` claim either.
+    #[cfg(unix)]
+    let is_root = effective_uid() == 0;
+    #[cfg(not(unix))]
+    let is_root = source == UserSource::EffectiveUid && user == "root";
+    if is_root {
         return Check::new(
             "account", cat, "Account sign-in", Status::AtRisk,
             "You are signed in as root. Every app runs with full system rights; one mistake or exploit owns the machine.",
-            "effective uid 0 via /proc/self/status",
+            "effective uid 0",
             Some("Use a normal account, not root.".into()),
         );
     }
-    // Autologin configs that are world-readable on common distros.
-    // Parsed strictly (key=value, comments and empty values do not
-    // count) so a commented-out example cannot read as enabled,
-    // and an enabled entry cannot hide behind spacing/case.
+    // Autologin configs that are world-readable on common
+    // distros, judged section-aware: the same key in another
+    // section (or a comment) is not an autologin setting.
     let gdm = ["/etc/gdm3/custom.conf", "/etc/gdm/custom.conf"]
         .iter()
         .any(|path| {
             read_probe_text(Path::new(path)).is_some_and(|t| {
-                parse_kv(&t, "AutomaticLoginEnable").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                ini_section_value(&t, "daemon", "AutomaticLoginEnable")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
             })
         });
-    let lightdm = read_probe_text(Path::new("/etc/lightdm/lightdm.conf"))
-        .is_some_and(|t| parse_kv(&t, "autologin-user").is_some_and(|v| !v.trim().is_empty()));
+    let lightdm = read_probe_text(Path::new("/etc/lightdm/lightdm.conf")).is_some_and(|t| {
+        ini_section_value(&t, "Seat:*", "autologin-user").is_some_and(|v| !v.trim().is_empty())
+    });
     let sddm = read_probe_text(Path::new("/etc/sddm.conf")).is_some_and(|t| {
-        parse_kv(&t, "User").is_some_and(|v| !v.trim().is_empty())
-            && t.lines().any(|l| l.trim() == "[Autologin]")
+        ini_section_value(&t, "Autologin", "User").is_some_and(|v| !v.trim().is_empty())
     });
     let autologin = gdm || lightdm || sddm;
     if autologin {
         return Check::new(
             "account", cat, "Account sign-in", Status::AtRisk,
             format!("Automatic sign-in appears enabled for this device, so anyone with physical access reaches {user}'s session."),
-            "display-manager config (gdm/lightdm/sddm autologin)",
+            "display-manager config (gdm/lightdm/sddm autologin section)",
             Some("Turn off automatic sign-in and require a password at boot.".into()),
         );
     }
+    // Evidence honesty: only claim an effective-uid fact when
+    // that is actually where the name came from. An environment
+    // fallback cannot even establish "not root".
+    let (detail, evidence) = match source {
+        UserSource::EffectiveUid => (
+            format!("Signed in as {user} (not root) and no autologin config was found. Password strength, screen-lock timeout and second factors cannot be verified unprivileged."),
+            "effective uid; gdm/lightdm/sddm config scan".to_string(),
+        ),
+        UserSource::Environment => (
+            format!("The environment names the user as {user}, but the effective uid could not be read on this platform, so neither the identity nor non-root status is verified. No autologin config was found. Password strength, screen-lock timeout and second factors cannot be verified unprivileged."),
+            "USER/USERNAME environment (unverified); gdm/lightdm/sddm config scan".to_string(),
+        ),
+    };
     Check::new(
-        "account", cat, "Account sign-in", Status::Unknown,
-        format!("Signed in as {user} (not root) and no autologin config was found. Password strength, screen-lock timeout and second factors cannot be verified unprivileged."),
-        "effective uid via /proc/self/status; gdm/lightdm/sddm config scan",
-        Some("Confirm a strong password, a short screen-lock timeout, and two-factor where offered.".into()),
+        "account",
+        cat,
+        "Account sign-in",
+        Status::Unknown,
+        detail,
+        evidence,
+        Some(
+            "Confirm a strong password, a short screen-lock timeout, and two-factor where offered."
+                .into(),
+        ),
     )
 }
 
-fn count_dir(path: &Path) -> usize {
-    std::fs::read_dir(path)
-        .map(|d| d.take(10_000).count())
-        .unwrap_or(0)
+/// Directory entry count with an honesty cap: returns
+/// `(count, capped)` where `capped` means the true count is
+/// larger than reported — callers must say "at least N", never
+/// present the cap as an exact count.
+fn count_dir_capped(path: &Path) -> (usize, bool) {
+    const CAP: usize = 10_000;
+    match std::fs::read_dir(path) {
+        Ok(entries) => {
+            let n = entries.take(CAP + 1).count();
+            (n.min(CAP), n > CAP)
+        }
+        Err(_) => (0, false),
+    }
 }
 
 fn probe_app_permissions() -> Check {
@@ -1217,15 +1696,22 @@ fn probe_app_permissions() -> Check {
     let flatpak = find_in_path("flatpak").is_some();
     let snap = find_in_path("snap").is_some();
     let home = std::env::var("HOME").unwrap_or_default();
-    let flatpak_apps = if Path::new(&home).is_absolute() {
-        count_dir(&Path::new(&home).join(".local/share/flatpak/app"))
+    let (user_apps, user_capped) = if Path::new(&home).is_absolute() {
+        count_dir_capped(&Path::new(&home).join(".local/share/flatpak/app"))
     } else {
-        0
-    } + count_dir(Path::new("/var/lib/flatpak/app"));
+        (0, false)
+    };
+    let (system_apps, system_capped) = count_dir_capped(Path::new("/var/lib/flatpak/app"));
+    let flatpak_apps = user_apps + system_apps;
+    let flatpak_capped = user_capped || system_capped;
     if flatpak || snap {
         let mut runtimes = Vec::new();
         if flatpak {
-            runtimes.push(format!("Flatpak ({flatpak_apps} app(s) found)"));
+            runtimes.push(if flatpak_capped {
+                format!("Flatpak (at least {flatpak_apps} app(s) found; count capped)")
+            } else {
+                format!("Flatpak ({flatpak_apps} app(s) found)")
+            });
         }
         if snap {
             runtimes.push("Snap".into());
@@ -1249,7 +1735,7 @@ fn probe_app_permissions() -> Check {
     }
 }
 
-fn probe_agent_api(policy: &AgentPolicy) -> Check {
+fn probe_agent_api(policy: &AgentPolicy, agent_api_enabled: bool) -> Check {
     // Expired grants are not live access and must not be counted
     // as granted (nor a manually-inserted non-delegable grant).
     let now = now_unix() as i64;
@@ -1259,24 +1745,39 @@ fn probe_agent_api(policy: &AgentPolicy) -> Check {
         .count();
     let write_granted = AgentScope::ALL
         .into_iter()
-        .filter(|s| s.is_write() && policy.is_granted_at(*s, now))
+        .filter(|s| s.delegable() && s.is_write() && policy.is_granted_at(*s, now))
         .count();
-    let (status, detail) = if write_granted > 0 {
+    let (status, detail) = if !agent_api_enabled {
+        // Grants are dormant while the master toggle is off:
+        // saying "write scopes are granted" without that fact
+        // overstates live access; hiding the grants entirely
+        // would understate what turning it on would enable.
+        (
+            Status::Protected,
+            if granted == 0 {
+                "Agent API is off in Privacy and no agent scopes are granted. Agents cannot read security status or act.".into()
+            } else {
+                format!(
+                    "Agent API is off in Privacy, so {granted} granted scope(s) ({write_granted} write) are dormant and every agent request is denied until you turn it on."
+                )
+            },
+        )
+    } else if write_granted > 0 {
         (
             Status::Attention,
             format!(
-                "{write_granted} write scope(s) are granted to agents. Writes still require your confirmation, and every decision is audit-logged."
+                "Agent API is on and {write_granted} write scope(s) are granted to agents. Writes still require your confirmation, and every decision is audit-logged."
             ),
         )
     } else if granted > 0 {
         (
             Status::Protected,
-            format!("{granted} read-only scope(s) granted to agents; no write access. Every agent decision is audit-logged."),
+            format!("Agent API is on; {granted} read-only scope(s) granted to agents, no write access. Every agent decision is audit-logged."),
         )
     } else {
         (
             Status::Protected,
-            "No agent scopes are granted. Agents cannot read security status or act until you grant a scope.".into(),
+            "Agent API is on but no agent scopes are granted. Agents cannot read security status or act until you grant a scope.".into(),
         )
     };
     Check::new(
@@ -1285,8 +1786,8 @@ fn probe_agent_api(policy: &AgentPolicy) -> Check {
         "Agent API access",
         status,
         detail,
-        "Crabby agent policy (this app's model)",
-        if write_granted > 0 {
+        "Crabby agent policy + Privacy agent-api toggle (this app's model)",
+        if agent_api_enabled && write_granted > 0 {
             Some("Review granted agent write scopes in the Agent API tab.".into())
         } else {
             None
@@ -1378,15 +1879,21 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
     }
     let mut started = false;
     let mut invalid = false;
-    let mut seen_jobs: Vec<String> = Vec::new();
+    let mut seen_jobs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_schedule = false;
     let mut seen_enabled = false;
     let mut seen_destination = false;
     let mut cur_has_destination = false;
-    if text.len() > 4 * 1024 * 1024 {
+    if text.len() > 4 * 1024 * 1024 || text.chars().any(is_format_char) {
         invalid = true;
     }
-    for line in text.lines().take(100_000) {
+    for (line_no, line) in text.lines().enumerate() {
+        if line_no >= 100_000 {
+            // Evidence past the cap is unread, not absent: a
+            // malformed tail must not leave a scheduled claim.
+            invalid = true;
+            break;
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1396,7 +1903,7 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             if id.is_empty()
                 || id.len() > 128
                 || id.contains(char::is_whitespace)
-                || seen_jobs.iter().any(|j| j == id)
+                || seen_jobs.contains(id)
             {
                 invalid = true;
                 continue;
@@ -1404,7 +1911,7 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             if started && !cur_has_destination {
                 invalid = true; // crabby-backup rejects destination-less jobs
             }
-            seen_jobs.push(id.to_string());
+            seen_jobs.insert(id.to_string());
             seen_schedule = false;
             seen_enabled = false;
             seen_destination = false;
@@ -1432,7 +1939,10 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
                 ["hourly"] => cur_scheduled = true,
                 ["daily", hm] if valid_hm(hm) => cur_scheduled = true,
                 ["weekly", d, hm]
-                    if d.parse::<u8>().map(|d| d < 7).unwrap_or(false) && valid_hm(hm) =>
+                    if d.len() == 1
+                        && d.bytes().all(|b| b.is_ascii_digit())
+                        && d.parse::<u8>().map(|d| d < 7).unwrap_or(false)
+                        && valid_hm(hm) =>
                 {
                     cur_scheduled = true
                 }
@@ -1456,13 +1966,19 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             seen_destination = true;
             cur_has_destination = true;
         } else if started
-            && (line.starts_with("name ")
-                || line.starts_with("source ")
-                || line.starts_with("destination ")
-                || line.starts_with("retention ")
-                || line.starts_with("exclude "))
+            && ["name ", "source ", "destination ", "retention ", "exclude "]
+                .iter()
+                .any(|k| line.starts_with(k))
         {
-            // Other keys crabby-backup defines; not judged here.
+            // Other keys crabby-backup defines; values are not
+            // judged here, but an empty value is a malformed job
+            // (a source-less job backs up nothing on schedule).
+            if line
+                .split_once(' ')
+                .is_none_or(|(_, v)| v.trim().is_empty())
+            {
+                invalid = true;
+            }
         } else {
             // A line neither we nor the backup grammar understand
             // means the file would be rejected there; do not read
@@ -1515,31 +2031,39 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
 }
 
 fn backup_jobs_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CRABBY_BACKUP_JOBS") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    backup_jobs_path_from(
+        std::env::var_os("CRABBY_BACKUP_JOBS"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Absolute bases only (proof36): a relative env/XDG/HOME
+/// value resolves against the security app's cwd, letting a
+/// planted `backup-jobs.txt` report scheduled backups that
+/// do not exist. Same discipline as firewall/lock paths.
+fn backup_jobs_path_from(
+    env: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let abs = |v: Option<std::ffi::OsString>| {
+        v.filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(p) = abs(env) {
+        return Some(p);
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("crabby").join("backup-jobs.txt"));
-        }
+    if let Some(x) = abs(xdg) {
+        return Some(x.join("crabby").join("backup-jobs.txt"));
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        if !appdata.is_empty() {
-            return Some(
-                PathBuf::from(appdata)
-                    .join("Crabby")
-                    .join("backup-jobs.txt"),
-            );
-        }
+    if let Some(a) = abs(appdata) {
+        return Some(a.join("Crabby").join("backup-jobs.txt"));
     }
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".config")
-            .join("crabby")
-            .join("backup-jobs.txt")
-    })
+    abs(home).map(|h| h.join(".config").join("crabby").join("backup-jobs.txt"))
 }
 
 fn probe_backup() -> Check {
@@ -1632,6 +2156,82 @@ pub fn clamav_freshness_check(age_days: Option<u64>, evidence: &str) -> Check {
     }
 }
 
+/// Could this file actually be a ClamAV signature database?
+/// A freshly `touch`ed empty `~/.clamav/daily.cvd` must not win
+/// freshness over a real (stale) database: real databases are
+/// megabytes, and `.cvd` files carry a `ClamAV-VDB:` header.
+/// `.cld` is the uncompressed tar-like form with no such
+/// header, so size is the only cheap plausibility signal for
+/// it. Anything else is not a database we recognise.
+fn is_plausible_signature_db(name: &str, size: u64, header: &[u8]) -> bool {
+    // Real daily/main databases are tens of megabytes. A 1 KiB
+    // (or even 1 MiB) planted file with a fresh mtime must not
+    // win freshness over a real stale database, so the floor is
+    // well above anything a fake would plausibly pad to while
+    // staying far below every real daily/main database.
+    const MIN_SIGNATURE_DB_BYTES: u64 = 4 * 1024 * 1024;
+    if size < MIN_SIGNATURE_DB_BYTES {
+        return false;
+    }
+    if name.ends_with(".cvd") {
+        // CVD header (512 bytes, colon-separated):
+        // ClamAV-VDB:<build date>:<version>:<signature count>:
+        // <functionality level>:<md5>:<dsig>:<builder>:<unix>
+        // A bare prefix is not enough: version and signature
+        // count must parse as plausible numbers, and the build
+        // timestamp, when present, must be a plausible unix time
+        // (not 0, not far future). Fields past the ones checked
+        // are not judged.
+        let Ok(text) = std::str::from_utf8(header) else {
+            return false;
+        };
+        let Some(rest) = text.strip_prefix("ClamAV-VDB:") else {
+            return false;
+        };
+        let fields: Vec<&str> = rest.split(':').collect();
+        // fields[0] is the build date (contains spaces, no
+        // colons in the canonical form beyond the time's, which
+        // is why version is located from the numeric tail
+        // instead of a fixed index): scan for the first
+        // all-digit field as the version, then require the next
+        // field to be a large signature count.
+        let Some(vpos) = fields
+            .iter()
+            .position(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            return false;
+        };
+        let version: u64 = fields[vpos].parse().unwrap_or(0);
+        let signatures: u64 = fields
+            .get(vpos + 1)
+            .and_then(|f| f.parse().ok())
+            .unwrap_or(0);
+        if version == 0 || signatures < 10_000 {
+            return false;
+        }
+        // Trailing unix build time, when it parses as a bare
+        // number, must be plausible (2000..2100). A non-numeric
+        // tail is padding/other fields and is not judged.
+        if let Some(tail) = fields.iter().rev().find(|f| {
+            !f.trim_matches('\0').is_empty()
+                && f.trim_matches('\0').bytes().all(|b| b.is_ascii_digit())
+        }) {
+            if let Ok(unix) = tail.trim_matches('\0').parse::<u64>() {
+                // Only judge values that look like timestamps
+                // (9+ digits); small numbers are other fields.
+                if unix >= 100_000_000 && !(946_684_800..4_102_444_800).contains(&unix) {
+                    return false;
+                }
+            }
+        }
+        true
+    } else {
+        // .cld is the uncompressed form with no CVD header;
+        // size is the only cheap plausibility signal for it.
+        name.ends_with(".cld")
+    }
+}
+
 fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
     if !engine.is_available() {
         return clamav_freshness_check(
@@ -1644,8 +2244,13 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
         PathBuf::from("/usr/local/share/clamav"),
         PathBuf::from("/opt/homebrew/share/clamav"),
     ];
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".clamav"));
+    // Absolute HOME only: a relative HOME would probe a
+    // cwd-relative `.clamav` a planted directory can satisfy.
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+    {
+        dirs.push(home.join(".clamav"));
     }
     // Daily database decides freshness when present: a fresh
     // bytecode/main file must not mask a stale daily database
@@ -1662,6 +2267,26 @@ fn probe_clamav_freshness(engine: &ScanEngine) -> Check {
             let path = dir.join(name);
             if let Ok(m) = std::fs::metadata(&path) {
                 if !m.is_file() {
+                    continue;
+                }
+                // Plausibility before freshness: an empty/tiny
+                // or headerless file is not a signature
+                // database, however new its mtime is.
+                let mut header = [0u8; 512];
+                let header_len = std::fs::File::open(&path)
+                    .and_then(|mut f| {
+                        let mut filled = 0;
+                        while filled < header.len() {
+                            let n = f.read(&mut header[filled..])?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        Ok(filled)
+                    })
+                    .unwrap_or(0);
+                if !is_plausible_signature_db(name, m.len(), &header[..header_len]) {
                     continue;
                 }
                 if let Ok(mtime) = m.modified() {
@@ -1738,7 +2363,17 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     let mut aslr_off = false;
     for (path, label, strong) in int_checks {
         if let Some(raw) = read(path) {
-            if let Ok(v) = raw.trim().parse::<i64>() {
+            let trimmed = raw.trim();
+            // /proc/sys emits canonical decimals; "+2"/"02" is
+            // not kernel output and must not verify as strong.
+            let canonical = !trimmed.is_empty()
+                && trimmed.bytes().all(|b| b.is_ascii_digit())
+                && (trimmed.len() == 1 || !trimmed.starts_with('0'));
+            if let Ok(v) = trimmed.parse::<i64>() {
+                if !canonical {
+                    weak.push(format!("{label} has non-canonical value {trimmed}"));
+                    continue;
+                }
                 if !(0..=3).contains(&v) {
                     weak.push(format!("{label} has implausible value {v}"));
                     continue;
@@ -1756,10 +2391,15 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     }
     // Kernel lockdown mode: "none [integrity] confidentiality".
     if let Some(raw) = read("sys/kernel/security/lockdown") {
-        if let Some(mode) = raw
+        let modes: Vec<&str> = raw
             .split_whitespace()
-            .find_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
-        {
+            .filter_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
+            .collect();
+        if modes.len() > 1 {
+            // "[integrity] [none]" is contradictory evidence,
+            // not first-bracket-wins.
+            weak.push("kernel lockdown mode is ambiguous (multiple bracketed modes)".into());
+        } else if let Some(mode) = modes.first().copied() {
             match mode {
                 "none" => weak.push("kernel lockdown is off (none)".into()),
                 "integrity" | "confidentiality" => verified.push(format!("lockdown {mode}")),
@@ -1873,14 +2513,20 @@ fn probe_kernel_hardening() -> Check {
 /// file-scan engine is still ClamAV when installed); macOS adds SIP
 /// and Gatekeeper checks and reports XProtect as unverified rather
 /// than claiming a scan engine it did not probe.
-pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport {
+/// `probe_all` with the Privacy agent-api master toggle, so the
+/// agent-api check reports live vs dormant grants honestly.
+pub fn probe_all_with_agent_api(
+    policy: &AgentPolicy,
+    engine: &ScanEngine,
+    agent_api_enabled: bool,
+) -> ProtectionReport {
     let mut checks = vec![
         probe_firewall(),
         probe_updates(),
         probe_disk_encryption(),
         probe_account(),
         probe_app_permissions(),
-        probe_agent_api(policy),
+        probe_agent_api(policy, agent_api_enabled),
         probe_kernel_hardening(),
         probe_backup(),
     ];
@@ -1918,6 +2564,16 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
     ProtectionReport::from_checks(checks)
 }
 
+/// Run every probe with the agent API treated as off. Kept for
+/// hosts that construct a deny-by-default policy without a
+/// Privacy model (the agent host): their grants are dormant by
+/// construction, which is exactly what this reports. Callers
+/// with a real Privacy toggle must use
+/// [`probe_all_with_agent_api`] instead.
+pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport {
+    probe_all_with_agent_api(policy, engine, false)
+}
+
 // ------------------------------------------------------------------ hashing & scanning
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1927,20 +2583,71 @@ pub struct FileHash {
     pub sha256: String,
 }
 
+/// Largest file `hash_file` (and therefore scan/quarantine
+/// verification built on it) will hash. No scan-size cap
+/// existed before; hashing is streamed, so this bounds time
+/// spent on a hostile or accidental giant file, not memory.
+pub const MAX_HASH_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Streamed SHA-256 (foundation's audited implementation). A hash
 /// identifies a file exactly; it says nothing about safety.
+/// Regular files up to [`MAX_HASH_FILE_BYTES`] only.
 pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     // Regular files only: hashing a FIFO/device would hang or
     // stream forever, and a directory is a caller error. The
-    // opened handle is re-checked so a swap between stat and
-    // open cannot change the file type under us.
-    let md = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !md.is_file() {
+    // opened handle is re-checked (fstat) so a swap between
+    // stat and open cannot change the file type under us, and
+    // O_NONBLOCK means a FIFO swapped in after the stat cannot
+    // block the open itself waiting for a writer.
+    // Symlinks are refused, not followed: restore/verify hash
+    // the stored path, and hashing through a swapped-in link
+    // would vouch for the link target's bytes while the later
+    // move/delete acts on the link path. O_NOFOLLOW closes the
+    // stat-to-open swap race on unix.
+    let oversize = |size: u64| {
+        format!(
+            "{} is {size} bytes, larger than the {} MiB hash limit; refusing to hash it",
+            path.display(),
+            MAX_HASH_FILE_BYTES / (1024 * 1024)
+        )
+    };
+    let md = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err(format!(
+            "{} is not a regular file (symlinks are not hashed; hash the target directly)",
+            path.display()
+        ));
+    }
+    if md.len() > MAX_HASH_FILE_BYTES {
+        return Err(oversize(md.len()));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // custom_flags replaces rather than accumulates, so
+    // O_NOFOLLOW and O_NONBLOCK go in as one value.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // fstat the opened handle, not the path: this is the file
+    // whose bytes will actually be hashed.
+    let opened = f
+        .metadata()
+        .map_err(|e| format!("{}: cannot inspect opened file: {e}", path.display()))?;
+    if !opened.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Err(format!("{} is not a regular file", path.display()));
+    if opened.len() > MAX_HASH_FILE_BYTES {
+        return Err(oversize(opened.len()));
     }
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1950,8 +2657,14 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
         size = size.saturating_add(n as u64);
+        // A file growing past the cap while being read (or a
+        // sparse size that understated the stream) is refused
+        // rather than hashed without bound.
+        if size > MAX_HASH_FILE_BYTES {
+            return Err(oversize(size));
+        }
+        hasher.update(&buf[..n]);
     }
     Ok(FileHash {
         path: path.to_path_buf(),
@@ -2067,14 +2780,39 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
     // containing ": OK" or a forged FOUND line must not override
     // what the engine actually concluded (clamscan: 0 = clean,
     // 1 = detection, 2 = error).
+    if stdout.len() > 1024 * 1024 {
+        return ScanVerdict::Error {
+            message: "ClamAV output exceeds the bounded parse limit; truncated output is not parsed as complete".into(),
+        };
+    }
     let mut detected: Option<String> = None;
     let mut ok_line = false;
     let mut error_line: Option<String> = None;
-    for line in stdout.lines().take(1000) {
+    // Conflicting FOUND lines (distinct signatures, or a
+    // signature name that is not canonical) make the whole
+    // output incoherent for a single-file scan: the last
+    // line must not silently win, and an over-long name must
+    // not be truncated into a different signature.
+    let mut conflict = false;
+    // No line cap within the byte bound: an ERROR/FOUND line
+    // past an arbitrary cap is still part of the verdict.
+    for line in stdout.lines() {
         if let Some((_, rest)) = line.rsplit_once(": ") {
             let rest = rest.trim();
             if let Some(sig) = rest.strip_suffix(" FOUND") {
-                detected = Some(sanitize_display(sig.trim(), 128));
+                let sig = sig.trim();
+                if sig.is_empty()
+                    || sig.chars().count() > 128
+                    || sig
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || is_invisible_format_char(c))
+                {
+                    conflict = true;
+                } else if detected.as_deref().is_some_and(|d| d != sig) {
+                    conflict = true;
+                } else {
+                    detected = Some(sig.to_string());
+                }
             } else if rest == "OK" {
                 ok_line = true;
             } else if rest.ends_with(" ERROR") || rest.contains("Can't open") {
@@ -2085,11 +2823,19 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
     match exit_code {
         // An ERROR line alongside OK disagrees with a clean
         // exit (part of the scan did not run): never NoDetection.
-        Some(0) if ok_line && detected.is_none() && error_line.is_none() => {
+        Some(0) if ok_line && detected.is_none() && error_line.is_none() && !conflict => {
             ScanVerdict::NoDetection {
                 engine: "ClamAV".into(),
             }
         }
+        // A detection exit with a co-present OK/ERROR line or
+        // conflicting signatures disagrees with itself: never
+        // a clean Detected verdict naming one signature.
+        Some(1) if conflict || ok_line || error_line.is_some() => ScanVerdict::Error {
+            message:
+                "ClamAV output lines conflict with the detection exit code; not naming a signature"
+                    .into(),
+        },
         Some(1) => match detected {
             Some(signature) if !signature.is_empty() => ScanVerdict::Detected {
                 engine: "ClamAV".into(),
@@ -2219,39 +2965,85 @@ fn is_system_path(path: &Path) -> bool {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    // Any drive's \Windows root (SystemRoot is usually C:, but
-    // not always).
-    if s.len() >= 10
-        && s.as_bytes()[1] == b':'
-        && [
-            "/windows",
-            "/program files",
-            "/program files (x86)",
-            "/programdata",
-        ]
-        .iter()
-        .any(|root| &s[2..] == *root || s[2..].starts_with(&format!("{root}/")))
-    {
+    // Canonicalized Windows paths arrive verbatim-prefixed
+    // (\\\\?\\C:\\Users\\...): that is a local drive path, not
+    // the UNC form the // check below refuses. The verbatim
+    // UNC spelling (\\\\?\\UNC\\server\\share) stays refused.
+    if s.starts_with("//?/unc/") {
         return true;
     }
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
     if s.starts_with("//") {
         return true; // UNC / network path: never quarantine/restore there
     }
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
+    // Component form with Windows decoration stripped: trailing
+    // dots/spaces and an ADS suffix do not change which directory
+    // Windows opens ("C:\\Windows.\\..." is C:\\Windows), and a
+    // rooted or drive-relative spelling ("\\Windows\\...",
+    // "C:Windows\\...") names the same system tree as the
+    // drive-absolute one.
+    let comps: Vec<String> = s
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(|c| {
+            let c = c.trim_end_matches(['.', ' ']);
+            // Strip an alternate-data-stream suffix, but keep a
+            // bare drive component ("c:") intact.
+            match c.split_once(':') {
+                Some((head, _)) if head.len() > 1 => head.to_string(),
+                _ => c.to_string(),
+            }
         })
         .collect();
-    // Only rooted paths can be system paths; a relative
-    // `usr/bin/ls` under the user's folder is not `/usr`.
-    if !path.is_absolute() {
+    let drive = comps.first().is_some_and(|c| {
+        c.len() == 2 && c.as_bytes()[1] == b':' && c.as_bytes()[0].is_ascii_alphabetic()
+    });
+    // Drive-relative "C:Windows/..." collapses to one component
+    // in the split above; judge it by its first segment too.
+    let drive_relative_root = {
+        let b = s.as_bytes();
+        if b.len() > 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && b[2] != b'/' {
+            s[2..].split('/').next().map(|c| {
+                c.trim_end_matches(['.', ' '])
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        } else {
+            None
+        }
+    };
+    const WINDOWS_ROOTS: &[&str] = &[
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "progra~1",
+        "progra~2",
+    ];
+    if drive_relative_root
+        .as_deref()
+        .is_some_and(|root| WINDOWS_ROOTS.contains(&root))
+    {
+        return true;
+    }
+    let rooted = s.starts_with('/') || drive;
+    if !rooted {
+        // A relative `usr/bin/ls` under the user's folder is not
+        // `/usr`; only rooted paths can be system paths.
         return false;
+    }
+    let body: &[String] = if drive { &comps[1..] } else { &comps[..] };
+    if body
+        .first()
+        .is_some_and(|root| WINDOWS_ROOTS.contains(&root.as_str()))
+    {
+        return true;
     }
     SYSTEM_ROOTS
         .iter()
-        .any(|root| comps.len() >= root.len() && comps[..root.len()] == **root)
+        .any(|root| body.len() >= root.len() && body[..root.len()] == **root)
 }
 
 /// Lexically absolutize and normalize `.`/`..` without touching
@@ -2357,6 +3149,194 @@ pub struct QuarantineStore {
     next_id: u64,
 }
 
+/// Canonical recorded hash: exactly 64 lowercase hex digits.
+/// Uppercase is refused, not normalized — the stored file name
+/// and registry comparisons key off the exact string, and a
+/// case variant is a different (foreign) record.
+fn is_lower_hex_hash(h: &str) -> bool {
+    h.len() == 64
+        && h.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Does `stored` carry a name this store creates for `sha256`?
+/// Current: `<hash>-<pid>-<n>.quarantined` / `<hash>.quarantined`;
+/// older: `<first12>-<last8>.quarantined`. A bare prefix is not
+/// enough — it would let a tampered registry name almost any
+/// file.
+fn stored_name_ok(sha256: &str, stored: &Path) -> bool {
+    if !is_lower_hex_hash(sha256) {
+        return false;
+    }
+    let Some(name) = stored.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".quarantined") else {
+        return false;
+    };
+    stem == sha256
+        || stem
+            .strip_prefix(sha256)
+            .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1)
+        || stem == format!("{}-{}", &sha256[..12], &sha256[sha256.len() - 8..])
+}
+
+/// Validate (creating if needed) a quarantine directory and
+/// return its canonical path. Refuses: a canonical destination
+/// inside a system tree (including via a symlinked ancestor),
+/// any symlink ancestor component (macOS system links exempt),
+/// a final component that is a symlink or not a directory, and
+/// on unix a directory not owned by the effective user or
+/// group/other-writable. A designated (`*quarantine*`) or
+/// newly-created directory we own is tightened to `0700` and
+/// verified; an arbitrary pre-existing directory (e.g. `$HOME`
+/// at `0775`) is refused, never chmodded as a side effect.
+fn validate_quarantine_dir(dir: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_absolute(dir);
+    if is_system_path(&normalized) {
+        return Err("refusing to use a system directory as quarantine".into());
+    }
+    // Canonical destination: resolve the nearest existing
+    // ancestor and re-attach the missing tail, so a symlink
+    // into a system tree is judged by where bytes would land.
+    {
+        let mut existing = normalized.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while std::fs::symlink_metadata(&existing).is_err() {
+            match existing.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    existing.pop();
+                }
+                None => break,
+            }
+        }
+        if let Ok(canon) = std::fs::canonicalize(&existing) {
+            let mut dest = canon;
+            for part in tail.iter().rev() {
+                dest.push(part);
+            }
+            if is_system_path(&dest) {
+                return Err(
+                    "refusing to use a system directory as quarantine (canonical destination is a system tree)"
+                        .into(),
+                );
+            }
+        }
+    }
+    // Ancestor symlink check over existing components, then
+    // create missing components one at a time (never
+    // create_dir_all through a link planted mid-walk; each
+    // created/existing component is re-checked).
+    let dir_existed = std::fs::symlink_metadata(&normalized).is_ok();
+    for prefix in path_prefixes(&normalized) {
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    if is_exempt_system_link(&prefix) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "quarantine directory ancestor {} is a symlink; refusing to store held files through it",
+                        prefix.display()
+                    ));
+                }
+                if !md.is_dir() {
+                    return Err(format!(
+                        "quarantine directory component {} is not a directory",
+                        prefix.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&prefix) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let md = std::fs::symlink_metadata(&prefix)
+                            .map_err(|e| format!("quarantine dir {}: {e}", prefix.display()))?;
+                        if md.file_type().is_symlink() || !md.is_dir() {
+                            return Err(format!(
+                                "quarantine directory component {} is not a real directory",
+                                prefix.display()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot create quarantine directory {}: {e}",
+                            prefix.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot stat quarantine directory {}: {e}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    let md = std::fs::symlink_metadata(&normalized)
+        .map_err(|e| format!("quarantine dir {}: {e}", normalized.display()))?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(format!(
+            "quarantine directory {} is not a real directory; refusing to store held files through it",
+            normalized.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if md.uid() != effective_uid() {
+            return Err(format!(
+                "quarantine directory {} is owned by uid {}, not the effective user; refusing to store held files there",
+                normalized.display(),
+                md.uid()
+            ));
+        }
+        if md.permissions().mode() & 0o022 != 0 {
+            let designated = normalized
+                .file_name()
+                .map(|n| n.to_string_lossy().contains("quarantine"))
+                .unwrap_or(false);
+            if dir_existed && !designated {
+                return Err(format!(
+                    "quarantine directory {} is group/other-writable; refusing to store held files there (and refusing to chmod a directory that is not a designated quarantine)",
+                    normalized.display()
+                ));
+            }
+            std::fs::set_permissions(&normalized, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    format!(
+                        "cannot make quarantine directory {} private: {e}",
+                        normalized.display()
+                    )
+                },
+            )?;
+            let mode = std::fs::symlink_metadata(&normalized)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o777);
+            if mode & 0o022 != 0 {
+                return Err(format!(
+                    "quarantine directory {} is still group/other-writable (mode {mode:o}) after tightening; refusing to store held files there",
+                    normalized.display()
+                ));
+            }
+        }
+    }
+    // Canonical form for stored paths, so registry validation
+    // compares like with like. Fall back to the normalized
+    // path if canonicalization somehow fails after creation.
+    Ok(std::fs::canonicalize(&normalized).unwrap_or(normalized))
+}
+
 impl QuarantineStore {
     pub fn new() -> Self {
         Self {
@@ -2391,23 +3371,53 @@ impl QuarantineStore {
         });
         id
     }
-    /// Record a held file (model). Deduplicates a still-held entry
-    /// with the same path+hash instead of stacking copies.
+    /// Record a held file (model). Deduplicates a still-held
+    /// entry with the same path+hash+stored path instead of
+    /// stacking copies; a dedupe hit whose stored path differs
+    /// is refused (`0`), because returning the existing id
+    /// would claim the caller's bytes are the held ones.
+    /// Malformed records return `0` and record nothing:
+    /// non-lowercase-hex or wrong-length hash, relative or
+    /// non-UTF-8 original path (serialization is UTF-8 text; a
+    /// lossy round-trip would rename the file restore acts
+    /// on), size past the hash cap (such an entry could never
+    /// be verified or restored), or a stored path that is not
+    /// quarantine-named for this hash / not inside the known
+    /// quarantine directory.
     pub fn record(
         &mut self,
         hash: &FileHash,
         stored_path: Option<PathBuf>,
         reason: impl Into<String>,
     ) -> u64 {
-        // Model records must still be well-formed: a malformed
-        // hash or unbounded reason would poison persistence and
-        // the stored-path trust check that keys off the hash.
-        if hash.sha256.len() != 64
-            || !hash.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        if !is_lower_hex_hash(&hash.sha256)
+            || hash.size > MAX_HASH_FILE_BYTES
+            || !hash.path.is_absolute()
+            || hash.path.to_str().is_none()
             || self.entries.len() >= 100_000
             || self.next_id == u64::MAX
         {
             return 0;
+        }
+        if let Some(stored) = &stored_path {
+            if stored.to_str().is_none()
+                || !stored.is_absolute()
+                || !stored_name_ok(&hash.sha256, stored)
+            {
+                return 0;
+            }
+            if let Some(dir) = &self.quarantine_dir {
+                let parent_ok = stored.parent().is_some_and(|parent| {
+                    normalize_absolute(parent) == normalize_absolute(dir)
+                        || std::fs::canonicalize(parent)
+                            .ok()
+                            .zip(std::fs::canonicalize(dir).ok())
+                            .is_some_and(|(a, b)| a == b)
+                });
+                if !parent_ok {
+                    return 0;
+                }
+            }
         }
         let reason = sanitize_display(&reason.into(), 512);
         if let Some(e) = self.entries.iter().find(|e| {
@@ -2415,7 +3425,11 @@ impl QuarantineStore {
                 && e.original_path == hash.path
                 && e.sha256 == hash.sha256
         }) {
-            return e.id;
+            return if e.stored_path == stored_path && e.size == hash.size {
+                e.id
+            } else {
+                0
+            };
         }
         self.push_entry(hash, stored_path, reason)
     }
@@ -2428,31 +3442,14 @@ impl QuarantineStore {
     /// Anything else is a tampered/foreign registry entry and
     /// must not be restored, deleted, or vouched for.
     fn validate_stored_path(&self, e: &QuarantineEntry, stored: &Path) -> Result<(), String> {
-        let name = stored
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Older names were the short hash with the ellipsis
-        // replaced: first 12 + '-' + last 8. Require that exact
-        // shape — a bare 12-char prefix would let a tampered
-        // registry name almost any file.
-        if e.sha256.len() != 64 || !e.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_lower_hex_hash(&e.sha256) {
             return Err(format!(
                 "quarantine entry {} has a malformed recorded hash; refusing to touch it",
                 e.id
             ));
         }
-        let short_name = Some(format!(
-            "{}-{}",
-            &e.sha256[..12],
-            &e.sha256[e.sha256.len() - 8..]
-        ));
-        let stem_ok = name.strip_suffix(".quarantined").is_some_and(|stem| {
-            stem == e.sha256
-                || stem.starts_with(&format!("{}-", e.sha256))
-                || short_name.as_deref() == Some(stem)
-        });
-        if !stored.is_absolute() || !stem_ok {
+        if stored.to_str().is_none() || !stored.is_absolute() || !stored_name_ok(&e.sha256, stored)
+        {
             return Err(format!(
                 "quarantine entry {} has an untrusted stored path ({}); refusing to touch it",
                 e.id,
@@ -2497,6 +3494,21 @@ impl QuarantineStore {
     /// file is never overwritten on a name collision.
     /// Cross-device safe via copy+remove fallback; the original
     /// is only removed after the copy's hash is verified.
+    ///
+    /// Bounds and identity, all fail-closed: hashing/copying is
+    /// capped at [`MAX_HASH_FILE_BYTES`] (a file past the cap
+    /// could never be verified or restored later); the source
+    /// is opened `O_NONBLOCK|O_NOFOLLOW` and fstat-checked; the
+    /// quarantine directory's canonical destination must not be
+    /// a system tree, no ancestor may be a symlink, and the
+    /// directory itself must be owned by the effective user and
+    /// not group/other-writable (tightened+verified when it is
+    /// ours to tighten, refused otherwise); after a rename the
+    /// stored inode must be the hashed source inode, with
+    /// rollback attempted on mismatch. Non-UTF-8 source or
+    /// directory paths are refused up front because the
+    /// registry is UTF-8 text and a lossy round-trip would
+    /// rename the file restore acts on.
     pub fn quarantine_file(
         &mut self,
         path: &Path,
@@ -2504,6 +3516,12 @@ impl QuarantineStore {
         reason: &str,
     ) -> Result<u64, String> {
         use std::io::{Read, Seek, SeekFrom, Write};
+        if path.to_str().is_none() || dir.to_str().is_none() {
+            return Err(
+                "refusing to quarantine a non-UTF-8 path; the quarantine registry cannot record it exactly"
+                    .into(),
+            );
+        }
         quarantine_guard(path)?;
         if self.entries.len() >= 100_000 || self.next_id == u64::MAX {
             return Err("quarantine registry is full; refusing to move the file".into());
@@ -2522,31 +3540,57 @@ impl QuarantineStore {
                 path.display()
             ));
         }
+        if md.len() > MAX_HASH_FILE_BYTES {
+            return Err(format!(
+                "{} is {} bytes, larger than the {} MiB quarantine limit; refusing to move a file that could never be verified or restored",
+                path.display(),
+                md.len(),
+                MAX_HASH_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         // Hash through an open handle so the bytes hashed are
         // the bytes later copied on the cross-device path.
         // O_NOFOLLOW closes the swap-to-symlink race between the
-        // stat above and this open.
+        // stat above and this open; O_NONBLOCK means a FIFO
+        // swapped in cannot block the open.
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0o400_000); // O_NOFOLLOW
+            opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x0100); // O_NOFOLLOW
+            opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
         }
         let mut source = opts
             .open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        if !source.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        // fstat the opened handle: this inode is what will be
+        // hashed, copied, and identity-checked after the move.
+        let opened = source
+            .metadata()
+            .map_err(|e| format!("cannot inspect opened {}: {e}", path.display()))?;
+        if !opened.is_file() {
             return Err(format!(
                 "refusing to quarantine {}: not a regular file",
                 path.display()
             ));
         }
+        if opened.len() > MAX_HASH_FILE_BYTES {
+            return Err(format!(
+                "{} grew past the {} MiB quarantine limit; refusing to move it",
+                path.display(),
+                MAX_HASH_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        #[cfg(unix)]
+        let source_id = {
+            use std::os::unix::fs::MetadataExt;
+            (opened.dev(), opened.ino())
+        };
         let mut hasher = foundation::crypto::Sha256::new();
         let mut size = 0u64;
         let mut buf = [0u8; 64 * 1024];
@@ -2557,8 +3601,15 @@ impl QuarantineStore {
             if n == 0 {
                 break;
             }
+            size = size.saturating_add(n as u64);
+            if size > MAX_HASH_FILE_BYTES {
+                return Err(format!(
+                    "{} grew past the {} MiB quarantine limit while hashing; nothing moved",
+                    path.display(),
+                    MAX_HASH_FILE_BYTES / (1024 * 1024)
+                ));
+            }
             hasher.update(&buf[..n]);
-            size += n as u64;
         }
         let hash = FileHash {
             path: path.to_path_buf(),
@@ -2566,46 +3617,9 @@ impl QuarantineStore {
             sha256: hex(&hasher.finalize()),
         };
 
-        // Never create/chmod inside a system tree, and never
-        // chmod a directory we did not create (pointing the
-        // quarantine at $HOME must not change $HOME's mode).
-        if is_system_path(&normalize_absolute(dir)) {
-            return Err("refusing to use a system directory as quarantine".into());
-        }
-        let dir_existed = std::fs::symlink_metadata(dir).is_ok();
-        std::fs::create_dir_all(dir).map_err(|e| format!("quarantine dir: {e}"))?;
-        let dir_md = std::fs::symlink_metadata(dir).map_err(|e| format!("quarantine dir: {e}"))?;
-        if dir_md.file_type().is_symlink() || !dir_md.is_dir() {
-            return Err(format!(
-                "quarantine directory {} is not a real directory; refusing to store held files through it",
-                dir.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if dir_existed {
-                // A designated quarantine directory we own may be
-                // tightened; an arbitrary pre-existing directory
-                // (e.g. $HOME) must never be chmodded or used
-                // while group/other-writable.
-                let designated = dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().contains("quarantine"))
-                    .unwrap_or(false);
-                if designated {
-                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-                } else if dir_md.permissions().mode() & 0o022 != 0 {
-                    return Err(format!(
-                        "quarantine directory {} is group/other-writable; refusing to store held files there",
-                        dir.display()
-                    ));
-                }
-            } else {
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let dir_abs = normalize_absolute(dir);
+        // Validate (and if needed create) the quarantine
+        // directory before reserving a name inside it.
+        let dir_abs = validate_quarantine_dir(dir)?;
 
         // Reserve a unique stored name with create_new: a
         // collision (same content quarantined twice, or a
@@ -2634,17 +3648,6 @@ impl QuarantineStore {
         let (stored, mut stored_file) =
             reserved.ok_or("cannot allocate a unique quarantine file name")?;
 
-        // Identity of the hashed inode, checked again before any
-        // destructive step so a path swap cannot redirect the
-        // move/delete onto a different file.
-        #[cfg(unix)]
-        let source_id = {
-            use std::os::unix::fs::MetadataExt;
-            source
-                .metadata()
-                .map(|m| (m.dev(), m.ino()))
-                .unwrap_or((0, 0))
-        };
         #[cfg(unix)]
         let path_is_source = |path: &Path| -> bool {
             use std::os::unix::fs::MetadataExt;
@@ -2679,8 +3682,16 @@ impl QuarantineStore {
                     if n == 0 {
                         break;
                     }
+                    copied = copied.saturating_add(n as u64);
+                    // Copy cap: never write more than was hashed
+                    // (and never past the hash cap) even if the
+                    // source grew after hashing.
+                    if copied > hash.size || copied > MAX_HASH_FILE_BYTES {
+                        return Err(
+                            "quarantine copy exceeded the hashed size; original kept".into()
+                        );
+                    }
                     copy_hasher.update(&buf[..n]);
-                    copied += n as u64;
                     stored_file
                         .write_all(&buf[..n])
                         .map_err(|e| format!("copy to quarantine: {e}"))?;
@@ -2720,33 +3731,119 @@ impl QuarantineStore {
                 ));
             }
         } else {
-            // Renamed inode keeps the source's permissions;
-            // tighten via a handle, after confirming the stored
-            // path is still a regular non-symlink file.
-            match std::fs::symlink_metadata(&stored) {
-                Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
-                    if let Ok(f) = std::fs::File::open(&stored) {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-                        }
-                        let _ = f.sync_all();
+            // Renamed: the stored path must now name the exact
+            // inode that was hashed. A mismatch means the path
+            // was swapped under us and a different file was
+            // moved — roll it back to the original name if that
+            // name is still free, and refuse either way.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let stored_id = std::fs::symlink_metadata(&stored)
+                    .ok()
+                    .filter(|m| m.is_file() && !m.file_type().is_symlink())
+                    .map(|m| (m.dev(), m.ino()));
+                if stored_id != Some(source_id) {
+                    drop(stored_file);
+                    let rollback = if std::fs::symlink_metadata(path).is_err() {
+                        std::fs::rename(&stored, path).is_ok()
+                    } else {
+                        false
+                    };
+                    return Err(if rollback {
+                        format!(
+                            "{} changed during quarantine; the moved file was rolled back and nothing is held",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "{} changed during quarantine and rollback was not possible; a different file is held at {} and no entry was recorded — investigate before deleting anything",
+                            path.display(),
+                            stored.display()
+                        )
+                    });
+                }
+            }
+            // Tighten permissions via a no-follow handle and
+            // verify: a held file that stays executable or
+            // group/other-readable is not quarantined in any
+            // meaningful sense, so failure rolls the move back.
+            let tighten = (|| -> Result<(), String> {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(0o400_000 | 0o4000);
+                }
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(0x0100 | 0x0004);
+                }
+                let f = opts
+                    .open(&stored)
+                    .map_err(|e| format!("cannot reopen quarantined file: {e}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let m = f
+                        .metadata()
+                        .map_err(|e| format!("cannot inspect quarantined file: {e}"))?;
+                    if !m.is_file() || (m.dev(), m.ino()) != source_id {
+                        return Err("quarantined file changed identity during move".into());
+                    }
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("cannot tighten quarantined file: {e}"))?;
+                    let mode = f
+                        .metadata()
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(0o777);
+                    if mode & 0o077 != 0 {
+                        return Err(format!(
+                            "quarantined file is still mode {mode:o} after tightening"
+                        ));
                     }
                 }
-                _ => {
-                    return Err(format!(
-                        "quarantined file {} changed type during move; entry not recorded",
+                f.sync_all()
+                    .map_err(|e| format!("sync quarantined file: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = tighten {
+                drop(stored_file);
+                let rollback = if std::fs::symlink_metadata(path).is_err() {
+                    std::fs::rename(&stored, path).is_ok()
+                } else {
+                    false
+                };
+                return Err(if rollback {
+                    format!(
+                        "{e}; the file was rolled back to {} and nothing is held",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "{e}; rollback was not possible and the file is held at {} with no entry recorded — investigate before deleting anything",
                         stored.display()
-                    ));
-                }
+                    )
+                });
             }
         }
         drop(stored_file);
         self.quarantine_dir = Some(dir_abs);
         // Bypass record()'s dedupe: this physical copy needs its
         // own entry even if identical content is already held.
-        Ok(self.push_entry(&hash, Some(stored), reason))
+        let id = self.push_entry(&hash, Some(stored.clone()), reason);
+        // Durability of the move itself: if the directory sync
+        // fails the entry exists and the bytes are held, but a
+        // crash could resurrect the original name — say so
+        // instead of reporting a clean quarantine.
+        if let Err(e) = sync_parent_dir(&stored).and_then(|()| sync_parent_dir(path)) {
+            return Err(format!(
+                "quarantined as entry {id} but directory sync failed ({e}); the file is held, though a crash could resurrect the original path"
+            ));
+        }
+        Ok(id)
     }
 
     pub fn restore(&mut self, id: u64) -> Result<(), String> {
@@ -2804,29 +3901,119 @@ impl QuarantineStore {
                     original.display()
                 ));
             }
+            // Parent chain: refuse any existing symlink
+            // component (even with missing components below it)
+            // and create missing components one at a time —
+            // never create_dir_all through a link, which would
+            // restore held bytes into wherever the link points.
             if let Some(parent) = original.parent() {
                 if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                    let normalized_parent = normalize_absolute(parent);
+                    for prefix in path_prefixes(&normalized_parent) {
+                        match std::fs::symlink_metadata(&prefix) {
+                            Ok(md) => {
+                                if md.file_type().is_symlink() {
+                                    if is_exempt_system_link(&prefix) {
+                                        continue;
+                                    }
+                                    return Err(format!(
+                                        "restore destination parent {} is a symlink; refusing to restore through it",
+                                        prefix.display()
+                                    ));
+                                }
+                                if !md.is_dir() {
+                                    return Err(format!(
+                                        "restore destination parent {} is not a directory",
+                                        prefix.display()
+                                    ));
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                match std::fs::create_dir(&prefix) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                        let md =
+                                            std::fs::symlink_metadata(&prefix).map_err(|e| {
+                                                format!("cannot stat {}: {e}", prefix.display())
+                                            })?;
+                                        if md.file_type().is_symlink() || !md.is_dir() {
+                                            return Err(format!(
+                                                "restore destination parent {} is not a real directory",
+                                                prefix.display()
+                                            ));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        return Err(format!(
+                                            "cannot create {}: {e}",
+                                            prefix.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                return Err(format!("cannot stat {}: {e}", prefix.display()));
+                            }
+                        }
+                    }
                 }
             }
             // Re-check after creating parents (a parent symlink
             // into a system dir is judged canonically now).
             quarantine_guard(&original)?;
-            // No-clobber move: hard-link fails if the destination
-            // appeared in the meantime, unlike rename. Fall back
-            // to a create_new copy cross-device.
-            if std::fs::hard_link(&stored, &original).is_ok() {
-                std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
-            } else {
+            // Copy from a no-follow handle, never hard-link by
+            // path: a stored-path swap between the hash check
+            // above and a path-based link would restore (and
+            // then delete) a different file than the one whose
+            // hash was verified. The copy re-hashes as it goes,
+            // so the restored bytes are the verified bytes, and
+            // the stored path is only removed if it still names
+            // the inode we copied from.
+            {
                 if std::fs::symlink_metadata(&original).is_ok() {
                     return Err(format!(
                         "{} already exists; not overwriting it",
                         original.display()
                     ));
                 }
-                let mut src =
-                    std::fs::File::open(&stored).map_err(|err| format!("restore open: {err}"))?;
+                let mut src_opts = std::fs::OpenOptions::new();
+                src_opts.read(true);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    src_opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+                }
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    src_opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+                }
+                let mut src = src_opts
+                    .open(&stored)
+                    .map_err(|err| format!("restore open: {err}"))?;
+                // fstat the handle that will be copied from.
+                match src.metadata() {
+                    Ok(m) if m.is_file() && m.len() == self.entries[idx].size => {}
+                    Ok(m) if m.is_file() => {
+                        return Err(format!(
+                            "quarantined file {} is {} bytes, not the recorded {}; refusing to restore",
+                            stored.display(),
+                            m.len(),
+                            self.entries[idx].size
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "quarantined file {} is not a regular file; refusing to restore",
+                            stored.display()
+                        ));
+                    }
+                }
+                #[cfg(unix)]
+                let src_id = {
+                    use std::os::unix::fs::MetadataExt;
+                    src.metadata().map(|m| (m.dev(), m.ino())).ok()
+                };
                 let mut opts = std::fs::OpenOptions::new();
                 opts.write(true).create_new(true);
                 #[cfg(unix)]
@@ -2839,6 +4026,7 @@ impl QuarantineStore {
                     .map_err(|err| format!("restore create: {err}"))?;
                 let copy_result = (|| -> Result<(), String> {
                     let mut hasher = foundation::crypto::Sha256::new();
+                    let mut copied = 0u64;
                     let mut buf = [0u8; 64 * 1024];
                     loop {
                         let n = src
@@ -2847,13 +4035,26 @@ impl QuarantineStore {
                         if n == 0 {
                             break;
                         }
+                        // Copy cap is the recorded size: a
+                        // stored file that grows mid-copy must
+                        // fail, not stream unbounded bytes into
+                        // the restored destination.
+                        if copied.saturating_add(n as u64) > self.entries[idx].size {
+                            return Err(
+                                "quarantined file grew past its recorded size during restore; entry stays held"
+                                    .into(),
+                            );
+                        }
                         hasher.update(&buf[..n]);
+                        copied = copied.saturating_add(n as u64);
                         dst.write_all(&buf[..n])
                             .map_err(|err| format!("restore copy: {err}"))?;
                     }
                     dst.sync_all()
                         .map_err(|err| format!("restore sync: {err}"))?;
-                    if hex(&hasher.finalize()) != self.entries[idx].sha256 {
+                    if hex(&hasher.finalize()) != self.entries[idx].sha256
+                        || copied != self.entries[idx].size
+                    {
                         return Err(
                             "restored copy failed hash verification; entry stays held".into()
                         );
@@ -2862,11 +4063,30 @@ impl QuarantineStore {
                 })();
                 if let Err(e) = copy_result {
                     drop(dst);
+                    drop(src);
                     // Only the file we just created is removed.
                     let _ = std::fs::remove_file(&original);
                     return Err(e);
                 }
                 drop(dst);
+                drop(src);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = match (src_id, std::fs::symlink_metadata(&stored)) {
+                        (Some(id), Ok(m)) => {
+                            !m.file_type().is_symlink() && (m.dev(), m.ino()) == id
+                        }
+                        _ => false,
+                    };
+                    if !still_ours {
+                        return Err(format!(
+                            "restored verified bytes to {}, but {} changed during restore; not deleting it, entry stays held",
+                            original.display(),
+                            stored.display()
+                        ));
+                    }
+                }
                 std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
             }
             let _ = sync_parent_dir(&original);
@@ -2881,6 +4101,7 @@ impl QuarantineStore {
     }
 
     pub fn delete(&mut self, id: u64) -> Result<(), String> {
+        use std::io::Read;
         let idx = self
             .entries
             .iter()
@@ -2898,24 +4119,94 @@ impl QuarantineStore {
             // is refused, not deleted: delete must never become
             // an arbitrary-file-delete primitive.
             self.validate_stored_path(&self.entries[idx], &stored)?;
-            match std::fs::symlink_metadata(&stored) {
-                Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
-                    return Err(format!(
-                        "quarantined file {} is not a regular file; refusing to delete through it",
-                        stored.display()
-                    ));
-                }
-                Ok(_) => {
-                    std::fs::remove_file(&stored).map_err(|err| format!("delete: {err}"))?;
-                }
+            // Verify the stored bytes still match the recorded
+            // hash before deleting: if they do not, this is no
+            // longer (only) the file that was quarantined, and
+            // deleting it would destroy evidence of tampering.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+            }
+            let mut file = match opts.open(&stored) {
+                Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(format!(
                         "quarantined file {} is missing; entry stays held for investigation",
                         stored.display()
                     ));
                 }
-                Err(e) => return Err(format!("delete: {e}")),
+                Err(e) => return Err(format!("delete: cannot open {}: {e}", stored.display())),
+            };
+            let opened = file
+                .metadata()
+                .map_err(|e| format!("delete: cannot inspect {}: {e}", stored.display()))?;
+            if !opened.is_file() {
+                return Err(format!(
+                    "quarantined file {} is not a regular file; refusing to delete through it",
+                    stored.display()
+                ));
             }
+            #[cfg(unix)]
+            let opened_id = {
+                use std::os::unix::fs::MetadataExt;
+                (opened.dev(), opened.ino())
+            };
+            if opened.len() != self.entries[idx].size || opened.len() > MAX_HASH_FILE_BYTES {
+                return Err(format!(
+                    "quarantined file {} no longer matches its recorded size; refusing to delete, entry stays held",
+                    stored.display()
+                ));
+            }
+            let mut hasher = foundation::crypto::Sha256::new();
+            let mut seen = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| format!("delete: read {}: {e}", stored.display()))?;
+                if n == 0 {
+                    break;
+                }
+                seen = seen.saturating_add(n as u64);
+                if seen > self.entries[idx].size {
+                    return Err(format!(
+                        "quarantined file {} grew past its recorded size; refusing to delete, entry stays held",
+                        stored.display()
+                    ));
+                }
+                hasher.update(&buf[..n]);
+            }
+            if hex(&hasher.finalize()) != self.entries[idx].sha256 || seen != self.entries[idx].size
+            {
+                return Err(format!(
+                    "quarantined file {} no longer matches its recorded hash; refusing to delete, entry stays held for investigation",
+                    stored.display()
+                ));
+            }
+            drop(file);
+            // The path must still name the inode just verified.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let still = std::fs::symlink_metadata(&stored)
+                    .map(|m| !m.file_type().is_symlink() && (m.dev(), m.ino()) == opened_id)
+                    .unwrap_or(false);
+                if !still {
+                    return Err(format!(
+                        "quarantined file {} changed during delete verification; not deleting it, entry stays held",
+                        stored.display()
+                    ));
+                }
+            }
+            std::fs::remove_file(&stored).map_err(|err| format!("delete: {err}"))?;
         } else {
             return Err(format!(
                 "entry {id} holds no stored bytes in this store; cannot claim a physical delete"
@@ -2966,9 +4257,22 @@ impl QuarantineStore {
                 Ok(_) => match hash_file(stored) {
                     Ok(h) if h.sha256 == e.sha256 && h.size == e.size => report.ok.push(e.id),
                     Ok(_) => report.tampered.push(e.id),
-                    Err(_) => report.missing.push(e.id),
+                    // Distinguish "gone" from "present but
+                    // unverifiable" (unreadable, over the hash
+                    // cap, swapped mid-read): only a file that
+                    // is actually absent now is missing.
+                    Err(_) => {
+                        if std::fs::symlink_metadata(stored)
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            report.missing.push(e.id)
+                        } else {
+                            report.unverifiable.push(e.id)
+                        }
+                    }
                 },
-                Err(_) => report.missing.push(e.id),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => report.missing.push(e.id),
+                Err(_) => report.unverifiable.push(e.id),
             }
         }
         report
@@ -3009,16 +4313,18 @@ impl QuarantineStore {
         // hostile registry would otherwise force ~5e9 compares.
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_stored = std::collections::HashSet::new();
-        for (i, line) in text.lines().enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('#') {
-                if i == 0 && line == "# crabby-security quarantine v1" {
-                    continue;
-                }
+        // The writer always emits the header first; an empty or
+        // headerless file is truncation/tampering, not an empty
+        // registry (held bytes would be orphaned silently).
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby-security quarantine v1") {
+            return Err("quarantine registry is missing its writer header".into());
+        }
+        for (i, line) in lines.enumerate() {
+            let i = i + 1;
+            if line.is_empty() || line.starts_with('#') {
                 return Err(format!(
-                    "quarantine line {}: unexpected comment/header",
+                    "quarantine line {}: unexpected blank/comment line",
                     i + 1
                 ));
             }
@@ -3035,9 +4341,8 @@ impl QuarantineStore {
                     i + 1
                 ));
             }
-            let id: u64 = f[0]
-                .parse()
-                .map_err(|_| format!("line {}: bad id", i + 1))?;
+            let id: u64 =
+                parse_u64_canonical(f[0]).ok_or_else(|| format!("line {}: bad id", i + 1))?;
             if id == 0 || id == u64::MAX {
                 return Err(format!("line {}: bad id", i + 1));
             }
@@ -3050,15 +4355,22 @@ impl QuarantineStore {
             if !seen_ids.insert(id) {
                 return Err(format!("line {}: duplicate quarantine id {id}", i + 1));
             }
-            if f[4].len() != 64 || !f[4].bytes().all(|b| b.is_ascii_hexdigit()) {
+            if f[4].len() != 64
+                || !f[4]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 return Err(format!("line {}: sha256 is not 64 hex digits", i + 1));
             }
-            let original_path = PathBuf::from(unesc(f[5]));
+            let original_path = PathBuf::from(
+                unesc(f[5]).ok_or_else(|| format!("line {}: bad path escape", i + 1))?,
+            );
             if !original_path.is_absolute() {
                 return Err(format!("line {}: original path is not absolute", i + 1));
             }
             let stored_path = {
-                let s = unesc(f[6]);
+                let s =
+                    unesc(f[6]).ok_or_else(|| format!("line {}: bad stored-path escape", i + 1))?;
                 (!s.is_empty()).then(|| PathBuf::from(s))
             };
             // State/path consistency: held bytes belong to Held
@@ -3082,16 +4394,24 @@ impl QuarantineStore {
             store.entries.push(QuarantineEntry {
                 id,
                 state,
-                quarantined_unix: f[2]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad quarantined time", i + 1))?,
-                size: f[3]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad size", i + 1))?,
-                sha256: f[4].to_ascii_lowercase(),
+                quarantined_unix: parse_u64_canonical(f[2])
+                    .ok_or_else(|| format!("line {}: bad quarantined time", i + 1))?,
+                size: parse_u64_canonical(f[3])
+                    .ok_or_else(|| format!("line {}: bad size", i + 1))?,
+                sha256: f[4].to_string(),
                 original_path,
                 stored_path,
-                reason: sanitize_display(&unesc(f[7]), 512),
+                reason: {
+                    // Writer reasons are already display-sanitized
+                    // and capped; silently re-sanitizing on parse
+                    // would rewrite the recorded reason.
+                    let reason =
+                        unesc(f[7]).ok_or_else(|| format!("line {}: bad reason escape", i + 1))?;
+                    if reason != sanitize_display(&reason, 512) {
+                        return Err(format!("line {}: reason is not writer-canonical", i + 1));
+                    }
+                    reason
+                },
             });
         }
         Ok(store)
@@ -3104,7 +4424,13 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only `\\`/`\t`/`\n`/`\r`
+/// decode. A foreign escape (`\q`, trailing backslash) is
+/// not a line this writer produced; loose decoding rewrote
+/// quarantine path identity (`/tmp/\qx` -> `/tmp/qx`, the
+/// path restore/delete then acts on) and let an audit line
+/// verify its hash over text never recorded (proof36).
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -3113,14 +4439,32 @@ fn unesc(s: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('\\') => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// Writer-canonical unsigned: digits only, no sign, no
+/// leading zeros (`001`/`+1` are not lines this writer
+/// emitted, and audit hashes verify over the value, so
+/// non-canonical spellings must not slip through parse).
+pub(crate) fn parse_u64_canonical(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+fn parse_i64_nonneg_canonical(s: &str) -> Option<i64> {
+    parse_u64_canonical(s).and_then(|v| i64::try_from(v).ok())
 }
 
 // ------------------------------------------------------------------ privacy toggles
@@ -3148,7 +4492,12 @@ pub struct PrivacyToggle {
 
 #[derive(Clone, Debug)]
 pub struct PrivacySettings {
-    pub toggles: Vec<PrivacyToggle>,
+    // Sealed: external code reads via `toggles()`/`get()` and
+    // writes via `set()`/`apply_serialized()`, so a locked
+    // toggle cannot be flipped (or duplicates injected) by
+    // direct field access. In-crate modules (depth persistence)
+    // still see the field; the agent host never touched it.
+    toggles: Vec<PrivacyToggle>,
 }
 
 impl Default for PrivacySettings {
@@ -3196,12 +4545,29 @@ impl PrivacySettings {
                   false, SystemModel, false),
             ],
         }
+        .deduped()
+    }
+    /// Drop duplicate toggle ids (first wins). Construction and
+    /// every mutator run this, so `get`/`set`/`serialize` can
+    /// never observe two rows for one toggle.
+    fn deduped(mut self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        self.toggles.retain(|t| seen.insert(t.id));
+        self
+    }
+    fn dedupe_in_place(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.toggles.retain(|t| seen.insert(t.id));
+    }
+    pub fn toggles(&self) -> &[PrivacyToggle] {
+        &self.toggles
     }
     pub fn get(&self, id: &str) -> Option<&PrivacyToggle> {
         self.toggles.iter().find(|t| t.id == id)
     }
     /// Flip a toggle. Locked toggles refuse, with the reason.
     pub fn set(&mut self, id: &str, enabled: bool) -> Result<bool, String> {
+        self.dedupe_in_place();
         let t = self
             .toggles
             .iter_mut()
@@ -3216,38 +4582,78 @@ impl PrivacySettings {
     }
     pub fn serialize(&self) -> String {
         let mut out = String::from("# crabby-security privacy v1\n");
+        let mut seen = std::collections::HashSet::new();
         for t in &self.toggles {
-            out.push_str(&format!("{}={}\n", t.id, if t.enabled { 1 } else { 0 }));
+            if seen.insert(t.id) {
+                out.push_str(&format!("{}={}\n", t.id, if t.enabled { 1 } else { 0 }));
+            }
         }
         out
     }
-    /// Apply serialized values onto defaults; unknown ids and
-    /// attempts to flip locked toggles are ignored (defaults win).
+    /// Apply serialized values. Fail-closed: any duplicate id,
+    /// unknown id, malformed line (including a locked-toggle
+    /// flip attempt or a non-`0`/`1` value), an empty/comment-
+    /// only text, or more than 1000 lines resets the whole
+    /// settings object to defaults (agent API off) instead of
+    /// applying the plausible-looking prefix. A tampered or
+    /// truncated privacy file must never leave the agent API
+    /// on by partial application. Valid lines are exact
+    /// `id=0` / `id=1`; `#` comment and blank lines are allowed.
+    /// (Persisted files are additionally validated against the
+    /// exact writer grammar before this is called, so a reset
+    /// here means in-memory misuse, not a load path.)
     pub fn apply_serialized(&mut self, text: &str) {
-        // Only exact 0/1 values apply; anything else leaves the
-        // current (default) value instead of reading as "off".
-        let mut seen: Vec<&str> = Vec::new();
-        for line in text.lines().take(1000) {
-            let line = line.trim();
+        let defaults = Self::new();
+        let mut parsed: Vec<(&str, bool)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut valid = true;
+        let mut lines = 0usize;
+        for line in text.lines() {
+            lines += 1;
+            if lines > 1000 {
+                valid = false;
+                break;
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some((id, v)) = line.split_once('=') {
-                let id = id.trim();
-                if seen.contains(&id) {
-                    continue; // first wins; duplicates are tamper noise
+            let Some((id, value)) = line.split_once('=') else {
+                valid = false;
+                break;
+            };
+            let enabled = match value {
+                "1" => true,
+                "0" => false,
+                _ => {
+                    valid = false;
+                    break;
                 }
-                seen.push(id);
-                match v.trim() {
-                    "1" => {
-                        let _ = self.set(id, true);
-                    }
-                    "0" => {
-                        let _ = self.set(id, false);
-                    }
-                    _ => {}
-                }
+            };
+            // Exact id (no surrounding whitespace: the writer
+            // never emits it), known, not locked-flipped, and
+            // not a duplicate.
+            let Some(toggle) = defaults.get(id) else {
+                valid = false;
+                break;
+            };
+            if toggle.locked && toggle.enabled != enabled {
+                valid = false;
+                break;
             }
+            if !seen.insert(id) {
+                valid = false;
+                break;
+            }
+            parsed.push((id, enabled));
+        }
+        if !valid || parsed.is_empty() {
+            *self = defaults;
+            return;
+        }
+        self.dedupe_in_place();
+        for (id, enabled) in parsed {
+            // Locked flips were rejected above; set() re-checks.
+            let _ = self.set(id, enabled);
         }
     }
 }
@@ -3321,18 +4727,48 @@ impl AgentScope {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermission {
-    pub scope: AgentScope,
-    pub granted: bool,
+    // Sealed fields with getters: a grant (above all the
+    // non-delegable one) can only be created through
+    // `AgentPolicy::set_granted` / `set_grant_expiry`, never by
+    // constructing or mutating a row directly from outside the
+    // crate. In-crate persistence still sees the fields.
+    scope: AgentScope,
+    granted: bool,
     /// Optional grant expiry (Unix seconds). A grant at or past
     /// its expiry is denied by `evaluate_at` even though the
     /// stored flag still says granted — time-boxed consent
     /// must not silently become permanent consent.
-    pub expires_at_unix: Option<i64>,
+    expires_at_unix: Option<i64>,
+}
+
+impl AgentPermission {
+    pub fn scope(&self) -> AgentScope {
+        self.scope
+    }
+    pub fn granted(&self) -> bool {
+        self.granted
+    }
+    pub fn expires_at_unix(&self) -> Option<i64> {
+        self.expires_at_unix
+    }
+    /// Granted and unexpired at `now_unix`.
+    pub fn is_live_at(&self, now_unix: i64) -> bool {
+        self.granted && self.expires_at_unix.is_none_or(|expiry| now_unix < expiry)
+    }
+    /// Granted on paper but past its expiry at `now_unix`.
+    pub fn is_expired_at(&self, now_unix: i64) -> bool {
+        self.granted
+            && self
+                .expires_at_unix
+                .is_some_and(|expiry| now_unix >= expiry)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct AgentPolicy {
-    pub permissions: Vec<AgentPermission>,
+    // Sealed like PrivacySettings::toggles: read via
+    // `permissions()`/`permission()`, write via the mutators.
+    permissions: Vec<AgentPermission>,
 }
 
 impl Default for AgentPolicy {
@@ -3355,6 +4791,12 @@ impl AgentPolicy {
                 .collect(),
         }
     }
+    pub fn permissions(&self) -> &[AgentPermission] {
+        &self.permissions
+    }
+    pub fn permission(&self, scope: AgentScope) -> Option<&AgentPermission> {
+        self.permissions.iter().find(|p| p.scope == scope)
+    }
     pub fn is_granted(&self, scope: AgentScope) -> bool {
         self.permissions
             .iter()
@@ -3364,9 +4806,12 @@ impl AgentPolicy {
         // Count delegable scopes, not raw rows: duplicates and a
         // manually-inserted non-delegable grant must not inflate
         // the number shown to the user or agents.
+        // Live grants only: an expired grant is not access, and
+        // counting it would overstate agent reach in the API.
+        let now = now_unix() as i64;
         AgentScope::ALL
             .into_iter()
-            .filter(|s| s.delegable() && self.is_granted(*s))
+            .filter(|s| s.delegable() && self.is_granted_at(*s, now))
             .count()
     }
     pub fn set_granted(&mut self, scope: AgentScope, granted: bool) -> Result<(), String> {
@@ -3380,9 +4825,17 @@ impl AgentPolicy {
         // revoke), and insert when absent instead of silently
         // reporting success for a grant that never landed.
         let mut found = false;
+        let now = now_unix() as i64;
         for p in self.permissions.iter_mut().filter(|p| p.scope == scope) {
             p.granted = granted;
             if !granted {
+                p.expires_at_unix = None;
+            } else if p.expires_at_unix.is_some_and(|expiry| now >= expiry) {
+                // Re-granting an expired grant is fresh consent;
+                // leaving the dead expiry in place would make
+                // the re-grant a no-op. A still-live expiry is
+                // kept: re-affirming must not silently convert
+                // time-boxed consent into permanent consent.
                 p.expires_at_unix = None;
             }
             found = true;
@@ -3404,6 +4857,9 @@ impl AgentPolicy {
         scope: AgentScope,
         expires_at_unix: Option<i64>,
     ) -> Result<(), String> {
+        if expires_at_unix.is_some_and(|expiry| expiry < 0) {
+            return Err("grant expiry must not be negative".into());
+        }
         if expires_at_unix.is_some() && !scope.delegable() {
             return Err("this scope can never be delegated to an agent".into());
         }
@@ -3462,45 +4918,47 @@ impl AgentPolicy {
         if text.len() > 64 * 1024 {
             return Err("agent-policy file is oversized".into());
         }
+        // Exact writer grammar only (header, every scope in
+        // writer order, `id=0|1`, an expiry row only directly
+        // after its granted scope, LF endings, one final LF):
+        // a partial/padded/CRLF/reordered file was not written
+        // by save() and must not widen or reshape agent access.
+        let corrupt = || "corrupt agent-policy file (not exact writer grammar)".to_string();
+        let mut lines = text.split('\n').peekable();
+        if lines.next() != Some("# crabby-security agent-policy v1") {
+            return Err(corrupt());
+        }
         let mut policy = Self::new();
-        let mut expiries: Vec<(AgentScope, i64)> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (id, v) = line
-                .split_once('=')
-                .ok_or_else(|| "bad agent-policy line".to_string())?;
-            let id = id.trim();
-            if seen.iter().any(|s| s == id) {
-                return Err("duplicate agent-policy line".into());
-            }
-            seen.push(id.to_string());
-            if let Some(base) = id.strip_suffix(".expires") {
-                let scope =
-                    AgentScope::from_id(base).ok_or_else(|| "unknown agent scope".to_string())?;
-                let expiry: i64 = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| "bad expiry value".to_string())?;
-                expiries.push((scope, expiry));
-                continue;
-            }
-            let scope = AgentScope::from_id(id).ok_or_else(|| "unknown agent scope".to_string())?;
-            let granted = match v.trim() {
+        for scope in AgentScope::ALL {
+            let line = lines.next().ok_or_else(corrupt)?;
+            let value = line
+                .strip_prefix(scope.id())
+                .and_then(|rest| rest.strip_prefix('='))
+                .ok_or_else(corrupt)?;
+            let granted = match value {
                 "1" => true,
                 "0" => false,
-                _ => return Err("bad grant value".into()),
+                _ => return Err(corrupt()),
             };
             policy.set_granted(scope, granted)?;
+            let expiry_prefix = format!("{}.expires=", scope.id());
+            if lines
+                .peek()
+                .is_some_and(|next| next.starts_with(&expiry_prefix))
+            {
+                if !granted {
+                    return Err(corrupt());
+                }
+                let expiry_line = lines.next().unwrap_or_default();
+                let expiry: i64 = parse_i64_nonneg_canonical(
+                    expiry_line.strip_prefix(&expiry_prefix).unwrap_or_default(),
+                )
+                .ok_or_else(|| "bad expiry value".to_string())?;
+                policy.set_grant_expiry(scope, Some(expiry))?;
+            }
         }
-        // Expiries apply only to scopes the file also grants;
-        // set_grant_expiry refuses the rest, so a stray expiry
-        // line cannot create access.
-        for (scope, expiry) in expiries {
-            policy.set_grant_expiry(scope, Some(expiry))?;
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(corrupt());
         }
         Ok(policy)
     }
@@ -3542,13 +5000,98 @@ impl AgentPolicy {
     }
 }
 
+/// How long a minted [`Confirmation`] stays valid.
+pub const CONFIRMATION_TTL_SECS: i64 = 120;
+
+/// A human confirmation bound to exactly one
+/// (actor, action, target) triple, minted by
+/// [`AgentPolicy::request_confirmation`] when a write action
+/// needs confirmation. Fields are private and there is no
+/// constructor: holding one is proof the policy minted it for
+/// that triple. Single-use — [`Confirmation::consume`] (called
+/// by [`AgentPolicy::authorize_with_token`]) burns it — and
+/// short-lived ([`CONFIRMATION_TTL_SECS`]). It is an in-process
+/// capability, not a bearer secret to serialize or send.
+pub struct Confirmation {
+    actor: String,
+    action: String,
+    target: String,
+    scope: AgentScope,
+    expires_at_unix: i64,
+    nonce: u64,
+    consumed: bool,
+}
+
+impl std::fmt::Debug for Confirmation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No target echo: targets can be file paths.
+        f.debug_struct("Confirmation")
+            .field("action", &self.action)
+            .field("scope", &self.scope)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("consumed", &self.consumed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Confirmation {
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn scope(&self) -> AgentScope {
+        self.scope
+    }
+    pub fn expires_at_unix(&self) -> i64 {
+        self.expires_at_unix
+    }
+    pub fn is_consumed(&self) -> bool {
+        self.consumed
+    }
+    /// Burn the token for exactly this actor/action/target at
+    /// `now_unix`. A mismatch does not consume it (a confused
+    /// or hostile presentation must not burn the legitimate
+    /// confirmation); a match consumes it even if the caller
+    /// then fails, so it can never be replayed.
+    pub fn consume(
+        &mut self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        now_unix: i64,
+    ) -> Result<(), String> {
+        if self.consumed {
+            return Err("confirmation already used".into());
+        }
+        if now_unix >= self.expires_at_unix {
+            self.consumed = true;
+            return Err("confirmation expired; ask the user again".into());
+        }
+        if self.actor != actor || self.action != action || self.target != target {
+            return Err("confirmation was minted for a different actor/action/target".into());
+        }
+        self.consumed = true;
+        Ok(())
+    }
+}
+
+static CONFIRMATION_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl AgentPolicy {
     /// Authorize one catalog action (`security.status`, …) and audit
     /// the decision either way. Unknown actions are denied. Only
-    /// `Decision::Allow` may proceed: `NeedsConfirmation` means a
-    /// human must confirm that exact action first (there is no
-    /// confirmation token yet, so hosts must not treat a prior or
-    /// generic confirmation as covering a different action/target).
+    /// `Decision::Allow` may proceed. Kept for host compatibility
+    /// (read actions and decision reporting); for write actions
+    /// hosts should use [`AgentPolicy::request_confirmation`] +
+    /// [`AgentPolicy::authorize_with_token`], which bind the
+    /// human's confirmation to one actor/action/target for
+    /// [`CONFIRMATION_TTL_SECS`] seconds, single-use — a prior or
+    /// generic confirmation never covers a different action.
     /// The `api_*` payload renderers below are host-internal: call
     /// this first, never expose them directly to an agent/MCP tool.
     pub fn authorize(
@@ -3576,6 +5119,110 @@ impl AgentPolicy {
             sanitize_display(target, 512),
             &decision,
             decision.reason().to_string(),
+        );
+        decision
+    }
+
+    /// Like [`AgentPolicy::authorize`], but when the decision
+    /// is `NeedsConfirmation` also mint a bound, single-use
+    /// [`Confirmation`] for this exact actor/action/target.
+    /// The host shows the confirmation prompt; on approval it
+    /// calls [`AgentPolicy::authorize_with_token`] with the
+    /// same triple. Deny/Allow mint nothing.
+    pub fn request_confirmation(
+        &self,
+        action_id: &str,
+        agent_api_enabled: bool,
+        actor: &str,
+        target: &str,
+        audit: &mut AuditLog,
+    ) -> (Decision, Option<Confirmation>) {
+        if audit.entries().len() >= MAX_AUDIT_ENTRIES {
+            return (
+                Decision::Deny("audit log is full; refusing to authorize unaudited actions".into()),
+                None,
+            );
+        }
+        let action = AGENT_ACTIONS.iter().find(|a| a.id == action_id);
+        let decision = match action {
+            Some(action) => self.evaluate(action.scope, agent_api_enabled),
+            None => Decision::Deny("unknown action".into()),
+        };
+        audit.append(
+            actor.to_string(),
+            action_id.to_string(),
+            target.to_string(),
+            &decision,
+            decision.reason().to_string(),
+        );
+        let token = match (&decision, action) {
+            (Decision::NeedsConfirmation(_), Some(action)) => Some(Confirmation {
+                actor: actor.to_string(),
+                action: action_id.to_string(),
+                target: target.to_string(),
+                scope: action.scope,
+                expires_at_unix: now_unix() as i64 + CONFIRMATION_TTL_SECS,
+                nonce: CONFIRMATION_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                consumed: false,
+            }),
+            _ => None,
+        };
+        (decision, token)
+    }
+
+    /// Spend a minted [`Confirmation`]: re-evaluates the scope
+    /// at spend time (a grant revoked, expired, or a master
+    /// toggle turned off since minting denies), verifies the
+    /// token binds this exact actor/action/target, consumes it
+    /// (single-use), and audits the outcome either way. Only
+    /// `Decision::Allow` may proceed with the write.
+    pub fn authorize_with_token(
+        &self,
+        token: &mut Confirmation,
+        action_id: &str,
+        agent_api_enabled: bool,
+        actor: &str,
+        target: &str,
+        audit: &mut AuditLog,
+    ) -> Decision {
+        if audit.entries().len() >= MAX_AUDIT_ENTRIES {
+            return Decision::Deny(
+                "audit log is full; refusing to authorize unaudited actions".into(),
+            );
+        }
+        let now = now_unix() as i64;
+        let decision = match AGENT_ACTIONS.iter().find(|a| a.id == action_id) {
+            None => Decision::Deny("unknown action".into()),
+            Some(action) if action.scope != token.scope => {
+                Decision::Deny("confirmation was minted for a different scope".into())
+            }
+            Some(action) => match self.evaluate_at(action.scope, agent_api_enabled, now) {
+                Decision::NeedsConfirmation(_) => {
+                    match token.consume(actor, action_id, target, now) {
+                        Ok(()) => Decision::Allow,
+                        Err(e) => Decision::Deny(e),
+                    }
+                }
+                other => {
+                    // Grant state changed since minting (revoked,
+                    // expired, API off): burn a matching token so
+                    // it cannot be spent later if the grant
+                    // returns inside the TTL.
+                    let _ = token.consume(actor, action_id, target, now);
+                    other
+                }
+            },
+        };
+        audit.append(
+            actor.to_string(),
+            action_id.to_string(),
+            target.to_string(),
+            &decision,
+            if decision == Decision::Allow {
+                format!("confirmed by user (token #{})", token.nonce)
+            } else {
+                decision.reason().to_string()
+            },
         );
         decision
     }
@@ -3690,6 +5337,146 @@ pub struct AuditLog {
     entries: Vec<AuditEntry>,
 }
 
+/// Redact secret-shaped substrings from audit text before it
+/// is hashed, persisted, or shown: `Bearer …`, `Basic …`,
+/// `token=`/`password=`/`passwd=`/`secret=`/`api_key=`/
+/// `apikey=`/`authorization:` values, `--password …`, and
+/// `-p<value>` / `-p <value>` password flags. The value run
+/// (up to whitespace or a quote) is replaced with
+/// `[redacted]`; the surrounding text stays readable. This is
+/// defense-in-depth for callers that pass command lines or
+/// URLs as targets/details — it is not a guarantee that every
+/// secret shape is caught, so callers must still not log
+/// secrets deliberately.
+fn redact_secrets(text: &str) -> String {
+    // Work on a lowercased copy for matching; byte indices are
+    // shared because to_ascii_lowercase preserves length and
+    // only ASCII patterns are matched. Non-ASCII bytes pass
+    // through untouched in the output.
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    // (pattern, value starts after pattern; pattern includes
+    // the separator). Longest first so --password= wins over -p.
+    const PATTERNS: &[&str] = &[
+        "authorization: bearer ",
+        "authorization: basic ",
+        "authorization:",
+        "bearer ",
+        "basic ",
+        "--password=",
+        "--password ",
+        "--passwd=",
+        "--token=",
+        "--secret=",
+        "password=",
+        "passwd=",
+        "token=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "api-key=",
+        "access_token=",
+    ];
+    while i < text.len() {
+        // -p<value> / -p <value>: only at a word boundary so
+        // ordinary words containing -p are untouched, and only
+        // when a value actually follows.
+        let dash_p = (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && lower[i..].starts_with("-p")
+            && i + 2 < text.len()
+            && !bytes[i + 2].is_ascii_whitespace();
+        let dash_p_spaced = (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && lower[i..].starts_with("-p ")
+            && i + 3 < text.len()
+            && !bytes[i + 3].is_ascii_whitespace();
+        let matched = PATTERNS
+            .iter()
+            .find(|pat| lower[i..].starts_with(**pat))
+            .map(|pat| pat.len());
+        if dash_p || dash_p_spaced || matched.is_some() {
+            let pat_len = if dash_p {
+                2
+            } else if dash_p_spaced {
+                3
+            } else {
+                matched.unwrap()
+            };
+            out.push_str(&text[i..i + pat_len]);
+            // Skip optional quote, then the value run.
+            let mut j = i + pat_len;
+            while j < text.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < text.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                j += 1;
+            }
+            let value_start = j;
+            while j < text.len()
+                && !bytes[j].is_ascii_whitespace()
+                && bytes[j] != b'"'
+                && bytes[j] != b'\''
+                && bytes[j] != b'&'
+                && bytes[j] != b';'
+            {
+                j += 1;
+            }
+            // Bearer/Basic only redact token-shaped values
+            // (long, base64-ish), so ordinary prose like
+            // "basic checks passed" is not mangled.
+            let auth_scheme = lower[i..].starts_with("bearer ")
+                || lower[i..].starts_with("basic ")
+                || lower[i..].starts_with("authorization:");
+            let token_shaped = j - value_start >= 8
+                && text[value_start..j].bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                });
+            if j > value_start && (!auth_scheme || token_shaped) {
+                out.push_str("[redacted]");
+                i = j;
+                continue;
+            }
+            if j > value_start {
+                // Auth scheme with a non-token value: emit the
+                // pattern and value untouched.
+                out.push_str(&text[i + pat_len..j]);
+                i = j;
+                continue;
+            }
+            // No value followed: emit the pattern as-is.
+            i += pat_len;
+            continue;
+        }
+        // Advance one UTF-8 char.
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Canonical audit actor: a short identifier from a known
+/// shape (`user`, `crabby-agent`, `agent:foo`, …). Anything
+/// else — empty, whitespace/control-laden, secret-shaped, or
+/// over-long — is recorded as `unknown-actor` rather than
+/// letting arbitrary caller text pose as an identity in the
+/// chain.
+fn sanitize_actor(actor: &str) -> String {
+    let clean = sanitize_display(actor.trim(), 64);
+    let ok = !clean.is_empty()
+        && clean.len() == actor.trim().len()
+        && clean.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/')
+        });
+    if ok {
+        clean
+    } else {
+        "unknown-actor".into()
+    }
+}
+
 impl AuditLog {
     pub fn new() -> Self {
         Self {
@@ -3699,6 +5486,16 @@ impl AuditLog {
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
     }
+    /// Append one entry. At [`MAX_AUDIT_ENTRIES`] the log is
+    /// full: the entry is NOT appended (the log must never
+    /// grow past what `parse` accepts, or the next load would
+    /// refuse the whole chain) and the current head entry is
+    /// returned. Callers that must not act unaudited check
+    /// `entries().len() >= MAX_AUDIT_ENTRIES` first, as
+    /// `authorize` does. There is deliberately no rotation or
+    /// truncation here: silently dropping old entries would
+    /// break the chain the log exists to provide; a full log
+    /// is an operator-visible state, not a silent reset.
     pub fn append(
         &mut self,
         actor: impl Into<String>,
@@ -3707,18 +5504,29 @@ impl AuditLog {
         decision: &Decision,
         detail: impl Into<String>,
     ) -> &AuditEntry {
+        if self.entries.len() >= MAX_AUDIT_ENTRIES {
+            return self.entries.last().expect("cap is nonzero");
+        }
         let seq = self.entries.len() as u64 + 1;
         // Clock rollback must not mint a chain verify() rejects.
         let unix = now_unix().max(self.entries.last().map(|e| e.unix).unwrap_or(0));
-        // Bounded, display-safe fields: audit entries are shown
-        // in terminals/UIs and persisted; unbounded or
-        // escape-laden fields are an injection/DoS surface.
+        // Bounded, display-safe, secret-redacted fields: audit
+        // entries are shown in terminals/UIs and persisted;
+        // unbounded, escape-laden, or credential-bearing fields
+        // are an injection/leak surface.
         let (actor, action, target, detail) = (
-            sanitize_display(&actor.into(), 128),
-            sanitize_display(&action.into(), 128),
-            sanitize_display(&target.into(), 512),
-            sanitize_display(&detail.into(), MAX_AUDIT_FIELD),
+            sanitize_actor(&actor.into()),
+            sanitize_display(&redact_secrets(&action.into()), 128),
+            sanitize_display(&redact_secrets(&target.into()), 512),
+            sanitize_display(&redact_secrets(&detail.into()), MAX_AUDIT_FIELD),
         );
+        // An action that sanitizes to empty would mint an entry
+        // parse() rejects as non-writer-canonical.
+        let action = if action.is_empty() {
+            "unknown-action".to_string()
+        } else {
+            action
+        };
         let decision = decision.label().to_string();
         let prev_hash = self
             .entries
@@ -3742,6 +5550,7 @@ impl AuditLog {
         self.entries.last().unwrap()
     }
     /// Record a local (human, in-app) action; still chained.
+    /// Subject to the same full-log behavior as [`AuditLog::append`].
     pub fn append_local(&mut self, action: &str, target: &str, detail: &str) {
         self.append("user", action, target, &Decision::Allow, detail);
     }
@@ -3801,15 +5610,19 @@ impl AuditLog {
             return Err("audit log is oversized".into());
         }
         let mut log = Self::new();
-        for (i, line) in text.lines().enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('#') {
-                if i == 0 && line == "# crabby-security audit v2" {
-                    continue;
-                }
-                return Err(format!("audit line {}: unexpected comment/header", i + 1));
+        // Writer header required: an empty/headerless file is a
+        // truncated log, not an empty one.
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby-security audit v2") {
+            return Err("audit log is missing its writer header".into());
+        }
+        for (i, line) in lines.enumerate() {
+            let i = i + 1;
+            if line.is_empty() || line.starts_with('#') {
+                return Err(format!(
+                    "audit line {}: unexpected blank/comment line",
+                    i + 1
+                ));
             }
             if log.entries.len() >= MAX_AUDIT_ENTRIES {
                 return Err("audit log exceeds entry cap".into());
@@ -3824,26 +5637,52 @@ impl AuditLog {
             if !matches!(f[5], "allow" | "confirm" | "deny") {
                 return Err(format!("audit line {}: bad decision", i + 1));
             }
-            if f[7] != "genesis"
-                && (f[7].len() != 64 || !f[7].bytes().all(|b| b.is_ascii_hexdigit()))
-            {
+            let lower_hex = |v: &str| {
+                v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if f[7] != "genesis" && !lower_hex(f[7]) {
                 return Err(format!("audit line {}: bad prev hash", i + 1));
             }
-            if f[8].len() != 64 || !f[8].bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !lower_hex(f[8]) {
                 return Err(format!("audit line {}: bad hash", i + 1));
             }
+            // Field coherence: append() sanitizes and caps every
+            // field and always names an actor/action. A chain
+            // that verifies over empty/format-laden/oversized
+            // fields was not written by append(), MAC-less hash
+            // or not, and must not load as audit evidence.
+            let actor = unesc(f[2]).ok_or_else(|| format!("line {}: bad actor escape", i + 1))?;
+            let action = unesc(f[3]).ok_or_else(|| format!("line {}: bad action escape", i + 1))?;
+            let target = unesc(f[4]).ok_or_else(|| format!("line {}: bad target escape", i + 1))?;
+            let detail = unesc(f[6]).ok_or_else(|| format!("line {}: bad detail escape", i + 1))?;
+            for (value, cap, required) in [
+                (&actor, 128usize, true),
+                (&action, 128, true),
+                (&target, 512, false),
+                (&detail, MAX_AUDIT_FIELD, false),
+            ] {
+                if (required && value.is_empty()) || *value != sanitize_display(value, cap) {
+                    return Err(format!(
+                        "audit line {}: field is not writer-canonical",
+                        i + 1
+                    ));
+                }
+            }
+            let unix = parse_u64_canonical(f[1])
+                .ok_or_else(|| format!("line {}: bad unix time", i + 1))?;
+            if unix > now_unix().saturating_add(86_400) {
+                return Err(format!("audit line {}: time is in the future", i + 1));
+            }
             log.entries.push(AuditEntry {
-                seq: f[0]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad seq", i + 1))?,
-                unix: f[1]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad unix time", i + 1))?,
-                actor: unesc(f[2]),
-                action: unesc(f[3]),
-                target: unesc(f[4]),
+                seq: parse_u64_canonical(f[0]).ok_or_else(|| format!("line {}: bad seq", i + 1))?,
+                unix,
+                actor,
+                action,
+                target,
                 decision: f[5].to_string(),
-                detail: unesc(f[6]),
+                detail,
                 prev_hash: f[7].to_string(),
                 hash: f[8].to_string(),
             });
@@ -3855,6 +5694,13 @@ impl AuditLog {
 
 // ------------------------------------------------------------------ semantic API (JSON)
 
+/// Escape a string for JSON. Beyond the JSON-required escapes,
+/// DEL, C1 controls, and invisible/format characters (bidi
+/// overrides, zero-width, U+2028/U+2029, tag/variation
+/// selectors, …) are `\uXXXX`-escaped: raw, they let a hostile
+/// hostname/path/evidence string spoof or reorder what a human
+/// or a downstream renderer sees while parsers see another
+/// token. Astral format characters use surrogate pairs.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
@@ -3864,7 +5710,22 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || is_invisible_format_char(c) =>
+            {
+                let v = c as u32;
+                if v <= 0xffff {
+                    out.push_str(&format!("\\u{v:04x}"));
+                } else {
+                    let v = v - 0x1_0000;
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xd800 + (v >> 10),
+                        0xdc00 + (v & 0x3ff)
+                    ));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -3875,8 +5736,23 @@ fn js(s: &str) -> String {
     format!("\"{}\"", json_escape(s))
 }
 
+/// Cap a payload field to `max_chars` characters (ellipsis
+/// marks truncation), char-boundary safe.
+fn cap_field(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 /// `security.status` payload.
 pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &ScanEngine) -> String {
+    // Recompute from the checks: the public score field can
+    // disagree with them, and the payload must not mint a grade
+    // the checks do not support.
+    let score = score_checks(&report.checks);
     let mut cats = String::new();
     for (i, cat) in Category::ALL.into_iter().enumerate() {
         if i > 0 {
@@ -3893,43 +5769,59 @@ pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &Scan
         "{{\"tool\":\"crabby-security\",\"antivirus\":false,\"os\":{},\"generated_unix\":{},\"score\":{},\"grade\":{},\"summary\":{},\"categories\":[{}],\"scan_engine\":{},\"agent_scopes_granted\":{}}}",
         js(&report.os),
         report.generated_unix,
-        report.score.value,
-        js(report.score.grade()),
-        js(&report.score.summary()),
+        score.value,
+        js(score.grade()),
+        js(&score.summary()),
         cats,
         js(&engine.label()),
         policy.granted_count(),
     )
 }
 
-/// `security.checks.list` payload.
+/// `security.checks.list` payload. Count- and field-capped:
+/// a hostile or duplicated report must not mint an unbounded
+/// payload for agent consumers. `total`/`truncated` say when
+/// the cap bit.
 pub fn api_list_checks(report: &ProtectionReport) -> String {
+    const MAX_CHECKS: usize = 256;
     let items: Vec<String> = report
         .checks
         .iter()
+        .take(MAX_CHECKS)
         .map(|c| {
             format!(
                 "{{\"id\":{},\"category\":{},\"title\":{},\"status\":{},\"detail\":{},\"evidence\":{},\"recommendation\":{}}}",
-                js(c.id),
+                js(&cap_field(c.id, 128)),
                 js(c.category.id()),
-                js(&c.title),
+                js(&cap_field(&c.title, 128)),
                 js(c.status.label()),
-                js(&c.detail),
-                js(&c.evidence),
-                c.recommendation.as_deref().map(js).unwrap_or_else(|| "null".into()),
+                js(&cap_field(&c.detail, 256)),
+                js(&cap_field(&c.evidence, 128)),
+                c.recommendation
+                    .as_deref()
+                    .map(|r| js(&cap_field(r, 256)))
+                    .unwrap_or_else(|| "null".into()),
             )
         })
         .collect();
-    format!("{{\"checks\":[{}]}}", items.join(","))
+    format!(
+        "{{\"checks\":[{}],\"total\":{},\"truncated\":{}}}",
+        items.join(","),
+        report.checks.len(),
+        report.checks.len() > MAX_CHECKS
+    )
 }
 
 /// `security.health` payload: one-line health for agent/bus
-/// consumers. `healthy` is only true when every check that could
-/// be verified is protected AND nothing is unverified — an
-/// incomplete picture is reported as such, never as healthy.
+/// consumers. `healthy` is only true when every expected
+/// category is present and every check verified protected — an
+/// incomplete picture (missing categories included) is reported
+/// as such, never as healthy.
 pub fn api_health(report: &ProtectionReport) -> String {
-    let s = &report.score;
-    let healthy = s.attention == 0 && s.at_risk == 0 && s.unverified == 0 && s.total > 0;
+    // Recompute: a public score field disagreeing with the
+    // checks must not mint healthy=true over a flagged check.
+    let s = &score_checks(&report.checks);
+    let healthy = s.healthy();
     let worst = report
         .checks
         .iter()
@@ -3937,29 +5829,37 @@ pub fn api_health(report: &ProtectionReport) -> String {
         .min_by_key(|st| st.severity())
         .unwrap_or(Status::NotAvailable);
     format!(
-        "{{\"healthy\":{},\"grade\":{},\"score\":{},\"worst_status\":{},\"protected\":{},\"attention\":{},\"at_risk\":{},\"unverified\":{},\"total\":{},\"summary\":{}}}",
+        "{{\"healthy\":{},\"grade\":{},\"score\":{},\"worst_status\":{},\"protected\":{},\"attention\":{},\"at_risk\":{},\"unverified\":{},\"total\":{},\"missing_categories\":{},\"summary\":{}}}",
         healthy, js(s.grade()), s.value, js(worst.label()),
-        s.protected, s.attention, s.at_risk, s.unverified, s.total, js(&s.summary()),
+        s.protected, s.attention, s.at_risk, s.unverified, s.total, s.missing_categories, js(&s.summary()),
     )
 }
 
 /// `security.recommendations.list` payload: worst-first actions
 /// derived only from checks that carry a recommendation.
+/// Count- and field-capped like `api_list_checks`.
 pub fn api_recommendations(report: &ProtectionReport) -> String {
-    let items: Vec<String> = report
-        .recommendations()
+    const MAX_RECOMMENDATIONS: usize = 128;
+    let recs = report.recommendations();
+    let items: Vec<String> = recs
         .iter()
+        .take(MAX_RECOMMENDATIONS)
         .map(|r| {
             format!(
                 "{{\"priority\":{},\"category\":{},\"title\":{},\"action\":{}}}",
                 r.priority,
                 js(r.category.id()),
-                js(&r.title),
-                js(&r.action),
+                js(&cap_field(&r.title, 128)),
+                js(&cap_field(&r.action, 256)),
             )
         })
         .collect();
-    format!("{{\"recommendations\":[{}]}}", items.join(","))
+    format!(
+        "{{\"recommendations\":[{}],\"total\":{},\"truncated\":{}}}",
+        items.join(","),
+        recs.len(),
+        recs.len() > MAX_RECOMMENDATIONS
+    )
 }
 
 /// `security.actions.list` payload: catalog + live permission state.
@@ -4047,9 +5947,14 @@ pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<
     .collect()
 }
 
-/// Refuse a render destination written through a symlink: the file
-/// itself and every existing parent component must be plain
-/// (macOS canonical /tmp, /var, /etc links exempt).
+/// Refuse a render destination written through a symlink or
+/// onto a hardlink: the file itself (when present) must be a
+/// regular, single-link file, and every parent component —
+/// including existing components above missing ones — must be
+/// a real directory (macOS canonical /tmp, /var, /etc links
+/// exempt). The parent walk does not stop at the first missing
+/// component: a symlink above a not-yet-created directory is
+/// still where the bytes would land.
 pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -4058,52 +5963,149 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                 path.display()
             ));
         }
-    }
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "refusing hardlinked render destination {} ({} links); writing it would alias another name",
+                    path.display(),
+                    meta.nlink()
+                ));
+            }
         }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
+    }
+    let normalized = normalize_absolute(path);
+    if let Some(parent) = normalized.parent() {
+        for prefix in path_prefixes(parent) {
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        if is_exempt_system_link(&prefix) {
+                            continue;
+                        }
                         return Err(format!(
                             "refusing symlinked render parent {}",
-                            dir.display()
+                            prefix.display()
                         ));
                     }
-                } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "render parent is not a directory: {}",
+                            prefix.display()
+                        ));
+                    }
                 }
+                Err(_) => continue,
             }
-            Err(_) => break,
         }
-        cur = dir.parent();
     }
     Ok(())
 }
 
-/// Write a render PNG through the destination guard; errors, never panics.
+/// Write a render PNG: destination-guarded, via a unique
+/// `create_new` temp file in the destination directory renamed
+/// over the destination (never truncate-in-place, so a crash
+/// or a hardlink alias cannot corrupt another name), mode
+/// `0600` on unix. Empty/non-PNG bytes are refused. Errors,
+/// never panics.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    if png.is_empty() || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("refusing to write an empty or non-PNG render".into());
+    }
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            let normalized_parent = normalize_absolute(parent);
+            for prefix in path_prefixes(&normalized_parent) {
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&prefix) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "create render parent {}: {e}",
+                                    prefix.display()
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!("stat render parent {}: {e}", prefix.display()));
+                    }
+                }
+            }
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // If the destination exists, open it O_NONBLOCK|O_NOFOLLOW
+    // and fstat-verify regular + single-link + same inode as
+    // the path stat, closing the check-to-write swap race as
+    // far as a path-based rename allows.
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+        }
+        let file = opts
+            .open(dest)
+            .map_err(|e| format!("open render destination: {e}"))?;
+        let opened = file
+            .metadata()
+            .map_err(|e| format!("inspect render destination: {e}"))?;
+        if !opened.is_file() {
+            return Err("render destination is not a regular file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened.nlink() > 1 || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                return Err(
+                    "render destination is hardlinked or changed during check; refusing".into(),
+                );
+            }
+        }
+        drop(file);
+    }
+    let tmp = stage_private_temp(dest, png).map_err(|e| format!("write screenshot png: {e}"))?;
+    if let Err(e) = check_render_destination(dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write screenshot png: {e}")
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(dest)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o777);
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "render destination {} landed with mode {mode:o}, not owner-only",
+                dest.display()
+            ));
+        }
+    }
+    sync_parent_dir(dest).map_err(|e| {
+        format!(
+            "committed render {} but parent directory sync failed: {e}",
+            dest.display()
+        )
+    })
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -4116,14 +6118,7 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -4181,23 +6176,47 @@ pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String 
 
 /// Bounded read of a regular file (sysfs/proc/config): opens
 /// nonblocking on unix so a FIFO swap cannot hang us, refuses
-/// non-regular files, retains at most `cap` bytes.
-pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+/// non-regular files, retains at most `cap` bytes, and reports
+/// whether the file was truncated. Callers that parse the
+/// bytes must check the flag — a truncated prefix parsed as
+/// complete is how hostile files forge a clean verdict.
+pub fn read_bounded_bytes_capped(path: &std::path::Path, cap: usize) -> Option<(Vec<u8>, bool)> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
     }
     let mut buf = Vec::new();
-    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    f.by_ref()
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() > cap;
+    buf.truncate(cap);
+    Some((buf, truncated))
+}
+
+/// Bounded read that refuses truncated content outright:
+/// `None` when the file is missing, non-regular, unreadable,
+/// or larger than `cap`. Use
+/// [`read_bounded_bytes_capped`] when the caller needs the
+/// prefix plus the truncation signal.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    match read_bounded_bytes_capped(path, cap) {
+        Some((bytes, false)) => Some(bytes),
+        _ => None,
+    }
 }
 
 pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
@@ -4218,7 +6237,11 @@ pub(crate) struct BoundedOutput {
 #[allow(dead_code)]
 impl BoundedOutput {
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status.success()
+        // Truncated output is not success: the caller did not
+        // see everything the tool said, and parsing the prefix
+        // as complete is exactly the failure the cap exists to
+        // prevent.
+        !self.timed_out && !self.truncated && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -4261,10 +6284,12 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
     rx
 }
 
-/// Run a tool with pinned PATH, cleared environment (small allowlist
-/// passthrough for session buses / display / Windows system vars),
-/// stdin closed, stdout+stderr drained on threads with byte caps,
-/// and a deadline kill. Never a shell.
+/// Run a tool with pinned PATH and a scrubbed environment
+/// (PATH and LANG only — HOME, DBUS_SESSION_BUS_ADDRESS,
+/// DISPLAY, XAUTHORITY and friends are dropped so a probe tool
+/// cannot reach the session bus, display, or home-directory
+/// config), stdin closed, stdout+stderr drained on threads
+/// with byte caps, and a deadline kill. Never a shell.
 #[allow(dead_code)]
 pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     prog: &str,
@@ -4283,22 +6308,7 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     #[cfg(not(windows))]
     cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
     cmd.env("LANG", "C");
-    for key in [
-        "DBUS_SESSION_BUS_ADDRESS",
-        "XDG_RUNTIME_DIR",
-        "HOME",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "XAUTHORITY",
-        "SystemRoot",
-        "SystemDrive",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
-        }
-    }
+    // Deliberately no passthrough allowlist: see above.
     let mut child = cmd.spawn()?;
     let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
     let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
@@ -4366,16 +6376,21 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
                 .unwrap();
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
-            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            let png = encode_png_argb(&[0xff11_2233], 1, 1);
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), &png).is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), &png).is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
                 b"keep"
             );
         }
-        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        assert!(write_render_png(
+            base.join("real/new.png").to_str().unwrap(),
+            &encode_png_argb(&[0xff11_2233], 1, 1)
+        )
+        .is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
     #[test]
@@ -4401,7 +6416,7 @@ mod chunk3_guard_tests {
         )
         .unwrap();
         assert!(!out.timed_out, "stderr spew false-timed-out");
-        assert!(out.success());
+        assert!(!out.success(), "truncated output is not success");
         assert!(out.stderr.len() <= 4096 && out.truncated);
         assert!(out.stdout_text().contains("done"));
     }
@@ -4467,6 +6482,8 @@ USAGE:
   crabby-security --json            semantic API status+checks JSON, then exit
   crabby-security --hash FILE       SHA-256 of FILE, then exit
   crabby-security --scan FILE       hash + ClamAV scan if installed, then exit
+                                    exit 0 no detection, 3 detected, 4 not scanned,
+                                    5 scan error, 1 hash/IO error
   crabby-security --locale en|es|fr|de   UI chrome language (probe evidence stays English)
   crabby-security --totp-enroll ID  enroll vault entry ID for TOTP verification:
                                     master password on stdin (one line), then exit
@@ -4476,12 +6493,16 @@ USAGE:
                                     1 error (incl. missing/corrupt state: fail closed)
                                     Password/code are never taken from argv or env.
 Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE, CRABBY_SECURITY_HOME
+Primary modes (--once/--json/--hash/--scan/--render/--totp-*/--help)
+cannot be combined; conflicting modes are a usage error (exit 2).
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        // Never echo the supplied value: argv can carry secrets
+        // or terminal escapes, and the error goes to a terminal.
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(_) => Err(format!("{name} takes no value")),
             None => Ok(()),
         }
     }
@@ -4584,30 +6605,50 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
                     "--totp-verify",
                 )?);
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            _other => return Err("unknown argument (try --help)".into()),
         }
     }
-    // TOTP modes read secrets from stdin and exit; combining
-    // them with any other mode (or each other) is a usage
-    // error, never a silently ignored flag.
-    if a.totp_enroll.is_some() || a.totp_verify.is_some() {
-        if a.totp_enroll.is_some() && a.totp_verify.is_some() {
-            return Err("--totp-enroll and --totp-verify cannot be combined".into());
-        }
-        if a.help
-            || a.once
-            || a.json
-            || a.hash.is_some()
-            || a.scan.is_some()
-            || a.render.is_some()
-            || a.page.is_some()
-            || a.theme.is_some()
-            || a.locale.is_some()
-        {
-            return Err(
-                "--totp-enroll/--totp-verify cannot be combined with other arguments".into(),
-            );
-        }
+    // Primary-mode exclusivity: exactly one of help / once /
+    // json / hash / scan / render / totp-enroll / totp-verify
+    // (or none, for the GUI). Combining primaries used to let
+    // whichever branch ran first silently swallow the rest —
+    // e.g. `--json --scan file` printing JSON and never
+    // scanning. Conflicts are usage errors (main exits 2).
+    let primaries = [
+        a.help,
+        a.once,
+        a.json,
+        a.hash.is_some(),
+        a.scan.is_some(),
+        a.render.is_some(),
+        a.totp_enroll.is_some(),
+        a.totp_verify.is_some(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count();
+    if primaries > 1 {
+        return Err(
+            "conflicting modes: give only one of --help/--once/--json/--hash/--scan/--render/--totp-enroll/--totp-verify"
+                .into(),
+        );
+    }
+    // Modifiers only where they take effect: --page is a
+    // GUI/render modifier; --theme/--locale are GUI/render
+    // modifiers. With a headless primary they would be
+    // silently ignored, so refuse instead.
+    let headless = a.once
+        || a.json
+        || a.hash.is_some()
+        || a.scan.is_some()
+        || a.totp_enroll.is_some()
+        || a.totp_verify.is_some()
+        || a.help;
+    if headless && (a.page.is_some() || a.theme.is_some() || a.locale.is_some()) {
+        return Err(
+            "--page/--theme/--locale only apply to the GUI or --render, not to headless modes"
+                .into(),
+        );
     }
     Ok(a)
 }
@@ -4670,19 +6711,30 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 /// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG.
+/// Invalid dimensions (zero, over 4096 in either axis, or over
+/// the total-pixel cap) or a pixel buffer that does not hold
+/// exactly `width * height` pixels return an empty vec —
+/// never a clamped/red-filled image with a lying IHDR, which
+/// a caller could mistake for a real screenshot. Callers must
+/// treat empty as failure (the render path does).
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
-    // Bounded dimensions: a hostile/huge framebuffer request
-    // must not overflow capacity math or allocate gigabytes.
-    let width = width.min(4096);
-    // Total-pixel cap as well: 4096x4096 stored-block PNG is
-    // ~50MB of allocation for a screenshot path.
-    let height = height.min(4096).min(4_194_304 / width.max(1));
+    const MAX_DIM: u32 = 4096;
+    const MAX_PIXELS: u64 = 4_194_304;
+    if width == 0
+        || height == 0
+        || width > MAX_DIM
+        || height > MAX_DIM
+        || width as u64 * height as u64 > MAX_PIXELS
+        || pixels.len() as u64 != width as u64 * height as u64
+    {
+        return Vec::new();
+    }
     let (w, h) = (width as usize, height as usize);
     let mut raw = Vec::with_capacity(h.saturating_mul(1 + w.saturating_mul(3)));
     for y in 0..h {
         raw.push(0); // filter: none
         for x in 0..w {
-            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            let px = pixels[y * w + x];
             raw.push(((px >> 16) & 0xff) as u8);
             raw.push(((px >> 8) & 0xff) as u8);
             raw.push((px & 0xff) as u8);
@@ -4691,9 +6743,6 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     // zlib stream of stored DEFLATE blocks (max 65535 bytes each).
     let mut zlib = vec![0x78, 0x01];
     let mut chunks = raw.chunks(65535).peekable();
-    if raw.is_empty() {
-        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-    }
     while let Some(chunk) = chunks.next() {
         let last = chunks.peek().is_none();
         zlib.push(if last { 1 } else { 0 });
@@ -4753,9 +6802,66 @@ mod tests {
         let s = score_checks(&checks);
         assert_eq!(s.value, 50);
         assert_eq!(s.grade(), "Incomplete"); // 2/3 unverified
-        let strong = score_checks(&[check(Category::Firewall, Status::Protected)]);
-        assert_eq!(strong.grade(), "Strong");
+                                             // One Protected check is not a Strong system: the other
+                                             // eight categories were never examined.
+        let single = score_checks(&[check(Category::Firewall, Status::Protected)]);
+        assert_eq!(single.grade(), "Incomplete");
+        assert!(!single.healthy());
         assert_eq!(score_checks(&[]).grade(), "Incomplete");
+    }
+
+    #[test]
+    fn incomplete_report_cannot_mint_strong_or_healthy() {
+        // Single Protected check: value is 100 over itself, but
+        // grade/healthy must reflect the missing categories.
+        let single =
+            ProtectionReport::from_checks(vec![check(Category::Firewall, Status::Protected)]);
+        assert_eq!(single.score.value, 100);
+        assert_eq!(single.score.missing_categories, Category::ALL.len() - 1);
+        assert_ne!(single.score.grade(), "Strong");
+        assert_ne!(single.score.grade(), "Good");
+        assert!(!single.score.healthy());
+        let health = api_health(&single);
+        assert!(health.contains("\"healthy\":false"), "{health}");
+        assert!(health.contains("\"missing_categories\":8"), "{health}");
+
+        // Nearly complete (one category missing) is capped
+        // below Strong/Good and is not healthy either.
+        let partial: Vec<Check> = Category::ALL[..Category::ALL.len() - 1]
+            .iter()
+            .map(|cat| check(*cat, Status::Protected))
+            .collect();
+        let s = score_checks(&partial);
+        assert_eq!(s.missing_categories, 1);
+        assert_eq!(s.grade(), "Fair");
+        assert!(!s.healthy());
+
+        // Full category coverage, all Protected: Strong and
+        // healthy remain reachable (probe_all emits every
+        // category, so real reports are unaffected).
+        let full: Vec<Check> = Category::ALL
+            .iter()
+            .map(|cat| check(*cat, Status::Protected))
+            .collect();
+        let report = ProtectionReport::from_checks(full);
+        assert_eq!(report.score.missing_categories, 0);
+        assert_eq!(report.score.grade(), "Strong");
+        assert!(report.score.healthy());
+        assert!(api_health(&report).contains("\"healthy\":true"));
+
+        // A verified AtRisk finding caps the grade below
+        // Strong/Good even when everything else is Protected
+        // and coverage is complete.
+        let mut with_risk: Vec<Check> = Category::ALL
+            .iter()
+            .map(|cat| check(*cat, Status::Protected))
+            .collect();
+        with_risk[0] = check(Category::Firewall, Status::AtRisk);
+        let s = score_checks(&with_risk);
+        assert_eq!(s.at_risk, 1);
+        assert_ne!(s.grade(), "Strong");
+        assert_ne!(s.grade(), "Good");
+        assert!(!s.healthy());
     }
 
     #[test]
@@ -4841,6 +6947,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_refuses_symlink_instead_of_hashing_target() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-hashlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.bin");
+        std::fs::write(&target, b"abc").unwrap();
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(hash_file(&link).is_err());
+        assert!(scan_file(&link, &ScanEngine::Unavailable).is_err());
+        assert!(hash_file(&target).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_refuses_fifo_and_oversize_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-hashfifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A FIFO with no writer: opening it for reading would
+        // block forever without the regular-file refusal (and
+        // O_NONBLOCK covers a FIFO swapped in after the stat).
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert!(hash_file(&fifo).is_err());
+        // Sparse file one byte past the cap: refused by size,
+        // without reading half a gigabyte.
+        let big = dir.join("big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_HASH_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = hash_file(&big).unwrap_err();
+        assert!(err.contains("hash limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_trust_requires_root_or_euid_owner() {
+        // The trust predicate itself: only root/euid count,
+        // never an arbitrary (e.g. $HOME-owning) uid.
+        assert!(trusted_owner(0, 1000));
+        assert!(trusted_owner(1000, 1000));
+        assert!(!trusted_owner(1001, 1000));
+        assert!(!trusted_owner(1000, 0));
+
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-sec-exetrust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        // Owned by the test process's euid, mode 0755: trusted.
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&tool));
+        // Symlink to a trusted target still works (metadata
+        // follows the link).
+        let link = dir.join("tool-link");
+        std::os::unix::fs::symlink(&tool, &link).unwrap();
+        assert!(is_executable(&link));
+        // Group/world-writable: replaceable by others, refused
+        // through the link as well as directly.
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_executable(&tool));
+        assert!(!is_executable(&link));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn quarantine_roundtrip_and_guards() {
         assert!(quarantine_guard(Path::new("/usr/bin/ls")).is_err());
@@ -4857,13 +7038,19 @@ mod tests {
         let id = store.quarantine_file(&f, &qdir, "test").unwrap();
         assert!(!f.exists(), "original moved");
         assert_eq!(store.held().len(), 1);
-        // Dedupe: recording same path+hash while held reuses the id.
+        // Dedupe: recording same path+hash+stored path while
+        // held reuses the id; a mismatched stored path (here
+        // None vs the held bytes) is refused, not aliased.
         let h = FileHash {
             path: f.clone(),
             size: 7,
             sha256: store.entries[0].sha256.clone(),
         };
-        assert_eq!(store.record(&h, None, "again"), id);
+        assert_eq!(store.record(&h, None, "again"), 0);
+        assert_eq!(
+            store.record(&h, store.entries[0].stored_path.clone(), "again"),
+            id
+        );
         assert_eq!(store.entries.len(), 1);
 
         // Persistence roundtrip.
@@ -5018,10 +7205,24 @@ mod tests {
         std::fs::write(&victim, b"important").unwrap();
         let hash = hash_file(&victim).unwrap();
 
-        // Registry entry pointing straight at the victim.
+        // Registry entry pointing straight at the victim:
+        // record() refuses it outright now; a hand-forged entry
+        // (tampered registry file) still cannot delete/restore.
         let mut store = QuarantineStore::new();
         store.quarantine_dir = Some(qdir.clone());
-        let id = store.record(&hash, Some(victim.clone()), "tampered");
+        assert_eq!(store.record(&hash, Some(victim.clone()), "tampered"), 0);
+        assert!(store.entries.is_empty());
+        store.entries.push(QuarantineEntry {
+            id: 41,
+            original_path: hash.path.clone(),
+            stored_path: Some(victim.clone()),
+            sha256: hash.sha256.clone(),
+            size: hash.size,
+            reason: "tampered".into(),
+            quarantined_unix: 0,
+            state: QuarantineState::Held,
+        });
+        let id = 41;
         assert!(store.delete(id).is_err());
         assert!(store.restore(id).is_err());
         assert_eq!(store.verify_held().tampered, vec![id]);
@@ -5034,7 +7235,18 @@ mod tests {
         std::fs::write(&outside, b"important").unwrap();
         let mut store2 = QuarantineStore::new();
         store2.quarantine_dir = Some(qdir.clone());
-        let id2 = store2.record(&hash, Some(outside.clone()), "tampered");
+        assert_eq!(store2.record(&hash, Some(outside.clone()), "tampered"), 0);
+        store2.entries.push(QuarantineEntry {
+            id: 42,
+            original_path: hash.path.clone(),
+            stored_path: Some(outside.clone()),
+            sha256: hash.sha256.clone(),
+            size: hash.size,
+            reason: "tampered".into(),
+            quarantined_unix: 0,
+            state: QuarantineState::Held,
+        });
+        let id2 = 42;
         assert!(store2.delete(id2).is_err());
         assert!(store2.restore(id2).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"important");
@@ -5045,7 +7257,21 @@ mod tests {
         std::fs::write(&prefix_only, b"important").unwrap();
         let mut store3 = QuarantineStore::new();
         store3.quarantine_dir = Some(qdir);
-        let id3 = store3.record(&hash, Some(prefix_only.clone()), "tampered");
+        assert_eq!(
+            store3.record(&hash, Some(prefix_only.clone()), "tampered"),
+            0
+        );
+        store3.entries.push(QuarantineEntry {
+            id: 43,
+            original_path: hash.path.clone(),
+            stored_path: Some(prefix_only.clone()),
+            sha256: hash.sha256.clone(),
+            size: hash.size,
+            reason: "tampered".into(),
+            quarantined_unix: 0,
+            state: QuarantineState::Held,
+        });
+        let id3 = 43;
         assert!(store3.delete(id3).is_err());
         assert_eq!(std::fs::read(&prefix_only).unwrap(), b"important");
         let _ = std::fs::remove_dir_all(&dir);
@@ -5083,10 +7309,18 @@ mod tests {
         assert_eq!(p.set("crash-reports", true).unwrap(), true);
         assert_eq!(p.set("crash-reports", true).unwrap(), false);
         assert!(p.set("nope", true).is_err());
-        // Serialized attempt to flip a locked toggle is ignored.
+        // Serialized attempt to flip a locked toggle (or an
+        // unknown id) fails closed: whole object resets to
+        // defaults, nothing is partially applied.
         let mut p2 = PrivacySettings::new();
+        p2.set("crash-reports", true).unwrap();
+        p2.set("agent-api", true).unwrap();
         p2.apply_serialized("telemetry=1\ncrash-reports=1\nunknown=1\n");
         assert_eq!(p2.get("telemetry").unwrap().enabled, false);
+        assert_eq!(p2.get("crash-reports").unwrap().enabled, false);
+        assert_eq!(p2.get("agent-api").unwrap().enabled, false);
+        // A clean serialized text still applies.
+        p2.apply_serialized("crash-reports=1\n");
         assert_eq!(p2.get("crash-reports").unwrap().enabled, true);
     }
 
@@ -5391,6 +7625,9 @@ mod tests {
             assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);
             assert!(!c.detail.is_empty());
         }
+        // Every expected category is probed, so the
+        // completeness cap never penalises a real report.
+        assert_eq!(report.score.missing_categories, 0);
         // No engine -> malware check can never claim Protected.
         let scan = report
             .checks
@@ -5474,6 +7711,55 @@ mod tests {
     }
 
     #[test]
+    fn clamav_signature_db_plausibility() {
+        // A touched empty/tiny daily.cvd is not a database,
+        // however fresh its mtime would be. Even 1 MiB with a
+        // plausible header is far below any real daily/main DB.
+        assert!(!is_plausible_signature_db("daily.cvd", 0, b""));
+        assert!(!is_plausible_signature_db(
+            "daily.cvd",
+            100,
+            b"ClamAV-VDB:fake"
+        ));
+        assert!(!is_plausible_signature_db("daily.cld", 0, b""));
+        assert!(!is_plausible_signature_db(
+            "daily.cvd",
+            1024 * 1024,
+            b"ClamAV-VDB:04 Dec 2025 09:24 -0500:27856:2081234:90:abc:def:builder:1764848640"
+        ));
+        // Big enough but no CVD header / implausible fields.
+        assert!(!is_plausible_signature_db(
+            "daily.cvd",
+            8_000_000,
+            b"not a clamav header"
+        ));
+        assert!(!is_plausible_signature_db("main.cvd", 8_000_000, b""));
+        assert!(!is_plausible_signature_db(
+            "daily.cvd",
+            8_000_000,
+            b"ClamAV-VDB:04 Dec 2025 09:24 -0500:0:12:90:abc"
+        ));
+        // Real shapes pass: .cvd with parsed header fields,
+        // .cld by size.
+        assert!(is_plausible_signature_db(
+            "daily.cvd",
+            8_000_000,
+            b"ClamAV-VDB:04 Dec 2025 09:24 -0500:27856:2081234:90:abc:def:builder:1764848640"
+        ));
+        assert!(is_plausible_signature_db(
+            "daily.cld",
+            8_000_000,
+            b"daily.ndb\0..."
+        ));
+        // Unrecognised names never count.
+        assert!(!is_plausible_signature_db(
+            "bytecode.cvd.bak",
+            8_000_000,
+            b"ClamAV-VDB:04 Dec 2025 09:24 -0500:27856:2081234:90:abc"
+        ));
+    }
+
+    #[test]
     fn health_and_recommendations_api() {
         let report = ProtectionReport::from_checks(vec![
             Check::new(
@@ -5502,7 +7788,9 @@ mod tests {
         let recs = api_recommendations(&report);
         assert!(recs.contains("Set up a backup."), "{recs}");
         assert!(recs.contains("\"category\":\"backup\""), "{recs}");
-        let all_ok = ProtectionReport::from_checks(vec![Check::new(
+        // Healthy requires every category present and
+        // Protected; a single Protected check is incomplete.
+        let single_ok = ProtectionReport::from_checks(vec![Check::new(
             "a",
             Category::Firewall,
             "FW",
@@ -5511,6 +7799,13 @@ mod tests {
             "e",
             None,
         )]);
+        assert!(api_health(&single_ok).contains("\"healthy\":false"));
+        let all_ok = ProtectionReport::from_checks(
+            Category::ALL
+                .iter()
+                .map(|cat| Check::new("a", *cat, "t", Status::Protected, "d", "e", None))
+                .collect(),
+        );
         assert!(api_health(&all_ok).contains("\"healthy\":true"));
     }
 }
@@ -5521,10 +7816,12 @@ mod hostile_tests {
 
     #[test]
     fn args_equals_forms_duplicates_and_locale() {
-        let a = parse_args(["--hash=/tmp/x", "--page=scan", "--locale=en_US"].map(String::from))
-            .unwrap();
+        let a = parse_args(["--hash=/tmp/x"].map(String::from)).unwrap();
         assert_eq!(a.hash.as_deref(), Some("/tmp/x"));
-        assert_eq!(a.page.as_deref(), Some("scan"));
+        // GUI modifiers with a headless primary are refused,
+        // not silently ignored.
+        assert!(parse_args(["--hash=/tmp/x", "--page=scan"].map(String::from)).is_err());
+        assert!(parse_args(["--locale=en_US", "--page=scan"].map(String::from)).is_ok());
         assert!(parse_args(["--hash=a", "--hash=b"].map(String::from)).is_err());
         assert!(parse_args(["--locale=../../etc"].map(String::from)).is_err());
         assert!(parse_args(["--page=admin"].map(String::from)).is_err());
@@ -5533,21 +7830,29 @@ mod hostile_tests {
 
     #[test]
     fn png_dimensions_bounded_no_panic() {
-        let png = encode_png_argb(&[0xff112233], u32::MAX, u32::MAX);
-        assert!(png.starts_with(b"\x89PNG"));
-        assert!(png.len() < 100_000_000);
+        // Invalid dims / missing pixels: empty, never a
+        // clamped image with a lying IHDR.
+        assert!(encode_png_argb(&[0xff112233], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0xff112233], 0, 1).is_empty());
+        assert!(encode_png_argb(&[0xff112233], 2, 1).is_empty());
+        assert!(encode_png_argb(&[0xff112233, 0xff445566, 0], 2, 1).is_empty());
+        assert!(!encode_png_argb(&[0xff112233, 0xff445566], 2, 1).is_empty());
     }
 
     #[test]
     fn privacy_serialized_strict_values_first_wins() {
+        // Malformed value or duplicate id: fail-closed reset to
+        // defaults (agent-api off), never first-wins partial.
         let mut p = PrivacySettings::new();
-        let id = p.toggles.iter().find(|t| !t.locked).unwrap().id;
-        p.apply_serialized(&format!("{id}=yes\n{id}=1\n"));
-        assert!(!p.get(id).unwrap().enabled || p.get(id).unwrap().enabled);
-        // duplicate within one text: first wins
+        p.set("agent-api", true).unwrap();
+        p.apply_serialized("crash-reports=yes\ncrash-reports=1\n");
+        assert!(!p.get("crash-reports").unwrap().enabled);
+        assert!(!p.get("agent-api").unwrap().enabled);
         let mut q = PrivacySettings::new();
-        q.apply_serialized(&format!("{id}=1\n{id}=0\n"));
-        assert!(q.get(id).unwrap().enabled);
+        q.set("agent-api", true).unwrap();
+        q.apply_serialized("crash-reports=1\ncrash-reports=0\n");
+        assert!(!q.get("crash-reports").unwrap().enabled);
+        assert!(!q.get("agent-api").unwrap().enabled);
     }
 
     #[test]
@@ -5578,12 +7883,22 @@ mod hostile_tests {
     #[test]
     fn quarantine_registry_rejects_duplicate_stored_and_bad_header() {
         let mut store = QuarantineStore::new();
+        #[cfg(not(windows))]
+        let (orig, stored) = (
+            "/tmp/x",
+            "/q/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.quarantined",
+        );
+        #[cfg(windows)]
+        let (orig, stored) = (
+            r"C:\tmp\x",
+            r"C:\q\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.quarantined",
+        );
         let hash = FileHash {
-            path: PathBuf::from("/tmp/x"),
+            path: PathBuf::from(orig),
             size: 3,
             sha256: "a".repeat(64),
         };
-        let id = store.record(&hash, Some(PathBuf::from("/q/a.quarantined")), "test");
+        let id = store.record(&hash, Some(PathBuf::from(stored)), "test");
         assert!(id > 0);
         let text = store.serialize();
         assert!(QuarantineStore::parse(&text).is_ok());
@@ -5686,17 +8001,130 @@ mod hostile_tests {
     }
 
     #[test]
+    fn proof36_security_stores_strict_escapes_and_canonical_numbers() {
+        // Foreign escape in audit actor decodes to the hashed text
+        // under loose unesc, so the chain verifies over a line the
+        // writer never emitted.
+        let mut log = AuditLog::new();
+        log.append("actor", "act", "target", &Decision::Allow, "ok");
+        let good = log.serialize();
+        assert!(AuditLog::parse(&good.replace("actor", r"act\or")).is_err());
+        assert!(AuditLog::parse(&good.replacen("\n1\t", "\n001\t", 1)).is_err());
+        // Quarantine path identity must not be rewritten by \q.
+        let sha = "a".repeat(64);
+        let row = |id: &str, t: &str, size: &str, sha: &str, orig: &str| {
+            format!(
+                "# crabby-security quarantine v1\n{id}\tHeld\t{t}\t{size}\t{sha}\t{orig}\t\ttest\n"
+            )
+        };
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &sha, r"/tmp/\qx")).is_err());
+        assert!(QuarantineStore::parse(&row("001", "1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("+1", "1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "-1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "003", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &"A".repeat(64), "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &sha, "/tmp/x")).is_ok());
+        // Relative backup-jobs bases must not resolve in cwd.
+        let rel = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(
+            backup_jobs_path_from(rel("jobs.txt"), rel("cfg"), rel("app"), rel("home")),
+            None
+        );
+        assert!(backup_jobs_path_from(rel("/x/jobs.txt"), None, None, None).is_some());
+        // Agent-policy expiry is writer-canonical too (in an
+        // otherwise exact writer file, proof163).
+        let scope = AgentScope::ALL.iter().find(|s| s.delegable()).unwrap();
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(*scope, true).unwrap();
+        policy
+            .set_grant_expiry(*scope, Some(9_999_999_999))
+            .unwrap();
+        let good = policy.serialize();
+        for exp in ["+9999999999", "09999999999", "-1"] {
+            let text = good.replacen("9999999999", exp, 1);
+            assert!(AgentPolicy::parse_serialized(&text).is_err(), "{exp}");
+        }
+    }
+
+    #[test]
     fn parse_kv_last_wins_and_comments() {
         let text = "export A=1\nA=2 # note\n# B=3\nB='x y'\n";
         assert_eq!(parse_kv(text, "A").as_deref(), Some("2"));
         assert_eq!(parse_kv(text, "B").as_deref(), Some("x y"));
     }
+    #[test]
+    fn proof58_kernel_lockdown_duplicate_and_noncanonical_int_not_protected() {
+        let strong = |lockdown: &str, aslr: &str| {
+            let lockdown = lockdown.to_string();
+            let aslr = aslr.to_string();
+            kernel_hardening_check(&move |rel| match rel {
+                "proc/sys/kernel/randomize_va_space" => Some(aslr.clone()),
+                "proc/sys/kernel/kptr_restrict" => Some("1".into()),
+                "proc/sys/kernel/dmesg_restrict" => Some("1".into()),
+                "proc/sys/kernel/unprivileged_bpf_disabled" => Some("2".into()),
+                "proc/sys/kernel/yama/ptrace_scope" => Some("1".into()),
+                "sys/kernel/security/lockdown" => Some(lockdown.clone()),
+                "sys/kernel/security/lsm" => Some("lockdown,capability,apparmor".into()),
+                _ => None,
+            })
+            .status
+        };
+        assert_ne!(
+            strong("none [integrity] [none] confidentiality", "2"),
+            Status::Protected
+        );
+        assert_ne!(
+            strong("none [integrity] confidentiality", "+2"),
+            Status::Protected
+        );
+        assert_ne!(
+            strong("none [integrity] confidentiality", "02"),
+            Status::Protected
+        );
+        assert_eq!(
+            strong("none [integrity] confidentiality", "2"),
+            Status::Protected
+        );
+    }
+    #[test]
+    fn proof58_score_duplicate_check_ids_do_not_inflate() {
+        let mut checks: Vec<Check> = (0..20)
+            .map(|_| {
+                Check::new(
+                    "firewall",
+                    Category::Firewall,
+                    "t",
+                    Status::Protected,
+                    "d",
+                    "e",
+                    None,
+                )
+            })
+            .collect();
+        checks.push(Check::new(
+            "updates",
+            Category::Updates,
+            "t",
+            Status::AtRisk,
+            "d",
+            "e",
+            None,
+        ));
+        let s = score_checks(&checks);
+        assert_eq!((s.protected, s.at_risk, s.total), (1, 1, 2));
+        assert_ne!(s.grade(), "Strong");
+    }
+    #[test]
+    fn proof58_sanitize_strips_more_format_chars() {
+        assert_eq!(
+            sanitize_display("a\u{2060}b\u{00ad}c\u{061c}d\u{180e}e", 64),
+            "abcde"
+        );
+    }
 }
 
 #[cfg(test)]
 mod chunk3_run_bounded_tests {
-    #[cfg(unix)]
-    #[test]
     #[cfg(unix)]
     #[test]
     fn grandchild_holding_pipe_does_not_hang() {
@@ -5726,6 +8154,8 @@ mod chunk3_run_bounded_tests {
         assert!(result.is_err(), "truncated output must not parse");
     }
 
+    #[cfg(unix)]
+    #[test]
     fn stderr_spew_does_not_false_timeout() {
         let (out, code) = super::run_bounded(
             std::path::Path::new("/bin/sh"),
@@ -5739,5 +8169,948 @@ mod chunk3_run_bounded_tests {
         .unwrap();
         assert_eq!(code, Some(0));
         assert!(out.contains("done"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    #[test]
+    fn proof87_parse_kv_format_spoof_and_late_assignment() {
+        // Sanitizing must not mint the canonical value the real
+        // config parser never saw.
+        assert_ne!(
+            parse_kv("ENABLED=y\u{200b}es\n", "ENABLED").as_deref(),
+            Some("yes")
+        );
+        assert_ne!(
+            parse_kv(
+                "AutomaticLoginEnable=tr\u{3164}ue\n",
+                "AutomaticLoginEnable"
+            )
+            .as_deref(),
+            Some("true")
+        );
+        let mut text = "ENABLED=yes\n".to_string();
+        for _ in 0..10_001 {
+            text.push_str("FILLER=1\n");
+        }
+        text.push_str("ENABLED=no\n");
+        assert_eq!(parse_kv(&text, "ENABLED").as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn proof121_parse_kv_noncanonical_key_not_masked() {
+        // A later assignment whose key only matches after
+        // stripping BOM/format characters (or a tab after
+        // `export`) must not be ignored: that let an early
+        // ENABLED=yes mask the later no. It poisons the value
+        // instead, so exact comparisons fail.
+        for later in [
+            "\u{feff}ENABLED=no\n",
+            "ENABLED\u{200b}=no\n",
+            "EN\u{3164}ABLED=no\n",
+            "export\tENABLED=no\n",
+        ] {
+            let text = format!("ENABLED=yes\n{later}");
+            let v = parse_kv(&text, "ENABLED");
+            assert_ne!(v.as_deref(), Some("yes"), "{later:?} masked");
+            assert_ne!(v.as_deref(), Some("no"), "{later:?} minted");
+            assert!(
+                v.as_deref().is_some_and(|v| v.starts_with('\u{fffd}')),
+                "{later:?} not marked: {v:?}"
+            );
+        }
+        // Non-canonical key alone never mints the canonical value.
+        assert_ne!(
+            parse_kv("\u{feff}ENABLED=yes\n", "ENABLED").as_deref(),
+            Some("yes")
+        );
+        // Canonical forms still parse, last wins.
+        assert_eq!(
+            parse_kv("ENABLED=yes\nexport ENABLED=no\n", "ENABLED").as_deref(),
+            Some("no")
+        );
+    }
+
+    #[test]
+    fn proof121_clamscan_conflicts_not_detected() {
+        // Exit 1 with a co-present OK or ERROR line disagrees
+        // with itself: not a clean Detected verdict.
+        for text in [
+            "/tmp/a: Win.Test FOUND\n/tmp/b: OK\n",
+            "/tmp/b: OK\n/tmp/a: Win.Test FOUND\n",
+            "/tmp/a: Win.Test FOUND\n/tmp/b: Can't open file ERROR\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_clamscan_output(text, Some(1)),
+                    ScanVerdict::Error { .. }
+                ),
+                "{text:?}"
+            );
+        }
+        // Conflicting signatures for one scanned file: the
+        // last must not silently win.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: Win.One FOUND\n/tmp/a: Win.Two FOUND\n", Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        // Identical duplicate FOUND lines still detect.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: Win.One FOUND\n/tmp/a: Win.One FOUND\n", Some(1)),
+            ScanVerdict::Detected { .. }
+        ));
+        // Over-long signature is refused, not truncated into a
+        // different signature name.
+        let long = format!("/tmp/a: {} FOUND\n", "A".repeat(129));
+        assert!(matches!(
+            parse_clamscan_output(&long, Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        // Signature names carry no whitespace/format characters;
+        // sanitizing must not mint a clean name.
+        for sig in ["Win.\u{200b}Test", "Win Test", "Win.Test\u{3164}"] {
+            let text = format!("/tmp/a: {sig} FOUND\n");
+            assert!(
+                matches!(
+                    parse_clamscan_output(&text, Some(1)),
+                    ScanVerdict::Error { .. }
+                ),
+                "{sig:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof87_sanitize_display_extended_format_set() {
+        let spoof =
+            "Ba\u{034f}n\u{17b4}k\u{2800}\u{3164}\u{fe0f}\u{ffa0}\u{fffc}\u{e0001}\u{e0020}";
+        assert_eq!(sanitize_display(spoof, 64), "Bank");
+    }
+
+    #[test]
+    fn proof87_clamscan_tail_beyond_line_cap_not_clean() {
+        let mut text = "/tmp/a: OK\n".to_string();
+        for _ in 0..1001 {
+            text.push_str("filler\n");
+        }
+        text.push_str("/tmp/b: Can't open file ERROR\n");
+        assert!(!matches!(
+            parse_clamscan_output(&text, Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+        let huge = format!("/tmp/a: OK\n{}", "x".repeat(1024 * 1024));
+        assert!(!matches!(
+            parse_clamscan_output(&huge, Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+    }
+
+    #[test]
+    fn proof87_quarantine_guard_windows_rooted_and_decorated() {
+        for path in [
+            r"\Windows\System32\evil.exe",
+            r"C:Windows\System32\evil.exe",
+            r"C:\Windows.\System32\evil.exe",
+            r"C:\Windows \System32\evil.exe",
+            "/Program Files/App/evil.exe",
+            r"\Program Files (x86)\App\evil.exe",
+        ] {
+            assert!(
+                quarantine_guard(Path::new(path)).is_err(),
+                "{path} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn proof87_user_for_uid_incoherent_passwd_not_identity() {
+        // Duplicate uid with different names is ambiguous.
+        assert_eq!(
+            user_for_uid(
+                "alice:x:1000:1000::/home/a:/bin/sh\nmallory:x:1000:1000::/home/m:/bin/sh\n",
+                1000
+            ),
+            None
+        );
+        // Non-canonical uid field and short records are not passwd.
+        assert_eq!(
+            user_for_uid("alice:x:+1000:1000::/home/a:/bin/sh\n", 1000),
+            None
+        );
+        assert_eq!(
+            user_for_uid("alice:x:01000:1000::/home/a:/bin/sh\n", 1000),
+            None
+        );
+        assert_eq!(user_for_uid("alice:x:1000\n", 1000), None);
+        // Format-char name must not sanitize into a clean identity.
+        assert_eq!(
+            user_for_uid("al\u{3164}ice:x:1000:1000::/home/a:/bin/sh\n", 1000),
+            None
+        );
+        assert_eq!(
+            user_for_uid("alice:x:1000:1000::/home/a:/bin/sh\n", 1000).as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn proof87_backup_jobs_tail_and_format_identity() {
+        let mut text = "job a\ndestination /tmp/b\nschedule daily 02:00\n".to_string();
+        for _ in 0..100_001 {
+            text.push_str("# filler\n");
+        }
+        text.push_str("bogus line\n");
+        assert_eq!(
+            backup_check_from_jobs(Some(&text), "fixture").status,
+            Status::Attention
+        );
+        let spoof = "job a\u{3164}\ndestination /tmp/b\nschedule daily 02:00\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(spoof), "fixture").status,
+            Status::Attention
+        );
+        let empty_source = "job a\nsource \ndestination /tmp/b\nschedule daily 02:00\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(empty_source), "fixture").status,
+            Status::Attention
+        );
+    }
+
+    #[test]
+    fn proof87_registry_and_audit_require_writer_header() {
+        assert!(QuarantineStore::parse("").is_err());
+        assert!(QuarantineStore::parse("# crabby-security quarantine v1\n").is_ok());
+        assert!(AuditLog::parse("").is_err());
+        assert!(AuditLog::parse("# crabby-security audit v2\n").is_ok());
+    }
+
+    #[test]
+    fn proof87_audit_parse_rejects_incoherent_fields() {
+        // A self-consistent hash over fields append() would never
+        // emit (empty/format-laden actor, oversized detail) is
+        // still not a writer-produced record.
+        for (actor, detail) in [
+            ("", "ok"),
+            ("al\u{3164}ice", "ok"),
+            ("alice", "\u{1b}[31mforged"),
+        ] {
+            let hash = audit_hash(
+                1,
+                1_700_000_000,
+                actor,
+                "act",
+                "t",
+                "allow",
+                detail,
+                "genesis",
+            );
+            let text = format!(
+                "# crabby-security audit v2\n1\t1700000000\t{}\tact\tt\tallow\t{}\tgenesis\t{hash}\n",
+                esc(actor),
+                esc(detail)
+            );
+            assert!(AuditLog::parse(&text).is_err(), "{actor:?} {detail:?}");
+        }
+        let detail = "x".repeat(MAX_AUDIT_FIELD + 1);
+        let hash = audit_hash(
+            1,
+            1_700_000_000,
+            "alice",
+            "act",
+            "t",
+            "allow",
+            &detail,
+            "genesis",
+        );
+        let text = format!(
+            "# crabby-security audit v2\n1\t1700000000\talice\tact\tt\tallow\t{detail}\tgenesis\t{hash}\n"
+        );
+        assert!(AuditLog::parse(&text).is_err());
+    }
+
+    #[test]
+    fn proof87_api_health_and_granted_count_not_false_ready() {
+        // Public score fields disagreeing with the checks must not
+        // mint healthy=true over an AtRisk check.
+        let mut report = ProtectionReport::from_checks(vec![Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall",
+            Status::AtRisk,
+            "off",
+            "fixture",
+            None,
+        )]);
+        report.score = Score {
+            value: 100,
+            protected: 1,
+            attention: 0,
+            at_risk: 0,
+            unverified: 0,
+            total: 1,
+            missing_categories: 0,
+        };
+        assert!(api_health(&report).contains("\"healthy\":false"));
+        // Expired grants are not live grants in the count either.
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(1))
+            .unwrap();
+        assert_eq!(policy.granted_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_security_canonical_extended_format_set() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_invisible_format_char(c), "U+{:04X}", c as u32);
+            assert_eq!(sanitize_display(&format!("a{c}b"), 64), "ab");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_invisible_format_char(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_invisible_format_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof163_tests {
+    use super::*;
+
+    #[test]
+    fn proof163_agent_policy_exact_writer_grammar() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(2_000))
+            .unwrap();
+        let good = policy.serialize();
+        assert!(AgentPolicy::parse_serialized(&good).is_ok());
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.swap(1, 3);
+        let reordered = format!("{}\n", lines.join("\n"));
+        // Expiry row moved before its grant row.
+        let expiry_first = good.replacen(
+            "security.status.read=1\nsecurity.status.read.expires=2000\n",
+            "security.status.read.expires=2000\nsecurity.status.read=1\n",
+            1,
+        );
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end().to_string(),
+            format!("{good}\n"),
+            format!("# extra\n{good}"),
+            good.replacen("security.status.read=1", "security.status.read = 1", 1),
+            good.replacen("security.checks.list=0\n", "", 1),
+            reordered,
+            expiry_first,
+            "security.status.read=1\n".to_string(),
+        ] {
+            assert!(AgentPolicy::parse_serialized(&bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+
+    fn check(id: &'static str, cat: Category, status: Status) -> Check {
+        Check::new(id, cat, "t", status, "d", "e", None)
+    }
+
+    #[test]
+    fn score_category_normalized_no_dilution() {
+        // Ten Protected account checks cannot dilute one AtRisk
+        // firewall: Firewall weight 3 at 0, Account weight 2 at
+        // 1 => 40, not ~87.
+        let mut checks = vec![check("fw", Category::Firewall, Status::AtRisk)];
+        for i in 0..10 {
+            // Distinct ids: dedupe is by (id, category).
+            let id: &'static str = Box::leak(format!("acct{i}").into_boxed_str());
+            checks.push(check(id, Category::Account, Status::Protected));
+        }
+        assert_eq!(score_checks(&checks).value, 40);
+    }
+
+    #[test]
+    fn category_status_not_available_only_when_nothing_else() {
+        let report = ProtectionReport::from_checks(vec![
+            check("a", Category::Firewall, Status::Protected),
+            check("b", Category::Firewall, Status::NotAvailable),
+            check("c", Category::Updates, Status::NotAvailable),
+            check("d", Category::Account, Status::Unknown),
+            check("e", Category::Account, Status::NotAvailable),
+        ]);
+        assert_eq!(
+            report.category_status(Category::Firewall),
+            Status::Protected
+        );
+        assert_eq!(
+            report.category_status(Category::Updates),
+            Status::NotAvailable
+        );
+        assert_eq!(report.category_status(Category::Account), Status::Unknown);
+        assert_eq!(
+            report.category_status(Category::Backup),
+            Status::NotAvailable
+        );
+    }
+
+    #[test]
+    fn json_escape_del_c1_bidi_and_astral() {
+        let escaped = json_escape("a\u{7f}\u{85}\u{202e}\u{2028}\u{200b}b");
+        assert_eq!(escaped, "a\\u007f\\u0085\\u202e\\u2028\\u200bb");
+        // Astral format char (language tag) => surrogate pair.
+        assert_eq!(json_escape("\u{e0001}"), "\\udb40\\udc01");
+        assert_eq!(json_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn api_payloads_capped() {
+        let checks: Vec<Check> = (0..300)
+            .map(|i| {
+                let id: &'static str = Box::leak(format!("c{i}").into_boxed_str());
+                Check::new(
+                    id,
+                    Category::Firewall,
+                    "t".repeat(1000),
+                    Status::Attention,
+                    "d".repeat(5000),
+                    "e".repeat(5000),
+                    Some(format!("fix {i} {}", "x".repeat(5000))),
+                )
+            })
+            .collect();
+        let report = ProtectionReport::from_checks(checks);
+        let listed = api_list_checks(&report);
+        assert!(listed.contains("\"total\":300"), "{listed:.200}");
+        assert!(listed.contains("\"truncated\":true"));
+        assert!(listed.len() < 300_000, "{}", listed.len());
+        let recs = api_recommendations(&report);
+        assert!(recs.contains("\"truncated\":true"));
+        assert!(recs.len() < 100_000, "{}", recs.len());
+    }
+
+    #[test]
+    fn audit_redacts_secrets_and_canonicalizes_actor() {
+        let mut log = AuditLog::new();
+        log.append(
+            "agent-1",
+            "security.scan.file",
+            "https://x.test/?token=hunter2&ok=1",
+            &Decision::Allow,
+            "ran mysql -phunter2 with Authorization: Bearer abcdefgh12345678 and password=hunter2",
+        );
+        let e = &log.entries()[0];
+        assert!(!e.target.contains("hunter2"), "{}", e.target);
+        assert!(!e.detail.contains("hunter2"), "{}", e.detail);
+        assert!(!e.detail.contains("abcdefgh12345678"), "{}", e.detail);
+        assert!(e.detail.contains("[redacted]"));
+        // Ordinary prose is not mangled.
+        log.append("user", "act", "t", &Decision::Allow, "basic checks passed");
+        assert_eq!(log.entries()[1].detail, "basic checks passed");
+        // Non-identifier actors do not pose as identities.
+        log.append("Evil Actor\nroot", "act", "t", &Decision::Allow, "x");
+        assert_eq!(log.entries()[2].actor, "unknown-actor");
+        log.verify().unwrap();
+        // Redacted entries still parse (writer-canonical).
+        assert!(AuditLog::parse(&log.serialize()).is_ok());
+    }
+
+    #[test]
+    fn audit_append_caps_at_max_entries() {
+        let mut log = AuditLog::new();
+        log.append_local("act", "t", "d");
+        let head = log.entries()[0].clone();
+        while log.entries.len() < MAX_AUDIT_ENTRIES {
+            log.entries.push(head.clone());
+        }
+        let returned = log.append_local("act2", "t", "d");
+        let _ = returned;
+        assert_eq!(log.entries().len(), MAX_AUDIT_ENTRIES);
+    }
+
+    #[test]
+    fn confirmation_token_bound_single_use() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::RunScan, true).unwrap();
+        let mut audit = AuditLog::new();
+        let (decision, token) = policy.request_confirmation(
+            "security.scan.file",
+            true,
+            "agent-1",
+            "/tmp/a.bin",
+            &mut audit,
+        );
+        assert!(matches!(decision, Decision::NeedsConfirmation(_)));
+        let mut token = token.expect("write scope mints a token");
+        // Wrong target: denied, token not burned.
+        assert!(matches!(
+            policy.authorize_with_token(
+                &mut token,
+                "security.scan.file",
+                true,
+                "agent-1",
+                "/tmp/other.bin",
+                &mut audit
+            ),
+            Decision::Deny(_)
+        ));
+        assert!(!token.is_consumed());
+        // Exact triple: allowed once.
+        assert_eq!(
+            policy.authorize_with_token(
+                &mut token,
+                "security.scan.file",
+                true,
+                "agent-1",
+                "/tmp/a.bin",
+                &mut audit
+            ),
+            Decision::Allow
+        );
+        assert!(matches!(
+            policy.authorize_with_token(
+                &mut token,
+                "security.scan.file",
+                true,
+                "agent-1",
+                "/tmp/a.bin",
+                &mut audit
+            ),
+            Decision::Deny(_)
+        ));
+        // Revoked after minting: denied at spend time.
+        let (_, token2) = policy.request_confirmation(
+            "security.scan.file",
+            true,
+            "agent-1",
+            "/tmp/a.bin",
+            &mut audit,
+        );
+        let mut token2 = token2.unwrap();
+        policy.set_granted(AgentScope::RunScan, false).unwrap();
+        assert!(matches!(
+            policy.authorize_with_token(
+                &mut token2,
+                "security.scan.file",
+                true,
+                "agent-1",
+                "/tmp/a.bin",
+                &mut audit
+            ),
+            Decision::Deny(_)
+        ));
+        audit.verify().unwrap();
+    }
+
+    #[test]
+    fn privacy_fail_closed_variants() {
+        for text in [
+            "unknown-toggle=1\n",
+            "agent-api=2\n",
+            "agent-api =1\n",
+            "telemetry=1\n",
+            "",
+            "# only a comment\n",
+        ] {
+            let mut p = PrivacySettings::new();
+            p.set("agent-api", true).unwrap();
+            p.apply_serialized(text);
+            assert!(!p.get("agent-api").unwrap().enabled, "{text:?}");
+        }
+        // Over 1000 lines resets even if every line is a comment.
+        let mut p = PrivacySettings::new();
+        p.set("agent-api", true).unwrap();
+        p.apply_serialized(&"# c\n".repeat(1001));
+        assert!(!p.get("agent-api").unwrap().enabled);
+        // Writer output round-trips through apply_serialized.
+        let mut q = PrivacySettings::new();
+        q.set("agent-api", true).unwrap();
+        let text = q.serialize();
+        let mut r = PrivacySettings::new();
+        r.apply_serialized(&text);
+        assert!(r.get("agent-api").unwrap().enabled);
+        // Serialize dedupes injected duplicate rows.
+        let dup = r.toggles[0].clone();
+        r.toggles.push(dup);
+        assert_eq!(r.serialize().matches("telemetry=").count(), 1);
+    }
+
+    #[test]
+    fn grant_expiry_negative_and_regrant() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert!(policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(-1))
+            .is_err());
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(1))
+            .unwrap();
+        assert!(!policy.is_granted_at(AgentScope::ReadStatus, 2));
+        // Re-granting clears the dead expiry.
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert_eq!(
+            policy
+                .permission(AgentScope::ReadStatus)
+                .unwrap()
+                .expires_at_unix(),
+            None
+        );
+        assert!(policy.is_granted_at(AgentScope::ReadStatus, now_unix() as i64));
+    }
+
+    #[test]
+    fn record_validates_hash_and_stored_naming() {
+        let mut store = QuarantineStore::new();
+        let base = FileHash {
+            path: PathBuf::from("/tmp/x.bin"),
+            size: 3,
+            sha256: "ab".repeat(32),
+        };
+        assert!(store.record(&base, None, "ok") > 0);
+        let upper = FileHash {
+            sha256: "AB".repeat(32),
+            ..base.clone()
+        };
+        assert_eq!(store.record(&upper, None, "x"), 0);
+        let relative = FileHash {
+            path: PathBuf::from("x.bin"),
+            ..base.clone()
+        };
+        assert_eq!(store.record(&relative, None, "x"), 0);
+        let bad_stored = PathBuf::from("/q/not-the-hash.quarantined");
+        assert_eq!(store.record(&base, Some(bad_stored), "x"), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = FileHash {
+                path: PathBuf::from(std::ffi::OsString::from_vec(vec![
+                    b'/', b't', b'm', b'p', b'/', 0xff,
+                ])),
+                ..base.clone()
+            };
+            assert_eq!(store.record(&non_utf8, None, "x"), 0);
+        }
+    }
+
+    #[test]
+    fn unattended_upgrades_exact_lines_only() {
+        assert!(unattended_upgrades_enabled(
+            "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
+        ));
+        assert!(!unattended_upgrades_enabled(
+            "// APT::Periodic::Unattended-Upgrade \"1\";\n"
+        ));
+        assert!(!unattended_upgrades_enabled(
+            "# APT::Periodic::Unattended-Upgrade \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n"
+        ));
+        assert!(!unattended_upgrades_enabled(
+            "APT::Periodic::Unattended-Upgrade::DevRelease \"1\";\n"
+        ));
+        // Last exact assignment wins.
+        assert!(!unattended_upgrades_enabled(
+            "APT::Periodic::Unattended-Upgrade \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\n"
+        ));
+    }
+
+    #[test]
+    fn autologin_section_aware() {
+        let gdm = "[security]\nAutomaticLoginEnable=true\n[daemon]\nAutomaticLoginEnable=false\n";
+        assert_eq!(
+            ini_section_value(gdm, "daemon", "AutomaticLoginEnable").as_deref(),
+            Some("false")
+        );
+        let lightdm = "[LightDM]\nautologin-user=alice\n[Seat:*]\n# autologin-user=bob\n";
+        assert_eq!(ini_section_value(lightdm, "Seat:*", "autologin-user"), None);
+        let sddm = "[General]\nUser=alice\n[Autologin]\nSession=plasma\n";
+        assert_eq!(ini_section_value(sddm, "Autologin", "User"), None);
+        let sddm2 = "[Autologin]\nUser=alice\n";
+        assert_eq!(
+            ini_section_value(sddm2, "Autologin", "User").as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn probe_agent_api_dormant_when_disabled() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::RunScan, true).unwrap();
+        let off = probe_agent_api(&policy, false);
+        assert_eq!(off.status, Status::Protected);
+        assert!(off.detail.contains("dormant"), "{}", off.detail);
+        let on = probe_agent_api(&policy, true);
+        assert_eq!(on.status, Status::Attention);
+    }
+
+    #[test]
+    fn args_mode_exclusivity_and_no_value_echo() {
+        for bad in [
+            vec!["--once", "--json"],
+            vec!["--json", "--scan", "f"],
+            vec!["--hash", "f", "--scan", "f"],
+            vec!["--render", "x.png", "--once"],
+            vec!["--help", "--once"],
+            vec!["--once", "--theme", "dark"],
+        ] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+        let err = parse_args(["--json=secretvalue"].map(String::from)).unwrap_err();
+        assert!(!err.contains("secretvalue"), "{err}");
+        let err = parse_args(["--secretvalue"].map(String::from)).unwrap_err();
+        assert!(!err.contains("secretvalue"), "{err}");
+        let err = parse_args(["secretvalue"].map(String::from)).unwrap_err();
+        assert!(!err.contains("secretvalue"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_dir_and_size_guards() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-sec3-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("suspect.bin");
+        std::fs::write(&f, b"payload").unwrap();
+        let mut store = QuarantineStore::new();
+        // System-tree quarantine destination refused.
+        assert!(store
+            .quarantine_file(&f, Path::new("/usr/quarantine"), "x")
+            .is_err());
+        assert!(f.exists());
+        // Symlink ancestor refused.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("linkdir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(store
+            .quarantine_file(&f, &link.join("quarantine"), "x")
+            .is_err());
+        assert!(f.exists());
+        // Group-writable designated dir is tightened + verified.
+        let qdir = dir.join("quarantine");
+        std::fs::create_dir_all(&qdir).unwrap();
+        std::fs::set_permissions(&qdir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let id = store.quarantine_file(&f, &qdir, "x").unwrap();
+        assert_eq!(
+            std::fs::metadata(&qdir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Delete refuses tampered bytes (same size, wrong hash).
+        let stored = store.entries[0].stored_path.clone().unwrap();
+        std::fs::write(&stored, b"PAYLOAD").unwrap();
+        assert!(store.delete(id).is_err());
+        assert!(stored.exists());
+        assert_eq!(store.entries[0].state, QuarantineState::Held);
+        // Oversize (sparse) source refused before any move.
+        let big = dir.join("big.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_HASH_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert!(store.quarantine_file(&big, &qdir, "x").is_err());
+        assert!(big.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_symlink_parent() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec3-r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f = sub.join("suspect.bin");
+        std::fs::write(&f, b"payload").unwrap();
+        let qdir = dir.join("quarantine");
+        let mut store = QuarantineStore::new();
+        let id = store.quarantine_file(&f, &qdir, "x").unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &sub).unwrap();
+        assert!(store.restore(id).is_err());
+        assert!(!elsewhere.join("suspect.bin").exists());
+        assert_eq!(store.entries[0].state, QuarantineState::Held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_held_unverifiable_vs_missing() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec3-v-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let qdir = dir.join("quarantine");
+        std::fs::create_dir_all(&qdir).unwrap();
+        // Stored file present but over the hash cap: unverifiable,
+        // not missing.
+        let hash = "cd".repeat(32);
+        let stored = qdir.join(format!("{hash}-1.quarantined"));
+        let file = std::fs::File::create(&stored).unwrap();
+        file.set_len(MAX_HASH_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let mut store = QuarantineStore::new();
+        store.quarantine_dir = Some(qdir.clone());
+        store.entries.push(QuarantineEntry {
+            id: 7,
+            original_path: dir.join("big.bin"),
+            stored_path: Some(stored.clone()),
+            sha256: hash,
+            size: MAX_HASH_FILE_BYTES + 1,
+            reason: "x".into(),
+            quarantined_unix: 0,
+            state: QuarantineState::Held,
+        });
+        let report = store.verify_held();
+        assert_eq!(report.unverifiable, vec![7], "{}", report.summary());
+        assert!(report.missing.is_empty());
+        std::fs::remove_file(&stored).unwrap();
+        assert_eq!(store.verify_held().missing, vec![7]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_and_parent_dir_guards() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-sec3-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("state.txt");
+        std::fs::write(&f, b"secret").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            read_bounded(&f, 1024).is_err(),
+            "group/other-readable refused"
+        );
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_bounded(&f, 1024).unwrap().unwrap(), b"secret");
+        // Hardlink refused.
+        let link = dir.join("state-link.txt");
+        std::fs::hard_link(&f, &link).unwrap();
+        assert!(read_bounded(&f, 1024).is_err(), "hardlinked state refused");
+        std::fs::remove_file(&link).unwrap();
+        // ensure_parent_dir: symlink component refused.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let slink = dir.join("slink");
+        std::os::unix::fs::symlink(&real, &slink).unwrap();
+        assert!(ensure_parent_dir(&slink.join("state.txt")).is_err());
+        // Other-writable (non-sticky) component refused.
+        let open = dir.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_parent_dir(&open.join("state.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bounded_bytes_truncation_signalled() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec3-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("data.bin");
+        std::fs::write(&f, b"0123456789").unwrap();
+        assert_eq!(
+            read_bounded_bytes_capped(&f, 4).unwrap(),
+            (b"0123".to_vec(), true)
+        );
+        assert_eq!(read_bounded_bytes(&f, 4), None);
+        assert_eq!(read_bounded_bytes(&f, 10).unwrap(), b"0123456789");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_cmd_scrubs_environment() {
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "printf '[%s][%s]' \"$HOME\" \"$DBUS_SESSION_BUS_ADDRESS\"",
+            ],
+            std::time::Duration::from_secs(10),
+            4096,
+        )
+        .unwrap();
+        assert!(out.success(), "{}", out.stderr_text());
+        assert_eq!(out.stdout_text(), "[][]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_hardlink_refused_and_mode_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-sec3-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = encode_png_argb(&[0xff11_2233], 1, 1);
+        let dest = dir.join("shot.png");
+        write_render_png(dest.to_str().unwrap(), &png).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Hardlinked destination refused; alias untouched.
+        let alias = dir.join("alias.png");
+        std::fs::hard_link(&dest, &alias).unwrap();
+        let before = std::fs::read(&alias).unwrap();
+        assert!(write_render_png(dest.to_str().unwrap(), &png).is_err());
+        assert_eq!(std::fs::read(&alias).unwrap(), before);
+        // Symlink above a missing component refused.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("linkdir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(write_render_png(link.join("new/sub/shot.png").to_str().unwrap(), &png).is_err());
+        assert!(!real.join("new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
