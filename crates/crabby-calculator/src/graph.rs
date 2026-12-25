@@ -20,7 +20,7 @@
 //! roots (it is coincident with the axis, not a list of points).
 
 use crate::engine::{evaluate_with_x, AngleMode};
-use crate::numeric::{secant_intercept, ScaledFloat};
+use crate::numeric::{next_down, next_up, secant_intercept, ScaledFloat};
 
 /// Longest expression the graph analysis will evaluate.
 /// Every entry point here re-evaluates the expression
@@ -57,6 +57,32 @@ fn valid_range(lo: f64, hi: f64) -> bool {
 /// for opposite-signed huge bounds, this form does not.
 fn lerp(lo: f64, hi: f64, t: f64) -> f64 {
     lo * (1.0 - t) + hi * t
+}
+
+/// Best representable neighbour of `x` by `score`
+/// (lower is better), probing a few ulps either side.
+/// Refinement brackets converge to adjacent floats around
+/// the true point, and their midpoint can round to the
+/// worse neighbour: for sqrt(abs(x-0.3)) that neighbour
+/// has y = 7.4e-9 while x = 0.3 itself (the represented
+/// literal) has y = 0 exactly (proof34).
+fn best_neighbour(x: f64, score: impl Fn(f64) -> Option<f64>) -> f64 {
+    let mut best = x;
+    let mut best_score = score(x).unwrap_or(f64::INFINITY);
+    let (mut up, mut down) = (x, x);
+    for _ in 0..4 {
+        up = next_up(up);
+        down = next_down(down);
+        for cand in [up, down] {
+            if let Some(v) = score(cand) {
+                if v < best_score {
+                    best = cand;
+                    best_score = v;
+                }
+            }
+        }
+    }
+    best
 }
 
 fn grid_x(lo: f64, hi: f64, i: usize, n: usize) -> f64 {
@@ -383,6 +409,17 @@ pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
             }
             _ => x_ternary,
         };
+        // Parabolic refinement at a resolvable scale, then
+        // the best representable neighbour: ternary search
+        // alone locates a cusp minimum only to ~7e-18 in x
+        // (y = 2.7e-9 for sqrt(abs(x)), whose minimum is 0)
+        // and a flat quartic minimum only to ~3e-9, where
+        // function values are already flat to rounding
+        // (proof34).
+        let x = parabolic_extremum(expr, x, x0, x1, minimize);
+        let x = best_neighbour(x, |cand| {
+            f(expr, cand).map(|y| if minimize { y } else { -y })
+        });
         if let Some(y) = f(expr, x) {
             // Pole guard: ternary search happily climbs a
             // vertical asymptote (1/abs(x - c)) and would
@@ -423,10 +460,73 @@ pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
     out
 }
 
+/// Successive parabolic interpolation through
+/// (centre-H, centre, centre+H) with H shrinking tenfold:
+/// the vertex uses curvature information at a scale where
+/// function values still resolve it, locating a flat
+/// quartic minimum to ~1e-12 where value comparisons
+/// alone stall at ~3e-9 (proof34). A step is kept only
+/// if its value is not worse than the centre's beyond
+/// rounding, so a cusp (where the parabola model is
+/// wrong) keeps the ternary point.
+fn parabolic_extremum(expr: &str, start: f64, bound_lo: f64, bound_hi: f64, minimize: bool) -> f64 {
+    let mut centre = start;
+    let start_f = f(expr, start);
+    let mut h = (bound_hi / 4.0 - bound_lo / 4.0).abs();
+    for _ in 0..12 {
+        h = h.min(centre - bound_lo).min(bound_hi - centre);
+        if !(h > 1e-13 * (1.0 + centre.abs())) {
+            break;
+        }
+        let (Some(fm), Some(f0), Some(fp)) =
+            (f(expr, centre - h), f(expr, centre), f(expr, centre + h))
+        else {
+            break;
+        };
+        // Curvature signal at rounding level: smaller H
+        // only amplifies evaluation noise into the vertex.
+        let denom = fm - 2.0 * f0 + fp;
+        if denom.abs() <= 100.0 * f64::EPSILON * (1.0 + f0.abs()) || (denom > 0.0) != minimize {
+            break;
+        }
+        let offset = 0.5 * h * (fm - fp) / denom;
+        if !offset.is_finite() || offset.abs() > h {
+            break;
+        }
+        let cand = centre + offset;
+        let Some(fc) = f(expr, cand) else { break };
+        // Allow the worsening the fitted curvature itself
+        // predicts for the offset: the first parabolic step
+        // on a quartic overshoots by the cubic bias
+        // (~H^2/2) and its value is worse by ~denom*(offset/H)^2,
+        // yet the next, smaller H pulls it back (proof34).
+        // The final centre is still compared to the start.
+        let tol = 4.0 * f64::EPSILON * (1.0 + f0.abs()) + denom.abs() * (offset / h) * (offset / h);
+        if (minimize && fc > f0 + tol) || (!minimize && fc < f0 - tol) {
+            break;
+        }
+        centre = cand;
+        h /= 10.0;
+    }
+    // Never end worse than the start beyond rounding: the
+    // parabola model is wrong at a cusp, and its walk must
+    // not trade the ternary point for a worse one.
+    if let (Some(sf), Some(cf)) = (start_f, f(expr, centre)) {
+        let tol = 1e-12 * (1.0 + sf.abs());
+        if (minimize && cf > sf + tol) || (!minimize && cf < sf - tol) {
+            return start;
+        }
+    }
+    centre
+}
+
 fn ternary(expr: &str, mut a: f64, mut b: f64, minimize: bool) -> f64 {
-    for _ in 0..80 {
+    for _ in 0..200 {
         let m1 = a * (2.0 / 3.0) + b / 3.0;
         let m2 = a / 3.0 + b * (2.0 / 3.0);
+        if m1 <= a || m2 >= b || m1 >= m2 {
+            break;
+        }
         let (Some(v1), Some(v2)) = (f(expr, m1), f(expr, m2)) else {
             break;
         };
@@ -482,6 +582,18 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
     let mut best: Option<(f64, f64)> = None; // (value, relative error estimate)
     let mut prev_err: Option<f64> = None;
     let mut err_increases = 0u32;
+    // Geometric-extrapolation track for cusp-smooth points
+    // (x*abs(x) at 0): the central difference there is
+    // f' + c*h^alpha with alpha < 2 (exactly h for x|x|,
+    // sqrt(h) for |x|^1.5*sign(x)), so the h^2 Romberg
+    // diagonals converge only linearly in h and never
+    // agree relatively, and a derivative that exists was
+    // refused (proof34). Successive central differences
+    // with a stable shrink ratio r = 2^-alpha extrapolate
+    // to the limit directly.
+    let mut prev_central: Option<f64> = None;
+    let mut prev_central_diff: Option<f64> = None;
+    let mut prev_limit: Option<f64> = None;
     for k in 0..=20u32 {
         let h = base / (1u64 << k) as f64;
         if x + h == x || x - h == x {
@@ -494,6 +606,9 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
             prev_row.clear();
             prev_diagonal = None;
             prev_gap = None;
+            prev_central = None;
+            prev_central_diff = None;
+            prev_limit = None;
             continue;
         };
         // Scaled slopes: b - a can overflow although the
@@ -539,9 +654,42 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
             prev_row.clear();
             prev_diagonal = None;
             prev_gap = Some(gap);
+            prev_central = None;
+            prev_central_diff = None;
+            prev_limit = None;
             continue;
         }
         prev_gap = Some(gap);
+        if let Some(pc) = prev_central {
+            let diff = central - pc;
+            if let Some(pd) = prev_central_diff {
+                if pd != 0.0 && diff != 0.0 && (diff < 0.0) == (pd < 0.0) {
+                    let r = diff / pd;
+                    // alpha in [0.3, 1.5): slower than the
+                    // h^2 expansion Romberg already handles,
+                    // faster than a cusp whose central
+                    // difference grows (cbrt: r > 1).
+                    if (0.35..0.82).contains(&r) {
+                        let limit = central + diff * r / (1.0 - r);
+                        if smooth {
+                            if let Some(pl) = prev_limit {
+                                let denom = limit.abs().max(scale);
+                                if (limit - pl).abs() <= 1e-13 * denom {
+                                    return Some(limit);
+                                }
+                            }
+                        }
+                        prev_limit = Some(limit);
+                    } else {
+                        prev_limit = None;
+                    }
+                } else {
+                    prev_limit = None;
+                }
+            }
+            prev_central_diff = Some(diff);
+        }
+        prev_central = Some(central);
         // Romberg row: T[m] = T[m-1] + (T[m-1] -
         // prev_row[m-1]) / (4^m - 1), cancelling the
         // h^(2m) truncation term.
@@ -635,6 +783,28 @@ pub fn integrate(expr: &str, lo: f64, hi: f64) -> Option<f64> {
 /// like [`average_value`] can divide by a width that
 /// itself overflows f64.
 fn integrate_scaled(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
+    integrate_inner(expr, lo, hi, false, false, 0)
+}
+
+/// Why an adaptive Simpson pass could not finish: a sample
+/// was undefined (interior hole/singularity at that x), a
+/// segment still had not converged at the depth cap (the
+/// segment it was circling), or the evaluation budget ran
+/// out (wildly oscillatory: refuse, never fake).
+enum AdaptFail {
+    Undefined(f64),
+    Nonconverged(f64, f64),
+    Budget,
+}
+
+fn integrate_inner(
+    expr: &str,
+    lo: f64,
+    hi: f64,
+    force_lo_singular: bool,
+    force_hi_singular: bool,
+    split_depth: u32,
+) -> Option<ScaledFloat> {
     if !lo.is_finite() || !hi.is_finite() {
         return None;
     }
@@ -642,43 +812,308 @@ fn integrate_scaled(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
         return Some(ScaledFloat::zero());
     }
     if hi < lo {
-        return integrate_scaled(expr, hi, lo).map(|v| v.neg());
+        return integrate_inner(
+            expr,
+            hi,
+            lo,
+            force_hi_singular,
+            force_lo_singular,
+            split_depth,
+        )
+        .map(|v| v.neg());
     }
-    let (fa, fb, fm) = match (f(expr, lo), f(expr, hi), f(expr, lerp(lo, hi, 0.5))) {
-        (Some(a), Some(b), Some(m)) => (a, b, m),
+    let fa = if force_lo_singular { None } else { f(expr, lo) };
+    let fb = if force_hi_singular { None } else { f(expr, hi) };
+    let fm = f(expr, lerp(lo, hi, 0.5));
+    match (fa, fb, fm) {
+        (Some(a), Some(b), Some(m)) => {
+            let whole = simpson_segment(lo, hi, a, m, b);
+            // Absolute 1e-10 would subdivide a large integral to the
+            // depth cap everywhere; scale with the integrand size so
+            // the accuracy asked for is relative. No absolute floor:
+            // a 1.0 term in the scale accepted a 1e-150 integrand at
+            // the first subdivision however wrong it was relatively.
+            // (A zero scale means every sample is zero; eps is then
+            // zero and any nonzero delta subdivides.)
+            let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+            let max_f = a.abs().max(m.abs()).max(b.abs());
+            let scale = [whole.abs(), width.mul_f64(max_f)]
+                .into_iter()
+                .max_by(|x, y| x.cmp_abs(*y))
+                .unwrap_or_else(ScaledFloat::zero);
+            // 5e-13 relative scale (was 1e-10): exp(10x) read
+            // 3.1e-13 relative off and sqrt(x) 1.2e-11 (proof33).
+            // The delta/15 extrapolation makes the delivered
+            // error far smaller than the acceptance scale on
+            // smooth integrands; depth 30 lets the segment
+            // beside an endpoint derivative singularity
+            // (sqrt(x) at 0) shrink until its own error is
+            // negligible, and the budget still refuses wildly
+            // oscillatory integrands rather than fake a value.
+            let eps = scale.mul_f64(5e-13);
+            let mut budget = 400_000usize;
+            match adapt(
+                expr,
+                lo,
+                hi,
+                a,
+                m,
+                b,
+                whole,
+                eps,
+                eps,
+                scale,
+                max_f,
+                30,
+                &mut budget,
+            ) {
+                Ok(v) => Some(v),
+                // An interior singularity the Simpson rule was
+                // circling: split there so each half is an
+                // endpoint singularity. Accepting the
+                // depth-cap segment however large its delta
+                // read 1/sqrt(abs(x-0.3)) 1.2e-6 relative low
+                // and returned 0.163 for tan(x) across its
+                // pole at pi/2, a divergent integral
+                // (proof34). A pole split this way still
+                // refuses in the endpoint route (alpha >= 1),
+                // so no principal-value fake is reported.
+                Err(AdaptFail::Undefined(x)) if split_depth < 6 => integrate_split(
+                    expr,
+                    lo,
+                    hi,
+                    x,
+                    force_lo_singular,
+                    force_hi_singular,
+                    split_depth,
+                ),
+                Err(AdaptFail::Nonconverged(a, b)) if split_depth < 6 => {
+                    let c = locate_singularity(expr, a, b, lo, hi);
+                    integrate_split(
+                        expr,
+                        lo,
+                        hi,
+                        c,
+                        force_lo_singular,
+                        force_hi_singular,
+                        split_depth,
+                    )
+                }
+                Err(_) => None,
+            }
+        }
         // Endpoint singularity (1/sqrt(x), ln(x) at 0): try
         // tanh-sinh, which never evaluates the endpoints.
-        // Interior undefined (midpoint) stays refused, so
-        // 1/x across 0 is never a principal-value fake.
-        (_, _, Some(_)) => return integrate_tanh_sinh(expr, lo, hi),
-        _ => return None,
+        (_, _, Some(_)) => match integrate_tanh_sinh(expr, lo, hi, fa.is_none(), fb.is_none()) {
+            Ok(v) => Some(v),
+            Err(Some(x)) if split_depth < 6 => integrate_split(
+                expr,
+                lo,
+                hi,
+                x,
+                force_lo_singular,
+                force_hi_singular,
+                split_depth,
+            ),
+            Err(_) => None,
+        },
+        // Midpoint undefined: an interior singularity or
+        // hole exactly there (1/sqrt(abs(x)) on [-1, 1]
+        // refused outright, proof34). Split at it; each
+        // half is an endpoint singularity. A domain gap
+        // still refuses: the split requires defined
+        // samples on both sides of the split point.
+        _ if split_depth < 6 => {
+            let mid = lerp(lo, hi, 0.5);
+            integrate_split(
+                expr,
+                lo,
+                hi,
+                mid,
+                force_lo_singular,
+                force_hi_singular,
+                split_depth,
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Split `[lo, hi]` at an interior singularity `c` and
+/// integrate each half with `c` as a (forced) singular
+/// endpoint. Refuses when `c` is not interior or either
+/// side has no defined sample near `c` (a domain gap is
+/// not an integrable singularity).
+fn integrate_split(
+    expr: &str,
+    lo: f64,
+    hi: f64,
+    c: f64,
+    force_lo_singular: bool,
+    force_hi_singular: bool,
+    split_depth: u32,
+) -> Option<ScaledFloat> {
+    if !(lo < c && c < hi) {
+        return None;
+    }
+    let near = (hi - lo).abs() * 1e-9;
+    let defined_near = |x: f64| f(expr, x).is_some();
+    if !defined_near(c - near.max(f64::MIN_POSITIVE)) && !defined_near(lerp(lo, c, 0.5)) {
+        return None;
+    }
+    if !defined_near(c + near.max(f64::MIN_POSITIVE)) && !defined_near(lerp(c, hi, 0.5)) {
+        return None;
+    }
+    let left = integrate_inner(expr, lo, c, force_lo_singular, true, split_depth + 1)?;
+    let right = integrate_inner(expr, c, hi, true, force_hi_singular, split_depth + 1)?;
+    Some(left.add(right))
+}
+
+/// Locate the singularity inside a non-converged Simpson
+/// segment by maximising log|f| (undefined counts as
+/// infinite): |f| is unimodal beside a pole or integrable
+/// singularity, so ternary search converges to it at f64
+/// resolution.
+fn locate_singularity(expr: &str, a: f64, b: f64, bound_lo: f64, bound_hi: f64) -> f64 {
+    let score = |x: f64| match f(expr, x) {
+        Some(v) => v.abs().ln(),
+        None => f64::INFINITY,
     };
-    let whole = simpson_segment(lo, hi, fa, fm, fb);
-    // Absolute 1e-10 would subdivide a large integral to the
-    // depth cap everywhere; scale with the integrand size so
-    // the accuracy asked for is relative. No absolute floor:
-    // a 1.0 term in the scale accepted a 1e-150 integrand at
-    // the first subdivision however wrong it was relatively.
-    // (A zero scale means every sample is zero; eps is then
-    // zero and any nonzero delta subdivides.)
-    let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
-    let max_f = fa.abs().max(fm.abs()).max(fb.abs());
-    let scale = [whole.abs(), width.mul_f64(max_f)]
+    // The first depth-cap segment to fail sits beside the
+    // singularity, not necessarily containing it
+    // (1/sqrt(abs(x-0.3)): segment at distance 1e-8, width
+    // 9e-10), so search a widened bracket around it.
+    let widen = (b - a).abs() * 1000.0;
+    let (mut lo, mut hi) = ((a - widen).max(bound_lo), (b + widen).min(bound_hi));
+    for _ in 0..160 {
+        let m1 = lo * (2.0 / 3.0) + hi / 3.0;
+        let m2 = lo / 3.0 + hi * (2.0 / 3.0);
+        if m1 <= lo || m2 >= hi || m1 >= m2 {
+            break;
+        }
+        if score(m1) < score(m2) {
+            lo = m1;
+        } else {
+            hi = m2;
+        }
+    }
+    let mid = lo / 2.0 + hi / 2.0;
+    [lo, mid, hi]
         .into_iter()
-        .max_by(|a, b| a.cmp_abs(*b))
-        .unwrap_or_else(ScaledFloat::zero);
-    // 5e-13 relative scale (was 1e-10): exp(10x) read
-    // 3.1e-13 relative off and sqrt(x) 1.2e-11 (proof33).
-    // The delta/15 extrapolation makes the delivered
-    // error far smaller than the acceptance scale on
-    // smooth integrands; depth 30 lets the segment
-    // beside an endpoint derivative singularity
-    // (sqrt(x) at 0) shrink until its own error is
-    // negligible, and the budget still refuses wildly
-    // oscillatory integrands rather than fake a value.
-    let eps = scale.mul_f64(5e-13);
-    let mut budget = 400_000usize;
-    adapt(expr, lo, hi, fa, fm, fb, whole, eps, 30, &mut budget)
+        .max_by(|x, y| {
+            score(*x)
+                .partial_cmp(&score(*y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(mid)
+}
+
+/// A fitted endpoint singularity model `C * d^-alpha` in
+/// the endpoint distance `d`, with `0 < alpha < 1` so the
+/// model integral over the interval is analytic:
+/// `C * W^(1-alpha) / (1-alpha)`.
+struct SingModel {
+    c: ScaledFloat,
+    alpha: f64,
+    at_lo: bool,
+}
+
+impl SingModel {
+    fn value(&self, lo: f64, hi: f64, x: f64) -> Option<f64> {
+        let d = if self.at_lo { x - lo } else { hi - x };
+        if !(d > 0.0) {
+            return None;
+        }
+        self.c
+            .mul(scaled_pow(ScaledFloat::from_f64(d), -self.alpha))
+            .to_f64()
+    }
+
+    fn integral(&self, lo: f64, hi: f64) -> ScaledFloat {
+        let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+        self.c
+            .mul(scaled_pow(width, 1.0 - self.alpha))
+            .div_f64(1.0 - self.alpha)
+    }
+}
+
+/// `base^p` for a positive scaled base, via logarithms so
+/// the result can sit outside f64 range.
+fn scaled_pow(base: ScaledFloat, p: f64) -> ScaledFloat {
+    let y = p * base.ln_abs();
+    let exponent = (y / std::f64::consts::LN_2).floor();
+    let mantissa = (y - exponent * std::f64::consts::LN_2).exp();
+    ScaledFloat::from_f64(mantissa).shifted(exponent as i64)
+}
+
+/// Fit `f ~ C * d^-alpha` at a singular endpoint from
+/// samples at halving distances, down to the smallest
+/// representable distance. `None` when the samples do not
+/// show a clean power singularity with alpha < 1: a pole
+/// (alpha >= 1, divergent), a log singularity (alpha ~ 0;
+/// tanh-sinh already handles it, its missing tail is
+/// d*ln(d)), or an oscillatory/irregular singularity.
+/// The fit only needs to capture the tail below the
+/// smallest node distance: the remainder `f - model` is
+/// integrated numerically over the whole interval, so
+/// model error away from the endpoint cancels, and only
+/// the remainder's own (much smaller) missing tail is
+/// lost.
+fn fit_singularity(expr: &str, lo: f64, hi: f64, at_lo: bool) -> Option<SingModel> {
+    let half = hi / 2.0 - lo / 2.0;
+    let mut samples: Vec<(f64, f64)> = Vec::new(); // (distance, f)
+    for j in 0..70u32 {
+        let d = half / (1u64 << j.min(62)) as f64 / if j > 62 { 256.0 } else { 1.0 };
+        if !(d > 0.0) {
+            break;
+        }
+        let x = if at_lo { lo + d } else { hi - d };
+        if x <= lo || x >= hi {
+            break;
+        }
+        let dist = if at_lo { x - lo } else { hi - x };
+        if !(dist > 0.0) || samples.last().is_some_and(|(pd, _)| dist >= *pd) {
+            break;
+        }
+        match f(expr, x) {
+            Some(v) if v != 0.0 => samples.push((dist, v)),
+            _ => break,
+        }
+    }
+    if samples.len() < 6 {
+        return None;
+    }
+    let tail = &samples[samples.len() - 4..];
+    // Reached a genuinely small scale, one sign, growing.
+    if tail[3].0 > half * 1e-6 {
+        return None;
+    }
+    if tail.iter().any(|(_, v)| (*v < 0.0) != (tail[3].1 < 0.0)) {
+        return None;
+    }
+    if tail[3].1.abs() <= tail[0].1.abs() {
+        return None;
+    }
+    let alpha_of =
+        |i: usize| (tail[i + 1].1.abs() / tail[i].1.abs()).ln() / (tail[i].0 / tail[i + 1].0).ln();
+    let alpha = alpha_of(2);
+    let alpha_prev = alpha_of(1);
+    if !(0.05..0.995).contains(&alpha) || (alpha - alpha_prev).abs() > 0.02 + 0.02 * alpha {
+        return None;
+    }
+    let (d_last, f_last) = tail[3];
+    let c = ScaledFloat::from_f64(f_last).mul(scaled_pow(ScaledFloat::from_f64(d_last), alpha));
+    let model = SingModel { c, alpha, at_lo };
+    // Held-out check: the model must predict the previous
+    // sample closely, or the asymptotic regime was not
+    // reached and the tail correction would be a guess.
+    let (d_prev, f_prev) = tail[2];
+    let x_prev = if at_lo { lo + d_prev } else { hi - d_prev };
+    let predicted = model.value(lo, hi, x_prev)?;
+    if (predicted - f_prev).abs() > 0.01 * f_prev.abs() {
+        return None;
+    }
+    Some(model)
 }
 
 /// Tanh-sinh (double-exponential) quadrature for convergent
@@ -686,9 +1121,59 @@ fn integrate_scaled(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
 /// cluster at the endpoints without evaluating them; levels
 /// refine until successive estimates agree relatively, and a
 /// divergent integral (1/x on [0,1]) never agrees, so it is
-/// refused rather than reported. Any undefined interior node
-/// refuses the whole integral.
-fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
+/// refused rather than reported. `Err(Some(x))` when an
+/// interior node is undefined (the caller may split there);
+/// `Err(None)` on non-convergence.
+///
+/// At a nonzero endpoint the f64 spacing there bounds how
+/// close a node can sit, so for 1/sqrt(1-x) on [0, 1] the
+/// representable nodes miss a ~1.5e-8 tail and the plain
+/// rule plateaus short of the value (proof33 refused it).
+/// On non-convergence, a fitted singularity model
+/// `C*d^-alpha` per singular endpoint is subtracted, the
+/// less-singular remainder is integrated by the same rule,
+/// and the model's analytic integral is added back
+/// (proof34). A pole fits alpha >= 1 and stays refused.
+fn integrate_tanh_sinh(
+    expr: &str,
+    lo: f64,
+    hi: f64,
+    sing_lo: bool,
+    sing_hi: bool,
+) -> Result<ScaledFloat, Option<f64>> {
+    match tanh_sinh_rule(expr, lo, hi, &[], ScaledFloat::zero()) {
+        Ok(v) => Ok(v),
+        Err(Some(x)) => Err(Some(x)),
+        Err(None) => {
+            let mut models = Vec::new();
+            if sing_lo {
+                if let Some(m) = fit_singularity(expr, lo, hi, true) {
+                    models.push(m);
+                }
+            }
+            if sing_hi {
+                if let Some(m) = fit_singularity(expr, lo, hi, false) {
+                    models.push(m);
+                }
+            }
+            if models.is_empty() {
+                return Err(None);
+            }
+            let model_integral = models
+                .iter()
+                .fold(ScaledFloat::zero(), |acc, m| acc.add(m.integral(lo, hi)));
+            tanh_sinh_rule(expr, lo, hi, &models, model_integral)
+        }
+    }
+}
+
+fn tanh_sinh_rule(
+    expr: &str,
+    lo: f64,
+    hi: f64,
+    models: &[SingModel],
+    model_integral: ScaledFloat,
+) -> Result<ScaledFloat, Option<f64>> {
     let mid = lerp(lo, hi, 0.5);
     let half = hi / 2.0 - lo / 2.0;
     let mut prev: Option<ScaledFloat> = None;
@@ -720,12 +1205,7 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
                 // mirror at hi). Forming mid + half*tanh(z)
                 // collapsed every node within ~5e-17 of an
                 // endpoint onto it, truncating 1/sqrt(x)'s
-                // tail at ~1e-8 (proof33). At a nonzero
-                // endpoint the f64 spacing there still
-                // bounds how close a node can sit; a
-                // singularity whose missing tail exceeds
-                // the acceptance scale then refuses below
-                // instead of reporting the plateau.
+                // tail at ~1e-8 (proof33).
                 let x = if t < 0.0 {
                     let e = (2.0 * z).exp();
                     lo + half * (2.0 * e / (1.0 + e))
@@ -747,7 +1227,20 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
                 if factor == 0.0 {
                     continue;
                 }
-                let term = ScaledFloat::from_f64(f(expr, x)?)
+                let mut value = match f(expr, x) {
+                    Some(v) => v,
+                    None => return Err(Some(x)),
+                };
+                for model in models {
+                    match model.value(lo, hi, x) {
+                        Some(mv) => value -= mv,
+                        None => return Err(None),
+                    }
+                }
+                if !value.is_finite() {
+                    return Err(None);
+                }
+                let term = ScaledFloat::from_f64(value)
                     .mul(ScaledFloat::from_f64(half))
                     .mul_f64(factor);
                 sum = sum.add(term);
@@ -755,18 +1248,21 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
             }
             k += 1;
         }
-        let est = sum.mul_f64(h);
+        let est = sum.mul_f64(h).add(model_integral);
         if let Some(p) = prev {
             let diff = est.sub(p);
             // Relative to the integrand's own scale (the
             // absolute-term sum, so cancellation to a near-zero
             // integral still converges), never an absolute 1.0
             // floor: that accepted the first level outright
-            // for a 1e-150 integrand.
-            let scale = abs_sum.mul_f64(h);
+            // for a 1e-150 integrand. With a singularity
+            // model subtracted, the model's own integral is
+            // part of the scale: the remainder alone can be
+            // near zero while the total is not.
+            let scale = abs_sum.mul_f64(h).add(model_integral.abs());
             let tol = |rel: f64| scale.mul_f64(rel);
             if diff.cmp_abs(tol(1e-14)) != std::cmp::Ordering::Greater {
-                return Some(est);
+                return Ok(est);
             }
             // Geometric error decay: Richardson-extrapolate
             // once successive diffs shrink by a stable ratio,
@@ -782,7 +1278,7 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
                         if (0.0..0.9).contains(&ratio)
                             && diff.cmp_abs(tol(1e-13)) != std::cmp::Ordering::Greater
                         {
-                            return Some(est.add(diff.mul_f64(ratio / (1.0 - ratio))));
+                            return Ok(est.add(diff.mul_f64(ratio / (1.0 - ratio))));
                         }
                     }
                 }
@@ -791,7 +1287,7 @@ fn integrate_tanh_sinh(expr: &str, lo: f64, hi: f64) -> Option<ScaledFloat> {
         }
         prev = Some(est);
     }
-    None
+    Err(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -804,48 +1300,96 @@ fn adapt(
     fb: f64,
     whole: ScaledFloat,
     eps: ScaledFloat,
+    root_eps: ScaledFloat,
+    root_scale: ScaledFloat,
+    root_max_f: f64,
     depth: u32,
     budget: &mut usize,
-) -> Option<ScaledFloat> {
+) -> Result<ScaledFloat, AdaptFail> {
     if *budget == 0 {
-        return None;
+        return Err(AdaptFail::Budget);
     }
     *budget -= 1;
     let m = lerp(a, b, 0.5);
     let (lm, rm) = (lerp(a, m, 0.5), lerp(m, b, 0.5));
-    let (flm, frm) = (f(expr, lm)?, f(expr, rm)?);
+    let flm = f(expr, lm).ok_or(AdaptFail::Undefined(lm))?;
+    let frm = f(expr, rm).ok_or(AdaptFail::Undefined(rm))?;
     let left = simpson_segment(a, m, fa, flm, fm);
     let right = simpson_segment(m, b, fm, frm, fb);
     let delta = left.add(right).sub(whole);
-    if depth == 0 || delta.cmp_abs(eps.mul_f64(15.0)) != std::cmp::Ordering::Greater {
-        return Some(left.add(right).add(delta.div_f64(15.0)));
+    if delta.cmp_abs(eps.mul_f64(15.0)) != std::cmp::Ordering::Greater {
+        return Ok(left.add(right).add(delta.div_f64(15.0)));
     }
-    Some(
-        adapt(
-            expr,
-            a,
-            m,
-            fa,
-            flm,
-            fm,
-            left,
-            eps.mul_f64(0.5),
-            depth - 1,
-            budget,
-        )?
-        .add(adapt(
-            expr,
-            m,
-            b,
-            fm,
-            frm,
-            fb,
-            right,
-            eps.mul_f64(0.5),
-            depth - 1,
-            budget,
-        )?),
-    )
+    if depth == 0 {
+        // Depth cap: accept only when the segment's whole
+        // disagreement is already below the root tolerance
+        // (a derivative singularity like sqrt(x), whose
+        // last segment error is negligible in absolute
+        // terms). A large delta here is a singularity the
+        // rule was circling; accepting it read
+        // 1/sqrt(abs(x-0.3)) 1.2e-6 relative low and
+        // fabricated a finite tan(x) integral across its
+        // pole (proof34). The caller splits or refuses.
+        if delta.cmp_abs(root_eps) != std::cmp::Ordering::Greater {
+            return Ok(left.add(right).add(delta.div_f64(15.0)));
+        }
+        // A bounded jump discontinuity (floor(x)) also
+        // reaches the depth cap: its segment delta is
+        // ~jump*width (7e-10 for floor on [0, 3]) and
+        // cannot shrink below that at f64 segment widths,
+        // but the delivered error is that delta/15 against
+        // the whole integral. Accept when the delta is
+        // negligible against the root scale and the
+        // segment's values are bounded by the root samples'
+        // magnitude — beside a singularity the segment
+        // values dwarf the root samples (ln(abs(x-0.3))
+        // segment f ~ -18 against root max ~1.2;
+        // 1/sqrt(abs(x-0.3)) segment f ~ 1e4), so those
+        // still split or refuse.
+        let seg_max = fa
+            .abs()
+            .max(fm.abs())
+            .max(fb.abs())
+            .max(flm.abs())
+            .max(frm.abs());
+        if seg_max <= 10.0 * root_max_f
+            && delta.cmp_abs(root_scale.mul_f64(1e-10)) != std::cmp::Ordering::Greater
+        {
+            return Ok(left.add(right).add(delta.div_f64(15.0)));
+        }
+        return Err(AdaptFail::Nonconverged(a, b));
+    }
+    let left_val = adapt(
+        expr,
+        a,
+        m,
+        fa,
+        flm,
+        fm,
+        left,
+        eps.mul_f64(0.5),
+        root_eps,
+        root_scale,
+        root_max_f,
+        depth - 1,
+        budget,
+    )?;
+    let right_val = adapt(
+        expr,
+        m,
+        b,
+        fm,
+        frm,
+        fb,
+        right,
+        eps.mul_f64(0.5),
+        root_eps,
+        root_scale,
+        root_max_f,
+        depth - 1,
+        budget,
+    )?;
+    Ok(left_val.add(right_val))
 }
 
 /// Numeric second derivative at `x`: central second
@@ -874,6 +1418,84 @@ pub fn second_derivative(expr: &str, x: f64) -> Option<f64> {
 /// long after the value itself stops being reportable
 /// near the inflection, where f'' -> 0 against a fixed
 /// evaluation-noise floor.
+/// One-sided second differences must not contradict the
+/// central value. The central second difference of an odd
+/// function is identically zero, so cbrt(x), x*abs(x)
+/// (one-sided second derivatives -2/+2) and
+/// |x|^1.5*sign(x) all reported f''(0) = 0 where no second
+/// derivative exists (proof34). At a genuine point the
+/// one-sided estimates either agree with each other
+/// relatively at some step, or their disagreement shrinks
+/// geometrically with h (x^3 at 0: disagreement 12h against
+/// estimates +-6h). At a symmetric cusp the disagreement
+/// is constant or growing against estimates of its own
+/// size, however the cusp is scaled.
+fn second_derivative_consistent(expr: &str, x: f64, fx: f64, value: f64) -> bool {
+    let base = x.abs().max(1.0) / 512.0;
+    let mut first_diff: Option<f64> = None;
+    let mut prev_diff: Option<f64> = None;
+    let mut stall = 0u32;
+    let mut seen = 0u32;
+    for k in 0..=24u32 {
+        let h = base / (1u64 << k) as f64;
+        if x + h == x || x - h == x {
+            break;
+        }
+        let (Some(a), Some(b), Some(a2), Some(b2)) = (
+            f(expr, x - h),
+            f(expr, x + h),
+            f(expr, x - 2.0 * h),
+            f(expr, x + 2.0 * h),
+        ) else {
+            continue;
+        };
+        let est = |num: ScaledFloat| num.div_f64(h).div_f64(h).to_f64();
+        let (Some(left), Some(right)) = (
+            est(ScaledFloat::from_f64(a2)
+                .sub(ScaledFloat::from_f64(a).mul_f64(2.0))
+                .add(ScaledFloat::from_f64(fx))),
+            est(ScaledFloat::from_f64(b2)
+                .sub(ScaledFloat::from_f64(b).mul_f64(2.0))
+                .add(ScaledFloat::from_f64(fx))),
+        ) else {
+            continue;
+        };
+        if !left.is_finite() || !right.is_finite() {
+            continue;
+        }
+        seen += 1;
+        let diff = (left - right).abs();
+        let scale = left.abs().max(right.abs()).max(value.abs());
+        if diff <= 0.01 * scale {
+            return true;
+        }
+        let first = *first_diff.get_or_insert(diff);
+        if diff <= 0.005 * first {
+            return true;
+        }
+        // Disagreement of the estimates' own size that
+        // stops shrinking: a cusp/kink signature. (The
+        // noise floor also stalls the shrinkage, but only
+        // after the disagreement has already shrunk far
+        // below its starting size, accepted above.)
+        if diff > 0.1 * scale {
+            match prev_diff {
+                Some(pd) if diff > 0.8 * pd => {
+                    stall += 1;
+                    if stall >= 3 {
+                        return false;
+                    }
+                }
+                _ => stall = 0,
+            }
+        }
+        prev_diff = Some(diff);
+    }
+    // Too few one-sided samples to contradict (domain
+    // edge): the central tableau's own convergence stands.
+    seen < 4
+}
+
 fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> {
     if !x.is_finite() {
         return None;
@@ -898,6 +1520,12 @@ fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> 
     let mut err_increases = 0u32;
     let mut prev_est: Option<f64> = None;
     let mut growth_steps = 0u32;
+    // Geometric track as in `derivative`: |x|^2.5 at 0 has
+    // f'' = 0 but the central second difference is
+    // 2*sqrt(h), an h^alpha term the h^2 Romberg tableau
+    // cannot cancel, so it was refused (proof34).
+    let mut prev_est_diff: Option<f64> = None;
+    let mut prev_limit: Option<f64> = None;
     for k in 0..=24u32 {
         let h = base / (1u64 << k) as f64;
         if x + h == x || x - h == x {
@@ -912,6 +1540,8 @@ fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> 
             best = None;
             prev_err = None;
             prev_est = None;
+            prev_est_diff = None;
+            prev_limit = None;
             continue;
         };
         // Scaled arithmetic: h*h overflows for |x| > ~1e154,
@@ -948,13 +1578,43 @@ fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> 
                     // geometrically, long after the best
                     // diagonal was settled (proof33).
                     return match best {
-                        Some((value, rel)) if rel <= fallback_rel => Some(value),
+                        Some((value, rel))
+                            if rel <= fallback_rel
+                                && second_derivative_consistent(expr, x, fx, value) =>
+                        {
+                            Some(value)
+                        }
                         _ => None,
                     };
                 }
             } else {
                 growth_steps = 0;
             }
+        }
+        if let Some(pe) = prev_est {
+            let diff = est - pe;
+            if let Some(pd) = prev_est_diff {
+                if pd != 0.0 && diff != 0.0 && (diff < 0.0) == (pd < 0.0) {
+                    let r = diff / pd;
+                    if (0.35..0.82).contains(&r) {
+                        let limit = est + diff * r / (1.0 - r);
+                        if let Some(pl) = prev_limit {
+                            let denom = limit.abs().max(est.abs());
+                            if (limit - pl).abs() <= 1e-12 * denom
+                                && second_derivative_consistent(expr, x, fx, limit)
+                            {
+                                return Some(limit);
+                            }
+                        }
+                        prev_limit = Some(limit);
+                    } else {
+                        prev_limit = None;
+                    }
+                } else {
+                    prev_limit = None;
+                }
+            }
+            prev_est_diff = Some(diff);
         }
         prev_est = Some(est);
         let mut row = vec![est];
@@ -1008,7 +1668,10 @@ fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> 
                 best = Some((diagonal, rel_estimated));
             }
             if err == 0.0 || estimated <= 1e-13 * denom {
-                return Some(diagonal);
+                // Exact agreement is also the symmetric-cusp
+                // signature (central difference identically
+                // zero); the one-sided check decides.
+                return second_derivative_consistent(expr, x, fx, diagonal).then_some(diagonal);
             }
             // Noise floor: successive-agreement error
             // growing again means smaller steps only
@@ -1036,7 +1699,12 @@ fn second_derivative_impl(expr: &str, x: f64, fallback_rel: f64) -> Option<f64> 
     // best diagonal only if it demonstrably converged.
     // Kinks/jumps/cusps never do.
     match best {
-        Some((value, rel_estimated)) if rel_estimated <= fallback_rel => Some(value),
+        Some((value, rel_estimated))
+            if rel_estimated <= fallback_rel
+                && second_derivative_consistent(expr, x, fx, value) =>
+        {
+            Some(value)
+        }
         _ => None,
     }
 }
@@ -1906,15 +2574,27 @@ fn refine_tangent(
             }
         }
     }
+    // Best representable neighbour first: the bracket
+    // midpoint can round to the worse adjacent float,
+    // whose gap for a cusp touch is sqrt(ulp) instead of
+    // the exact zero at the represented point (proof34).
+    let x = best_neighbour(x, |cand| diff(a, b, cand).map(|v| v.abs()));
     let gap = diff(a, b, x)?.abs();
     let y = f(a, x)?;
     // Absolute bound rejects near misses (x^2+1e-6); relative
     // bound rejects scaled near misses ((x^2+1)/1e12, whose
     // whole difference is ~1e-12) that an absolute-only or
     // y-scaled tolerance would report as a touch.
-    if gap <= 1e-9
-        && gap <= 1e-7 * scale
-        && gap <= 1e-9 * (1.0 + y.abs())
+    // Cusp touch at an irrational point (sqrt(abs(sin(x)))
+    // at pi): the closest representable x leaves a gap of
+    // sqrt(ulp) ~ 1.5e-8, above the absolute bound, but
+    // the gap has still collapsed by ~1e-6 of the
+    // neighbouring scale and probes either side collapse
+    // too. A near-miss offset by more than that floor
+    // (sqrt(abs(x-0.3)) + 0.001, x^2 + 1e-6) stays out
+    // (proof34).
+    let cusp_floor = gap <= 1e-6 * scale && gap <= 1e-6 * (1.0 + y.abs());
+    if ((gap <= 1e-9 && gap <= 1e-7 * scale && gap <= 1e-9 * (1.0 + y.abs())) || cusp_floor)
         && collapsed(a, b, x, scale)
     {
         Some(x)

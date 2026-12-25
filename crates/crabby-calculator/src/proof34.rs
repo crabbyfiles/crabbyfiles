@@ -177,10 +177,10 @@ fn proof34_derivative_cusp_smooth() {
         "d x sqrt|x|",
     );
     abs_close(
-        derivative("x*abs(x-1)", 1.0).unwrap(),
+        derivative("(x-1)*abs(x-1)", 1.0).unwrap(),
         0.0,
         1e-12,
-        "d x|x-1| at 1",
+        "d (x-1)|x-1| at 1",
     );
     let (slope, intercept) = tangent_line("x*abs(x)", 0.0).unwrap();
     abs_close(slope, 0.0, 1e-12, "tangent x|x| slope");
@@ -203,7 +203,10 @@ fn proof34_derivative_cusp_smooth() {
 #[test]
 fn proof34_second_derivative_symmetric_cusp() {
     assert!(second_derivative("cbrt(x)", 0.0).is_none(), "d2 cbrt");
-    assert!(second_derivative("cbrt(x-1)", 1.0).is_none(), "d2 cbrt(x-1)");
+    assert!(
+        second_derivative("cbrt(x-1)", 1.0).is_none(),
+        "d2 cbrt(x-1)"
+    );
     assert!(second_derivative("x*abs(x)", 0.0).is_none(), "d2 x|x|");
     assert!(
         second_derivative("abs(x)^1.5*sign(x)", 0.0).is_none(),
@@ -213,11 +216,19 @@ fn proof34_second_derivative_symmetric_cusp() {
         second_derivative("x*sqrt(abs(x))", 0.0).is_none(),
         "d2 x sqrt|x|"
     );
-    assert!(second_derivative("1e-12*cbrt(x)", 0.0).is_none(), "scaled cbrt");
+    assert!(
+        second_derivative("1e-12*cbrt(x)", 0.0).is_none(),
+        "scaled cbrt"
+    );
     // Guards: genuine zeros and ordinary points still read.
     abs_close(second_derivative("x^3", 0.0).unwrap(), 0.0, 1e-12, "d2 x^3");
     abs_close(second_derivative("x^4", 0.0).unwrap(), 0.0, 1e-12, "d2 x^4");
-    abs_close(second_derivative("sin(x)", 0.0).unwrap(), 0.0, 1e-12, "d2 sin");
+    abs_close(
+        second_derivative("sin(x)", 0.0).unwrap(),
+        0.0,
+        1e-12,
+        "d2 sin",
+    );
     rel_close(
         second_derivative("sin(1000*x)", 0.001).unwrap(),
         -841_470.984_807_896_5,
@@ -275,7 +286,10 @@ fn proof34_tangent_cusp_root() {
     assert_eq!(roots.len(), 1, "sqrt|x-0.3| roots: {roots:?}");
     abs_close(roots[0], 0.3, 1e-12, "sqrt|x-0.3| root");
 
-    let fns = vec![GraphFunction::new("sqrt(abs(x-0.3))"), GraphFunction::new("0")];
+    let fns = vec![
+        GraphFunction::new("sqrt(abs(x-0.3))"),
+        GraphFunction::new("0"),
+    ];
     let hits = find_intersections(&fns, -1.0, 1.0);
     assert_eq!(hits.len(), 1, "sqrt|x-0.3| intersections: {hits:?}");
     abs_close(hits[0].x, 0.3, 1e-12, "intersection x");
@@ -283,8 +297,8 @@ fn proof34_tangent_cusp_root() {
     // Cusp root at an irrational point: closest f64 x to
     // pi leaves gap sqrt(ulp) ~ 1.5e-8.
     let roots = find_roots("sqrt(abs(sin(x)))", 0.0, 4.0);
-    assert_eq!(roots.len(), 1, "sqrt|sin x| roots: {roots:?}");
-    abs_close(roots[0], std::f64::consts::PI, 1e-12, "sqrt|sin x| root");
+    assert_eq!(roots.len(), 2, "sqrt|sin x| roots: {roots:?}");
+    abs_close(roots[1], std::f64::consts::PI, 1e-12, "sqrt|sin x| root");
 
     // Guards: near misses are not roots/touches.
     assert!(find_roots("sqrt(abs(x-0.3))+0.001", -1.0, 1.0).is_empty());
