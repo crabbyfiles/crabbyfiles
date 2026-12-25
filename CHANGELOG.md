@@ -6,6 +6,40 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 12:41 EST: correctness fixes
+
+- Core: Windows-normalized icon escapes no longer classify
+  as contained — `.. /icon.ico`, `.. ./icon.ico`, and
+  drive-relative `C:icon.ico` in a planted `desktop.ini`
+  now report as leaving the folder on the Properties and
+  agent surfaces, matching how Win32 actually resolves
+  them; ordinary names with trailing dots/spaces still
+  count as inside.
+- Browser: the HTTP/1.1 chunked decoder rejects hostile
+  framing instead of panicking — a chunk size near
+  `usize::MAX` overflowed the bounds check, non-CRLF
+  bytes after chunk data were skipped blindly, EOF after
+  the terminal chunk was accepted as complete, and
+  signed sizes (`+5`) parsed; valid extensions and
+  trailers still decode.
+- Mail (#912): an escaped quote/paren outside any
+  quoted-string or comment (`Maya \"Chen\" <…>`) is data,
+  not a construct opener, so one broken entry no longer
+  swallows every neighbour after it in the address list;
+  the broken entry itself stays refused.
+- Office: the last four Excel financial functions
+  implemented — `FVSCHEDULE`, `ISPMT`, `PDURATION`, and
+  `RRI` (were `#NAME?`), with Microsoft's documented
+  examples and error rules, array broadcasting, and
+  `_xlfn.`/`COM.MICROSOFT.` export spelling for the 2013
+  pair.
+- Shell: agent radio sets follow airplane suppression —
+  `bluetooth.enabled` on under airplane mode is refused
+  as an error instead of reporting success while apply
+  refused, and an explicit agent off clears a suppressed
+  stored Wi-Fi/Bluetooth preference so the radio cannot
+  silently resurrect when airplane mode ends.
+
 ### Chief cycle 2026-12-25 10:41 EST: correctness fixes
 
 - Core: a `.desktop` handler with a duplicate `[Desktop
