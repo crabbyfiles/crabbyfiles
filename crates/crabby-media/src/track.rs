@@ -1425,7 +1425,18 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// stated pair more than a full stop apart
 /// states two apertures (a zero ApertureValue
 /// is unknown; rounding inside the stop is
-/// not pinned here).
+/// not pinned here). ExposureTime and
+/// ShutterSpeedValue state the one exposure
+/// time shot at, in seconds and in APEX units
+/// (Tv = -log2(ExposureTime)), so a stated
+/// pair more than a full stop apart states
+/// two exposure times (a zero ShutterSpeed-
+/// Value is one second, not unknown).
+/// MaxApertureValue states the smallest
+/// F-number of the lens in APEX units, so an
+/// FNumber more than a full stop wider than
+/// it states shooting wider than that lens
+/// can reach (a zero value is unknown).
 /// FocalLength lies inside the focal range
 /// LensSpecification states (a zero bound is
 /// unknown), and FNumber never lies below the
@@ -1588,6 +1599,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut f_number: Option<(u32, u32)> = None;
         let mut lens_min_f_number: Option<(u32, u32)> = None;
         let mut lens_max_focal_min_f_number: Option<(u32, u32)> = None;
+        let mut exposure_time: Option<(u32, u32)> = None;
+        let mut shutter_speed_value: Option<(i32, i32)> = None;
         let (mut cell_width, mut cell_length) = (false, false);
         let mut thresholding_value: Option<u16> = None;
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
@@ -2685,7 +2698,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ycbcr_tag = true;
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 2)
                 }
-                0x829A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x829A => {
+                    // ExposureTime: the exposure time
+                    // the image was shot at, checked
+                    // below against a stated
+                    // ShutterSpeedValue.
+                    if ty == 5 && n == 1 {
+                        exposure_time = Some(rats(value)[0]);
+                    }
+                    ty == 5 && n == 1 && rats(value)[0].0 > 0
+                }
                 0x829D => {
                     // FNumber: the F-number the image
                     // was shot at, checked below
@@ -2725,11 +2747,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     sensitivity_type = (ty == 3 && n == 1).then(|| short1(value));
                     ty == 3 && n == 1 && short1(value) <= 7
                 }
-                0x9201 | 0x9203 | 0x9204 => ty == 10 && n == 1,
+                0x9201 => {
+                    // ShutterSpeedValue: the exposure
+                    // time in APEX units, checked
+                    // below against a stated
+                    // ExposureTime.
+                    if ty == 10 && n == 1 {
+                        let (num, den) = rats(value)[0];
+                        shutter_speed_value = Some((num as i32, den as i32));
+                    }
+                    ty == 10 && n == 1
+                }
+                0x9203 | 0x9204 => ty == 10 && n == 1,
                 0x9202 | 0x9205 => {
                     // ApertureValue / MaxApertureValue:
                     // APEX aperture values, checked
-                    // below against each other.
+                    // below against each other and a
+                    // stated FNumber.
                     if ty == 5 && n == 1 {
                         if tag == 0x9202 {
                             aperture_value = Some(rats(value)[0]);
@@ -3612,6 +3646,56 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 let stated = f64::from(aperture.0) / f64::from(aperture.1);
                 let exact = 2.0 * (f64::from(f_number.0) / f64::from(f_number.1)).log2();
                 if (stated - exact).abs() > 1.0 {
+                    return false;
+                }
+            }
+        }
+        // ExposureTime and ShutterSpeedValue state
+        // the one exposure time the image was shot
+        // at, ExposureTime in seconds and
+        // ShutterSpeedValue in APEX units,
+        // Tv = -log2(ExposureTime), so a stated
+        // pair more than a full stop apart (a
+        // whole APEX unit) states two exposure
+        // times for one shot. Either alone, the
+        // exact and rounded pairs, a pair within
+        // that stop, a zero ShutterSpeedValue
+        // beside a one-second exposure (zero APEX
+        // is one second, not unknown), and a
+        // negative value beside a longer exposure
+        // state as before; the rounding a camera
+        // states inside the stop is not pinned
+        // here.
+        if let (Some(exposure), Some(shutter)) = (exposure_time, shutter_speed_value) {
+            if exposure.0 > 0 && shutter.1 != 0 {
+                let stated = f64::from(shutter.0) / f64::from(shutter.1);
+                let exact = -(f64::from(exposure.0) / f64::from(exposure.1)).log2();
+                if (stated - exact).abs() > 1.0 {
+                    return false;
+                }
+            }
+        }
+        // MaxApertureValue states the smallest
+        // F-number of the lens in APEX units and
+        // FNumber the F-number the image was shot
+        // at, so an FNumber more than a full stop
+        // wider than that smallest F-number
+        // (2 * log2(F-number) more than a whole
+        // APEX unit below the stated maximum)
+        // states shooting wider than the lens the
+        // other tag describes can reach. Either
+        // alone, wide open at the maximum, stopped
+        // down from it, a nominal F-number beside
+        // its rounded maximum, a full stop wider
+        // but not past it, and a zero (unknown)
+        // MaxApertureValue state as before; the
+        // rounding a camera states inside the stop
+        // is not pinned here.
+        if let (Some(f_number), Some(widest)) = (f_number, max_aperture_value) {
+            if widest.0 > 0 {
+                let stated = f64::from(widest.0) / f64::from(widest.1);
+                let exact = 2.0 * (f64::from(f_number.0) / f64::from(f_number.1)).log2();
+                if exact < stated - 1.0 {
                     return false;
                 }
             }
