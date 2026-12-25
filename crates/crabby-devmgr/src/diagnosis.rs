@@ -67,12 +67,21 @@ fn driver_not_applicable(d: &Device) -> bool {
         )
 }
 
+/// Cap on a driver/manufacturer field treated as identity evidence.
+/// Longer values are absence, not proof: they would otherwise be
+/// copied verbatim into headlines, details and evidence rows.
+pub const CLEAN_FIELD_MAX_CHARS: usize = 512;
+
 /// A driver/manufacturer field is identity evidence only when it is
-/// exact, non-blank text: empty, padded, or format-spoofed values
-/// (proof143) are absence, never proof a driver is bound.
+/// exact, non-blank, bounded text: empty, padded, oversized, or
+/// format-spoofed values (proof143) are absence, never proof a
+/// driver is bound.
 fn clean_field(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| {
-        !s.is_empty() && s.trim() == *s && crate::sanitize_untrusted(s, s.chars().count()) == *s
+        !s.is_empty()
+            && s.chars().count() <= CLEAN_FIELD_MAX_CHARS
+            && s.trim() == *s
+            && crate::sanitize_untrusted(s, s.chars().count()) == *s
     })
 }
 
@@ -141,6 +150,20 @@ pub fn diagnose(d: &Device) -> Diagnosis {
                 },
                 vec!["No action needed.".into()],
             ),
+            // A CPU/firmware device reporting NoDriver is an
+            // enumeration inconsistency, not a fault: this class
+            // legitimately has no loadable driver (same verdict as
+            // Working above, downgraded to Info because the status
+            // itself disagrees with the device class).
+            Status::NoDriver if driver_not_applicable(d) => (
+                Severity::Info,
+                "No driver needed; status is inconsistent".into(),
+                "This device class runs without a loadable driver, so the reported no-driver status is an enumeration artifact, not evidence of a fault.".into(),
+                vec![
+                    "No driver action is needed.".into(),
+                    "Refresh / scan for hardware changes if the status persists.".into(),
+                ],
+            ),
             Status::NoDriver => (
                 Severity::Problem,
                 "No driver bound".into(),
@@ -171,15 +194,27 @@ pub fn diagnose(d: &Device) -> Diagnosis {
                 ],
             ),
         };
-    // A working device with no manufacturer of record is only an
-    // informational gap; never upgrade it to a problem.
-    let severity = if severity == Severity::Ok
-        && !driver_not_applicable(d)
-        && (clean_field(&d.manufacturer).is_none() || clean_field(&d.driver).is_none())
-    {
-        Severity::Info
+    // A working device with missing manufacturer/driver evidence is
+    // only an informational gap; never upgrade it to a problem, but
+    // the headline must disclose the gap instead of an unqualified
+    // "Working properly".
+    let mut missing: Vec<&str> = Vec::new();
+    if !driver_not_applicable(d) {
+        if clean_field(&d.manufacturer).is_none() {
+            missing.push("manufacturer");
+        }
+        if clean_field(&d.driver).is_none() {
+            missing.push("driver");
+        }
+    }
+    let (severity, headline, detail) = if severity == Severity::Ok && !missing.is_empty() {
+        (
+            Severity::Info,
+            format!("Working, but {} evidence is missing", missing.join(" and ")),
+            format!("{detail} Missing evidence: {}.", missing.join(", ")),
+        )
     } else {
-        severity
+        (severity, headline, detail)
     };
     Diagnosis {
         severity,
@@ -191,9 +226,15 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     }
 }
 
+/// Cap on `HealthSummary::attention_ids` (counts stay exact; only
+/// the id list is truncated, problems first).
+pub const ATTENTION_IDS_CAP: usize = 128;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HealthSummary {
-    /// Unix seconds when this summary was computed (0 = unknown).
+    /// Unix seconds when the devices were enumerated, if the
+    /// caller stamped it (0 = unknown; `health_summary` never
+    /// stamps it, since the slice age is unknown to it).
     pub captured_at: i64,
     pub total: usize,
     pub ok: usize,
@@ -201,6 +242,7 @@ pub struct HealthSummary {
     pub warning: usize,
     pub problem: usize,
     /// Ids needing attention, problems first, then warnings.
+    /// Sanitized, deduplicated and capped at [`ATTENTION_IDS_CAP`].
     pub attention_ids: Vec<String>,
 }
 
@@ -218,13 +260,21 @@ impl HealthSummary {
         if self.warning > 0 {
             return format!("{} device(s) need attention", self.warning);
         }
+        if self.info > 0 {
+            return format!("{} device(s) working with incomplete evidence", self.info);
+        }
         "All enumerated devices are working".into()
     }
 }
 
 pub fn health_summary(devices: &[Device]) -> HealthSummary {
+    // Freshness honesty: this function receives a device slice of
+    // unknown age, so it must not stamp `captured_at` with "now" --
+    // an old slice would read as freshly captured. `captured_at`
+    // stays 0 (unknown; `freshness_label` says so) and a caller that
+    // knows the enumeration time may stamp the returned summary.
     let mut s = HealthSummary {
-        captured_at: crate::now_unix_secs(),
+        captured_at: 0,
         total: devices.len(),
         ..Default::default()
     };
@@ -245,7 +295,21 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     }
     // Problems first; stable within a severity (enumeration order).
     attention.sort_by(|a, b| b.0.cmp(&a.0));
-    s.attention_ids = attention.into_iter().map(|(_, id)| id).collect();
+    // Ids are untrusted enumeration text: sanitize, drop empties,
+    // dedupe (keeping the highest-severity occurrence, which sorts
+    // first) and cap the list. Counts above remain exact.
+    let mut seen: Vec<String> = Vec::new();
+    for (_, id) in attention {
+        let id = crate::sanitize_untrusted(&id, 256);
+        if id.is_empty() || seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if seen.len() >= ATTENTION_IDS_CAP {
+            break;
+        }
+    }
+    s.attention_ids = seen;
     s
 }
 
@@ -313,10 +377,14 @@ mod tests {
 
     #[test]
     fn health_summary_counts_and_orders_attention() {
+        let mut disabled = dev(Status::Disabled, Category::Usb, Some("usbhid"));
+        disabled.id = "usb:1-2".into();
+        let mut display = dev(Status::NoDriver, Category::Display, None);
+        display.id = "pci:0000:01:00.0".into();
         let devices = vec![
             dev(Status::Working, Category::Network, Some("e1000e")),
-            dev(Status::Disabled, Category::Usb, Some("usbhid")),
-            dev(Status::NoDriver, Category::Display, None),
+            disabled,
+            display,
         ];
         let s = health_summary(&devices);
         assert_eq!((s.total, s.ok, s.warning, s.problem), (3, 1, 1, 1));
@@ -362,5 +430,145 @@ mod proof143_tests {
             diagnose(&dev(Some("xe"), Some("Acme"))).severity,
             Severity::Ok
         );
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+
+    fn dev(status: Status, category: Category, bus: &str, driver: Option<&str>) -> Device {
+        Device {
+            id: "pci:0000:00:03.0".into(),
+            name: "Test device".into(),
+            category,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: driver.map(str::to_string),
+            bus: bus.into(),
+            location: "PCI bus 0".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn no_driver_cpu_and_firmware_are_info_not_problem() {
+        for (cat, bus) in [
+            (Category::Processors, "cpu"),
+            (Category::Firmware, "dmi"),
+            (Category::Firmware, "acpi"),
+        ] {
+            let d = diagnose(&dev(Status::NoDriver, cat, bus, None));
+            assert_eq!(d.severity, Severity::Info, "{cat:?}/{bus}");
+            assert_eq!(d.driver_update.state, DriverUpdateState::NotApplicable);
+            assert!(d.headline.contains("No driver needed"), "{}", d.headline);
+        }
+        // Same categories on a bus that does bind drivers stay problems.
+        let d = diagnose(&dev(Status::NoDriver, Category::Firmware, "pci", None));
+        assert_eq!(d.severity, Severity::Problem);
+        assert_eq!(d.driver_update.state, DriverUpdateState::NotAvailable);
+    }
+
+    #[test]
+    fn info_headline_discloses_missing_evidence() {
+        let mut d = dev(Status::Working, Category::Storage, "pci", Some("nvme"));
+        d.manufacturer = None;
+        let diag = diagnose(&d);
+        assert_eq!(diag.severity, Severity::Info);
+        assert!(diag.headline.contains("manufacturer"), "{}", diag.headline);
+        assert!(diag.headline.contains("missing"), "{}", diag.headline);
+        assert_ne!(diag.headline, "Working properly");
+
+        let d = dev(Status::Working, Category::Network, "pci", None);
+        let diag = diagnose(&d);
+        assert_eq!(diag.severity, Severity::Info);
+        assert!(diag.headline.contains("driver"), "{}", diag.headline);
+
+        let mut d = dev(Status::Working, Category::Network, "pci", None);
+        d.manufacturer = None;
+        let diag = diagnose(&d);
+        assert!(
+            diag.headline.contains("manufacturer and driver"),
+            "{}",
+            diag.headline
+        );
+    }
+
+    #[test]
+    fn oversized_driver_or_manufacturer_is_not_evidence() {
+        let long = "x".repeat(CLEAN_FIELD_MAX_CHARS + 1);
+        let d = diagnose(&dev(Status::Working, Category::Display, "pci", Some(&long)));
+        assert_eq!(d.severity, Severity::Info);
+        assert!(!d.detail.contains(&long));
+        assert!(d.evidence.iter().all(|e| e.chars().count() <= 600));
+
+        let mut d = dev(Status::Working, Category::Display, "pci", Some("xe"));
+        d.manufacturer = Some(long);
+        assert_eq!(diagnose(&d).severity, Severity::Info);
+
+        // Exactly at the cap is still evidence.
+        let at_cap = "y".repeat(CLEAN_FIELD_MAX_CHARS);
+        let d = diagnose(&dev(
+            Status::Working,
+            Category::Display,
+            "pci",
+            Some(&at_cap),
+        ));
+        assert_eq!(d.severity, Severity::Ok);
+    }
+
+    #[test]
+    fn health_headline_discloses_info_only_evidence_gaps() {
+        let mut d = dev(Status::Working, Category::Storage, "pci", Some("nvme"));
+        d.manufacturer = None;
+        let s = health_summary(&[d]);
+        assert_eq!(s.info, 1);
+        assert!(
+            s.headline().contains("incomplete evidence"),
+            "{}",
+            s.headline()
+        );
+    }
+
+    #[test]
+    fn health_summary_does_not_stamp_freshness() {
+        let devices = vec![dev(
+            Status::Working,
+            Category::Network,
+            "pci",
+            Some("e1000e"),
+        )];
+        let s = health_summary(&devices);
+        assert_eq!(s.captured_at, 0);
+        assert_eq!(
+            s.freshness_label(crate::now_unix_secs(), 60),
+            "capture time unknown"
+        );
+    }
+
+    #[test]
+    fn attention_ids_sanitized_deduped_and_capped() {
+        let mut dup = dev(Status::NoDriver, Category::Display, "pci", None);
+        dup.id = "pci:\u{1b}[31mevil\n".into();
+        let mut dup_warn = dev(Status::Disabled, Category::Usb, "usb", Some("usbhid"));
+        dup_warn.id = dup.id.clone();
+        let mut blank = dev(Status::NoDriver, Category::Display, "pci", None);
+        blank.id = "\u{1b}\n".into();
+        let s = health_summary(&[dup_warn, dup, blank]);
+        assert_eq!(s.attention_ids.len(), 1);
+        assert!(!s.attention_ids[0].contains('\u{1b}'));
+        assert!(!s.attention_ids[0].contains('\n'));
+
+        let many: Vec<Device> = (0..ATTENTION_IDS_CAP + 50)
+            .map(|i| {
+                let mut d = dev(Status::NoDriver, Category::Display, "pci", None);
+                d.id = format!("pci:{i}");
+                d
+            })
+            .collect();
+        let s = health_summary(&many);
+        assert_eq!(s.problem, ATTENTION_IDS_CAP + 50);
+        assert_eq!(s.attention_ids.len(), ATTENTION_IDS_CAP);
     }
 }
