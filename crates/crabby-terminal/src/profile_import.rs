@@ -1238,11 +1238,53 @@ fn toml_string_array(value: &str) -> Option<Vec<String>> {
 /// inside a string value, importing a command the table did
 /// not declare (proof round 9). Duplicate keys refuse.
 fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> {
-    let inner = table
-        .trim()
-        .strip_prefix('{')
-        .and_then(|t| t.strip_suffix('}'))
-        .ok_or("malformed")?;
+    // Find the matching closing brace quote/depth-aware
+    // (proof32): a trailing comment is valid TOML every
+    // other alacritty form accepts, but trailing garbage
+    // still refuses, and `#`/`}` inside a string value
+    // is neither comment nor brace.
+    let table = table.trim();
+    if !table.starts_with('{') {
+        return Err("malformed");
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut close = None;
+    for (i, c) in table.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth -= 1;
+                    if depth == 0 && c == '}' {
+                        close = Some(i);
+                        break;
+                    }
+                    if depth < 0 {
+                        return Err("malformed");
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    let close = close.ok_or("malformed")?;
+    let rest = table[close + 1..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return Err("malformed");
+    }
+    let inner = &table[1..close];
     // Split entries on top-level commas (outside strings and
     // nested arrays/tables).
     let mut entries: Vec<String> = Vec::new();
@@ -1287,10 +1329,17 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
     }
     entries.push(cur);
     let mut found: Option<String> = None;
+    let mut seen_keys: Vec<String> = Vec::new();
     for entry in entries {
         let entry = entry.trim();
         if entry.is_empty() {
-            continue;
+            // An empty table has one empty entry; any
+            // other empty entry (leading/double/trailing
+            // comma) is not TOML (proof32).
+            if inner.trim().is_empty() {
+                continue;
+            }
+            return Err("malformed");
         }
         let (raw_key, value) = entry.split_once('=').ok_or("malformed")?;
         // Bare or quoted key, exactly this key.
@@ -1304,11 +1353,15 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
                     .and_then(|k| k.strip_suffix('\''))
             })
             .unwrap_or(raw_key);
+        // Duplicate keys refuse for every key, not only
+        // the queried one (proof32): a duplicate is a
+        // TOML error alacritty itself cannot load.
+        if seen_keys.iter().any(|k| k == entry_key) {
+            return Err("duplicate");
+        }
+        seen_keys.push(entry_key.to_string());
         if entry_key != key {
             continue;
-        }
-        if found.is_some() {
-            return Err("duplicate");
         }
         found = Some(value.trim().to_string());
     }

@@ -357,10 +357,19 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
             "inline" => {
                 image.inline = parse_bool01(value, key)?;
             }
-            // Unknown keys are ignored (forward compatibility),
-            // but a flood of them is not: args are already
-            // bounded by the payload cap.
-            _ => {}
+            // Unknown keys are ignored (forward
+            // compatibility), but their values are bounded
+            // like known keys' (proof32): empty or
+            // unbounded unknown values made the arg caps
+            // meaningless as an examined bound.
+            _ => {
+                if value.is_empty() || value.len() > 1024 {
+                    return Err(format!(
+                        "bad unknown OSC 1337 argument value ({} bytes)",
+                        value.len()
+                    ));
+                }
+            }
         }
     }
     if !data.is_empty() {

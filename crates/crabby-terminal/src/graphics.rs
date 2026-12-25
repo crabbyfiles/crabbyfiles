@@ -1296,6 +1296,20 @@ fn validate_kitty_operands(
 /// error code (`EINVAL:…`, `ENOSPC:…`, `ENOENT:…`). Honours
 /// the `q=` quiet level: `None` means send nothing.
 pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) -> Option<Vec<u8>> {
+    // Forged operands refuse (proof32): the response
+    // minter revalidated only quiet/id, so it minted OK
+    // for commands the parser, assembler and store all
+    // refuse (delete spec on a query, unknown delete,
+    // payload on a put, a continuation naming an id).
+    // None, not an EINVAL reply, like forged quiet.
+    if validate_kitty_operands(cmd, &std::collections::HashSet::new()).is_err()
+        || (cmd.action == KittyAction::Delete && cmd.delete.is_none())
+        || (cmd.delete.is_none() && cmd.delete_frees)
+        || (matches!(cmd.delete, Some(KittyDelete::All)) && cmd.delete_frees)
+        || (matches!(cmd.delete, Some(KittyDelete::AllFree)) && !cmd.delete_frees)
+    {
+        return None;
+    }
     // Forged quiet past the parser's domain refuses
     // (proof 16 supplement: it fell through to
     // "reply always", fail-open).

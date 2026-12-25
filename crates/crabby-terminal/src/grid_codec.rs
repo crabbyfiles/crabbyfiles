@@ -229,6 +229,55 @@ impl Grid {
                     }
                     continue;
                 }
+                // C1 introducers (proof32): vt::scan treats
+                // 0x90/0x98/0x9B/0x9D/0x9E/0x9F as
+                // DCS/SOS/CSI/OSC/PM/APC, so their payloads
+                // must not print as cells either. Same
+                // examined cap and abort rules as the ESC
+                // forms above; BEL terminates OSC only.
+                if matches!(
+                    ch,
+                    '\u{90}' | '\u{98}' | '\u{9b}' | '\u{9d}' | '\u{9e}' | '\u{9f}'
+                ) {
+                    let mut examined = 0usize;
+                    let mut terminated = false;
+                    for c in chars.by_ref().take(8192) {
+                        examined += 1;
+                        if ch == '\u{9b}' {
+                            if c == '\x1b' {
+                                pending = Some(c);
+                                terminated = true;
+                                break;
+                            }
+                            if c == '\x18' || c == '\x1a' || ('\x40'..='\x7e').contains(&c) {
+                                terminated = true;
+                                break;
+                            }
+                        } else {
+                            if (c == '\x07' && ch == '\u{9d}') || c == '\u{9c}' {
+                                terminated = true;
+                                break;
+                            }
+                            if c == '\x18' || c == '\x1a' {
+                                terminated = true;
+                                break;
+                            }
+                            if c == '\x1b' {
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                } else {
+                                    pending = Some(c);
+                                }
+                                terminated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !terminated && examined >= 8192 {
+                        break 'row;
+                    }
+                    continue;
+                }
                 grid.cells[y * cols + x] = Cell::new(ch, 0);
                 x += 1;
             }

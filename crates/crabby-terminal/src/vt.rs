@@ -420,7 +420,7 @@ impl Sequence {
                     || (inter.is_empty() && fin == Some(b'u') && self.private_marker.is_none())
                     || (inter.is_empty()
                         && matches!(fin, Some(b's' | b'r'))
-                        && self.private_marker != Some(b'?'))
+                        && self.private_marker.is_none())
                     || (inter == b"$"
                         && matches!(fin, Some(b'x' | b'v' | b'z' | b'{' | b't'))
                         && self.private_marker.is_none())
@@ -470,7 +470,13 @@ impl Sequence {
                 }
             }
             SequenceKind::Window => {
-                self.osc_command.is_none() && inter.is_empty() && fin == Some(b't')
+                // Window is plain CSI only (proof32): a
+                // private marker makes it a different
+                // function, like Edit s/r above.
+                self.osc_command.is_none()
+                    && inter.is_empty()
+                    && fin == Some(b't')
+                    && self.private_marker.is_none()
             }
             SequenceKind::HostCommand => {
                 if self.osc_command.is_some() {
@@ -645,6 +651,21 @@ impl Sequence {
         if !filtered[start..end]
             .iter()
             .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+        {
+            return Vec::new();
+        }
+        // Reclassify the actual bytes (proof32, the
+        // string_payload pattern): shape checks alone let
+        // a non-DECTST `y` relabelled HostCommand, a
+        // private `t` relabelled Window, CSI `c`
+        // relabelled HostCommand and CSI `Z` relabelled
+        // Query hand out parameters under the forged kind.
+        if classify_csi(
+            marker,
+            &filtered[start..end],
+            &self.intermediates,
+            final_byte,
+        ) != self.kind
         {
             return Vec::new();
         }

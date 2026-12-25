@@ -205,6 +205,12 @@ pub struct PlaybackPlan {
 }
 
 fn parse_resize(data: &str) -> Option<(u32, u32)> {
+    // Length-guard first (proof32): the longest canonical
+    // form is `1024x1024`; scanning an unbounded resize
+    // string whole was the audit's own flood.
+    if data.len() > 9 {
+        return None;
+    }
     // Canonical `COLSxROWS` only: `+80x24`, `080x24` and
     // spaced spellings are not asciicast resize data
     // (proof 13).
@@ -270,16 +276,26 @@ impl PlaybackPlan {
         let mut audit = SafetyAudit::default();
         let mut truncated = events.len() > MAX_EVENTS;
         let mut kept: Vec<CastEvent> = Vec::with_capacity(events.len().min(MAX_EVENTS));
-        let mut last_time = 0u64;
+        let mut seen_max_time = 0u64;
         let mut retained_bytes = 0usize;
         // Aggregate audit-scan budget (proof 20): per-event
         // caps alone let dropped payload be VT-scanned
         // without bound (200k events x 1 MiB).
         let mut audit_scan_bytes = 0usize;
         for event in events.iter().take(MAX_EVENTS) {
-            if event.time_ms < last_time {
+            // Time audit for every event before any drop
+            // (proof32): over-duration was counted only
+            // after the oversized drop, and dropped events
+            // did not advance the out-of-order watermark,
+            // so the hostile events were the unaudited
+            // ones.
+            if event.time_ms < seen_max_time {
                 audit.out_of_order += 1;
             }
+            if event.time_ms > MAX_DURATION_MS {
+                audit.over_duration += 1;
+            }
+            seen_max_time = seen_max_time.max(event.time_ms);
             // Audit before any drop (proof 17): oversized
             // and over-duration events are exactly the
             // hostile ones, and they were undercounted.
@@ -330,9 +346,9 @@ impl PlaybackPlan {
             }
             if event.time_ms > MAX_DURATION_MS {
                 // A dropped event is truncation, like every
-                // other drop path (proof25).
+                // other drop path (proof25). Counted in
+                // the time audit above.
                 truncated = true;
-                audit.over_duration += 1;
                 audit.dropped_events += 1;
                 continue;
             }
@@ -342,7 +358,6 @@ impl PlaybackPlan {
                 continue;
             }
             retained_bytes += event.data.len();
-            last_time = last_time.max(event.time_ms);
             kept.push(event.clone());
         }
         if events.len() > MAX_EVENTS {
@@ -353,6 +368,15 @@ impl PlaybackPlan {
             // counts are cheap; only output payloads are
             // unaudited.
             for event in &events[MAX_EVENTS..] {
+                // Excess events get the time audit too
+                // (proof32), not only the by-kind audit.
+                if event.time_ms < seen_max_time {
+                    audit.out_of_order += 1;
+                }
+                if event.time_ms > MAX_DURATION_MS {
+                    audit.over_duration += 1;
+                }
+                seen_max_time = seen_max_time.max(event.time_ms);
                 audit.dropped_events += 1;
                 match event.kind {
                     EventKind::Input => {
