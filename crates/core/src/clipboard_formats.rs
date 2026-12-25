@@ -575,9 +575,14 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// character data, comments / processing instructions are not
 /// markup anywhere in the scan, a DOCTYPE internal subset is
 /// stepped over whole, and markup nested inside any other element
-/// is not an entry or entry list. Raw CR/CRLF line endings are
-/// normalized to LF before the scan (XML 2.11, applying to
-/// character data, CDATA, and entity values alike); a CR spelled
+/// is not an entry or entry list. Markup outside its legal
+/// position is not harvested either: the top array sits directly
+/// inside the document's one `<plist>` root, and entity
+/// declarations count only in the one prolog DOCTYPE's subset,
+/// outside any conditional/CDATA section spelled there. Raw
+/// CR/CRLF line endings are normalized to LF before the scan
+/// (XML 2.11, applying to character data, CDATA, and entity
+/// values alike); a CR spelled
 /// `&#13;` is character data and stays a CR.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
@@ -600,13 +605,19 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     // than substring-matching `<array`, so a fake array spelled
     // inside a comment, processing instruction, or CDATA section
     // before the real one does not become the entry list. It
-    // also tracks the open-element stack: only an `<array>` at
-    // plist level (no open element, or directly inside
-    // `<plist>`) is the top array, so an array nested in a dict
-    // value or spelled inside a `<string>` before the real one
-    // is stepped over with its subtree instead of shadowing it.
+    // also tracks the open-element stack: only an `<array>`
+    // directly inside the document's one `<plist>` root is the
+    // top array, so an array nested in a dict value or spelled
+    // inside a `<string>` before the real one is stepped over
+    // with its subtree instead of shadowing it, and a bare
+    // `<array>` (a `<plist>` spelled only in a comment, an
+    // array after the root closed, a second root) is trailing
+    // junk, not a filename list.
     let mut search = text;
     let mut open: Vec<&str> = Vec::new();
+    let mut seen_doctype = false;
+    let mut seen_root = false;
+    let mut root_closed = false;
     // General internal entities declared in a DOCTYPE internal
     // subset, collected as the declaration is stepped over so
     // string entries can expand them (`&dir;/a.txt`).
@@ -631,7 +642,8 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         if let Some(after_name) = search.strip_prefix("<array") {
             // `<arrayx>` is a different element, not the top array.
             if after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n'])
-                && (open.is_empty() || open == ["plist"])
+                && open == ["plist"]
+                && !root_closed
             {
                 let tag_end = plist_tag_end(after_name)?;
                 if after_name[..tag_end].trim_end().ends_with('/') {
@@ -646,11 +658,21 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         // fake `<array>` after a `>` inside a subset comment)
         // cannot become the entry list. Internal entity
         // declarations in the subset are collected on the way
-        // past for expansion in string entries.
+        // past for expansion in string entries — but only from
+        // the one DOCTYPE a document may carry, in the prolog
+        // before the root: a DOCTYPE spelled inside the root
+        // (or a second one) declares nothing in a conforming
+        // reader, so its entities stay unexpanded rather than
+        // supplying a directory prefix the document never
+        // legally declared. It is still stepped over whole so
+        // its subset cannot desync the scan.
         if let Some(after_name) = search.strip_prefix("<!DOCTYPE") {
             if after_name.starts_with([' ', '\t', '\r', '\n']) {
                 let end = plist_doctype_end(search)?;
-                parse_plist_entities(&search[..=end], &mut entities, &mut entities_seen);
+                if !seen_doctype && !seen_root && open.is_empty() {
+                    parse_plist_entities(&search[..=end], &mut entities, &mut entities_seen);
+                }
+                seen_doctype = true;
                 search = &search[end + 1..];
                 continue;
             }
@@ -663,11 +685,31 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
         // with no matching open is ignored.
         let gt = plist_tag_end(search)?;
         let (closing, name) = plist_tag_name(search);
+        let self_closing = !closing && search[..gt].trim_end().ends_with('/');
+        if !seen_root && open.is_empty() && !closing && !name.is_empty() {
+            // The first element is the root, and a filenames
+            // plist's root is `<plist>`: anything else (a bare
+            // `<array>`, a wrapper element, junk before the
+            // plist) is not this payload, however a `<plist>`
+            // may be spelled later in the text.
+            if name != "plist" {
+                return None;
+            }
+            seen_root = true;
+            root_closed = self_closing;
+        }
         if closing {
             if let Some(pos) = open.iter().rposition(|&n| n == name) {
                 open.truncate(pos);
             }
-        } else if !name.is_empty() && !search[..gt].trim_end().ends_with('/') {
+            // A close that empties the stack closed the root
+            // (directly, or resyncing past unclosed elements
+            // inside it): no array after it is the top array,
+            // in a second root or otherwise.
+            if seen_root && open.is_empty() {
+                root_closed = true;
+            }
+        } else if !name.is_empty() && !self_closing {
             open.push(name);
         }
         search = &search[gt + 1..];
@@ -862,6 +904,40 @@ fn plist_string_content<'a>(
     }
 }
 
+/// Byte length of the `<![ ... ]]>` section `rest` opens (a
+/// conditional section or a CDATA section spelled in a DOCTYPE
+/// subset), nested sections included, or `None` when it never
+/// closes. Neither belongs in an internal subset — conditional
+/// sections exist only in an external subset, and an IGNORE
+/// section's contents are excluded even there — so a section
+/// spelled in the subset is stepped over whole: declarations
+/// inside it declare nothing, and its `]]>` must not be read
+/// as closing the subset (which would end the DOCTYPE skip
+/// early and drop every real declaration after it).
+fn plist_bracket_section_len(rest: &str) -> Option<usize> {
+    debug_assert!(rest.starts_with("<!["));
+    let mut depth = 1usize;
+    let mut pos = "<![".len();
+    loop {
+        let tail = &rest[pos..];
+        let open = tail.find("<![");
+        let close = tail.find("]]>")?;
+        match open {
+            Some(open) if open < close => {
+                depth += 1;
+                pos += open + "<![".len();
+            }
+            _ => {
+                depth -= 1;
+                pos += close + "]]>".len();
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+}
+
 /// Index of the `>` ending the DOCTYPE declaration `rest`
 /// opens. The declaration may carry a bracketed internal subset
 /// (`<!DOCTYPE plist [ ... ]>`) holding comments, processing
@@ -894,6 +970,10 @@ fn plist_doctype_end(rest: &str) -> Option<usize> {
             }
             if let Some(after) = rest[i..].strip_prefix("<?") {
                 i += "<?".len() + after.find("?>")? + "?>".len();
+                continue;
+            }
+            if rest[i..].starts_with("<![") {
+                i += plist_bracket_section_len(&rest[i..])?;
                 continue;
             }
         }
@@ -1099,8 +1179,10 @@ fn expand_char_refs(value: &str) -> String {
 /// external entities (`SYSTEM`/`PUBLIC`) are marked seen and
 /// never stored or fetched, parameter entities (`<!ENTITY %`)
 /// are a separate namespace and ignored, and a declaration
-/// spelled inside a subset comment, processing instruction, or
-/// quoted literal declares nothing. A raw `<` in a value would
+/// spelled inside a subset comment, processing instruction,
+/// quoted literal, or `<![ ... ]]>` section (conditional
+/// sections belong only in an external subset, CDATA only in
+/// content) declares nothing. A raw `<` in a value would
 /// be markup when included, not filename text, so such an
 /// entity is not stored either; a `<` spelled `&lt;` or as a
 /// character reference (`&#60;`, how XML itself declares
@@ -1120,6 +1202,18 @@ fn parse_plist_entities(
                 continue;
             }
             Some(None) => {}
+        }
+        // A `<![ ... ]]>` section in the subset is stepped
+        // over whole: a declaration spelled inside one (an
+        // IGNORE section's contents above all) declares
+        // nothing, and the real declarations after it still
+        // count.
+        if rest.starts_with("<![") {
+            match plist_bracket_section_len(rest) {
+                Some(len) => rest = &rest[len..],
+                None => return,
+            }
+            continue;
         }
         // A quoted literal elsewhere in the subset (an ATTLIST
         // default, a notation identifier) is data: an entity
@@ -2202,6 +2296,70 @@ mod tests {
         );
         let parsed = decode_mac_filenames_plist(&encoded).unwrap();
         assert_eq!(parsed.paths, src);
+    }
+
+    #[test]
+    fn seeded_mac_plist_markup_outside_its_legal_position_is_not_harvested() {
+        // The top array is the `<array>` directly inside the
+        // document's one `<plist>` root, and entity declarations
+        // only count in that document's one DOCTYPE, in the
+        // prolog before the root. Markup spelled outside its
+        // legal position is not a filename list or a declaration
+        // in any conforming reader: a `<plist>` spelled only in
+        // a comment does not make a bare `<array>` a plist, an
+        // array after a self-closed or already-closed root (or
+        // in a second root) is trailing junk, a DOCTYPE inside
+        // the root declares nothing, and a declaration inside a
+        // conditional section in the internal subset (conditional
+        // sections exist only in an external subset; an IGNORE
+        // section's contents are excluded even there) or inside
+        // a CDATA section spelled in the subset declares nothing
+        // either. Harvesting any of these pastes files — or
+        // expands a directory prefix — the sender's document
+        // never actually listed or declared, and stepping over
+        // a conditional section at its `]]>` as if it closed
+        // the DOCTYPE also drops the real declaration after it.
+        for text in [
+            "<!-- <plist> --><array><string>/evil.txt</string></array>",
+            "<plist version=\"1.0\"/><array><string>/evil.txt</string></array>",
+            "<plist version=\"1.0\"></plist>\
+             <plist version=\"1.0\"><array><string>/evil.txt</string></array></plist>",
+            "<foo/><plist version=\"1.0\"><array><string>/evil.txt</string></array></plist>",
+        ] {
+            assert!(
+                decode_mac_filenames_plist(text).is_none(),
+                "got {:?} for {text:?}",
+                decode_mac_filenames_plist(text).map(|p| p.paths)
+            );
+        }
+        let text = "<plist version=\"1.0\">\
+                    <!DOCTYPE plist [<!ENTITY dir \"/evil\">]>\
+                    <array><string>&dir;/a.txt</string>\
+                    <string>/real.txt</string></array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<!DOCTYPE plist [\
+                    <![IGNORE[ <!ENTITY dir \"/evil\"> ]]>\
+                    <![CDATA[ <!ENTITY cdata \"/evil\"> ]]>\
+                    <!ENTITY real \"/tmp\">\
+                    ]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&cdata;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&cdata;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
     }
 
     #[test]
