@@ -738,7 +738,10 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 /// duplicate `Path=`/`DeletionDate=` keys (last-wins would let a
 /// second line silently retarget restore), invalid UTF-8,
 /// invalid percent escapes, a decoded path with control
-/// characters (NUL/newline injection) or `..` components, and
+/// characters (NUL/newline injection), `..` components (or the
+/// Windows-normalized spellings `.. ` / `.. .`, which Win32
+/// strips to the parent directory), a double-separator UNC
+/// opening (`//host/share` and its mixed/backslash forms), and
 /// relative/root original paths are all refused. Unknown keys
 /// are ignored (the spec is extensible); a missing date stays
 /// undated rather than invented. Keys only bind inside the
@@ -786,11 +789,34 @@ fn parse_trashinfo(bytes: &[u8]) -> Option<(PathBuf, String)> {
     // crafted info file would make restore write to a
     // caller-relative (or whole-filesystem) location, and a
     // `..` component retargets it away from the recorded place.
+    // Win32 strips trailing dots/spaces from each component, so
+    // an all-dots/spaces component with at least two dots
+    // (`.. `, `.. .`) also resolves as the parent directory
+    // there even though it is not spelled `..` (the same rule
+    // `folder_custom::classify_icon_path` applies); a single
+    // dot is the current directory and an ordinary name ending
+    // in a dot or space (`my folder.`) stays a level inside.
+    // A decoded path opening with two separators (`//host/`,
+    // `/\host/`, `\\host\`, however percent-spelled) is a UNC
+    // remote-host form on Windows and implementation-defined
+    // on POSIX: refuse rather than let restore write to a
+    // network share or guess which reader's meaning wins
+    // (parity with the file-URL readers).
+    let raw = os_str_bytes(original.as_os_str());
+    if raw.len() >= 2 && matches!(raw[0], b'/' | b'\\') && matches!(raw[1], b'/' | b'\\') {
+        return None;
+    }
     if !original.is_absolute()
         || original.file_name().is_none()
-        || original
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || original.components().any(|c| match c {
+            std::path::Component::ParentDir => true,
+            std::path::Component::Normal(part) => {
+                let part = os_str_bytes(part);
+                part.iter().all(|b| matches!(b, b'.' | b' '))
+                    && part.iter().filter(|b| **b == b'.').count() >= 2
+            }
+            _ => false,
+        })
     {
         return None;
     }
@@ -1122,6 +1148,85 @@ mod tests {
             assert!(trash.restore("item").is_err(), "case {tag}");
             // Payload survives for manual rescue / health purge.
             assert!(base.join("Trash/files/item").exists(), "case {tag}");
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn trashinfo_windows_normalized_parent_and_unc_paths_do_not_list() {
+        // The info file decides where restore writes. A literal
+        // `..` component is refused, but Win32 also strips
+        // trailing dots/spaces from each component, so a decoded
+        // `.. ` / `.. .` component resolves as the parent
+        // directory there and retargets the restore away from
+        // the recorded place. Likewise a decoded path opening
+        // with two separators (`//host/share`, `/\host/share`,
+        // `\\host\share`) is a UNC remote-host form on Windows,
+        // however it was percent-spelled. Neither may list as a
+        // restore target (the same refusals the file-URL and
+        // icon-path readers already make).
+        #[cfg(not(windows))]
+        let abs = "/tmp";
+        #[cfg(windows)]
+        let abs = "C:/tmp";
+        let refused: Vec<(&str, String)> = vec![
+            (
+                "dotdot-space",
+                format!("[Trash Info]\nPath={abs}/foo/..%20/..%20/evil.txt\n"),
+            ),
+            (
+                "dotdot-space-dot",
+                format!("[Trash Info]\nPath={abs}/foo/..%20./evil.txt\n"),
+            ),
+            (
+                "dotdot-space-final",
+                format!("[Trash Info]\nPath={abs}/foo/..%20\n"),
+            ),
+            (
+                "unc-slashes",
+                "[Trash Info]\nPath=//evil/share/file.txt\n".to_string(),
+            ),
+            (
+                "unc-mixed",
+                "[Trash Info]\nPath=/%5Cevil/share/file.txt\n".to_string(),
+            ),
+            (
+                "unc-backslashes",
+                "[Trash Info]\nPath=%5C%5Cevil%5Cshare%5Cfile.txt\n".to_string(),
+            ),
+        ];
+        for (tag, info) in refused {
+            let base = temp_dir(&format!("winpath-{tag}"));
+            let trash = Trash::at(base.join("Trash"));
+            fs::create_dir_all(base.join("Trash/info")).unwrap();
+            fs::create_dir_all(base.join("Trash/files")).unwrap();
+            fs::write(base.join("Trash/info/item.trashinfo"), &info).unwrap();
+            fs::write(base.join("Trash/files/item"), b"payload").unwrap();
+            assert!(trash.list().unwrap().is_empty(), "case {tag} must not list");
+            assert!(trash.restore("item").is_err(), "case {tag}");
+            assert!(base.join("Trash/files/item").exists(), "case {tag}");
+            let _ = fs::remove_dir_all(&base);
+        }
+        // Ordinary names that merely contain dots or end in one
+        // still list: only an all-dots/spaces component with at
+        // least two dots is a Windows parent spelling.
+        for (tag, path) in [
+            ("dotfile-dir", format!("{abs}/..hidden/file.txt")),
+            ("dots-inside", format!("{abs}/a..b/file.txt")),
+            ("trailing-dot-dir", format!("{abs}/my%20folder./file.txt")),
+            ("single-dot-space", format!("{abs}/.%20/file.txt")),
+        ] {
+            let base = temp_dir(&format!("winpath-ok-{tag}"));
+            let trash = Trash::at(base.join("Trash"));
+            fs::create_dir_all(base.join("Trash/info")).unwrap();
+            fs::create_dir_all(base.join("Trash/files")).unwrap();
+            fs::write(
+                base.join("Trash/info/item.trashinfo"),
+                format!("[Trash Info]\nPath={path}\n"),
+            )
+            .unwrap();
+            fs::write(base.join("Trash/files/item"), b"payload").unwrap();
+            assert_eq!(trash.list().unwrap().len(), 1, "case {tag} must list");
             let _ = fs::remove_dir_all(&base);
         }
     }
