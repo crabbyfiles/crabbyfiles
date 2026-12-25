@@ -45061,4 +45061,293 @@ mod proof223b_tests {
             "PNG eXIf FNumber maximum focal agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof316_png_exif_exposure_mode_program_agreement() {
+        // ExposureMode states the exposure mode set
+        // when the image was shot (0 auto exposure,
+        // 1 manual exposure, 2 auto bracket), and
+        // ExposureProgram the class of program the
+        // camera used to set exposure (0 not defined,
+        // 1 manual, 2 normal program, 3 aperture
+        // priority, 4 shutter priority, 5 creative,
+        // 6 action, 7 portrait, 8 landscape), so a
+        // stated manual exposure mode beside a stated
+        // automatic program, and a stated auto (or
+        // auto-bracket) mode beside the manual
+        // program, each state an exposure setting
+        // the other tag denies. Either alone, the
+        // agreeing pairs, and either mode beside
+        // program 0 (not defined) state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (ExposureProgram, then ExposureMode), both
+        // SHORTs inline.
+        let exif = |program: Option<u16>, mode: Option<u16>| {
+            let mut built = Vec::new();
+            if let Some(program) = program {
+                built.push(entry(0x8822, 3, 1, sh(program)));
+            }
+            if let Some(mode) = mode {
+                built.push(entry(0xA402, 3, 1, sh(mode)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(1), None), "pin: manual program alone"),
+            (exif(None, Some(1)), "pin: manual exposure mode alone"),
+            (exif(Some(3), None), "pin: aperture priority program alone"),
+            (exif(None, Some(0)), "pin: auto exposure mode alone"),
+            (
+                exif(Some(1), Some(1)),
+                "pin: manual mode beside manual program",
+            ),
+            (
+                exif(Some(2), Some(0)),
+                "pin: auto mode beside normal program",
+            ),
+            (
+                exif(Some(3), Some(0)),
+                "pin: auto mode beside aperture priority",
+            ),
+            (
+                exif(Some(4), Some(2)),
+                "pin: auto bracket beside shutter priority",
+            ),
+            (
+                exif(Some(7), Some(0)),
+                "pin: auto mode beside portrait program",
+            ),
+            (
+                exif(Some(8), Some(2)),
+                "pin: auto bracket beside landscape program",
+            ),
+            (
+                exif(Some(0), Some(1)),
+                "pin: manual mode beside undefined program",
+            ),
+            (
+                exif(Some(0), Some(0)),
+                "pin: auto mode beside undefined program",
+            ),
+            (
+                exif(Some(0), Some(2)),
+                "pin: auto bracket beside undefined program",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(2), Some(1)), "manual mode beside normal program"),
+            (
+                exif(Some(3), Some(1)),
+                "manual mode beside aperture priority",
+            ),
+            (
+                exif(Some(8), Some(1)),
+                "manual mode beside landscape program",
+            ),
+            (exif(Some(1), Some(0)), "auto mode beside manual program"),
+            (exif(Some(1), Some(2)), "auto bracket beside manual program"),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf exposure mode program agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof316_png_exif_subject_distance_range_agreement() {
+        // SubjectDistance states the distance to the
+        // subject in metres, its numerator 0xFFFFFFFF
+        // stating infinity and 0 stating unknown, and
+        // SubjectDistanceRange the range of that
+        // distance (0 unknown, 1 macro, 2 close view,
+        // 3 distant view), so a stated infinity beside
+        // a stated macro or close view states a
+        // subject at once infinitely far and near.
+        // Either alone, infinity beside distant or
+        // unknown range, an unknown (zero) distance
+        // beside any range, and a finite distance
+        // beside any range (no macro/close threshold
+        // is stated here) state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (SubjectDistance, its rational external
+        // after the Exif IFD, then
+        // SubjectDistanceRange inline).
+        let exif = |distance: Option<(u32, u32)>, range: Option<u16>| {
+            let count = distance.is_some() as usize + range.is_some() as usize;
+            let external = 26 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            if distance.is_some() {
+                built.push(entry(0x9206, 5, 1, (external as u32).to_le_bytes()));
+            }
+            if let Some(range) = range {
+                built.push(entry(0xA40C, 3, 1, sh(range)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            if let Some((num, den)) = distance {
+                d.extend_from_slice(&num.to_le_bytes());
+                d.extend_from_slice(&den.to_le_bytes());
+            }
+            rgb(d)
+        };
+        let infinity = (u32::MAX, 1);
+        for (png, label) in [
+            (exif(Some(infinity), None), "pin: infinity distance alone"),
+            (exif(None, Some(1)), "pin: macro range alone"),
+            (
+                exif(Some(infinity), Some(3)),
+                "pin: infinity beside distant view",
+            ),
+            (
+                exif(Some(infinity), Some(0)),
+                "pin: infinity beside unknown range",
+            ),
+            (
+                exif(Some((u32::MAX, 2)), Some(3)),
+                "pin: infinity numerator beside distant view",
+            ),
+            (
+                exif(Some((0, 1)), Some(1)),
+                "pin: unknown distance beside macro",
+            ),
+            (
+                exif(Some((0, 1)), Some(2)),
+                "pin: unknown distance beside close view",
+            ),
+            (
+                exif(Some((1, 2)), Some(1)),
+                "pin: finite distance beside macro",
+            ),
+            (
+                exif(Some((1000, 1)), Some(1)),
+                "pin: far finite distance beside macro, no threshold stated",
+            ),
+            (
+                exif(Some((5, 1)), Some(3)),
+                "pin: finite distance beside distant view",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(infinity), Some(1)), "infinity beside macro"),
+            (exif(Some(infinity), Some(2)), "infinity beside close view"),
+            (
+                exif(Some((u32::MAX, 2)), Some(1)),
+                "infinity numerator beside macro",
+            ),
+            (
+                exif(Some((u32::MAX, 100)), Some(2)),
+                "infinity numerator beside close view",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf subject distance range agreement cases wrong: {bad:?}"
+        );
+    }
 }
