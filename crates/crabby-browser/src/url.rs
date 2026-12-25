@@ -418,7 +418,11 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// forms that map to plain ASCII alphanumerics (circled
 /// digits U+2460..=U+2473 and U+24EA, circled numbers
 /// 21..=50 at U+3251..=U+325F and U+32B1..=U+32BF,
-/// segmented digits U+1FBF0..=U+1FBF9, circled letters
+/// segmented digits U+1FBF0..=U+1FBF9 and the legacy
+/// segmented letters/digits U+1CCD6..=U+1CCF9 (a..=z,
+/// 0..=9; digit forms interact with IPv4/
+/// ends-in-a-number exactly like the U+1FBF0 digits,
+/// since mapping runs first), circled letters
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
 /// squared/enclosed Latin abbreviations
 /// (U+1F12B..=U+1F12E, U+1F14A..=U+1F14F,
@@ -517,6 +521,16 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             // map to no digit and stay unmapped).
             '\u{1fbf0}'..='\u{1fbf9}' => {
                 mapped.push(char::from_u32(c as u32 - 0x1fbf0 + '0' as u32).unwrap_or(c))
+            }
+            // Legacy segmented letters/digits map to
+            // a..=z / 0..=9 (neighbours U+1CCD5 and
+            // U+1CCFA.. map to non-ASCII or throw and
+            // stay unmapped).
+            '\u{1ccd6}'..='\u{1ccef}' => {
+                mapped.push(char::from_u32(c as u32 - 0x1ccd6 + 'a' as u32).unwrap_or(c))
+            }
+            '\u{1ccf0}'..='\u{1ccf9}' => {
+                mapped.push(char::from_u32(c as u32 - 0x1ccf0 + '0' as u32).unwrap_or(c))
             }
             // Circled capitals, circled smalls, squared capitals.
             '\u{24b6}'..='\u{24cf}' => {
@@ -3214,6 +3228,73 @@ mod tests {
             "https://\u{1fbfa}.example.com/a",
         ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn legacy_segmented_alphanumeric_host_spellings_canonicalize() {
+        // Legacy segmented letters/digits
+        // (U+1CCD6..=U+1CCF9) map to a..=z / 0..=9 in
+        // UTS46 domain-to-ASCII, like the U+1FBF0
+        // segmented digits above, so they are the same
+        // host as the ASCII spelling, never a distinct
+        // origin -- and segmented loopback is loopback.
+        // (Verified against Node v24's WHATWG URL
+        // parser, codepoint by codepoint, plain,
+        // embedded, as TLD, and percent-encoded: all 36
+        // expand as below; the digit forms as TLD throw
+        // there under ends-in-a-number, so they are
+        // refused here too. Neighbours U+1CCD5 and
+        // U+1CCFA..=U+1CCFC map to non-ASCII and
+        // U+1CCFD throws there; all stay refused here.)
+        let expansions = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        for (offset, &expansion) in expansions.iter().enumerate() {
+            let c = char::from_u32(0x1ccd6 + offset as u32).unwrap();
+            let expansion = expansion as char;
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{expansion}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+            let raw = format!("https://x{c}y.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{expansion}y.example.com"), "{raw}");
+            let raw = format!("https://example.{c}/a");
+            if offset < 26 {
+                let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+                assert_eq!(u.host, format!("example.{expansion}"), "{raw}");
+            } else {
+                assert!(parse_absolute(&raw).is_none(), "{raw}");
+            }
+        }
+        // Percent-encoded UTF-8 decodes, then maps
+        // (both letter ends, both digit ends).
+        for (raw, host) in [
+            ("https://%f0%9c%b3%96.example.com/a", "a.example.com"),
+            ("https://%f0%9c%b3%af.example.com/a", "z.example.com"),
+            ("https://%f0%9c%b3%b0.example.com/a", "0.example.com"),
+            ("https://%f0%9c%b3%b9.example.com/a", "9.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // Mapping runs before IPv4 parsing, so legacy
+        // segmented loopback classifies local.
+        let u =
+            parse_absolute("http://\u{1ccf1}\u{1ccf2}\u{1ccf7}.\u{1ccf0}.\u{1ccf0}.\u{1ccf1}/app")
+                .unwrap();
+        assert_eq!(u.host, "127.0.0.1");
+        assert!(u.is_local());
+        assert!(is_local_host(
+            "\u{1ccf1}\u{1ccf2}\u{1ccf7}.\u{1ccf0}.\u{1ccf0}.\u{1ccf1}"
+        ));
+        // Neighbours mapping to non-ASCII (or throwing)
+        // stay unmapped/refused, never expanded.
+        for cp in [0x1ccd5, 0x1ccfa, 0x1ccfb, 0x1ccfc, 0x1ccfd] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(
+                parse_absolute(&format!("https://a{c}b.example.com/a")).is_none(),
+                "U+{cp:04X}"
+            );
         }
     }
 
