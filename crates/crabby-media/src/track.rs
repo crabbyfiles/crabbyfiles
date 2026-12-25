@@ -1366,7 +1366,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// one-component photometric), ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
-/// summing to exactly one), ReferenceBlackWhite
+/// summing to exactly one; the three YCbCr
+/// components never beside fewer than three
+/// samples), ReferenceBlackWhite
 /// an RGB or YCbCr image (its three component
 /// pairs never beside fewer than three samples),
 /// and the gray-response
@@ -3302,6 +3304,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // axis (RGB/YCbCr only) is checked below.
         // Alone it states as before.
         if refbw_tag && spp_value.is_some_and(|spp| spp < 3) {
+            return false;
+        }
+        // The YCbCr tags likewise state a YCbCr
+        // image's three components (Y, Cb, Cr), so
+        // beside fewer than three stated samples
+        // they state components the sample count
+        // denies; their photometric axis (YCbCr
+        // only) is checked below. Alone they state
+        // as before.
+        if ycbcr_tag && spp_value.is_some_and(|spp| spp < 3) {
             return false;
         }
         // Indexed 1 states pixels indexing the
@@ -6487,7 +6499,7 @@ fn icc_tag_element_exact(
 /// profile states no version 4 element type
 /// (mluc/mAB/mBA/para/clro/clrt/ncl2/psei/dict/cicp)
 /// and no version 4 tag carrying an older
-/// element type (chad/rig0/rig2), and a pre-4.3 version 4
+/// element type (chad/rig0/rig2/ciis), and a pre-4.3 version 4
 /// profile no psei element,
 /// the creation
 /// date is a real calendar date, and a non-zero
@@ -6687,14 +6699,15 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         // an earlier minor version than 4.3 states no
         // psei element. The dict/cicp minor-version
         // axis stays unpinned: they state at 4.3.
-        // Three version 4 tags carry element types
+        // Four version 4 tags carry element types
         // version 2 already states, so the element
         // gate cannot state them: chad (an sf32
-        // adaptation to the D50 PCS) and rig0/rig2
+        // adaptation to the D50 PCS), rig0/rig2
         // (sig tags naming the perceptual reference
-        // medium gamut) are absent from the version
-        // 2 tag list, so a version 2 profile states
-        // none of them.
+        // medium gamut), and ciis (a sig naming the
+        // colorimetric intent image state) are
+        // absent from the version 2 tag list, so a
+        // version 2 profile states none of them.
         if (profile[8] == 2
             && (matches!(
                 &profile[offset..offset + 4],
@@ -6708,7 +6721,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
                     | b"psei"
                     | b"dict"
                     | b"cicp"
-            ) || matches!(&sig, b"chad" | b"rig0" | b"rig2")))
+            ) || matches!(&sig, b"chad" | b"rig0" | b"rig2" | b"ciis")))
             || (profile[8] == 4 && profile[9] >> 4 < 3 && &profile[offset..offset + 4] == b"psei")
         {
             return None;
