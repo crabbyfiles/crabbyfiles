@@ -62,12 +62,12 @@ mod tests {
             }
             let table_end = 132 + (all.len() + missing.len()) as u32 * 12;
             for (i, req) in missing.iter().enumerate() {
-                all.push((req, table_end + 48 + i as u32 * 16, 16));
+                all.push((req, table_end + 1664 + i as u32 * 1664, 16));
             }
         }
         let tags = &all[..];
         let table_end = 132 + tags.len() * 12;
-        let mut b = vec![0u8; table_end + 48 + tags.len() * 16];
+        let mut b = vec![0u8; table_end + 1664 + tags.len() * 1664];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
@@ -100,8 +100,11 @@ mod tests {
                     b"rTRC" | b"gTRC" | b"bTRC" => b"curv",
                     _ => b"desc",
                 };
-                b[off..off + 4].copy_from_slice(ty);
-                b[off + 4..off + 8].copy_from_slice(&[0; 4]);
+                let element = crate::color_mgmt::icc_test_element(ty);
+                b[at + 8..at + 12].copy_from_slice(&(element.len() as u32).to_be_bytes());
+                if off + element.len() <= b.len() {
+                    b[off..off + element.len()].copy_from_slice(&element);
+                }
             }
         }
         b

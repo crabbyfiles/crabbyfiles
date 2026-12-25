@@ -38,7 +38,7 @@
 mod tests {
     use crate::canvas::Canvas;
     use crate::codecs::parse_png_metadata;
-    use crate::color_mgmt::{list_jpeg_segments, parse_exif_tiff, parse_icc};
+    use crate::color_mgmt::{icc_test_element, list_jpeg_segments, parse_exif_tiff, parse_icc};
     use crate::pro_tools::{dither_preview, quantize_dithered, DitherMethod};
 
     // --- ICC element types + profile ID ---
@@ -57,12 +57,12 @@ mod tests {
         }
     }
 
-    /// Profile whose tags each own a 16-byte element of
+    /// Profile whose tags each own a whole element of
     /// the given type (honest type when `None` is patched
     /// in by the caller via `icc_typed`).
     fn icc_typed(class: &[u8; 4], space: &[u8; 4], tags: &[(&[u8; 4], &[u8; 4])]) -> Vec<u8> {
         let table_end = 132 + tags.len() * 12;
-        let mut b = vec![0u8; table_end + tags.len() * 16];
+        let mut b = vec![0u8; table_end + tags.len() * 1664];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
@@ -80,11 +80,12 @@ mod tests {
         b[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
         for (i, (sig, ty)) in tags.iter().enumerate() {
             let at = 132 + i * 12;
-            let off = table_end + i * 16;
+            let off = table_end + i * 1664;
             b[at..at + 4].copy_from_slice(*sig);
             b[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
-            b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
-            b[off..off + 4].copy_from_slice(*ty);
+            let element = icc_test_element(ty);
+            b[at + 8..at + 12].copy_from_slice(&(element.len() as u32).to_be_bytes());
+            b[off..off + element.len()].copy_from_slice(&element);
         }
         b
     }
@@ -285,7 +286,7 @@ mod tests {
         // intent (64..68) and ID (84..100) zeroed, computed
         // independently (hashlib) for this fixture.
         const ID: [u8; 16] = [
-            210, 211, 234, 96, 139, 246, 140, 204, 250, 150, 29, 189, 116, 106, 128, 217,
+            215, 99, 133, 38, 46, 135, 44, 230, 91, 176, 27, 108, 188, 222, 67, 14,
         ];
         let mut with_id = honest.clone();
         with_id[84..100].copy_from_slice(&ID);

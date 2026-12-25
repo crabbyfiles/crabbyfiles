@@ -1204,7 +1204,16 @@ pub fn quantize_dithered(
                 continue;
             }
             let c = channels(px);
-            let rgb = [c[1] + err[i][0], c[2] + err[i][1], c[3] + err[i][2]];
+            // Accumulated error is display-space: landing
+            // on a semi-transparent pixel it must be scaled
+            // up by 1/alpha in straight space to move the
+            // composite by that much (proof32).
+            let k = a as f32 / 255.0;
+            let rgb = [
+                c[1] + err[i][0] / k,
+                c[2] + err[i][1] / k,
+                c[3] + err[i][2] / k,
+            ];
             let nearest = nearest_in(
                 [
                     rgb[0].clamp(0.0, 255.0),
@@ -1223,7 +1232,8 @@ pub fn quantize_dithered(
             // transparent pixel must not push an opaque
             // neighbour across a palette boundary as if it
             // were opaque (alpha 0 is skipped entirely above).
-            let k = a as f32 / 255.0;
+            // With the display-space target above this is
+            // exactly the composite-space residual.
             let residual = [
                 (rgb[0] - nc[1]) * k,
                 (rgb[1] - nc[2]) * k,
@@ -1303,20 +1313,30 @@ pub fn dither_preview(
     }
     let mut copy = canvas.clone();
     let changed = quantize_dithered(&mut copy, palette, method, strength, true);
-    let (mut opaque, mut err_sum) = (0usize, 0f64);
+    // Display-space error (proof32): a semi-transparent
+    // pixel's straight-space error overstates what a
+    // viewer sees by 1/alpha, and only fully opaque
+    // pixels count as opaque. The mean is over every
+    // non-transparent pixel.
+    let (mut opaque, mut counted, mut err_sum) = (0usize, 0usize, 0f64);
     for (before, after) in canvas.pixels.iter().zip(copy.pixels.iter()) {
-        if (before >> 24) & 0xff == 0 {
+        let alpha = (before >> 24) & 0xff;
+        if alpha == 0 {
             continue;
         }
-        opaque += 1;
+        counted += 1;
+        if alpha == 0xff {
+            opaque += 1;
+        }
         let (b, a) = (channels(*before), channels(*after));
-        err_sum += ((b[1] - a[1]).abs() + (b[2] - a[2]).abs() + (b[3] - a[3]).abs()) as f64 / 3.0;
+        err_sum += ((b[1] - a[1]).abs() + (b[2] - a[2]).abs() + (b[3] - a[3]).abs()) as f64 / 3.0
+            * (alpha as f64 / 255.0);
     }
     Some(DitherPreview {
         changed,
         opaque_pixels: opaque,
-        mean_abs_error: if opaque > 0 {
-            (err_sum / opaque as f64) as f32
+        mean_abs_error: if counted > 0 {
+            (err_sum / counted as f64) as f32
         } else {
             0.0
         },

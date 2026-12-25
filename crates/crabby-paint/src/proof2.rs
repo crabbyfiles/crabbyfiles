@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn metadata_inspectors_validate() {
         // ICC declared size must match; tag data after table.
-        let mut icc = vec![0u8; 132 + 9 * 12 + 9 * 16];
+        let mut icc = vec![0u8; 132 + 9 * 12 + 9 * 1664];
         let size = icc.len() as u32;
         icc[0..4].copy_from_slice(&size.to_be_bytes());
         // Proof round 11 (chief-call): header signatures
@@ -779,11 +779,12 @@ mod tests {
         .enumerate()
         {
             let at = 132 + i * 12;
-            let off = 240 + i * 16;
+            let off = 240 + i * 1664;
             icc[at..at + 4].copy_from_slice(*sig);
             icc[at + 4..at + 8].copy_from_slice(&(off as u32).to_be_bytes());
-            icc[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
-            icc[off..off + 4].copy_from_slice(*ty);
+            let element = crate::color_mgmt::icc_test_element(ty);
+            icc[at + 8..at + 12].copy_from_slice(&(element.len() as u32).to_be_bytes());
+            icc[off..off + element.len()].copy_from_slice(&element);
         }
         assert!(parse_icc(&icc).is_ok());
         let mut bad = icc.clone();
