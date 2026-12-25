@@ -70,6 +70,19 @@ const MAX_SHEETS: usize = 256;
 const MAX_SLIDES: usize = 2_000;
 const MAX_SHAPES_PER_SLIDE: usize = 4_000;
 const MAX_TABLE_CELLS: usize = 100_000;
+/// Total bytes of table cell text materialised for one
+/// document/deck. The cell count alone does not bound memory:
+/// an ODF table cell repeated across columns and rows clones
+/// one long string into every repeated cell, so a ~16 KiB
+/// part could otherwise expand to gigabytes of cloned text
+/// while staying under `MAX_TABLE_CELLS`. Charged before the
+/// clones are made, cumulative across every table in the
+/// document (nested and slide tables included), never after.
+const MAX_TABLE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// Overhead charged per materialised table cell on top of its
+/// text (String header plus allocator rounding), so repeated
+/// empty cells charge something too.
+const TABLE_CELL_OVERHEAD_BYTES: usize = 32;
 const MAX_WARNINGS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +176,40 @@ fn charge_cell_text(total: &mut usize, bytes: usize) -> Result<()> {
             "more than {} MiB of cell text and cell marks in the workbook",
             MAX_CELL_TEXT_BYTES / (1024 * 1024)
         ))),
+    }
+}
+
+/// Charge `bytes` of materialised table cell text against
+/// the document budget; exceeding it is an honest refusal,
+/// not a truncation. `reserved` counts bytes still live
+/// elsewhere (the ODF row template) that must fit alongside
+/// the charge but are not themselves added to the total.
+/// Callers charge the projected total (repeat counts
+/// included) before cloning anything.
+fn charge_table_text(total: &mut usize, reserved: usize, bytes: usize) -> Result<()> {
+    match total
+        .checked_add(reserved)
+        .and_then(|live| live.checked_add(bytes))
+    {
+        Some(live) if live <= MAX_TABLE_TEXT_BYTES => {
+            *total += bytes;
+            Ok(())
+        }
+        _ => Err(ImportError::TooLarge(format!(
+            "more than {} MiB of table cell text in the document",
+            MAX_TABLE_TEXT_BYTES / (1024 * 1024)
+        ))),
+    }
+}
+
+/// Refuse a table whose rectangular model (every row padded
+/// to the widest row) would pass `MAX_TABLE_CELLS`, before
+/// the padding is materialised. `rows`/`cols` are the
+/// projected totals including repeats not yet pushed.
+fn check_table_rectangle(rows: usize, cols: usize) -> Result<()> {
+    match rows.checked_mul(cols.max(1)) {
+        Some(cells) if cells <= MAX_TABLE_CELLS => Ok(()),
+        _ => Err(ImportError::TooLarge("table cell count".into())),
     }
 }
 
@@ -2037,6 +2084,7 @@ fn docx_paragraph(p: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Paragraph {
 
 fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut max_cols = 0usize;
     let mut header_row = false;
     for (ri, tr) in tbl.children_named("tr").enumerate() {
         if ri == 0
@@ -2068,14 +2116,19 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
                 .map(|b| b.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");
+            // Charge the projected rectangle (this row plus
+            // every row padded to the widest row) before
+            // materialising span cells: a wide first row and
+            // many narrow rows otherwise pad to far more
+            // cells than were ever declared.
+            check_table_rectangle(rows.len() + 1, max_cols.max(row.len() + span))?;
             row.push(text);
             for _ in 1..span {
                 row.push(String::new());
             }
-            if rows.len() * row.len().max(1) > MAX_TABLE_CELLS {
-                return Err(ImportError::TooLarge("table cell count".into()));
-            }
         }
+        check_table_rectangle(rows.len() + 1, max_cols.max(row.len()))?;
+        max_cols = max_cols.max(row.len());
         rows.push(row);
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
@@ -4644,14 +4697,23 @@ fn odf_para_style(style_name: Option<&str>, styles: &OdfStyles) -> ParaStyle {
     ParaStyle::Normal
 }
 
-fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
+fn odf_table(
+    tbl: &Xml,
+    styles: &OdfStyles,
+    w: &mut Warnings,
+    table_text: &mut usize,
+) -> Result<Table> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut max_cols = 0usize;
     let mut header_row = false;
+    #[allow(clippy::too_many_arguments)]
     fn collect_rows(
         container: &Xml,
         styles: &OdfStyles,
         w: &mut Warnings,
         rows: &mut Vec<Vec<String>>,
+        max_cols: &mut usize,
+        table_text: &mut usize,
         header: bool,
         header_row: &mut bool,
     ) -> Result<()> {
@@ -4659,16 +4721,24 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
             match child.local() {
                 "table-header-rows" => {
                     *header_row = true;
-                    collect_rows(child, styles, w, rows, true, header_row)?;
+                    collect_rows(
+                        child, styles, w, rows, max_cols, table_text, true, header_row,
+                    )?;
                 }
                 "table-rows" | "table-row-group" => {
-                    collect_rows(child, styles, w, rows, header, header_row)?;
+                    collect_rows(
+                        child, styles, w, rows, max_cols, table_text, header, header_row,
+                    )?;
                 }
                 "table-row" => {
                     let repeated = attr_i64(child, "number-rows-repeated")
                         .unwrap_or(1)
                         .clamp(1, 1024) as usize;
                     let mut row: Vec<String> = Vec::new();
+                    // Charged bytes of the row template, reserved
+                    // while it is live so the repeated rows
+                    // cloned from it fit alongside it.
+                    let mut row_template_bytes = 0usize;
                     for cell in child.elements() {
                         match cell.local() {
                             "table-cell" | "covered-table-cell" => {
@@ -4684,12 +4754,50 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
                                     .clamp(1, 256)
                                     as usize;
                                 let mut blocks = Vec::new();
-                                odf_blocks(cell, styles, w, &mut blocks, ListKind::None, 0)?;
+                                odf_blocks(
+                                    cell,
+                                    styles,
+                                    w,
+                                    &mut blocks,
+                                    table_text,
+                                    ListKind::None,
+                                    0,
+                                )?;
                                 let text = blocks
                                     .iter()
                                     .map(|b| b.plain_text())
                                     .collect::<Vec<_>>()
                                     .join("\n");
+                                // Charge the projected rectangle
+                                // and the full repeated expansion
+                                // (columns x rows, template
+                                // reserved) before cloning the
+                                // text per repeated cell, so a
+                                // long string repeated across the
+                                // table is refused by name instead
+                                // of materialising far more than
+                                // the document byte budget first.
+                                let width = repeat * span;
+                                check_table_rectangle(
+                                    rows.len() + repeated,
+                                    (*max_cols).max(row.len() + width),
+                                )?;
+                                let template_bytes = text
+                                    .len()
+                                    .checked_mul(repeat)
+                                    .and_then(|bytes| {
+                                        bytes.checked_add(width * TABLE_CELL_OVERHEAD_BYTES)
+                                    })
+                                    .unwrap_or(usize::MAX);
+                                let final_bytes =
+                                    template_bytes.checked_mul(repeated).unwrap_or(usize::MAX);
+                                charge_table_text(
+                                    table_text,
+                                    row_template_bytes.saturating_add(template_bytes),
+                                    final_bytes,
+                                )?;
+                                row_template_bytes =
+                                    row_template_bytes.saturating_add(template_bytes);
                                 for _ in 0..repeat {
                                     row.push(text.clone());
                                     for _ in 1..span {
@@ -4700,9 +4808,10 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
                             _ => {}
                         }
                     }
-                    if rows.len() * row.len().max(1) > MAX_TABLE_CELLS {
-                        return Err(ImportError::TooLarge("table cell count".into()));
-                    }
+                    // Empty/narrow repeated rows still pad to
+                    // the widest row in the model.
+                    check_table_rectangle(rows.len() + repeated, (*max_cols).max(row.len()))?;
+                    *max_cols = (*max_cols).max(row.len());
                     for _ in 0..repeated {
                         rows.push(row.clone());
                     }
@@ -4712,7 +4821,16 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
         }
         Ok(())
     }
-    collect_rows(tbl, styles, w, &mut rows, false, &mut header_row)?;
+    collect_rows(
+        tbl,
+        styles,
+        w,
+        &mut rows,
+        &mut max_cols,
+        table_text,
+        false,
+        &mut header_row,
+    )?;
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     for row in &mut rows {
         row.resize(cols, String::new());
@@ -4757,11 +4875,13 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn odf_blocks(
     container: &Xml,
     styles: &OdfStyles,
     w: &mut Warnings,
     out: &mut Vec<Block>,
+    table_text: &mut usize,
     list: ListKind,
     level: u8,
 ) -> Result<()> {
@@ -4813,11 +4933,11 @@ fn odf_blocks(
                     None => ListKind::Bullet,
                 };
                 for item in child.children_named("list-item") {
-                    odf_blocks(item, styles, w, out, kind, effective_level)?;
+                    odf_blocks(item, styles, w, out, table_text, kind, effective_level)?;
                 }
             }
-            "table" => out.push(Block::Table(odf_table(child, styles, w)?)),
-            "section" => odf_blocks(child, styles, w, out, list, level)?,
+            "table" => out.push(Block::Table(odf_table(child, styles, w, table_text)?)),
+            "section" => odf_blocks(child, styles, w, out, table_text, list, level)?,
             "tracked-changes" => w.push("tracked changes not imported"),
             "index" | "table-of-content" | "bibliography" => {
                 w.push("generated indexes/tables of contents not imported")
@@ -4834,7 +4954,16 @@ fn import_odt(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<Do
     let styles = odf_styles(pkg, &content)?;
     let body = odf_body(&content, "text")?;
     let mut blocks = Vec::new();
-    odf_blocks(body, &styles, w, &mut blocks, ListKind::None, 0)?;
+    let mut table_text = 0usize;
+    odf_blocks(
+        body,
+        &styles,
+        w,
+        &mut blocks,
+        &mut table_text,
+        ListKind::None,
+        0,
+    )?;
     Ok(finish_document(
         title.unwrap_or("Imported document").to_string(),
         blocks,
@@ -6833,6 +6962,7 @@ fn odp_shapes(
     offset_y: f64,
     next_id: &mut u64,
     out: &mut Vec<Shape>,
+    table_text: &mut usize,
     w: &mut Warnings,
 ) -> Result<()> {
     for child in container.elements() {
@@ -6847,7 +6977,7 @@ fn odp_shapes(
         }
         if local == "g" {
             odp_shapes(
-                child, styles, scale_x, scale_y, offset_x, offset_y, next_id, out, w,
+                child, styles, scale_x, scale_y, offset_x, offset_y, next_id, out, table_text, w,
             )?;
             continue;
         }
@@ -6930,7 +7060,7 @@ fn odp_shapes(
         if is_frame {
             if let Some(tbl) = child.child("table") {
                 w.push("slide tables imported as text");
-                let table = odf_table(tbl, styles, w)?;
+                let table = odf_table(tbl, styles, w, table_text)?;
                 *next_id += 1;
                 let mut shape = Shape::text_box(
                     *next_id,
@@ -7049,6 +7179,7 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
     let body = odf_body(&content, "presentation")?;
     let mut slides = Vec::new();
     let mut next_id = 0u64;
+    let mut table_text = 0usize;
     for page in body.children_named("page") {
         if slides.len() >= MAX_SLIDES {
             return Err(ImportError::TooLarge(format!(
@@ -7076,6 +7207,7 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
             0.0,
             &mut next_id,
             &mut shapes,
+            &mut table_text,
             w,
         )?;
         let notes = page
@@ -7913,6 +8045,116 @@ mod tests {
             }
             other => panic!("expected table, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn odt_repeated_table_cell_text_is_charged_before_cloning() {
+        // One 16 KiB cell repeated across 256 columns and 32
+        // rows is only 8192 cells (far under MAX_TABLE_CELLS)
+        // but materialises 128 MiB of cloned text from a
+        // ~16 KiB part. The importer must refuse it by name
+        // instead of cloning first. The budget is cumulative
+        // across the document's tables: two tables of 48 MiB
+        // each must refuse too, even though each fits alone.
+        let text = "x".repeat(16 * 1024);
+        let table = |rows_repeated: usize| {
+            format!(
+                "<table:table><table:table-row \
+                 table:number-rows-repeated=\"{rows_repeated}\">\
+                 <table:table-cell table:number-columns-repeated=\"256\">\
+                 <text:p>{text}</text:p></table:table-cell>\
+                 </table:table-row></table:table>"
+            )
+        };
+        let wrap = |tables: String| {
+            format!(
+                r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:text>{tables}</office:text></office:body>
+</office:document-content>"#
+            )
+        };
+        for tables in [table(32), format!("{}{}", table(12), table(12))] {
+            let content = wrap(tables);
+            let bytes = zip(&[("mimetype", ODT_MIME), ("content.xml", &content)]);
+            assert!(
+                matches!(import_odt_bytes(&bytes), Err(ImportError::TooLarge(_))),
+                "repeated table text past the byte budget must refuse"
+            );
+        }
+
+        // The same long text repeated a few times is well
+        // inside the budget and still imports, repeats intact.
+        let small = wrap(
+            "<table:table><table:table-row table:number-rows-repeated=\"2\">\
+             <table:table-cell table:number-columns-repeated=\"3\">\
+             <text:p>hi</text:p></table:table-cell>\
+             </table:table-row></table:table>"
+                .to_string(),
+        );
+        let bytes = zip(&[("mimetype", ODT_MIME), ("content.xml", &small)]);
+        let (doc, _) = import_odt_bytes(&bytes).unwrap();
+        match &doc.blocks[0] {
+            Block::Table(t) => {
+                assert_eq!(t.cells.len(), 2);
+                assert_eq!(t.get(1, 2), Some("hi"));
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_rectangle_padding_is_charged_before_materialising() {
+        // A wide first row plus many narrow rows: the model
+        // pads every row to the widest row, so the real cell
+        // count is rows x max-cols (here ~1M), not the sum of
+        // the declared cells (~2k). Both table importers must
+        // refuse past MAX_TABLE_CELLS instead of padding
+        // first and counting never.
+        let odt = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:text><table:table>
+<table:table-row><table:table-cell
+  table:number-columns-repeated="16"
+  table:number-columns-spanned="64"><text:p>wide</text:p></table:table-cell>
+</table:table-row>
+<table:table-row table:number-rows-repeated="1024">
+<table:table-cell><text:p>n</text:p></table:table-cell>
+</table:table-row>
+</table:table></office:text></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODT_MIME), ("content.xml", odt)]);
+        assert!(
+            matches!(import_odt_bytes(&bytes), Err(ImportError::TooLarge(_))),
+            "ODT table padding past the cell cap must refuse"
+        );
+
+        let mut document = String::from(
+            r#"<?xml version="1.0"?><w:document xmlns:w="urn:x"><w:body><w:tbl><w:tr>"#,
+        );
+        for _ in 0..16 {
+            document.push_str(
+                "<w:tc><w:tcPr><w:gridSpan w:val=\"64\"/></w:tcPr>\
+                 <w:p><w:r><w:t>wide</w:t></w:r></w:p></w:tc>",
+            );
+        }
+        document.push_str("</w:tr>");
+        for _ in 0..1024 {
+            document.push_str("<w:tr><w:tc><w:p><w:r><w:t>n</w:t></w:r></w:p></w:tc></w:tr>");
+        }
+        document.push_str("</w:tbl></w:body></w:document>");
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            ("word/document.xml", &document),
+        ]);
+        assert!(
+            matches!(import_docx_bytes(&bytes), Err(ImportError::TooLarge(_))),
+            "DOCX table padding past the cell cap must refuse"
+        );
     }
 
     #[test]
