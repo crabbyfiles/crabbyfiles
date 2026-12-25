@@ -1408,6 +1408,17 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// positive FlashEnergy state a fired strobe,
 /// so each agrees with bit 0, as does
 /// LightSource 4, flash as the light source.
+/// ExposureMode states the exposure mode set
+/// (auto, manual, or auto bracket) and
+/// ExposureProgram the program class used
+/// (manual, or an automatic program; 0 is not
+/// defined), so the manual state of either
+/// never stands beside the automatic state of
+/// the other. SubjectDistance states infinity
+/// by a 0xFFFFFFFF numerator (0 unknown), so
+/// beside it a stated SubjectDistanceRange
+/// states distant or unknown, never macro or
+/// close view.
 /// FocalLength lies inside the focal range
 /// LensSpecification states (a zero bound is
 /// unknown), and FNumber never lies below the
@@ -1559,6 +1570,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut sensitivity_values: [Option<u32>; 3] = [None, None, None];
         let (mut flash_value, mut flash_energy_positive) = (None::<u16>, false);
         let mut light_source_flash = false;
+        let (mut exposure_program, mut exposure_mode) = (None::<u16>, None::<u16>);
+        let (mut subject_distance_infinity, mut subject_distance_range) = (false, None::<u16>);
         let mut focal_length: Option<(u32, u32)> = None;
         let mut lens_focal_range: Option<((u32, u32), (u32, u32))> = None;
         let mut aperture_value: Option<(u32, u32)> = None;
@@ -2682,7 +2695,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     }
                     ty == 5 && n == 1 && rats(value)[0].0 > 0
                 }
-                0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
+                0x8822 => {
+                    // ExposureProgram: 0 not defined,
+                    // 1 manual, 2..=8 the automatic
+                    // programs, checked below against
+                    // a stated ExposureMode.
+                    exposure_program = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && short1(value) <= 8
+                }
                 0x8830 => {
                     // SensitivityType: which sensitivity
                     // parameter(s) the recorded tags
@@ -2707,7 +2727,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     }
                     ty == 5 && n == 1
                 }
-                0x9206 => ty == 5 && n == 1,
+                0x9206 => {
+                    // SubjectDistance: metres to the
+                    // subject; a 0xFFFFFFFF numerator
+                    // states infinity (0 unknown),
+                    // checked below against a stated
+                    // SubjectDistanceRange.
+                    subject_distance_infinity = ty == 5 && n == 1 && rats(value)[0].0 == u32::MAX;
+                    ty == 5 && n == 1
+                }
                 0x9208 => {
                     // LightSource 4 states flash as the
                     // kind of light source, checked
@@ -3029,12 +3057,26 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     }
                 }
                 0xA401 | 0xA403 => ty == 3 && n == 1 && short1(value) <= 1,
-                0xA402 => ty == 3 && n == 1 && short1(value) <= 2,
+                0xA402 => {
+                    // ExposureMode: 0 auto exposure,
+                    // 1 manual exposure, 2 auto
+                    // bracket, checked below against
+                    // a stated ExposureProgram.
+                    exposure_mode = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && short1(value) <= 2
+                }
                 0xA405 => ty == 3 && n == 1,
                 0xA406 => ty == 3 && n == 1 && short1(value) <= 3,
                 0xA407 => ty == 3 && n == 1 && short1(value) <= 4,
                 0xA408 | 0xA409 | 0xA40A => ty == 3 && n == 1 && short1(value) <= 2,
-                0xA40C => ty == 3 && n == 1 && short1(value) <= 3,
+                0xA40C => {
+                    // SubjectDistanceRange: 0 unknown,
+                    // 1 macro, 2 close view, 3 distant
+                    // view, checked below against a
+                    // stated SubjectDistance.
+                    subject_distance_range = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && short1(value) <= 3
+                }
                 0xA420 => ty == 2 && n == 33 && value[..32].iter().all(|b| b.is_ascii_hexdigit()),
                 0xA430 | 0xA431 | 0xA433 | 0xA434 | 0xA435 => ty == 2,
                 0xA432 => {
@@ -3379,6 +3421,45 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // beside a fill flash included), it states
         // as before.
         if light_source_flash && flash_value.is_some_and(|v| v & 1 == 0) {
+            return false;
+        }
+        // ExposureMode states the exposure mode set
+        // when the image was shot (0 auto exposure,
+        // 1 manual exposure, 2 auto bracket) and
+        // ExposureProgram the class of program the
+        // camera used to set exposure (0 not defined,
+        // 1 manual, 2..=8 normal, aperture/shutter
+        // priority, creative, action, portrait, and
+        // landscape -- the automatic programs), so a
+        // stated manual mode beside a stated
+        // automatic program, and a stated auto or
+        // auto-bracket mode beside the manual
+        // program, each state an exposure setting
+        // the other tag denies. Either alone, the
+        // agreeing pairs, and either mode beside
+        // program 0 (not defined) state as before.
+        if let (Some(program), Some(mode)) = (exposure_program, exposure_mode) {
+            if (mode == 1 && program >= 2) || (mode != 1 && program == 1) {
+                return false;
+            }
+        }
+        // SubjectDistance states the distance to the
+        // subject in metres, its numerator
+        // 0xFFFFFFFF stating infinity and 0 stating
+        // unknown, and SubjectDistanceRange the range
+        // of that distance (0 unknown, 1 macro, 2
+        // close view, 3 distant view), so a stated
+        // infinity beside a stated macro or close
+        // view states a subject at once infinitely
+        // far and near. Either alone, infinity
+        // beside distant or unknown range, an unknown
+        // (zero) distance beside any range, and a
+        // finite distance beside any range (no
+        // macro/close threshold is stated here) state
+        // as before.
+        if subject_distance_infinity
+            && subject_distance_range.is_some_and(|range| matches!(range, 1 | 2))
+        {
             return false;
         }
         // LensSpecification states the lens's
