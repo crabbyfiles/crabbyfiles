@@ -3263,6 +3263,10 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "at the prompt",
         "if asked",
         "if prompted",
+        // Round-29 shape with no credential noun:
+        // `enter X when it asks/prompts`.
+        "when it asks",
+        "when it prompts",
         "sort-code",
         "sort_code",
         "national-insurance",
@@ -3758,6 +3762,59 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             if matches!(word(i), "password" | "passphrase" | "pin")
                 && word(i + 1) == "to"
                 && word(i + 2) == "enter"
+                && word(i + 3) == "is"
+                && value_ok(i + 4)
+            {
+                return true;
+            }
+            // Round-29 verb forms: `unlock (it) using X`,
+            // `log/sign in by entering/typing X`,
+            // `enter/type/use X when it asks/prompts`,
+            // `log/sign in using the pin/passcode/code X`,
+            // `password to type is X`. Same value guard, so
+            // `unlock using your fingerprint`, `sign in by
+            // entering your email` and `type carefully when
+            // it asks` stay visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "using" && value_ok(i + 2) && i + 3 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "using"
+                        && value_ok(i + 3)
+                        && i + 4 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && matches!(word(i + 3), "entering" | "typing")
+                && value_ok(i + 4)
+                && i + 5 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "enter" | "type" | "use")
+                && value_ok(i + 1)
+                && word(i + 2) == "when"
+                && word(i + 3) == "it"
+                && matches!(word(i + 4), "asks" | "prompts")
+                && i + 5 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "using"
+                && word(i + 3) == "the"
+                && matches!(word(i + 4), "pin" | "passcode" | "code")
+                && value_ok(i + 5)
+                && i + 6 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && word(i + 1) == "to"
+                && word(i + 2) == "type"
                 && word(i + 3) == "is"
                 && value_ok(i + 4)
             {
@@ -4459,6 +4516,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "employer_id"
                         | "student-id"
                         | "student_id"
+                        // Round-29 three-part glued labels.
+                        | "health-insurance-number"
+                        | "health_insurance_number"
+                        | "bank-account-number"
+                        | "bank_account_number"
                 ) =>
                 {
                     Some((1, 3))
@@ -4481,7 +4543,12 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
                 _ if matches!(
                     word(i),
-                    "social-security" | "social_security" | "tax-id" | "tax_id"
+                    "social-security"
+                        | "social_security"
+                        | "social-security-number"
+                        | "social_security_number"
+                        | "tax-id"
+                        | "tax_id"
                 ) => {
                     Some((1, 7))
                 }
@@ -4497,11 +4564,17 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
                 _ if matches!(
                     word(i),
-                    "national-insurance" | "national_insurance"
+                    "national-insurance"
+                        | "national_insurance"
+                        | "national-insurance-number"
+                        | "national_insurance_number"
                 ) => {
                     Some((1, 6))
                 }
-                _ if matches!(word(i), "card-number" | "card_number") => Some((1, 8)),
+                _ if matches!(
+                    word(i),
+                    "card-number" | "card_number" | "credit-card-number" | "credit_card_number"
+                ) => Some((1, 8)),
                 // Round-28 glued licence labels, same
                 // value kind as their space-separated
                 // forms.
@@ -4515,6 +4588,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "driver_license"
                         | "driver-licence"
                         | "driver_licence"
+                        // Round-29 three-part glued labels.
+                        | "driving-licence-number"
+                        | "driving_licence_number"
+                        | "driving-license-number"
+                        | "driving_license_number"
                 ) =>
                 {
                     Some((1, 5))
@@ -8777,6 +8855,11 @@ fn decoded_looks_sensitive(bytes: &[u8]) -> bool {
                         "if asked",
                         "if prompted",
                         "to get in",
+                        // Round-29 verb form with no
+                        // credential noun (`enter X when
+                        // it asks/prompts`).
+                        "when it asks",
+                        "when it prompts",
                     ],
                 ) && has_secret_phrase_or_cli(&normalize_for_detection(text), None))
         }
