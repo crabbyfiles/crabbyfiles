@@ -513,14 +513,23 @@ pub fn groebner_basis(generators: &[MPoly], order: MonomialOrder) -> Option<Vec<
     if generators.is_empty() || generators.len() > MAX_GROEBNER_BASIS {
         return None;
     }
-    let mut basis: Vec<MPoly> = Vec::new();
+    // Validate every generator (ring included) before the
+    // constant shortcut: returning [1] at the first constant
+    // silently ignored a mismatched-ring or forged generator
+    // later in the list (proof32). Zero generators count for
+    // the ring check too.
+    let mut checked: Vec<MPoly> = Vec::with_capacity(generators.len());
     for g in generators {
         let g = mpoly_checked(g)?;
-        if let Some(first) = basis.first() {
+        if let Some(first) = checked.first() {
             if first.prime != g.prime || first.nvars != g.nvars {
                 return None;
             }
         }
+        checked.push(g);
+    }
+    let mut basis: Vec<MPoly> = Vec::new();
+    for g in checked {
         if g.terms.is_empty() {
             continue;
         }
@@ -1341,7 +1350,6 @@ pub fn bch_decode(code: &BchCode, received: &[u8], erasures: &[usize]) -> Option
         return Some(received);
     }
     let field = code.field()?;
-    let t = (code.designed_distance - 1) / 2;
     // Erasure locator Gamma(x) = prod (1 + X_j x), X_j = alpha^pos.
     let mut gamma = vec![1u32];
     for &pos in erasures {
@@ -1354,8 +1362,11 @@ pub fn bch_decode(code: &BchCode, received: &[u8], erasures: &[usize]) -> Option
         gamma = next;
     }
     // Forney syndromes: drop the first e coefficients of S(x)*Gamma(x).
+    // There are delta - 1 syndromes; using 2*floor((delta-1)/2)
+    // dropped one usable syndrome when delta is even, so
+    // 2*errors + erasures = delta - 1 failed to decode (proof32).
     let e = erasures.len();
-    let usable = (2 * t).saturating_sub(e);
+    let usable = (code.designed_distance - 1).saturating_sub(e);
     let mut forney = Vec::with_capacity(usable);
     for i in 0..usable {
         let mut acc = 0u32;
@@ -2063,6 +2074,13 @@ pub fn count_distinct_substrings(text: &[u8]) -> Option<u64> {
 /// A longest repeated substring as `(start, length)`, if any
 /// substring repeats.
 pub fn longest_repeated_substring(text: &[u8]) -> Option<Option<(usize, usize)>> {
+    checked_text(text)?;
+    if text.is_empty() {
+        // No substring repeats, like the sibling queries
+        // answer Some(None); the empty LCP array's max used
+        // to refuse outright (proof32).
+        return Some(None);
+    }
     let sa = suffix_array(text)?;
     let lcp = lcp_array(text, &sa)?;
     let (idx, &len) = lcp.iter().enumerate().max_by_key(|(_, &v)| v)?;
@@ -2606,16 +2624,17 @@ pub fn perm_inverse(p: &[usize]) -> Option<Vec<usize>> {
     Some(inv)
 }
 
-pub fn perm_power(p: &[usize], mut exp: i64) -> Option<Vec<usize>> {
+pub fn perm_power(p: &[usize], exp: i64) -> Option<Vec<usize>> {
     let n = checked_perm(p)?;
+    // unsigned_abs: i64::MIN has no i64 negation but its
+    // magnitude is a perfectly good u64 exponent (proof32).
     let mut base = if exp < 0 {
-        exp = exp.checked_neg()?;
         perm_inverse(p)?
     } else {
         p.to_vec()
     };
     let mut acc = perm_identity(n)?;
-    let mut e = exp as u64;
+    let mut e = exp.unsigned_abs();
     while e > 0 {
         if e & 1 == 1 {
             acc = perm_compose(&base, &acc)?;
@@ -3355,7 +3374,16 @@ impl Sha256 {
         if new_total > MAX_HASH_INPUT as u64 {
             return None;
         }
-        self.total_len = new_total;
+        self.feed(data);
+        Some(())
+    }
+
+    /// Feed data whose length the caller has already capped
+    /// (HMAC's pads are not part of the caller's input, so a
+    /// message of exactly [`MAX_HASH_INPUT`] bytes must not
+    /// be refused for the 64-byte pad ahead of it, proof32).
+    fn feed(&mut self, data: &[u8]) {
+        self.total_len += data.len() as u64;
         // Process blocks by offset: draining 64 bytes at a
         // time from the front of a large buffer is quadratic
         // (a single 16 MiB update at the allowed cap moved
@@ -3375,7 +3403,6 @@ impl Sha256 {
             sha256_compress(&mut self.state, block);
         }
         self.buffer.extend_from_slice(chunks.remainder());
-        Some(())
     }
 
     pub fn finalize(mut self) -> [u8; 32] {
@@ -3424,13 +3451,15 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Option<[u8; 32]> {
     }
     let inner_pad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
     let outer_pad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
+    // The cap above is on key/message; the pads are
+    // construction overhead, fed uncapped (proof32).
     let mut inner = Sha256::new();
-    inner.update(&inner_pad)?;
-    inner.update(message)?;
+    inner.feed(&inner_pad);
+    inner.feed(message);
     let inner_hash = inner.finalize();
     let mut outer = Sha256::new();
-    outer.update(&outer_pad)?;
-    outer.update(&inner_hash)?;
+    outer.feed(&outer_pad);
+    outer.feed(&inner_hash);
     Some(outer.finalize())
 }
 

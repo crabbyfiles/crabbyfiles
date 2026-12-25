@@ -398,7 +398,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Milliampere-hour", "mAh", 3.6),
             u("Millicoulomb", "mC", 0.001),
             u("Microcoulomb", "µC", 0.000_001),
-            // Historical fixed-permeability convention: 1/(10c) coulombs.
+            // Historical fixed-permeability convention:
+            // 1 statcoulomb = 1/(10c) coulombs exactly through c.
             u("Statcoulomb", "statC", 3.335_640_951_981_520_7e-10),
         ],
     },
@@ -496,6 +497,29 @@ fn absolute_zero(symbol: &str) -> Option<f64> {
     }
 }
 
+/// Exact-arithmetic conversion routes (proof32): routing
+/// through f64 intermediates double-rounded — `(v-32)/9*5`
+/// for temperature, a pre-rounded factor ratio for linear
+/// units, and the l/100km intermediate for fuel economy
+/// were each 1 ulp off the correctly rounded result in a
+/// large fraction of cases. BigFloat at 256 bits with a
+/// single final rounding gives the correctly rounded
+/// value at the represented inputs/constants; overflow
+/// past f64 is `None`, as before.
+const EXACT_PREC: usize = 256;
+
+fn bf(value: f64) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::from_f64(value, EXACT_PREC)
+}
+
+fn bf_decimal(text: &str) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::parse(text, EXACT_PREC, crate::leap14::FloatRounding::NearestEven)
+}
+
+fn bf_int(value: i64) -> Option<crate::leap14::BigFloat> {
+    crate::leap14::BigFloat::from_i64(value, EXACT_PREC)
+}
+
 fn temperature_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     let source_zero = absolute_zero(from)?;
     let target_zero = absolute_zero(to)?;
@@ -512,21 +536,28 @@ fn temperature_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     // Work directly between scales. Routing K through °C and back
     // would discard small absolute temperatures, and routing °F
     // through °C would rescale a value that only needs an offset in °R.
-    let result = match (from, to) {
-        ("°C", "°F") => value.mul_add(1.8, 32.0),
-        ("°C", "K") => value + 273.15,
-        ("°C", "°R") => (value + 273.15) * 1.8,
-        ("°F", "°C") => (value - 32.0) / 1.8,
-        ("°F", "K") => (value + 459.67) / 1.8,
-        ("°F", "°R") => value + 459.67,
-        ("K", "°C") => value - 273.15,
-        ("K", "°F") => value.mul_add(1.8, -459.67),
-        ("K", "°R") => value * 1.8,
-        ("°R", "°C") => value / 1.8 - 273.15,
-        ("°R", "°F") => value - 459.67,
-        ("°R", "K") => value / 1.8,
+    // Each direct route is evaluated exactly (proof32): the 9/5
+    // and 5/9 scales are exact integer ratios rather than the
+    // pre-rounded f64 1.8, the 32 offset is exact, and the
+    // 273.15 / 459.67 offsets are the represented f64 constants,
+    // with a single final rounding.
+    let v = bf(value)?;
+    let exact = match (from, to) {
+        ("°C", "°F") => v.mul(&bf_int(9)?)?.div(&bf_int(5)?)?.add(&bf_int(32)?)?,
+        ("°C", "K") => v.add(&bf(273.15)?)?,
+        ("°C", "°R") => v.add(&bf(273.15)?)?.mul(&bf_int(9)?)?.div(&bf_int(5)?)?,
+        ("°F", "°C") => v.sub(&bf_int(32)?)?.mul(&bf_int(5)?)?.div(&bf_int(9)?)?,
+        ("°F", "K") => v.add(&bf(459.67)?)?.mul(&bf_int(5)?)?.div(&bf_int(9)?)?,
+        ("°F", "°R") => v.add(&bf(459.67)?)?,
+        ("K", "°C") => v.sub(&bf(273.15)?)?,
+        ("K", "°F") => v.mul(&bf_int(9)?)?.div(&bf_int(5)?)?.sub(&bf(459.67)?)?,
+        ("K", "°R") => v.mul(&bf_int(9)?)?.div(&bf_int(5)?)?,
+        ("°R", "°C") => v.mul(&bf_int(5)?)?.div(&bf_int(9)?)?.sub(&bf(273.15)?)?,
+        ("°R", "°F") => v.sub(&bf(459.67)?)?,
+        ("°R", "K") => v.mul(&bf_int(5)?)?.div(&bf_int(9)?)?,
         _ => return None,
     };
+    let result = exact.to_f64()?;
 
     // The source passed the domain check. Prevent offset rounding
     // from putting the result below the destination minimum.
@@ -549,11 +580,21 @@ pub fn convert_temperature_difference(value: f64, from: &str, to: &str) -> Optio
     let (from_scale, to_scale) = (scale(from)?, scale(to)?);
     // Equal scales are the identity, exactly: routing
     // f64::MAX through *5/9 / (5/9) landed an ulp short.
-    if from_scale == to_scale {
+    if from_scale == to_scale || value == 0.0 {
         return Some(value);
     }
-    let result = value * from_scale / to_scale;
-    result.is_finite().then_some(result)
+    // Exact 5/9 or 9/5 scaling, single rounding (proof32):
+    // value * (5.0/9.0) pre-rounded the scale itself.
+    let (num, den) = if from_scale < to_scale {
+        (5, 9)
+    } else {
+        (9, 5)
+    };
+    bf(value)?
+        .mul(&bf_int(num)?)?
+        .div(&bf_int(den)?)?
+        .to_f64()
+        .filter(|v| v.is_finite())
 }
 
 /// Convert within a category by unit indices. Returns `None`
@@ -586,13 +627,21 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     if from == to {
         return Some(value);
     }
-    // Divide before multiplying when the target unit is the
-    // larger one, so e.g. 1e308 mm -> km stays finite
-    // instead of overflowing through the base unit.
-    let result = if t.to_base > f.to_base {
-        value / (t.to_base / f.to_base)
+    // Temperature and fuel economy returned above; this is the
+    // linear route. value * f / t at the represented factors,
+    // single rounding (proof32): the pre-rounded f64 factor
+    // ratio was 1 ulp off in a large fraction of cases, and no
+    // intermediate overflows through the base unit (1e308 mm
+    // -> km stays finite).
+    let result = if value == 0.0 {
+        // Preserve the sign of zero; the exact route's
+        // BigFloat zero is unsigned.
+        value
     } else {
-        value * (f.to_base / t.to_base)
+        bf(value)?
+            .mul(&bf(f.to_base)?)?
+            .div(&bf(t.to_base)?)?
+            .to_f64()?
     };
     result.is_finite().then_some(result)
 }
@@ -867,24 +916,42 @@ fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     if value <= 0.0 {
         return None;
     }
-    let coefficient = |symbol| match symbol {
-        // 100 × litres per gallon / km per mile, from the exact
-        // gallon and international mile definitions.
-        "mpg" => Some(235.214_583_333_333_34),
-        "mpg imp" => Some(282.480_936_331_822_14),
-        "km/l" => Some(100.0),
-        // Consumption is already in L/100 km.
-        "l/100km" => Some(1.0),
-        _ => None,
+    if from == to {
+        // Identity must not route through the reciprocal
+        // form: 235.21 / 5e-324 = inf, so a valid subnormal
+        // mpg value "overflowed" converting to itself.
+        return Some(value);
+    }
+    // Exact definitions: 1 mi = 1.609344 km, 1 US gallon
+    // = 3.785411784 l, 1 imperial gallon = 4.54609 l.
+    // Route through km/l in exact arithmetic with a
+    // single final rounding (proof32): the pre-rounded
+    // f64 constants (imperial was 1 ulp high) and the
+    // f64 l/100km intermediate each cost 1 ulp, and the
+    // exact route also keeps subnormal mpg -> km/l
+    // representable instead of overflowing an
+    // intermediate (and mirror).
+    let mile_km = bf_decimal("1.609344")?;
+    let us_gallon_l = bf_decimal("3.785411784")?;
+    let imp_gallon_l = bf_decimal("4.54609")?;
+    let v = bf(value)?;
+    let km_per_l = match from {
+        "l/100km" => bf_int(100)?.div(&v)?,
+        "mpg" => v.mul(&mile_km)?.div(&us_gallon_l)?,
+        "mpg imp" => v.mul(&mile_km)?.div(&imp_gallon_l)?,
+        "km/l" => v,
+        _ => return None,
     };
-    let (source, target) = (coefficient(from)?, coefficient(to)?);
-    let result = match (from, to) {
-        _ if from == to => value,
-        ("l/100km", _) => target / value,
-        (_, "l/100km") => source / value,
-        _ => value * (target / source),
+    let result = match to {
+        "l/100km" => bf_int(100)?.div(&km_per_l)?,
+        "mpg" => km_per_l.mul(&us_gallon_l)?.div(&mile_km)?,
+        "mpg imp" => km_per_l.mul(&imp_gallon_l)?.div(&mile_km)?,
+        "km/l" => km_per_l,
+        _ => return None,
     };
-    (result.is_finite() && result > 0.0).then_some(result)
+    // A positive economy that underflows to zero is
+    // undefined, not a zero result.
+    result.to_f64().filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// Every unit in a category converted from one value, in

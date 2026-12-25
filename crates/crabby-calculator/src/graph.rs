@@ -398,56 +398,162 @@ fn ternary(expr: &str, mut a: f64, mut b: f64, minimize: bool) -> f64 {
     a / 2.0 + b / 2.0
 }
 
-/// Numeric derivative at `x` (central difference, step scaled
-/// to `x`, shrunk when the one-sided slopes disagree).
-/// `None` where the function is undefined at or near `x`, and
-/// at kinks/jumps (`abs(x)` at 0, `floor(x)` at an integer)
-/// where the one-sided slopes never agree: the central
-/// difference there is a plausible-looking lie (0 at a kink,
-/// ~1/(2h) at a jump), so it is refused instead.
+/// Numeric derivative at `x`: central differences at
+/// halving steps with Romberg extrapolation, accepted
+/// only when successive diagonal extrapolations agree
+/// and the one-sided slopes show the point is smooth.
+/// Accepting the first central difference whose
+/// one-sided slopes agreed to 2% reported sin(1000x) at
+/// x = 0.001 with (kh)^2/6 truncation, 1.7e-7 relative
+/// off (proof32); starting from a larger step and
+/// extrapolating also keeps f64 evaluation noise
+/// (eps*|f|/h) below the truncation it cancels.
+/// `None` where the function is undefined at or near
+/// `x`, and at kinks/jumps (`abs(x)` at 0, `floor(x)`
+/// at an integer) where the one-sided slopes never
+/// agree: the central difference there is a
+/// plausible-looking lie (0 at a kink, ~1/(2h) at a
+/// jump), so it is refused instead. A cusp whose
+/// slopes agree by symmetry (cbrt(x) at 0) is refused
+/// by non-convergence.
 pub fn derivative(expr: &str, x: f64) -> Option<f64> {
     if !x.is_finite() {
         return None;
     }
     let fx = f(expr, x)?;
-    let base = 1e-6 * x.abs().max(1.0);
+    let base = x.abs().max(1.0) / 1024.0;
     let mut first_gap: Option<f64> = None;
-    let mut last: Option<(f64, f64, f64)> = None; // (central, gap, slope scale)
-    for shrink in [1.0, 0.1, 0.01, 0.001] {
-        let h = base * shrink;
-        let (a, b) = (f(expr, x - h)?, f(expr, x + h)?);
-        let left = (fx - a) / h;
-        let right = (b - fx) / h;
-        if !left.is_finite() || !right.is_finite() {
-            return None;
+    let mut prev_gap: Option<f64> = None;
+    // Smoothness evidence, latched: one-sided slopes
+    // agreeing relatively, or (a smooth extremum, where
+    // the gap is ~|f''|h against slopes ~|f''|h/2) a gap
+    // that shrank a hundredfold with h to negligible
+    // absolute size. A kink's gap is constant and a
+    // jump's grows, so neither latches; a scaled kink
+    // (1e-12*abs(x) at 0) stays a kink however small.
+    let mut smooth = false;
+    // Romberg tableau previous row and diagonal.
+    let mut prev_row: Vec<f64> = Vec::new();
+    let mut prev_diagonal: Option<f64> = None;
+    // Best diagonal by successive-agreement error, for
+    // the rounding-noise floor where smaller steps only
+    // amplify f64 evaluation noise.
+    let mut best: Option<(f64, f64)> = None; // (value, relative error estimate)
+    let mut prev_err: Option<f64> = None;
+    let mut err_increases = 0u32;
+    for k in 0..=20u32 {
+        let h = base / (1u64 << k) as f64;
+        if x + h == x || x - h == x {
+            break;
         }
+        let (Some(a), Some(b)) = (f(expr, x - h), f(expr, x + h)) else {
+            // Undefined at this step (domain boundary or
+            // overflow beside x): a smaller step may be
+            // defined. The tableau restarts.
+            prev_row.clear();
+            prev_diagonal = None;
+            prev_gap = None;
+            continue;
+        };
+        // Scaled slopes: b - a can overflow although the
+        // slope itself is finite.
+        let slope = |num: ScaledFloat| num.div_f64(h).to_f64();
+        let (Some(left), Some(right), Some(central)) = (
+            slope(ScaledFloat::from_f64(fx).sub(ScaledFloat::from_f64(a))),
+            slope(ScaledFloat::from_f64(b).sub(ScaledFloat::from_f64(fx))),
+            ScaledFloat::from_f64(b)
+                .sub(ScaledFloat::from_f64(a))
+                .div_f64(h)
+                .div_f64(2.0)
+                .to_f64(),
+        ) else {
+            prev_row.clear();
+            prev_diagonal = None;
+            prev_gap = None;
+            continue;
+        };
         let gap = (right - left).abs();
         let scale = left.abs().max(right.abs());
-        let central = (b - a) / (2.0 * h);
-        // Relative only, no absolute floor: a scaled kink
-        // (1e-12*abs(x) at 0, gap 2e-12) is still a kink
-        // however small its slopes.
-        if gap <= 0.02 * scale {
-            return Some(central);
-        }
         if first_gap.is_none() {
             first_gap = Some(gap);
         }
-        last = Some((central, gap, scale));
-    }
-    // One-sided slopes still disagree at the finest step. A
-    // smooth extremum's gap shrinks with h (x^2 at 0: gap
-    // 2h, a thousandfold over the shrink range); a kink's
-    // gap is constant and a jump's grows. Accept only a gap
-    // that is negligible relative to the slopes, or one that
-    // demonstrably shrank with h to negligible absolute size.
-    match (last, first_gap) {
-        (Some((central, gap, scale)), first_gap)
-            if gap <= 1e-7 * scale
-                || (gap <= 0.01 * first_gap.unwrap_or(gap) && gap <= 1e-7 * (1.0 + scale)) =>
+        if gap <= 0.02 * scale
+            || (gap <= 0.01 * first_gap.unwrap_or(gap) && gap <= 1e-7 * (1.0 + scale))
         {
-            Some(central)
+            smooth = true;
         }
+        // A step that straddles a kink/jump/pole beside x
+        // pollutes the tableau: its gap is large against
+        // the slopes and does not shrink proportionally
+        // with h the way a smooth gap (~|f''|h) does.
+        // Discard such rows and restart from smaller h.
+        if gap > 0.02 * scale && prev_gap.is_none_or(|pg| gap > 0.75 * pg) && !smooth {
+            prev_row.clear();
+            prev_diagonal = None;
+            prev_gap = Some(gap);
+            continue;
+        }
+        prev_gap = Some(gap);
+        // Romberg row: T[m] = T[m-1] + (T[m-1] -
+        // prev_row[m-1]) / (4^m - 1), cancelling the
+        // h^(2m) truncation term.
+        let mut row = vec![central];
+        let mut overflowed = false;
+        for m in 1..=prev_row.len() {
+            let denom = 4f64.powi(m as i32) - 1.0;
+            let value = ScaledFloat::from_f64(row[m - 1])
+                .add(
+                    ScaledFloat::from_f64(row[m - 1])
+                        .sub(ScaledFloat::from_f64(prev_row[m - 1]))
+                        .div_f64(denom),
+                )
+                .to_f64();
+            match value {
+                Some(v) => row.push(v),
+                None => {
+                    overflowed = true;
+                    break;
+                }
+            }
+        }
+        if overflowed {
+            prev_row.clear();
+            prev_diagonal = None;
+            continue;
+        }
+        let diagonal = *row.last().unwrap();
+        if let Some(prev_diag) = prev_diagonal {
+            let err = (diagonal - prev_diag).abs();
+            let denom = diagonal.abs().max(scale);
+            let rel_err = if denom > 0.0 { err / denom } else { err };
+            if best.is_none_or(|(_, best_err)| rel_err < best_err) {
+                best = Some((diagonal, rel_err));
+            }
+            if smooth && err <= 1e-13 * denom {
+                return Some(diagonal);
+            }
+            // Noise floor: successive-agreement error
+            // growing again means smaller steps only
+            // amplify evaluation noise; keep the best.
+            if prev_err.is_some_and(|pe| err > pe) {
+                err_increases += 1;
+                if err_increases >= 2 && best.is_some() {
+                    break;
+                }
+            } else {
+                err_increases = 0;
+            }
+            prev_err = Some(err);
+        }
+        prev_diagonal = Some(diagonal);
+        prev_row = row;
+    }
+    // Rounding-noise floor or step exhaustion: accept
+    // the best diagonal only if it demonstrably
+    // converged and the point showed smooth.
+    // Kinks/jumps/cusps fail one or both.
+    match best {
+        Some((value, rel_err)) if smooth && rel_err <= 1e-9 => Some(value),
         _ => None,
     }
 }

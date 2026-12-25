@@ -965,7 +965,20 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             if x.abs() < 1.0 {
                 return Err(CalcError::Domain("acsc needs |x| >= 1".into()));
             }
-            mode.from_rad((1.0 / x).asin())
+            // atan2(1, sqrt(x^2-1)) form, the asec twin
+            // (proof25): asin(1/x) amplified the reciprocal's
+            // rounding near |x| = 1 (2.9e-13 relative at
+            // x = 1 + 2^-27, proof32). Past 1e150 the
+            // product would overflow and asin(1/x) is
+            // already exact to rounding (its derivative is
+            // ~1 there), keeping acsc(1e308) = 1e-308.
+            let a = x.abs();
+            let t = if a > 1e150 {
+                (1.0 / a).asin()
+            } else {
+                1.0f64.atan2(((a - 1.0) * (a + 1.0)).sqrt())
+            };
+            mode.from_rad(if x >= 0.0 { t } else { -t })
         }
         "acot" => {
             // Range (0, pi), matching atan2(1, x); acot(0) = pi/2.
@@ -2551,42 +2564,45 @@ fn number_theory_function(name: &str, x: f64) -> Result<f64, CalcError> {
 ///
 /// For `|x| <= 1.5` the Taylor series
 /// `erf(x) = 2/sqrt(pi) * sum (-1)^n x^(2n+1)/(n!(2n+1))`
-/// with Neumaier compensation; past that, `erfc` comes from
+/// in double-double; past that, `erfc` comes from
 /// the continued fraction for the regularized upper
 /// incomplete gamma `Q(1/2, x^2)` (modified Lentz), which
 /// keeps full relative accuracy far into the tail where
 /// `1 - erf(x)` cancels to exactly 0 (erfc(6) is
 /// 2.15e-17, not 0), and `erf` is `1 - erfc` there.
-fn erf_series(x: f64) -> f64 {
+fn erf_series(x: f64) -> crate::numeric::Dd {
     // x in [0, 1.5]; terms peak near n ~ x^2 and then decay
     // factorially, so a few dozen iterations reach f64
-    // precision. Compensation keeps the alternating sum
-    // honest where terms partially cancel.
-    let mut term = x;
-    let mut sum = x;
-    let mut compensation = 0.0f64;
+    // precision. Double-double throughout: erfc is
+    // 1 - erf_series(x) on this side of the switch, and
+    // the f64 series' absolute error was amplified ~30x
+    // in relative terms at x = 1.5 (proof32).
+    use crate::numeric::Dd;
+    let xd = Dd::from(x);
+    let x2 = xd.mul(xd);
+    let mut term = xd;
+    let mut sum = xd;
     for n in 1..=100u32 {
-        term *= -x * x / n as f64;
-        let add = term / (2 * n + 1) as f64;
-        let total = sum + add;
-        if sum.abs() >= add.abs() {
-            compensation += (sum - total) + add;
-        } else {
-            compensation += (add - total) + sum;
-        }
-        sum = total;
-        if add.abs() <= sum.abs() * 1e-18 {
+        term = term.mul(x2).div_f64(-(n as f64));
+        let add = term.div_f64((2 * n + 1) as f64);
+        sum = sum.add(add);
+        if add.hi.abs() <= sum.hi.abs() * 1e-33 {
             break;
         }
     }
-    (2.0 / std::f64::consts::PI.sqrt()) * (sum + compensation)
+    // 2/sqrt(pi) in double-double.
+    let two_over_sqrt_pi = Dd {
+        hi: 1.128_379_167_095_512_6,
+        lo: 1.533_545_961_316_588e-17,
+    };
+    two_over_sqrt_pi.mul(sum)
 }
 
 /// `erfc(x)` for x >= 0, directly (never by cancelling
 /// `1 - erf(x)` in the tail).
 fn erfc_nonneg(x: f64) -> f64 {
     if x <= 1.5 {
-        return 1.0 - erf_series(x);
+        return crate::numeric::Dd::from(1.0).sub(erf_series(x)).value();
     }
     if x > 30.0 {
         // True value is below half the smallest subnormal
@@ -2639,7 +2655,7 @@ fn erfc_nonneg(x: f64) -> f64 {
 fn erf(x: f64) -> f64 {
     let ax = x.abs();
     let magnitude = if ax <= 1.5 {
-        erf_series(ax)
+        erf_series(ax).value()
     } else {
         1.0 - erfc_nonneg(ax)
     };
@@ -2657,10 +2673,18 @@ fn erfc(x: f64) -> f64 {
     }
 }
 
-/// Log-gamma for x > 0 (Lanczos, same coefficients as
-/// [`gamma`]); non-positive is a domain error rather than the
-/// complex branch. Lets factorials past f64 range stay
-/// representable in log space.
+/// Log-gamma for x > 0; non-positive is a domain error
+/// rather than the complex branch. Lets factorials past
+/// f64 range stay representable in log space.
+///
+/// Double-double Stirling (recurrence shift to z >= 32,
+/// series through z^-9, as in [`gamma_bigfloat`]): the
+/// f64 Lanczos form carried ~1.8e-15 absolute error at
+/// x = 2.5, ~8 ulp (proof32). Past 1e290 the DD product
+/// (x - 1/2) ln x would overflow its hi word although
+/// the result is still finite for a strip beyond it, so
+/// the Lanczos form (relative error ~1 ulp at that
+/// magnitude) takes over there.
 pub fn lgamma(x: f64) -> Result<f64, CalcError> {
     if x.is_nan() || x <= 0.0 {
         return Err(CalcError::Domain("lgamma needs a positive value".into()));
@@ -2674,6 +2698,47 @@ pub fn lgamma(x: f64) -> Result<f64, CalcError> {
         // reporting Overflow for lgamma(5e-324) ~ 744.44,
         // a comfortably finite value.
         return Ok(lgamma(x + 1.0)? - x.ln());
+    }
+    if x <= 1e290 {
+        use crate::numeric::Dd;
+        let shift = if x < 32.0 {
+            (32.0 - x).ceil() as i64
+        } else {
+            0
+        };
+        let z = Dd::from(x).add(Dd::from(shift as f64));
+        let inv = Dd::from(1.0).div(z);
+        let inv2 = inv.mul(inv);
+        let corr =
+            inv.mul(Dd::from(1.0).div_f64(12.0).add(inv2.mul(
+                Dd::from(-1.0).div_f64(360.0).add(
+                    inv2.mul(
+                        Dd::from(1.0).div_f64(1260.0).add(
+                            inv2.mul(Dd::from(-1.0).div_f64(1680.0).add(inv2.div_f64(1188.0))),
+                        ),
+                    ),
+                ),
+            )));
+        // (1/2) ln(2 pi) in double-double.
+        let half_ln_two_pi = Dd {
+            hi: 0.918_938_533_204_672_8,
+            lo: -3.878_294_158_067_241_4e-17,
+        };
+        let mut value = z
+            .sub(Dd::from(0.5))
+            .mul(z.ln())
+            .sub(z)
+            .add(half_ln_two_pi)
+            .add(corr);
+        for i in 0..shift {
+            value = value.sub(Dd::from(x).add(Dd::from(i as f64)).ln());
+        }
+        let v = value.value();
+        return if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(CalcError::Overflow)
+        };
     }
     const C: [f64; 9] = [
         0.999_999_999_999_809_9,
