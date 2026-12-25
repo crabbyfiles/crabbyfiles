@@ -30,7 +30,9 @@ pub const MAX_CANDIDATES_PER_SOURCE: usize = 4_096;
 pub const MAX_PER_SOURCE_CAP: usize = 50;
 pub const MAX_TOTAL_CAP: usize = 100;
 pub const MAX_FED_LABEL_CHARS: usize = 160;
-pub const MAX_FED_ID_CHARS: usize = 512;
+/// Aligned with the engine/agent id caps: a federation row
+/// that is shown carries an id execute will accept.
+pub const MAX_FED_ID_CHARS: usize = 2_048;
 const MAX_KEYWORDS: usize = 16;
 /// Frecency half-life, matching the shell Start model.
 pub const FED_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
@@ -121,7 +123,12 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut pending_space = false;
-    for c in raw.chars() {
+    // Bounded scan: a hostile label of megabytes of spaces/
+    // stripped chars must not be walked whole per candidate.
+    for c in raw
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(1_024))
+    {
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -164,7 +171,16 @@ pub fn sanitize_query(raw: &str) -> SanitizedQuery {
     let mut stripped = 0usize;
     let mut cleaned = String::new();
     let mut truncated = false;
+    // Bounded scan (stripped chars do not advance the length
+    // cap, so without this a megabyte of bidi marks is
+    // walked whole).
+    let mut scanned = 0usize;
     for c in raw.chars() {
+        scanned += 1;
+        if scanned > MAX_FED_QUERY_CHARS * 4 + 1_024 {
+            truncated = true;
+            break;
+        }
         if cleaned.chars().count() >= MAX_FED_QUERY_CHARS {
             truncated = true;
             break;
@@ -548,6 +564,56 @@ struct Scored {
     dedup_key: Option<String>,
 }
 
+/// Tier at which a candidate matches the query, with its
+/// sanitised title/subtitle and folded title, or `None` for
+/// no match / unusable title. Used for visible candidates
+/// and to decide whether a suppressed candidate counts at
+/// all (only query-matching suppressed items are counted).
+fn candidate_tier(
+    cand: &Candidate,
+    browse: bool,
+    has_empty_fold: bool,
+    query_fold: &str,
+    tokens_fold: &[String],
+) -> Option<(Tier, String, String, String)> {
+    if has_empty_fold || !valid_id(&cand.id) {
+        return None;
+    }
+    let title = sanitize_label(&cand.title, MAX_FED_LABEL_CHARS)?;
+    let subtitle = sanitize_label(&cand.subtitle, MAX_FED_LABEL_CHARS).unwrap_or_default();
+    let title_f = fold(&title);
+    let tier = if browse {
+        // Start home: pinned items and recents only.
+        if cand.pinned || cand.source == Source::Recent {
+            Tier::Browse
+        } else {
+            return None;
+        }
+    } else if title_f == query_fold {
+        Tier::Exact
+    } else if title_f.starts_with(query_fold) && tokens_fold.len() == 1 {
+        Tier::Prefix
+    } else {
+        let keywords_f: Vec<String> = cand
+            .keywords
+            .iter()
+            .take(MAX_KEYWORDS)
+            .filter_map(|k| sanitize_label(k, MAX_FED_LABEL_CHARS))
+            .map(|k| fold(&k))
+            .collect();
+        let subtitle_f = fold(&subtitle);
+        let mut worst: Option<Tier> = None;
+        for tok in tokens_fold {
+            match token_tier(tok, &title_f, &keywords_f, &subtitle_f) {
+                Some(t) => worst = Some(worst.map_or(t, |w: Tier| w.min(t))),
+                None => return None,
+            }
+        }
+        worst.unwrap_or(Tier::Keyword)
+    };
+    Some((tier, title, subtitle, title_f))
+}
+
 /// Build the federation plan. Deterministic: same inputs,
 /// same order, regardless of candidate input order (ties break
 /// on tier, source order, folded title, then id).
@@ -580,6 +646,23 @@ pub fn plan_federation(
             truncated_candidates += 1;
             continue;
         }
+        // Match first, count second: suppressed private/
+        // opted-out candidates are counted only when they
+        // would have matched this query, so the counts never
+        // leak how many such items exist in total.
+        let Some((tier, title, subtitle, title_f)) =
+            candidate_tier(cand, browse, has_empty_fold, &query_fold, &tokens_fold)
+        else {
+            if !cand.private && policy.suppression(cand.source).is_none() {
+                // Only visible candidates count as invalid;
+                // a withheld item's shape is not reported.
+                if !valid_id(&cand.id) || sanitize_label(&cand.title, MAX_FED_LABEL_CHARS).is_none()
+                {
+                    invalid_skipped += 1;
+                }
+            }
+            continue;
+        };
         if cand.private {
             suppressed_private += 1;
             continue;
@@ -592,51 +675,6 @@ pub fn plan_federation(
             invalid_skipped += 1;
             continue;
         }
-        let Some(title) = sanitize_label(&cand.title, MAX_FED_LABEL_CHARS) else {
-            invalid_skipped += 1;
-            continue;
-        };
-        let subtitle = sanitize_label(&cand.subtitle, MAX_FED_LABEL_CHARS).unwrap_or_default();
-        let title_f = fold(&title);
-
-        let tier = if has_empty_fold {
-            continue;
-        } else if browse {
-            // Start home: pinned items and recents only.
-            if cand.pinned || cand.source == Source::Recent {
-                Tier::Browse
-            } else {
-                continue;
-            }
-        } else if title_f == query_fold {
-            Tier::Exact
-        } else if title_f.starts_with(&query_fold) && tokens_fold.len() == 1 {
-            Tier::Prefix
-        } else {
-            let keywords_f: Vec<String> = cand
-                .keywords
-                .iter()
-                .take(MAX_KEYWORDS)
-                .filter_map(|k| sanitize_label(k, MAX_FED_LABEL_CHARS))
-                .map(|k| fold(&k))
-                .collect();
-            let subtitle_f = fold(&subtitle);
-            let mut worst: Option<Tier> = None;
-            let mut matched = true;
-            for tok in &tokens_fold {
-                match token_tier(tok, &title_f, &keywords_f, &subtitle_f) {
-                    Some(t) => worst = Some(worst.map_or(t, |w: Tier| w.min(t))),
-                    None => {
-                        matched = false;
-                        break;
-                    }
-                }
-            }
-            if !matched {
-                continue;
-            }
-            worst.unwrap_or(Tier::Keyword)
-        };
 
         // Boosts are capped so their sum (< 1000) can never
         // cross a tier boundary: pinned 400 + frecency 300 +
@@ -1015,8 +1053,9 @@ pub fn plan_forget(scope: &ForgetScope) -> ForgetPlan {
 /// calculator and saved-search items have no federation
 /// source (clipboard and saved queries are private by
 /// default and never federated); sensitive items
-/// map to `private` so the planner excludes them by count
-/// only. History signals attach by item id.
+/// map to `private` so the planner excludes them (counted
+/// only when they would match the query). History signals
+/// attach by item id.
 pub fn candidates_from_search_items(
     items: &[SearchItem],
     history: &History,
@@ -1024,6 +1063,7 @@ pub fn candidates_from_search_items(
 ) -> Vec<Candidate> {
     items
         .iter()
+        .take(MAX_FED_CANDIDATES)
         .filter_map(|item| {
             let source = match item.category {
                 Category::App => Source::Apps,
@@ -1261,7 +1301,7 @@ mod tests {
         let bad_id = cand(Source::Apps, "evil\nid", "Terminal");
         let bidi_title = cand(Source::Apps, "ok", "Ter\u{202e}minal\u{200b}");
         let empty = cand(Source::Apps, "empty", "\u{200b}\u{feff}");
-        let long_id = cand(Source::Apps, &"x".repeat(600), "Terminal");
+        let long_id = cand(Source::Apps, &"x".repeat(3000), "Terminal");
         let p = plan("terminal", &[bad_id, bidi_title, empty, long_id]);
         assert_eq!(p.flat.len(), 1);
         assert_eq!(p.flat[0].title, "Terminal");
@@ -1511,5 +1551,84 @@ mod proof82_tests {
             "{}",
             p.flat[0].accessibility_label
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn suppressed_counts_only_count_query_matches() {
+        let mut secret = Candidate::new(Source::Files, "secret", "Terminal Secret");
+        secret.private = true;
+        let mut other_secret = Candidate::new(Source::Files, "secret2", "Unrelated Plans");
+        other_secret.private = true;
+        let opted = Candidate::new(Source::Files, "file", "Terminal Notes");
+        let opted_other = Candidate::new(Source::Files, "file2", "Unrelated Notes");
+        let policy = PrivacyPolicy::default().disable(Source::Files);
+        // Query matches one private and (the same) opted-out
+        // source items; non-matching suppressed items of both
+        // kinds must not inflate the counts (no totals leak).
+        let p = plan_federation(
+            "terminal",
+            &[secret.clone(), other_secret.clone(), opted, opted_other],
+            &policy,
+            Caps::default(),
+            NOW,
+        );
+        assert_eq!(p.suppressed_private, 1);
+        assert_eq!(p.suppressed_by_policy, 1);
+        // A query matching nothing suppressed counts zero.
+        let p = plan_federation(
+            "zebraunicorn",
+            &[secret, other_secret],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            NOW,
+        );
+        assert_eq!(p.suppressed_private, 0);
+        assert_eq!(p.suppressed_by_policy, 0);
+        // Browse: only pinned/recent private items count.
+        let mut pinned = Candidate::new(Source::Apps, "pinned", "Pinned Secret");
+        pinned.private = true;
+        pinned.pinned = true;
+        let plain = {
+            let mut c = Candidate::new(Source::Apps, "plain", "Plain Secret");
+            c.private = true;
+            c
+        };
+        let p = plan_federation(
+            "",
+            &[pinned, plain],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            NOW,
+        );
+        assert_eq!(p.suppressed_private, 1);
+    }
+
+    #[test]
+    fn long_federation_ids_are_shown_and_sanitiser_scan_is_bounded() {
+        let id = format!("files:{}", "a".repeat(600));
+        let cand = Candidate::new(Source::Files, id.clone(), "Terminal");
+        let p = plan_federation(
+            "terminal",
+            &[cand],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            NOW,
+        );
+        assert_eq!(p.flat.len(), 1);
+        assert_eq!(p.flat[0].id, id);
+        // Megabytes of stripped characters do not hang the
+        // sanitisers and yield no label/query.
+        let hostile = "\u{200b}".repeat(1_000_000);
+        assert_eq!(sanitize_label(&hostile, 160), None);
+        let q = sanitize_query(&hostile);
+        assert!(q.text.is_empty());
+        assert!(q.truncated);
     }
 }

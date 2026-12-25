@@ -106,16 +106,27 @@ pub fn format_result(v: f64) -> String {
         return format!("{}", v as i64);
     }
     // Magnitudes the fixed form would render as 0 or as a
-    // wall of false-precision digits use scientific notation.
-    if !(1e-10..1e15).contains(&v.abs()) {
-        let s = format!("{v:.10e}");
+    // wall of leading zeros use scientific notation (10
+    // significant figures, trailing zeros trimmed).
+    if !(1e-6..1e15).contains(&v.abs()) {
+        let s = format!("{v:.9e}");
         if let Some((mantissa, exp)) = s.split_once('e') {
             let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
             return format!("{mantissa}e{exp}");
         }
         return s;
     }
-    let mut s = format!("{v:.10}");
+    // Fixed form with ~10 significant figures at any
+    // magnitude: a plain `{v:.10}` collapses small values
+    // (1.234e-9 -> 0.0000000012, two figures; 1.5e-10 -> a
+    // rounded-up 2e-10). Decimals follow the exponent.
+    let exponent = v.abs().log10().floor() as i32;
+    let decimals = if exponent < 0 {
+        (9 - exponent).clamp(0, 20) as usize
+    } else {
+        10
+    };
+    let mut s = format!("{v:.decimals$}");
     while s.contains('.') && s.ends_with('0') {
         s.pop();
     }
@@ -790,5 +801,22 @@ mod chief1641_lane5_tests {
         assert!(looks_like_math("cos(pi)"));
         assert_eq!(evaluate("(-8)^(1/3)"), None);
         assert!((evaluate("200+10%").unwrap() - 200.1).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn small_values_keep_significant_figures() {
+        assert_eq!(format_result(1.234_567_89e-6), "0.00000123456789");
+        assert_eq!(format_result(1.5e-7), "1.5e-7");
+        assert_eq!(format_result(1.234_567_890_12e-9), "1.23456789e-9");
+        assert_eq!(format_result(-2.5e-8), "-2.5e-8");
+        // Rounding at the fixed/scientific boundary never
+        // collapses a nonzero value to 0 or inflates it.
+        assert_ne!(format_result(9.99e-7), "0");
+        assert_eq!(format_result(0.000_123_456_789), "0.000123456789");
     }
 }

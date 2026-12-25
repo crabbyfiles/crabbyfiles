@@ -772,10 +772,18 @@ fn prepared_matches(c: &Prepared, e: &FileEntry, now: i64) -> bool {
         Prepared::PathUnder(v) => path_under(&e.path, v),
         Prepared::Tag(v) => e.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(v)),
         Prepared::Hidden(want) => e.hidden == *want,
-        Prepared::ContentContains(v) => e
-            .content_excerpt
-            .as_ref()
-            .is_some_and(|x| x.to_ascii_lowercase().contains(v.as_str())),
+        // Content matching is a snippet oracle: a match
+        // confirms the needle occurs in the file. For a
+        // sensitive path (any component: `.ssh/config`,
+        // `.aws/credentials`, a credential-named leaf) the
+        // excerpt must never satisfy a content criterion,
+        // however the caller obtained it.
+        Prepared::ContentContains(v) => {
+            !crabby_agent_types::is_sensitive_file_name(&e.path)
+                && e.content_excerpt
+                    .as_ref()
+                    .is_some_and(|x| x.to_ascii_lowercase().contains(v.as_str()))
+        }
     }
 }
 
@@ -1553,5 +1561,29 @@ mod chief0025_lane5_tests {
         ] {
             assert!(smart_folder_from_text(&bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sensitive_content_tests {
+    use super::*;
+
+    #[test]
+    fn content_criterion_never_matches_sensitive_path_components() {
+        let folder = SmartFolder::new(
+            "Secrets probe",
+            vec![Criterion::ContentContains("foxsecret".into())],
+        );
+        let mut ssh = FileEntry::new("/home/u/.ssh/config", 10, 1_700_000_000);
+        ssh.content_excerpt = Some("foxsecret".into());
+        let mut aws = FileEntry::new("/home/u/.aws/config", 10, 1_700_000_000);
+        aws.content_excerpt = Some("foxsecret".into());
+        let mut leaf = FileEntry::new("/home/u/credentials.json", 10, 1_700_000_000);
+        leaf.content_excerpt = Some("foxsecret".into());
+        let mut plain = FileEntry::new("/home/u/notes/config", 10, 1_700_000_000);
+        plain.content_excerpt = Some("foxsecret".into());
+        let result = evaluate_smart_folder(&folder, &[ssh, aws, leaf, plain], 1_700_000_100);
+        assert_eq!(result.matched_total, 1);
+        assert_eq!(result.matches[0].path, "/home/u/notes/config");
     }
 }

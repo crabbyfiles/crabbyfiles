@@ -42,6 +42,8 @@
 //! store appearing at the canonical path goes live without
 //! a restart (stamp-refresh, see `providers`).
 
+use std::ffi::OsStr;
+use std::fs::{File, FileType, Metadata};
 use std::path::{Path, PathBuf};
 
 /// Open `path` for reading only if it is a regular file,
@@ -77,6 +79,467 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         ));
     }
     Ok(file)
+}
+
+/// Filesystem identity (device + inode) where the platform
+/// exposes one. Used to prove the directory/file opened is
+/// the one that was checked, not a symlink swapped in
+/// between check and use.
+pub(crate) type FsIdentity = (u64, u64);
+
+pub(crate) fn fs_identity(meta: &Metadata) -> Option<FsIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn invalid_data(msg: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+/// A directory opened without following a final-component
+/// symlink (`O_NOFOLLOW | O_DIRECTORY` on Linux/macOS) and
+/// verified against the identity captured when its parent
+/// listed it. Listing and child metadata go through the
+/// pinned fd (`/dev/fd/N/...`) where that works, so an
+/// ancestor swapped for a symlink after the parent listing
+/// cannot redirect the walk into another tree; where the
+/// fd path is unavailable the path is re-verified (not a
+/// symlink, same identity) immediately before and after
+/// use. Roots are host-chosen and may themselves be
+/// symlinks: `open_root` canonicalizes once, then pins the
+/// resolved directory the same way.
+pub(crate) struct VerifiedDir {
+    path: PathBuf,
+    metadata: Metadata,
+    #[cfg(unix)]
+    file: Option<File>,
+}
+
+pub(crate) struct DirListing {
+    pub(crate) entries: Vec<(std::ffi::OsString, Option<FileType>)>,
+    /// More entries existed than the caller's limit.
+    pub(crate) overflow: bool,
+    /// At least one entry could not be read.
+    pub(crate) had_error: bool,
+}
+
+impl VerifiedDir {
+    pub(crate) fn open(path: &Path, expected: Option<FsIdentity>) -> std::io::Result<Self> {
+        let before = std::fs::symlink_metadata(path)?;
+        if before.file_type().is_symlink() || !before.is_dir() {
+            return Err(invalid_data(format!(
+                "{} is not a directory (or is a symlink); refusing to descend",
+                path.display()
+            )));
+        }
+        if let (Some(want), Some(got)) = (expected, fs_identity(&before)) {
+            if want != got {
+                return Err(invalid_data(format!(
+                    "{} changed identity since it was listed; refusing to descend",
+                    path.display()
+                )));
+            }
+        }
+        #[cfg(unix)]
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+                options.custom_flags(0x1_0000 | 0x2_0000 | 0x8_0000);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(0x10_0000 | 0x100 | 0x100_0000);
+            }
+            // Other Unixes: no portable flag values; the
+            // lstat above plus the fstat identity check
+            // below still prove the opened inode is the
+            // checked directory, not a swapped symlink.
+            let f = options.open(path)?;
+            let meta = f.metadata()?;
+            if !meta.is_dir() || fs_identity(&meta) != fs_identity(&before) {
+                return Err(invalid_data(format!(
+                    "{} changed identity while opening; refusing to descend",
+                    path.display()
+                )));
+            }
+            Some(f)
+        };
+        #[cfg(unix)]
+        let metadata = file.as_ref().unwrap().metadata()?;
+        #[cfg(not(unix))]
+        let metadata = before;
+        Ok(Self {
+            path: path.to_path_buf(),
+            metadata,
+            #[cfg(unix)]
+            file,
+        })
+    }
+
+    /// Pin a host-chosen root, which may legitimately be a
+    /// symlink to a directory: resolve it once, then open
+    /// the resolved directory with `O_NOFOLLOW` semantics.
+    /// Children are addressed under the resolved path, so a
+    /// later retarget of the root link cannot redirect a
+    /// walk already in progress.
+    pub(crate) fn open_root(path: &Path) -> std::io::Result<Self> {
+        let canonical = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&canonical)?;
+        if !meta.is_dir() {
+            return Err(invalid_data(format!(
+                "{} is not a directory",
+                path.display()
+            )));
+        }
+        Self::open(&canonical, fs_identity(&meta))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub(crate) fn identity(&self) -> Option<FsIdentity> {
+        fs_identity(&self.metadata)
+    }
+
+    fn fd_child_path(&self, name: &OsStr) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            self.file
+                .as_ref()
+                .map(|f| PathBuf::from(format!("/dev/fd/{}", f.as_raw_fd())).join(name))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            None
+        }
+    }
+
+    fn fd_self_path(&self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            self.file
+                .as_ref()
+                .map(|f| PathBuf::from(format!("/dev/fd/{}", f.as_raw_fd())))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Re-verify the path still names this directory (not a
+    /// symlink, same identity). Used on the path-based
+    /// fallback immediately before/after a path operation.
+    fn verify_path_unchanged(&self) -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || (self.identity().is_some() && fs_identity(&meta) != self.identity())
+        {
+            return Err(invalid_data(format!(
+                "{} changed identity since it was opened",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Bounded listing of this directory. At most `limit`
+    /// entries are retained; `overflow` reports that more
+    /// existed (callers mark truncation honestly instead of
+    /// allocating for a hostile directory).
+    pub(crate) fn entries(&self, limit: usize) -> std::io::Result<DirListing> {
+        let read = match self.fd_self_path() {
+            Some(fd_path) => std::fs::read_dir(&fd_path).or_else(|_| {
+                self.verify_path_unchanged()?;
+                std::fs::read_dir(&self.path)
+            })?,
+            None => {
+                self.verify_path_unchanged()?;
+                std::fs::read_dir(&self.path)?
+            }
+        };
+        let mut listing = DirListing {
+            entries: Vec::new(),
+            overflow: false,
+            had_error: false,
+        };
+        for entry in read {
+            match entry {
+                Ok(e) => {
+                    if listing.entries.len() >= limit {
+                        listing.overflow = true;
+                        break;
+                    }
+                    listing.entries.push((e.file_name(), e.file_type().ok()));
+                }
+                Err(_) => listing.had_error = true,
+            }
+        }
+        // Path-based fallback: prove the directory listed
+        // is still the pinned one after the fact as well.
+        if self.fd_self_path().is_none() {
+            self.verify_path_unchanged()?;
+        }
+        Ok(listing)
+    }
+
+    /// `lstat` a child through the pinned directory fd
+    /// where possible: the metadata describes the child of
+    /// *this* directory, never a same-named child of a
+    /// tree an ancestor symlink was swapped to point at.
+    pub(crate) fn child_metadata(&self, name: &OsStr) -> std::io::Result<Metadata> {
+        if let Some(fd_path) = self.fd_child_path(name) {
+            if let Ok(meta) = std::fs::symlink_metadata(&fd_path) {
+                return Ok(meta);
+            }
+        }
+        self.verify_path_unchanged()?;
+        let meta = std::fs::symlink_metadata(self.path.join(name))?;
+        self.verify_path_unchanged()?;
+        Ok(meta)
+    }
+
+    /// Open a regular-file child without following a
+    /// symlink (`O_NOFOLLOW | O_NONBLOCK` on Unix), through
+    /// the pinned parent fd where possible, verifying the
+    /// opened inode is the one `child_metadata` saw.
+    pub(crate) fn child_open_regular(
+        &self,
+        name: &OsStr,
+        expected: Option<FsIdentity>,
+    ) -> std::io::Result<File> {
+        let candidates: Vec<PathBuf> = [self.fd_child_path(name), Some(self.path.join(name))]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut last_err: Option<std::io::Error> = None;
+        for (i, cand) in candidates.iter().enumerate() {
+            if i > 0 {
+                // Path fallback only while the parent path
+                // still names the pinned directory.
+                self.verify_path_unchanged()?;
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                options.custom_flags(0x2_0000 | 0x800 | 0x8_0000);
+                #[cfg(target_os = "macos")]
+                options.custom_flags(0x100 | 0x4 | 0x100_0000);
+                #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+                {
+                    let _ = &options;
+                }
+            }
+            match options.open(cand) {
+                Ok(file) => {
+                    let meta = file.metadata()?;
+                    if !meta.is_file() {
+                        return Err(invalid_data(format!(
+                            "{} is not a regular file",
+                            self.path.join(name).display()
+                        )));
+                    }
+                    if let (Some(want), Some(got)) = (expected, fs_identity(&meta)) {
+                        if want != got {
+                            return Err(invalid_data(format!(
+                                "{} changed identity since it was listed",
+                                self.path.join(name).display()
+                            )));
+                        }
+                    }
+                    // A symlink swapped in on a platform
+                    // without O_NOFOLLOW values is caught by
+                    // the identity check above; with no
+                    // expected identity, re-lstat the child.
+                    if expected.is_none() {
+                        let lstat = self.child_metadata(name)?;
+                        if lstat.file_type().is_symlink() {
+                            return Err(invalid_data(format!(
+                                "{} is a symlink; refusing to open through it",
+                                self.path.join(name).display()
+                            )));
+                        }
+                    }
+                    return Ok(file);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| invalid_data("no path to open".into())))
+    }
+}
+
+/// Snapshot of an atomic-save destination, captured before
+/// writing and re-verified immediately before the rename:
+/// a destination swapped for a symlink (or another file, or
+/// edited in place) during the write is never clobbered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DestSnapshot {
+    Missing,
+    Present {
+        identity: Option<FsIdentity>,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        mode: u32,
+    },
+}
+
+fn dest_snapshot(path: &Path, what: &str) -> std::io::Result<DestSnapshot> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(invalid_data(format!(
+            "{what} path {} is not a regular file; refusing to replace it",
+            path.display()
+        ))),
+        Ok(meta) => Ok(DestSnapshot::Present {
+            identity: fs_identity(&meta),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            mode: {
+                use std::os::unix::fs::MetadataExt;
+                meta.mode()
+            },
+            #[cfg(not(unix))]
+            mode: 0,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DestSnapshot::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomic save shared by the manifest and saved-searches
+/// stores: unique `create_new` temp sibling (a planted
+/// symlink at a predictable temp name is never written
+/// through), temp created `0600` on Unix regardless of
+/// umask, contents fsynced, destination identity/symlink
+/// state and parent identity re-verified immediately
+/// before the rename, and a pre-existing destination's
+/// restrictive mode preserved (final mode is the old mode
+/// masked to owner bits, never wider than `0600`; a new
+/// file is `0600`). The rename itself is fsynced via the
+/// parent directory on Unix.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], what: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let parent_snapshot = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            let meta = std::fs::symlink_metadata(parent)?;
+            // The parent may be a symlink the user chose
+            // (state dir link); pin its resolved identity.
+            let resolved = std::fs::metadata(parent)?;
+            let _ = meta;
+            fs_identity(&resolved)
+        }
+        None => None,
+    };
+    let before = dest_snapshot(path, what)?;
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".into());
+    let mut attempt = 0u32;
+    let (tmp, mut file) = loop {
+        let cand = path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{}-{attempt}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let final_mode = match before {
+                DestSnapshot::Present { mode, .. } => mode & 0o600,
+                DestSnapshot::Missing => 0o600,
+            };
+            file.set_permissions(std::fs::Permissions::from_mode(final_mode))?;
+            file.sync_all()?;
+        }
+        drop(file);
+        // Re-verify immediately before the rename: the
+        // destination must be exactly what it was when the
+        // save began (same inode, length, mtime, mode; still
+        // not a symlink), and the parent must still resolve
+        // to the same directory.
+        if dest_snapshot(path, what)? != before {
+            return Err(invalid_data(format!(
+                "{what} path {} changed during save; refusing to replace it",
+                path.display()
+            )));
+        }
+        if let (Some(parent), Some(want)) = (
+            path.parent().filter(|p| !p.as_os_str().is_empty()),
+            parent_snapshot,
+        ) {
+            let resolved = std::fs::metadata(parent)?;
+            if fs_identity(&resolved) != Some(want) {
+                return Err(invalid_data(format!(
+                    "{what} parent {} changed during save; refusing to replace {}",
+                    parent.display(),
+                    path.display()
+                )));
+            }
+        }
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Env override for the saved-searches store path.
@@ -472,5 +935,99 @@ mod tests {
                 "base {bad:?} must be refused"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod verified_dir_atomic_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-paths-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_dir_refuses_symlink_swap_and_lists_pinned() {
+        let dir = temp_dir("verified");
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("sub/f.txt"), "x").unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+        // Root may be a symlink (host-chosen); it is pinned
+        // to the resolved directory.
+        let root_link = dir.join("root-link");
+        std::os::unix::fs::symlink(&real, &root_link).unwrap();
+        let pinned = VerifiedDir::open_root(&root_link).unwrap();
+        let listing = pinned.entries(16).unwrap();
+        assert!(listing.entries.iter().any(|(n, _)| n == "sub"));
+        // Retargeting the root link afterwards does not
+        // redirect child metadata: it still describes the
+        // pinned tree.
+        std::fs::remove_file(&root_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &root_link).unwrap();
+        assert!(pinned.child_metadata(OsStr::new("sub")).unwrap().is_dir());
+        assert!(pinned.child_metadata(OsStr::new("secret.txt")).is_err());
+        // A child swapped for a symlink is refused at open,
+        // and identity mismatch (a different real dir) too.
+        let child_link = dir.join("child-link");
+        std::os::unix::fs::symlink(&outside, &child_link).unwrap();
+        assert!(VerifiedDir::open(&child_link, None).is_err());
+        let sub_meta = pinned.child_metadata(OsStr::new("sub")).unwrap();
+        assert!(VerifiedDir::open(&outside, fs_identity(&sub_meta)).is_err());
+        assert!(VerifiedDir::open(&pinned.path().join("sub"), fs_identity(&sub_meta)).is_ok());
+        // Child regular-file open refuses a symlink child.
+        std::os::unix::fs::symlink(outside.join("secret.txt"), real.join("link.txt")).unwrap();
+        let link_meta = pinned.child_metadata(OsStr::new("link.txt")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert!(pinned
+            .child_open_regular(OsStr::new("link.txt"), fs_identity(&link_meta))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_mode_0600_preserves_restrictive_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("atomic");
+        let path = dir.join("store.crabby");
+        atomic_write(&path, b"one", "store").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new store must not be umask-widened");
+        // A restrictive pre-existing mode survives the save
+        // (never widened back to a default).
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        atomic_write(&path, b"two", "store").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
+        // A world-readable destination is tightened, not kept.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write(&path, b"three", "store").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Symlink destination is refused and its target kept.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.join("link.crabby");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(atomic_write(&link, b"evil", "store").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        // No temp leftovers.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

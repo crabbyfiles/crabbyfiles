@@ -386,16 +386,20 @@ pub fn facet_chip_labels(
     capped: bool,
 ) -> Vec<(Option<Category>, String, bool)> {
     let plus = if capped { "+" } else { "" };
+    // Capped counts are lower bounds: a category absent from
+    // the capped list may still match beyond the cap, so
+    // `0+` must not render disabled as if zero were proven.
+    // Only an uncapped zero is a proven zero.
     let mut out = vec![(
         None,
         format!("All {}{plus}", results.len()),
-        !results.is_empty(),
+        capped || !results.is_empty(),
     )];
     for (category, count) in facet_counts(results) {
         out.push((
             Some(category),
             format!("{} {count}{plus}", category.label()),
-            count > 0,
+            capped || count > 0,
         ));
     }
     out
@@ -571,13 +575,15 @@ mod tests {
             labels[1],
             (Some(Category::App), "Apps 1+".to_string(), true)
         );
+        // Capped: 0+ is a lower bound, not a proven zero,
+        // so the chip must not render disabled.
         assert_eq!(
             labels[3],
-            (Some(Category::Setting), "Settings 0+".to_string(), false)
+            (Some(Category::Setting), "Settings 0+".to_string(), true)
         );
         assert_eq!(
             labels[7],
-            (Some(Category::SavedSearch), "Saved 0+".to_string(), false)
+            (Some(Category::SavedSearch), "Saved 0+".to_string(), true)
         );
         let uncapped = facet_chip_labels(&[], false);
         assert_eq!(uncapped[0], (None, "All 0".to_string(), false));
@@ -600,5 +606,48 @@ mod resume1_hardening_tests {
         let chips = build_overlay_chips(&"exts:pdf ".repeat(16), 0, 0, None, &[]);
         assert!(chips.diagnostics.len() <= MAX_DIAGNOSTIC_CHIPS * 2);
         assert!(chips.actions().len() <= 8, "{:?}", chips.actions());
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+    use crate::model::{ItemAction, Preview, SearchItem, SourceStatus};
+
+    fn scored(category: Category) -> ScoredItem {
+        ScoredItem {
+            item: SearchItem {
+                id: "test:x".into(),
+                category,
+                title: "x".into(),
+                subtitle: String::new(),
+                keywords: Vec::new(),
+                provider: "test".into(),
+                status: SourceStatus::Catalog,
+                sensitive: false,
+                rank_hint: None,
+                preview: Preview {
+                    heading: "x".into(),
+                    body: Vec::new(),
+                    meta: Vec::new(),
+                },
+                action: ItemAction::CopyText("x".into()),
+            },
+            score: 1,
+            matched: Vec::new(),
+            uses: 0,
+            last_used_unix: 0,
+        }
+    }
+
+    #[test]
+    fn capped_zero_facet_is_not_disabled_but_uncapped_zero_is() {
+        let results = vec![scored(Category::App)];
+        let capped = facet_chip_labels(&results, true);
+        assert!(capped.iter().all(|(_, _, enabled)| *enabled), "{capped:?}");
+        let uncapped = facet_chip_labels(&results, false);
+        assert!(uncapped.iter().any(|(cat, label, enabled)| {
+            *cat == Some(Category::Setting) && label == "Settings 0" && !enabled
+        }));
     }
 }

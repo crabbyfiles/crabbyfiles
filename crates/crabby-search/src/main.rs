@@ -57,8 +57,8 @@ use crabby_search::overlay_chips::{
 use crabby_search::{
     demo_history, demo_providers_with_saved, encode_png_argb,
     live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard_and_saved,
-    resolve_clipboard_store_path, resolve_saved_searches_path, AgentApi, AgentPermissions,
-    HostPlan, SavedSearches,
+    resolve_clipboard_store_path, resolve_saved_searches_path, sanitize_query_text,
+    sanitize_terminal_text, AgentApi, AgentPermissions, HostPlan, SavedSearches,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -208,7 +208,7 @@ impl App {
             demo,
             frozen_now: demo.then_some(DEMO_NOW_UNIX),
             api: AgentApi::new(engine, perms).with_saved_searches(saved),
-            query,
+            query: sanitize_query_text(&query),
             filter: None,
             selected: select,
             scroll: 0,
@@ -334,8 +334,14 @@ impl App {
         self.pending_delete = None;
         match self.api.execute(&id, destructive, self.now()) {
             Ok(exec) => {
+                // Demo must never touch the real clipboard:
+                // fixture/calculator copy is a dry run, like
+                // host plans.
+                let demo_copy = self.demo && exec.copy_text.is_some();
                 if let Some(text) = exec.copy_text {
-                    self.pending_copy = Some(text);
+                    if !self.demo {
+                        self.pending_copy = Some(text);
+                    }
                 }
                 if let Some(query) = &exec.apply_query {
                     // Applying a saved search replaces the
@@ -364,6 +370,10 @@ impl App {
                         }
                         status
                     }
+                    None if demo_copy => {
+                        "Demo dry run: would copy the result; the real clipboard is unchanged."
+                            .into()
+                    }
                     None => exec.message,
                 };
                 self.persist();
@@ -380,6 +390,21 @@ impl App {
                 self.persist();
             }
             Err(e) => self.status = e,
+        }
+    }
+
+    /// Index-host tick status must not erase a pending
+    /// confirmation prompt (destructive action, saved-search
+    /// delete, save-name entry): the user is mid-decision
+    /// and the prompt is the only thing saying so. The tick
+    /// status is dropped; the next tick after the decision
+    /// reports normally.
+    fn note_index_tick(&mut self, status: String) {
+        if self.pending_confirm.is_none()
+            && self.pending_delete.is_none()
+            && self.save_name.is_none()
+        {
+            self.status = status;
         }
     }
 
@@ -474,7 +499,11 @@ impl App {
     }
 
     fn set_query(&mut self, query: String) {
-        self.query = query;
+        // Every query entry path (typing, paste, chips,
+        // saved searches) goes through the same sanitiser:
+        // bidi/format/control characters stripped, length
+        // capped, so pasted text cannot spoof the field.
+        self.query = sanitize_query_text(&query);
         self.selected = 0;
         self.scroll = 0;
         self.pending_confirm = None;
@@ -1540,6 +1569,31 @@ fn trash_dir_ok(dir: &str) -> bool {
     true
 }
 
+/// Poll a just-spawned child for a brief bounded window.
+/// `Some(status)` if it already exited (and is reaped),
+/// `None` if it is still running when the window closes.
+enum ChildCheck {
+    Exited(std::process::ExitStatus),
+    Running,
+    Unknown,
+}
+
+fn wait_child_briefly(child: &mut std::process::Child) -> ChildCheck {
+    let deadline = std::time::Instant::now() + Duration::from_millis(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildCheck::Exited(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return ChildCheck::Running;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return ChildCheck::Unknown,
+        }
+    }
+}
+
 /// Execute a validated host plan and report what actually
 /// happened. Demo mode dry-runs: seeded fixture items must
 /// never spawn real programs or delete a real trash.
@@ -1561,6 +1615,7 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
             argv_chain,
         } => {
             let mut tried: Vec<String> = Vec::new();
+            let mut failures: Vec<String> = Vec::new();
             for argv in argv_chain {
                 let Some(program) = argv.first() else {
                     continue;
@@ -1569,6 +1624,7 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                 let Some(resolved) = resolve_program(program) else {
                     continue;
                 };
+                let shown = sanitize_terminal_text(&resolved.display().to_string());
                 match std::process::Command::new(&resolved)
                     .args(&argv[1..])
                     .stdin(std::process::Stdio::null())
@@ -1576,31 +1632,70 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                     .stderr(std::process::Stdio::null())
                     .spawn()
                 {
-                    Ok(child) => {
-                        return (
-                            format!(
-                                "{description}: started {} (pid {}).",
-                                resolved.display(),
-                                child.id()
-                            ),
-                            true,
-                        );
+                    Ok(mut child) => {
+                        // A program that exits failing within
+                        // a brief bounded window did not start
+                        // anything: report it and try the next
+                        // chain entry instead of claiming
+                        // success and closing the overlay. A
+                        // quick clean exit (xdg-open, gio) is
+                        // a real action; still running after
+                        // the window is a started program.
+                        match wait_child_briefly(&mut child) {
+                            ChildCheck::Exited(status) if status.success() => {
+                                return (format!("{description}: {shown} ran successfully."), true);
+                            }
+                            ChildCheck::Exited(status) => {
+                                failures.push(format!("{shown} exited with {status}"));
+                                continue;
+                            }
+                            ChildCheck::Unknown => {
+                                // It spawned; do not spawn a
+                                // second chain entry on top of
+                                // a maybe-running program.
+                                return (
+                                    format!(
+                                        "{description}: started {shown} (pid {}); could not verify it stayed up.",
+                                        child.id()
+                                    ),
+                                    true,
+                                );
+                            }
+                            ChildCheck::Running => {
+                                return (
+                                    format!("{description}: started {shown} (pid {}).", child.id()),
+                                    true,
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
-                        return (
-                            format!("{description}: {} failed to start: {e}", resolved.display()),
-                            false,
-                        );
+                        // Spawn failure (bad interpreter,
+                        // exec format, permissions): the chain
+                        // exists for fallbacks, so try the next
+                        // entry rather than giving up.
+                        failures.push(format!("{shown} failed to start: {e}"));
+                        continue;
                     }
                 }
             }
-            (
-                format!(
-                    "{description}: not installed (tried {}); nothing started.",
-                    tried.join(", ")
-                ),
-                false,
-            )
+            if failures.is_empty() {
+                (
+                    format!(
+                        "{description}: not installed (tried {}); nothing started.",
+                        tried.join(", ")
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    format!(
+                        "{description}: could not start ({}); nothing started.",
+                        failures.join("; ")
+                    ),
+                    false,
+                )
+            }
         }
         HostPlan::EmptyTrash { dirs } => {
             let mut removed = 0usize;
@@ -1614,10 +1709,24 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                     }
                     continue;
                 }
-                let Ok(entries) = std::fs::read_dir(dir) else {
-                    continue;
+                // read_dir/entry failures are errors, not an
+                // empty trash: counting them is the difference
+                // between "emptied" and a false success.
+                let entries = match std::fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
                 };
-                for entry in entries.flatten() {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(_) => {
+                            errors += 1;
+                            continue;
+                        }
+                    };
                     let path = entry.path();
                     let result = if path.is_dir() && !path.is_symlink() {
                         std::fs::remove_dir_all(&path)
@@ -1666,6 +1775,17 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
     }
 }
 
+/// Display label for a scan root: its file name with
+/// terminal-hostile characters stripped (a folder named
+/// with ESC/bidi/newline must not inject into the
+/// --index-maintain output or the status line).
+fn scan_root_label(root: &std::path::Path) -> String {
+    root.file_name()
+        .map(|n| sanitize_terminal_text(&n.to_string_lossy()))
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "root".into())
+}
+
 /// Build the index host for the overlay / --index-maintain:
 /// scan root (or the home document roots), manifests under
 /// the state dir, privacy exclusions on by default.
@@ -1684,11 +1804,7 @@ fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost
     let managed: Vec<ManagedRoot> = roots
         .into_iter()
         .map(|root| {
-            let base = root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "root".into());
+            let base = scan_root_label(&root);
             let mut label = base.clone();
             let mut n = 2;
             while !seen_labels.insert(label.to_ascii_lowercase()) {
@@ -1712,25 +1828,57 @@ fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost
     IndexHost::new(managed, policy)
 }
 
-/// Default index state dir: $XDG_DATA_HOME/crabby-search or
-/// ~/.local/share/crabby-search (manifests only).
-fn default_index_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
-        return PathBuf::from(dir);
+/// Resolve the index state dir: explicit --index-state,
+/// else $CRABBY_SEARCH_INDEX_STATE, else
+/// $XDG_DATA_HOME/crabby-search or
+/// ~/.local/share/crabby-search (manifests only). An
+/// empty or relative env value is refused outright, not
+/// silently anchored under the cwd (or the filesystem
+/// root): the operator set it, so honouring a different
+/// directory would hide their mistake.
+fn resolve_index_state_dir(
+    explicit: Option<PathBuf>,
+    env_value: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Some(value) = env_value {
+        let value = value
+            .into_string()
+            .map_err(|_| "CRABBY_SEARCH_INDEX_STATE is not valid UTF-8".to_string())?;
+        let path = PathBuf::from(&value);
+        if value.is_empty() || !path.is_absolute() {
+            return Err(format!(
+                "CRABBY_SEARCH_INDEX_STATE must be an absolute path, got {:?}",
+                sanitize_terminal_text(&value)
+            ));
+        }
+        return Ok(path);
     }
     // Relative env dirs are invalid (XDG spec): never anchor
     // state under a cwd-planted relative path.
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         let p = PathBuf::from(&xdg);
         if p.is_absolute() {
-            return p.join("crabby-search");
+            return Ok(p.join("crabby-search"));
         }
     }
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     if home.is_absolute() {
-        return home.join(".local/share/crabby-search");
+        return Ok(home.join(".local/share/crabby-search"));
     }
-    std::env::temp_dir().join("crabby-search-state")
+    Ok(std::env::temp_dir().join("crabby-search-state"))
+}
+
+fn index_state_dir_or_exit(explicit: Option<PathBuf>) -> PathBuf {
+    match resolve_index_state_dir(explicit, std::env::var_os("CRABBY_SEARCH_INDEX_STATE")) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// Battery discharging, from /sys where present. Unknown
@@ -1789,6 +1937,38 @@ enum SavedOp {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args_os().skip(1))
+}
+
+/// Mode combination check shared by argv and env render:
+/// --index-maintain does real index work over real roots,
+/// so it must never ride along with demo/render (which
+/// promise fixture data and no real-store effects), and a
+/// render path must name a file.
+fn validate_mode(demo: bool, render: Option<&str>, index_maintain: bool) -> Result<(), String> {
+    if let Some(path) = render {
+        if path.is_empty() {
+            return Err("--render needs a non-empty path".into());
+        }
+    }
+    if index_maintain && (demo || render.is_some()) {
+        return Err("--index-maintain cannot combine with --demo or --render".into());
+    }
+    Ok(())
+}
+
+fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
+    raw_args: I,
+) -> Result<Args, String> {
+    // args_os, not args: a non-UTF-8 argument is a usage
+    // error, never the panic std::env::args raises.
+    let mut argv: Vec<String> = Vec::new();
+    for arg in raw_args {
+        argv.push(
+            arg.into_string()
+                .map_err(|_| "arguments must be valid UTF-8".to_string())?,
+        );
+    }
     let mut a = Args {
         theme: None,
         render: None,
@@ -1808,22 +1988,38 @@ fn parse_args() -> Result<Args, String> {
         index_maintain: false,
         index_state: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
-            };
+        // Boolean flags take no =value: `--demo=false`
+        // silently enabling demo (or `--index=false`
+        // enabling the index) is the opposite of what the
+        // operator wrote.
+        let no_value = |name: &str| -> Result<(), String> {
+            if inline.is_some() {
+                Err(format!("{name} takes no value"))
+            } else {
+                Ok(())
+            }
+        };
+        let value = |it: &mut std::vec::IntoIter<String>, name: &str| -> Result<String, String> {
+            inline
+                .clone()
+                .or_else(|| it.next())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
+            "--help" | "-h" => {
+                no_value("--help")?;
+                a.help = true;
+            }
+            "--demo" => {
+                no_value("--demo")?;
+                a.demo = true;
+            }
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
@@ -1832,7 +2028,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--query" => a.query = value(&mut it, "--query")?,
+            "--query" => a.query = sanitize_query_text(&value(&mut it, "--query")?),
             "--select" => {
                 a.select = value(&mut it, "--select")?
                     .parse()
@@ -1842,13 +2038,20 @@ fn parse_args() -> Result<Args, String> {
             "--clipboard-store" => {
                 a.clipboard_store = Some(PathBuf::from(value(&mut it, "--clipboard-store")?))
             }
-            "--no-clipboard-store" => a.no_clipboard_store = true,
-            "--no-saved-searches" => a.no_saved_searches = true,
+            "--no-clipboard-store" => {
+                no_value("--no-clipboard-store")?;
+                a.no_clipboard_store = true;
+            }
+            "--no-saved-searches" => {
+                no_value("--no-saved-searches")?;
+                a.no_saved_searches = true;
+            }
             "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
             "--saved-searches" => {
                 a.saved_searches = Some(PathBuf::from(value(&mut it, "--saved-searches")?))
             }
             "--saved-list" => {
+                no_value("--saved-list")?;
                 if a.saved_op.is_some() {
                     return Err("only one --saved-* operation at a time".into());
                 }
@@ -1878,11 +2081,17 @@ fn parse_args() -> Result<Args, String> {
                 let name = value(&mut it, "--saved-run")?;
                 a.saved_op = Some(SavedOp::Run { name });
             }
-            "--index" => a.index = true,
+            "--index" => {
+                no_value("--index")?;
+                a.index = true;
+            }
             "--index-cache" => {
                 a.index_cache = Some(PathBuf::from(value(&mut it, "--index-cache")?))
             }
-            "--index-maintain" => a.index_maintain = true,
+            "--index-maintain" => {
+                no_value("--index-maintain")?;
+                a.index_maintain = true;
+            }
             "--index-state" => {
                 a.index_state = Some(PathBuf::from(value(&mut it, "--index-state")?))
             }
@@ -1898,6 +2107,7 @@ fn parse_args() -> Result<Args, String> {
     if a.no_saved_searches && a.saved_op.is_some() {
         return Err("--no-saved-searches cannot combine with --saved-* operations".into());
     }
+    validate_mode(a.demo, a.render.as_deref(), a.index_maintain)?;
     Ok(a)
 }
 
@@ -2066,6 +2276,49 @@ fn run_saved_op(op: &SavedOp, path: &PathBuf) -> i32 {
     }
 }
 
+/// Initial query from --query, else CRABBY_SEARCH_QUERY,
+/// sanitised either way (bidi/format stripped, capped).
+fn initial_query(arg_query: &str, env_query: Option<String>) -> String {
+    if arg_query.is_empty() {
+        sanitize_query_text(&env_query.unwrap_or_default())
+    } else {
+        sanitize_query_text(arg_query)
+    }
+}
+
+/// Append typed/pasted text to the query through the
+/// sanitiser (paste is untrusted: no bidi/format/control,
+/// capped at the engine bound).
+fn append_query_input(current: &str, input: &str) -> String {
+    sanitize_query_text(&format!("{current}{input}"))
+}
+
+/// Append typed/pasted text to a saved-search name being
+/// entered: same stripping, name-length cap.
+fn append_name_input(current: &str, input: &str) -> String {
+    sanitize_query_text(&format!("{current}{input}"))
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// Write the rendered PNG. Errors are reported (with the
+/// path sanitised for the terminal), never panicked on;
+/// an empty path is refused before touching the disk.
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("--render needs a non-empty path".into());
+    }
+    let shown = sanitize_terminal_text(path);
+    if let Some(parent) = PathBuf::from(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create directory for {shown}: {e}"))?;
+        }
+    }
+    std::fs::write(path, png).map_err(|e| format!("could not write {shown}: {e}"))
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -2091,12 +2344,15 @@ fn main() {
         .render
         .clone()
         .or_else(|| std::env::var("CRABBY_SEARCH_RENDER").ok());
+    // Env render counts for the mode rules too: empty
+    // CRABBY_SEARCH_RENDER and render+index-maintain are
+    // usage errors, not a demo screenshot over real roots.
+    if let Err(e) = validate_mode(args.demo, render.as_deref(), args.index_maintain) {
+        eprintln!("crabby-search: {e}");
+        std::process::exit(2);
+    }
     let demo = args.demo || render.is_some();
-    let query = if args.query.is_empty() {
-        std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default()
-    } else {
-        args.query.clone()
-    };
+    let query = initial_query(&args.query, std::env::var("CRABBY_SEARCH_QUERY").ok());
     let store = if demo { None } else { args.store.clone() };
     // Demo/render never touch the real stores; a live launch
     // resolves the canonical defaults unless opted out.
@@ -2135,10 +2391,7 @@ fn main() {
         std::process::exit(run_saved_op(op, &path));
     }
     if args.index_maintain {
-        let state_dir = args
-            .index_state
-            .clone()
-            .unwrap_or_else(default_index_state_dir);
+        let state_dir = index_state_dir_or_exit(args.index_state.clone());
         let mut host = build_index_host(args.scan_root.clone(), state_dir);
         let now = crabby_search::now_unix();
         // First tick is due immediately and runs the pass.
@@ -2147,11 +2400,11 @@ fn main() {
                 summary,
                 next_run_at,
             } => {
-                println!("{summary}");
+                println!("{}", sanitize_terminal_text(&summary));
                 for root in &host.roots {
                     println!(
                         "  {}: {} entries indexed",
-                        root.label,
+                        sanitize_terminal_text(&root.label),
                         root.manifest.entries.len()
                     );
                 }
@@ -2159,7 +2412,7 @@ fn main() {
                     Some(at) => println!("next run armed at {at} (in {}s)", (at - now).max(0)),
                     None => println!("no next run armed"),
                 }
-                println!("{}", host.status_line(now));
+                println!("{}", sanitize_terminal_text(&host.status_line(now)));
             }
             other => println!("index maintenance: {other:?}"),
         }
@@ -2186,10 +2439,7 @@ fn main() {
         args.select,
     );
     if !demo && (args.scan_root.is_some() || args.index || args.index_cache.is_some()) {
-        let state_dir = args
-            .index_state
-            .clone()
-            .unwrap_or_else(default_index_state_dir);
+        let state_dir = index_state_dir_or_exit(args.index_state.clone());
         app.index_host = Some(build_index_host(args.scan_root.clone(), state_dir));
     }
     let text = Text::load();
@@ -2199,13 +2449,11 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(1);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", sanitize_terminal_text(&path));
         return;
     }
 
@@ -2250,36 +2498,18 @@ fn main() {
             }
             Some(Event::PasteText(s)) => {
                 if let Some(name) = &mut app.save_name {
-                    for c in s.chars() {
-                        if !c.is_control() && name.chars().count() < 80 {
-                            name.push(c);
-                        }
-                    }
+                    *name = append_name_input(name, &s);
                 } else {
-                    let mut q = app.query.clone();
-                    for c in s.chars() {
-                        if !c.is_control() && q.len() < 120 {
-                            q.push(c);
-                        }
-                    }
+                    let q = append_query_input(&app.query, &s);
                     app.set_query(q);
                 }
                 dirty = true;
             }
             Some(Event::Text(s)) => {
                 if let Some(name) = &mut app.save_name {
-                    for c in s.chars() {
-                        if !c.is_control() && name.chars().count() < 80 {
-                            name.push(c);
-                        }
-                    }
+                    *name = append_name_input(name, &s);
                 } else {
-                    let mut q = app.query.clone();
-                    for c in s.chars() {
-                        if !c.is_control() && q.len() < 120 {
-                            q.push(c);
-                        }
-                    }
+                    let q = append_query_input(&app.query, &s);
                     if q != app.query {
                         app.set_query(q);
                     }
@@ -2373,18 +2603,28 @@ fn main() {
         // Index host tick on the existing 100ms loop timeout:
         // drains the watcher, runs maintenance when the armed
         // time passes or a change settles, re-arms itself.
-        if let Some(host) = &mut app.index_host {
+        let tick_status = if let Some(host) = &mut app.index_host {
             let now = crabby_search::now_unix();
             match host.tick(now, index_conditions(now)) {
                 HostTick::Ran { .. } | HostTick::ChangeDetected { .. } => {
-                    app.status = host.status_line(now);
-                    dirty = true;
+                    Some(host.status_line(now))
                 }
-                HostTick::Armed { .. } => {}
+                HostTick::Armed { .. } => None,
             }
+        } else {
+            None
+        };
+        if let Some(status) = tick_status {
+            app.note_index_tick(status);
+            dirty = true;
         }
         if let Some(copy) = app.pending_copy.take() {
-            window.set_clipboard_text(copy);
+            // Demo never writes the real clipboard (the
+            // execute path already withholds copy text;
+            // this guards any other producer).
+            if !app.demo {
+                window.set_clipboard_text(copy);
+            }
         }
         if dirty {
             let scale = window.scale_factor();
@@ -2426,5 +2666,226 @@ mod resume1_hardening_tests {
         std::fs::create_dir_all(trash.join("files")).unwrap();
         assert!(trash_dir_ok(trash.join("files").to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args_from(argv.iter().map(std::ffi::OsString::from))
+    }
+
+    fn demo_app(query: &str) -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            None,
+            None,
+            SavedSearches::demo(DEMO_NOW_UNIX),
+            query.to_string(),
+            0,
+        )
+    }
+
+    #[test]
+    fn index_maintain_rejected_with_demo_and_render() {
+        assert!(parse(&["--demo", "--index-maintain"]).is_err());
+        assert!(parse(&["--render", "out.png", "--index-maintain"]).is_err());
+        assert!(parse(&["--index-maintain"]).is_ok());
+        // Env-render path goes through the same check.
+        assert!(validate_mode(false, Some("out.png"), true).is_err());
+        assert!(validate_mode(true, None, true).is_err());
+        assert!(validate_mode(false, None, true).is_ok());
+    }
+
+    #[test]
+    fn boolean_flags_reject_inline_values() {
+        for argv in [
+            &["--demo=false"][..],
+            &["--index=false"][..],
+            &["--index-maintain=true"][..],
+            &["--no-clipboard-store=x"][..],
+            &["--no-saved-searches=x"][..],
+            &["--saved-list=x"][..],
+            &["--help=x"][..],
+        ] {
+            assert!(parse(argv).is_err(), "{argv:?}");
+        }
+        assert!(parse(&["--demo"]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argument_is_usage_error_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'-', b'-', 0xff, 0xfe]);
+        assert!(parse_args_from([bad]).is_err());
+        let bad_value = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(parse_args_from([std::ffi::OsString::from("--query"), bad_value]).is_err());
+    }
+
+    #[test]
+    fn empty_render_path_refused_and_write_errors_reported() {
+        assert!(parse(&["--render", ""]).is_err());
+        assert!(parse(&["--render="]).is_err());
+        assert!(validate_mode(false, Some(""), false).is_err());
+        assert!(write_render_png("", b"png").is_err());
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-render-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Writing over a directory is an error, not a panic,
+        // and the hostile path is sanitised in the message.
+        let dir_path = base.to_string_lossy().into_owned();
+        let err = write_render_png(&dir_path, b"png").unwrap_err();
+        assert!(err.contains("could not write"), "{err}");
+        let ok_path = base.join("sub/out.png");
+        write_render_png(ok_path.to_str().unwrap(), b"png").unwrap();
+        assert_eq!(std::fs::read(&ok_path).unwrap(), b"png");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn index_state_env_empty_or_relative_refused() {
+        for bad in ["", "relative/state", "./state"] {
+            assert!(
+                resolve_index_state_dir(None, Some(bad.into())).is_err(),
+                "{bad:?}"
+            );
+        }
+        let abs = if cfg!(windows) {
+            "C:\\state"
+        } else {
+            "/tmp/state"
+        };
+        assert_eq!(
+            resolve_index_state_dir(None, Some(abs.into())).unwrap(),
+            PathBuf::from(abs)
+        );
+        // Explicit --index-state wins over a bad env value.
+        assert_eq!(
+            resolve_index_state_dir(Some(PathBuf::from("rel")), Some("".into())).unwrap(),
+            PathBuf::from("rel")
+        );
+    }
+
+    #[test]
+    fn demo_copy_is_dry_run() {
+        let mut app = demo_app("128*46");
+        app.execute_selected();
+        assert!(app.pending_copy.is_none());
+        assert!(
+            app.status.contains("real clipboard is unchanged"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn index_tick_preserves_pending_confirmation() {
+        let mut app = demo_app("report");
+        app.pending_confirm = Some("actions:empty-trash".into());
+        app.status = "Destructive action: press Enter again to confirm, Esc to cancel.".into();
+        app.note_index_tick("Index: 3 roots, next run armed.".into());
+        assert!(app.status.contains("press Enter again"), "{}", app.status);
+        app.pending_confirm = None;
+        app.pending_delete = Some("mine".into());
+        app.note_index_tick("Index tick.".into());
+        assert!(app.status.contains("press Enter again"), "{}", app.status);
+        app.pending_delete = None;
+        app.note_index_tick("Index tick.".into());
+        assert_eq!(app.status, "Index tick.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_chain_tries_next_and_never_fakes_started() {
+        // Immediate failing exit falls through to the next.
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![vec!["/bin/false".into()], vec!["/bin/true".into()]],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(acted, "{msg}");
+        assert!(msg.contains("/bin/true"), "{msg}");
+        // All failing: not acted, never "started".
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![vec!["/bin/false".into()]],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(!acted, "{msg}");
+        assert!(!msg.contains("started /"), "{msg}");
+        assert!(msg.contains("nothing started"), "{msg}");
+        // Spawn failure (bad interpreter) also falls through.
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-spawn-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bad = base.join("bad-interp");
+        std::fs::write(&bad, "#!/nonexistent/crabby-interp\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![
+                vec![bad.to_string_lossy().into_owned()],
+                vec!["/bin/true".into()],
+            ],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(acted, "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_trash_read_errors_are_not_false_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-search-trash-err-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let files = base.join("home/.local/share/Trash/files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("keep.txt"), b"keep").unwrap();
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&files).is_ok() {
+            // Running as root: permissions do not block reads.
+            std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let plan = HostPlan::EmptyTrash {
+            dirs: vec![files.to_string_lossy().into_owned()],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!acted, "{msg}");
+        assert!(msg.contains("could not be removed"), "{msg}");
+        assert!(files.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_root_label_and_query_inputs_sanitised() {
+        let label = scan_root_label(std::path::Path::new("/tmp/evil\u{1b}[31m\nroot\u{202e}"));
+        assert!(!label.chars().any(|c| c.is_control()), "{label:?}");
+        assert!(!label.contains('\u{202e}'), "{label:?}");
+        // --query, env query, and paste all strip bidi/format
+        // and cap.
+        let args = parse(&["--query", "rep\u{202e}ort\u{2066}"]).unwrap();
+        assert_eq!(args.query, "report");
+        assert_eq!(initial_query("", Some("a\u{202e}b\nc".into())), "abc");
+        assert_eq!(append_query_input("rep", "\u{202e}ort\u{7}"), "report");
+        let capped = append_query_input("", &"x".repeat(5_000));
+        assert_eq!(capped.chars().count(), 1_024);
     }
 }

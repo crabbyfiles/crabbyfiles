@@ -94,8 +94,9 @@ pub use model::{
     MAX_ITEM_TITLE_CHARS, MAX_QUERY_TOKENS, MAX_SEARCH_QUERY_CHARS,
 };
 pub use overlay::{
-    empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
-    OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
+    empty_state_message, hotkey_conflict, sanitize_query_text, sanitize_terminal_text,
+    EscapeResult, HotkeyChord, OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS,
+    MAX_PROVIDER_LABEL_CHARS,
 };
 pub use overlay_chips::{
     build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,

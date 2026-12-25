@@ -421,17 +421,60 @@ fn is_real_date(s: &str) -> bool {
 /// Absolute-date bounds as YYYY-MM-DD strings (lexicographic =
 /// chronological). `None` for relative windows and invalid
 /// values; the caller distinguishes via `valid_date_value`.
+/// The day after/before a real YYYY-MM-DD date, as a
+/// lexicographically-ordered string. Out-of-range results
+/// use sentinels that sort past every real date, so a
+/// strict bound beyond the calendar still contradicts.
+fn shift_date(s: &str, delta: i64) -> String {
+    let (y, m, d): (i64, i64, i64) = (
+        s[0..4].parse().unwrap_or(0),
+        s[5..7].parse().unwrap_or(1),
+        s[8..10].parse().unwrap_or(1),
+    );
+    // Civil-from-days / days-from-civil (Howard Hinnant's
+    // algorithms), exact for the full 0000..=9999 range.
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468 + delta;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    if !(0..=9999).contains(&y) {
+        return if delta > 0 {
+            "9999-12-32".to_string()
+        } else {
+            "0000-00-00".to_string()
+        };
+    }
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn date_bounds(s: &str) -> Option<(String, String)> {
     let s = s.to_ascii_lowercase();
     if let Some((lo, hi)) = s.split_once("..") {
         return (is_real_date(lo) && is_real_date(hi) && lo <= hi)
             .then(|| (lo.to_string(), hi.to_string()));
     }
+    // Strict bounds exclude the named day itself: fold the
+    // strictness in by nudging one day, so `>D` + `<D` and
+    // `>D` + `D` are the contradictions they really are
+    // (inclusive bounds called both fine).
     if let Some(v) = s.strip_prefix('>') {
-        return is_real_date(v).then(|| (v.to_string(), "9999-12-31".to_string()));
+        return is_real_date(v).then(|| (shift_date(v, 1), "9999-12-31".to_string()));
     }
     if let Some(v) = s.strip_prefix('<') {
-        return is_real_date(v).then(|| ("0000-01-01".to_string(), v.to_string()));
+        return is_real_date(v).then(|| ("0000-01-01".to_string(), shift_date(v, -1)));
     }
     is_real_date(&s).then(|| (s.clone(), s))
 }
@@ -458,6 +501,25 @@ fn valid_date_value(s: &str) -> bool {
     }
     let v = s.strip_prefix(['>', '<']).unwrap_or(&s);
     is_real_date(v)
+}
+
+/// Is this a well-formed ext: value, regardless of how
+/// many extensions it lists? A list past the contradiction
+/// cap is valid input that simply is not judged for
+/// disjointness; it must not be reported invalid.
+fn ext_value_valid(value: &str) -> bool {
+    let mut any = false;
+    for ext in value.to_ascii_lowercase().split(';') {
+        let ext = ext.trim_start_matches('.');
+        if ext.is_empty() {
+            continue;
+        }
+        if ext.contains(['*', '?']) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 fn ext_list(value: &str) -> Option<Vec<String>> {
@@ -502,7 +564,7 @@ fn operator_value_error(op: &str, value: &str) -> Option<DiagnosticKind> {
         "ext" => {
             if value.trim_matches(['.', ';']).is_empty() {
                 Some(DiagnosticKind::EmptyOperatorValue)
-            } else if ext_list(value).is_none() {
+            } else if !ext_value_valid(value) {
                 Some(DiagnosticKind::InvalidOperatorValue)
             } else {
                 None
@@ -594,10 +656,22 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 fn nearest_operator(name: &str) -> Option<&'static str> {
+    // Short names are too ambiguous to call a typo: `e:pdf`
+    // and `ex:pdf` are at least as likely literal text (a
+    // drive, a label) as a mangled operator, and edit
+    // distance 2 from a 1-3 letter name reaches unrelated
+    // operators. Require 3+ letters, one edit for short
+    // names, two only once the name is long enough that
+    // two edits still leave it recognisable.
+    let len = name.chars().count();
+    if len < 3 {
+        return None;
+    }
+    let max_dist = if len >= 4 { 2 } else { 1 };
     KNOWN_OPERATORS
         .iter()
         .map(|op| (*op, edit_distance(name, op)))
-        .filter(|(_, d)| *d <= 2)
+        .filter(|(_, d)| *d <= max_dist)
         .min_by_key(|(_, d)| *d)
         .map(|(op, _)| op)
 }
@@ -974,7 +1048,7 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
             date_filters += 1;
         }
     }
-    if (date_filters > 1 && dlo > dhi) || (today && yesterday) {
+    if (date_filters >= 1 && dlo > dhi) || (today && yesterday) {
         push(
             out,
             diag(
@@ -1531,5 +1605,74 @@ mod resume1_hardening_tests {
         assert!(diags
             .iter()
             .any(|d| d.kind == DiagnosticKind::ContradictoryFilters));
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    fn kinds(q: &str) -> Vec<DiagnosticKind> {
+        diagnose_query(q).iter().map(|d| d.kind).collect()
+    }
+
+    #[test]
+    fn short_operator_names_are_not_near_misses() {
+        for q in ["a:foo", "e:pdf", "ex:pdf"] {
+            assert!(
+                !kinds(q).contains(&DiagnosticKind::NearMissOperator),
+                "{q}: {:?}",
+                diagnose_query(q)
+            );
+        }
+        // Genuine typos still get the fix.
+        assert!(kinds("exts:pdf").contains(&DiagnosticKind::NearMissOperator));
+        assert!(kinds("modifed:week").contains(&DiagnosticKind::NearMissOperator));
+    }
+
+    #[test]
+    fn strict_date_bounds_contradict() {
+        for q in [
+            "dm:>2026-01-01 dm:<2026-01-01",
+            "dm:>2026-01-01 dm:2026-01-01",
+            "dm:<2026-01-01 dm:2026-01-01",
+            "dm:>2026-12-31 dm:2026-01-01..2026-12-31",
+            "dm:>9999-12-31",
+            "dm:<0000-01-01",
+        ] {
+            assert!(
+                kinds(q).contains(&DiagnosticKind::ContradictoryFilters),
+                "{q}: {:?}",
+                diagnose_query(q)
+            );
+        }
+        // Strict but overlapping is fine, incl. month/year edges.
+        for q in [
+            "dm:>2026-01-01 dm:<2026-01-03",
+            "dm:>2026-01-31 dm:2026-02-01",
+            "dm:<2026-03-01 dm:2024-02-29",
+            "dm:>2024-02-28 dm:2024-02-29",
+        ] {
+            assert_eq!(diagnose_query(q), vec![], "{q}");
+        }
+        assert_eq!(shift_date("2026-01-31", 1), "2026-02-01");
+        assert_eq!(shift_date("2024-03-01", -1), "2024-02-29");
+        assert_eq!(shift_date("2026-01-01", -1), "2025-12-31");
+    }
+
+    #[test]
+    fn ext_list_over_cap_is_valid_not_invalid() {
+        let many = (0..300)
+            .map(|i| format!("e{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let q = format!("ext:{many}");
+        assert!(
+            !kinds(&q).contains(&DiagnosticKind::InvalidOperatorValue),
+            "{:?}",
+            diagnose_query(&q)
+        );
+        // Wildcards are still invalid at any length.
+        assert!(kinds("ext:pdf;*").contains(&DiagnosticKind::InvalidOperatorValue));
     }
 }

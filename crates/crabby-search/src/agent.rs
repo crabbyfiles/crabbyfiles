@@ -32,8 +32,8 @@ use crate::explain::{
     explain_query as explain_model_query, facet_counts, group_results, suggest_corrections,
 };
 use crate::federation::{
-    candidates_from_search_items, plan_federation, plan_forget, sanitize_query, Caps, ForgetScope,
-    PrivacyPolicy, Source,
+    candidates_from_search_items, plan_federation, plan_forget, sanitize_label, sanitize_query,
+    Caps, ForgetScope, PrivacyPolicy, Source, MAX_FED_CANDIDATES,
 };
 use crate::index_maintenance::{
     assess_index_health, plan_index_maintenance, MaintenanceConditions, MaintenancePolicy,
@@ -48,7 +48,9 @@ use crate::smart_folder::{
 /// Bounds enforced regardless of host configuration.
 pub const MAX_QUERY_CHARS: usize = 512;
 pub const MAX_QUERY_LIMIT: usize = 100;
-pub const MAX_EXECUTE_ID_CHARS: usize = 1_024;
+/// Aligned with `model::MAX_ITEM_ID_CHARS`: every id a
+/// query can show is an id execute will accept.
+pub const MAX_EXECUTE_ID_CHARS: usize = 2_048;
 pub const MAX_AUDIT_ENTRIES: usize = 10_000;
 pub const MAX_UNDO_ENTRIES: usize = 32;
 
@@ -173,7 +175,11 @@ const SUITE_PROGRAMS: &[(&str, &str)] = &[
 /// index/enumeration only ever produce absolute paths, so a
 /// relative or `~` path is fixture or hostile data.
 fn valid_absolute_path(s: &str) -> bool {
-    if s.is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
+    if s.is_empty()
+        || s.len() > 4096
+        || s.chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
+    {
         return false;
     }
     let b = s.as_bytes();
@@ -200,73 +206,366 @@ fn valid_home(home: &str) -> bool {
     valid_absolute_path(home) && !home.split(['/', '\\']).any(|seg| seg == "..")
 }
 
+/// Sanitise agent-visible text (titles, subtitles, provider
+/// labels, notes, names): strip control/bidi/zero-width/tag
+/// characters, fold whitespace, cap length. Empty becomes
+/// the caller's fallback so a hostile label cannot render
+/// as a blank or spoofed row.
+fn sanitize_text(raw: &str, max_chars: usize, fallback: &str) -> String {
+    sanitize_label(raw, max_chars).unwrap_or_else(|| fallback.to_string())
+}
+
+/// Audit/error-safe form of a result id. Path-bearing,
+/// sensitive-named, clipboard/saved/calculator ids (whose
+/// payload is the user's text) and over-long ids are
+/// redacted to their prefix; plain catalog ids pass through.
+fn audit_id(id: &str) -> String {
+    let prefix = id.split(':').next().unwrap_or("result");
+    let prefix_ok = !prefix.is_empty()
+        && prefix.len() <= 32
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let redact = !prefix_ok
+        || id.chars().count() > 96
+        || id.contains(['/', '\\'])
+        || matches!(prefix, "clipboard" | "saved" | "calculator" | "convert")
+        || crabby_agent_types::is_sensitive_file_name(id)
+        || crate::providers::looks_sensitive(id);
+    if redact {
+        format!("{}:redacted", if prefix_ok { prefix } else { "result" })
+    } else {
+        sanitize_text(id, 96, "result:redacted")
+    }
+}
+
+/// Unique target meta value: duplicated keys with different
+/// values are ambiguity, not first-wins.
+fn meta_unique<'a>(meta: &'a [(String, String)], key: &str) -> Option<Option<&'a str>> {
+    let mut found: Option<&str> = None;
+    for (k, v) in meta {
+        if k == key {
+            match found {
+                None => found = Some(v),
+                Some(prev) if prev != v => return None,
+                _ => {}
+            }
+        }
+    }
+    Some(found)
+}
+
+fn valid_launch_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with(['-', '.'])
+        && !id.contains(['/', '\\'])
+        && !id
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c) || c.is_whitespace())
+        && !id.split('.').any(|seg| seg.is_empty())
+}
+
+/// Generic shells/interpreters/utilities a bare Program meta
+/// may never name, even when it matches the app id: launching
+/// "sh" is not launching an app.
+fn dangerous_program(program: &str) -> bool {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".com"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .unwrap_or(&base);
+    matches!(
+        stem,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "env"
+            | "sudo"
+            | "doas"
+            | "su"
+            | "rm"
+            | "dd"
+            | "chmod"
+            | "chown"
+            | "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "socat"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "php"
+            | "lua"
+            | "osascript"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "xdg-open"
+            | "gio"
+            | "open"
+            | "systemctl"
+            | "loginctl"
+            | "shutdown"
+            | "reboot"
+            | "poweroff"
+            | "halt"
+            | "mkfs"
+            | "fdisk"
+            | "diskutil"
+            | "reg"
+            | "regedit"
+            | "rundll32"
+            | "mshta"
+            | "wscript"
+            | "cscript"
+            | "explorer"
+            | "kill"
+            | "killall"
+            | "pkill"
+    ) || stem.starts_with("python2")
+        || stem.starts_with("mkfs.")
+}
+
+/// Lexically normalise an absolute path (`.`/`..` segments,
+/// both separators). `None` when it is not absolute, escapes
+/// its root, or carries control/format characters. Purely
+/// lexical: symlinks are the host's concern, but a `..`
+/// walk into a sensitive directory is judged on the
+/// normalised target, not the spelling.
+fn normalize_absolute_path(path: &str) -> Option<String> {
+    if !valid_absolute_path(path) {
+        return None;
+    }
+    let windows =
+        path.len() >= 3 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':';
+    let unc = path.starts_with("\\\\");
+    let root = if windows {
+        format!("{}:\\", &path[..1])
+    } else if unc {
+        "\\\\".to_string()
+    } else {
+        "/".to_string()
+    };
+    let rest = if windows { &path[2..] } else { path };
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rest.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            _ => segments.push(seg),
+        }
+    }
+    if segments.is_empty() {
+        return Some(root);
+    }
+    if windows || unc {
+        Some(format!("{root}{}", segments.join("\\")))
+    } else {
+        Some(format!("/{}", segments.join("/")))
+    }
+}
+
+/// Executable/script/installer targets xdg-open/gio/open
+/// would run rather than display. Opening a document is
+/// search's job; running a program goes through LaunchApp
+/// validation, never through a file row.
+fn executable_target(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    if let Some((_, ext)) = leaf.rsplit_once('.') {
+        if matches!(
+            ext,
+            "desktop"
+                | "app"
+                | "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "com"
+                | "scr"
+                | "jar"
+                | "dmg"
+                | "pkg"
+                | "deb"
+                | "rpm"
+                | "appimage"
+                | "run"
+                | "bin"
+                | "elf"
+                | "vbs"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "lnk"
+                | "url"
+                | "scpt"
+                | "workflow"
+                | "command"
+                | "action"
+                | "msc"
+                | "cpl"
+                | "reg"
+                | "inf"
+                | "gadget"
+        ) {
+            return true;
+        }
+    }
+    // Extensionless binaries in bin directories.
+    let segments: Vec<&str> = lower.split(['/', '\\']).collect();
+    segments.len() >= 2
+        && matches!(segments[segments.len() - 2], "bin" | "sbin")
+        && !leaf.contains('.')
+}
+
 /// Build the host plan for an item action. `meta` is the
 /// item preview metadata (installed apps carry Program/Entry).
 /// `home` anchors trash/new-folder/terminal. Returns `None`
 /// for actions the library handles itself or refuses.
+///
+/// Launch targets are bound to the app id: a suite id never
+/// accepts Entry/Program meta overrides, a `.desktop` entry
+/// must live in an `applications` directory with a stem
+/// matching the id, a bare Program must match the id (or its
+/// last dotted segment) and never name a shell/interpreter.
+/// OpenPath targets are normalised, and sensitive or
+/// executable targets are refused.
 pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> Option<HostPlan> {
     let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let meta_get = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     match action {
         ItemAction::LaunchApp(id) => {
-            // Installed app: prefer its desktop entry via
-            // gio/gtk-launch, else spawn the bare program.
-            if let Some(entry) = meta_get("Entry") {
-                if entry.ends_with(".desktop")
-                    && valid_absolute_path(&entry)
-                    && !entry.split(['/', '\\']).any(|seg| seg == "..")
-                {
-                    let mut chain = vec![vec!["gio".into(), "launch".into(), entry]];
-                    if let Some(program) = meta_get("Program").filter(|p| valid_program(p)) {
-                        chain.push(vec![program]);
+            if !valid_launch_id(id) {
+                return None;
+            }
+            let entry = meta_unique(meta, "Entry")?;
+            let program = meta_unique(meta, "Program")?;
+            // Suite catalog id -> installed binary (allowlist;
+            // `files` launches `crabbyfiles`, not `crabby-files`).
+            // Meta overrides on a suite id are refused whole:
+            // the displayed app and the spawned program must
+            // be the same thing.
+            if let Some((_, suite_program)) =
+                SUITE_PROGRAMS.iter().find(|(suite_id, _)| suite_id == id)
+            {
+                if entry.is_some() || program.is_some() {
+                    return None;
+                }
+                return Some(HostPlan::SpawnChain {
+                    description: format!("Launch Crabby app {id}"),
+                    argv_chain: vec![vec![suite_program.to_string()]],
+                });
+            }
+            if let Some(entry) = entry {
+                // An entry that fails validation never falls
+                // back to Program: that fallback was the
+                // override path.
+                let normalized = normalize_absolute_path(entry)?;
+                let lower = normalized.to_ascii_lowercase();
+                let segments: Vec<&str> = normalized.split(['/', '\\']).collect();
+                let leaf = segments.last().copied().unwrap_or("");
+                if lower.ends_with(".desktop") {
+                    let stem = leaf.strip_suffix(".desktop").unwrap_or(leaf);
+                    let parent = segments.get(segments.len().wrapping_sub(2)).copied();
+                    // Known application-entry roots only: a
+                    // planted `applications/` tree in a
+                    // download/temp dir is not an installed app.
+                    let home_norm = normalize_absolute_path(home).unwrap_or_default();
+                    let known_root = ["/usr/", "/var/lib/flatpak/", "/var/lib/snapd/", "/opt/"]
+                        .iter()
+                        .any(|root| normalized.starts_with(root))
+                        || (!home_norm.is_empty()
+                            && normalized.starts_with(&format!("{home_norm}/.local/share/")));
+                    if stem != id || parent != Some("applications") || !known_root {
+                        return None;
                     }
                     return Some(HostPlan::SpawnChain {
                         description: format!("Launch {id}"),
-                        argv_chain: chain,
+                        argv_chain: vec![vec!["gio".into(), "launch".into(), normalized]],
                     });
                 }
+                if lower.ends_with(".app") {
+                    let stem = leaf.strip_suffix(".app").unwrap_or(leaf);
+                    let parent = segments.get(segments.len().wrapping_sub(2)).copied();
+                    let last_segment = id.rsplit('.').next().unwrap_or(id);
+                    let home_norm = normalize_absolute_path(home).unwrap_or_default();
+                    let known_root = normalized.starts_with("/Applications/")
+                        || (!home_norm.is_empty()
+                            && normalized.starts_with(&format!("{home_norm}/Applications/")));
+                    if parent != Some("Applications")
+                        || !known_root
+                        || !(stem.eq_ignore_ascii_case(id)
+                            || stem.eq_ignore_ascii_case(last_segment))
+                    {
+                        return None;
+                    }
+                    return Some(HostPlan::SpawnChain {
+                        description: format!("Launch {id}"),
+                        argv_chain: vec![vec!["open".into(), "-a".into(), normalized]],
+                    });
+                }
+                return None;
             }
-            if let Some(program) = meta_get("Program").filter(|p| valid_program(p)) {
+            if let Some(program) = program {
+                let last_segment = id.rsplit('.').next().unwrap_or(id);
+                if !valid_program(program)
+                    || dangerous_program(program)
+                    || !(program == id || program.eq_ignore_ascii_case(last_segment))
+                {
+                    return None;
+                }
                 return Some(HostPlan::SpawnChain {
                     description: format!("Launch {id} ({program})"),
-                    argv_chain: vec![vec![program]],
-                });
-            }
-            // Suite catalog id -> installed binary (allowlist;
-            // `files` launches `crabbyfiles`, not `crabby-files`).
-            if let Some((_, program)) = SUITE_PROGRAMS.iter().find(|(suite_id, _)| suite_id == id) {
-                return Some(HostPlan::SpawnChain {
-                    description: format!("Launch Crabby app {id}"),
                     argv_chain: vec![vec![program.to_string()]],
                 });
             }
             None
         }
         ItemAction::OpenPath(path) => {
-            if !valid_absolute_path(path) {
+            let normalized = normalize_absolute_path(path)?;
+            if crabby_agent_types::is_sensitive_file_name(&normalized)
+                || executable_target(&normalized)
+            {
                 return None;
             }
-            // Folders open in CrabbyFiles; files open in their
+            // Folders open in CrabbyFiles only (a Kind meta
+            // that lies about a file must not reach xdg-open
+            // through the folder chain); files open in their
             // default app, with CrabbyFiles --select as the
             // suite-native fallback.
-            let is_folder = meta_get("Kind").as_deref() == Some("Folder");
-            let argv_chain = if is_folder {
-                vec![
-                    vec!["crabbyfiles".into(), path.clone()],
-                    vec!["xdg-open".into(), path.clone()],
-                    vec!["gio".into(), "open".into(), path.clone()],
-                    vec!["open".into(), path.clone()],
-                ]
+            let kind = meta_unique(meta, "Kind")?;
+            let argv_chain = if kind == Some("Folder") {
+                vec![vec!["crabbyfiles".into(), normalized.clone()]]
             } else {
                 vec![
-                    vec!["xdg-open".into(), path.clone()],
-                    vec!["gio".into(), "open".into(), path.clone()],
-                    vec!["open".into(), path.clone()],
-                    vec!["crabbyfiles".into(), format!("--select={path}")],
+                    vec!["xdg-open".into(), normalized.clone()],
+                    vec!["gio".into(), "open".into(), normalized.clone()],
+                    vec!["open".into(), normalized.clone()],
+                    vec!["crabbyfiles".into(), format!("--select={normalized}")],
                 ]
             };
             Some(HostPlan::SpawnChain {
-                description: format!("Open {path}"),
+                description: format!("Open {}", sanitize_text(&normalized, 512, "result")),
                 argv_chain,
             })
         }
@@ -306,6 +605,7 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                 if !valid_home(home) {
                     return None;
                 }
+                let home = normalize_absolute_path(home)?;
                 let shot = format!("{home}/Pictures/crabby-screenshot.png");
                 Some(HostPlan::SpawnChain {
                     description: "Take a screenshot to ~/Pictures/crabby-screenshot.png".into(),
@@ -328,14 +628,17 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
                     vec!["foot".into()],
                 ],
             }),
-            "empty-trash" if valid_home(home) => Some(HostPlan::EmptyTrash {
-                dirs: vec![
-                    format!("{home}/.local/share/Trash/files"),
-                    format!("{home}/.local/share/Trash/info"),
-                ],
-            }),
+            "empty-trash" if valid_home(home) => {
+                let home = normalize_absolute_path(home)?;
+                Some(HostPlan::EmptyTrash {
+                    dirs: vec![
+                        format!("{home}/.local/share/Trash/files"),
+                        format!("{home}/.local/share/Trash/info"),
+                    ],
+                })
+            }
             "new-folder" if valid_home(home) => Some(HostPlan::CreateFolder {
-                parent: home.to_string(),
+                parent: normalize_absolute_path(home)?,
             }),
             _ => None,
         },
@@ -629,15 +932,34 @@ impl AgentApi {
         // Audit details carry caller-supplied ids: strip
         // control characters so an id cannot forge log lines,
         // and bound the length.
+        // Scrub path-bearing / sensitive-looking tokens as
+        // well as control/format characters: audit details
+        // must not become a side channel for ids the query
+        // path masked.
         let detail: String = detail
-            .chars()
-            .map(|c| {
-                if c.is_control() || crate::model::is_format_char(c) {
-                    ' '
+            .split_whitespace()
+            .map(|token| {
+                if token.contains(['/', '\\'])
+                    || crate::providers::looks_sensitive(token)
+                    || crabby_agent_types::is_sensitive_file_name(token)
+                {
+                    audit_id(token.trim_end_matches(':'))
                 } else {
-                    c
+                    token
+                        .chars()
+                        .map(|c| {
+                            if c.is_control() || crate::model::is_format_char(c) {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect()
                 }
             })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
             .take(512)
             .collect();
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
@@ -658,8 +980,15 @@ impl AgentApi {
         // Any sensitive item is masked, not only clipboard
         // ones, and the subtitle is masked with the title:
         // subtitles carry paths and previews that can leak
-        // exactly what the title mask was hiding.
-        let mask = item.sensitive && !self.permissions.can_read_sensitive;
+        // exactly what the title mask was hiding. (Query
+        // normally excludes sensitive items entirely without
+        // the permission; this is defence in depth.)
+        let mask = (item.sensitive
+            || (item.category == Category::SavedSearch
+                && (crate::providers::looks_sensitive(&item.title)
+                    || crate::providers::looks_sensitive(&item.subtitle)
+                    || crate::providers::looks_sensitive(&item.id))))
+            && !self.permissions.can_read_sensitive;
         ResultView {
             // Ids can be path-bearing (files:/…/credentials.json):
             // mask them with the title, or the mask leaks.
@@ -671,31 +1000,35 @@ impl AgentApi {
             title: if mask {
                 "Sensitive entry (hidden)".into()
             } else {
-                item.title.clone()
+                sanitize_text(&item.title, 512, "Untitled result")
             },
             subtitle: if mask {
                 "Hidden without the sensitive-content permission".into()
             } else {
-                item.subtitle.clone()
+                sanitize_text(&item.subtitle, 1_024, "")
             },
             category: item.category.singular().to_string(),
-            provider: item.provider.clone(),
+            provider: sanitize_text(&item.provider, 128, "Unknown provider"),
             status: item.status.label().to_string(),
             score: scored.score,
             verb: item.action.verb().to_string(),
             wired: item.action.is_wired(),
-            host_plan: host_plan(
-                &item.action,
-                &item.preview.meta,
-                &std::env::var("HOME").unwrap_or_default(),
-            )
-            .is_some(),
+            host_plan: !mask
+                && host_plan(
+                    &item.action,
+                    &item.preview.meta,
+                    &std::env::var("HOME").unwrap_or_default(),
+                )
+                .is_some(),
             destructive: item.action.is_destructive(),
         }
     }
 
     /// Ranked query. Clipboard results are withheld entirely
-    /// without `can_read_clipboard`.
+    /// without `can_read_clipboard`, and sensitive results
+    /// are excluded entirely (not merely masked) without
+    /// `can_read_sensitive`, before scoring or limiting, so
+    /// they cannot influence presence, order or scores.
     pub fn query(&mut self, text: &str, limit: usize, now: i64) -> Result<Vec<ResultView>, String> {
         self.charge(false, now)?;
         if !self.permissions.can_query {
@@ -707,32 +1040,97 @@ impl AgentApi {
             ));
         }
         let limit = limit.clamp(1, MAX_QUERY_LIMIT);
-        // Filtering clipboard out after a shallow search
-        // starved non-clipboard results below a wall of
-        // clipboard hits; search deeper when filtering.
-        let depth = if self.permissions.can_read_clipboard {
-            limit
-        } else {
-            1_000
-        };
         Ok(self
             .engine
-            .search(text, None, depth, now)
+            .search_filtered(
+                text,
+                None,
+                limit,
+                now,
+                !self.permissions.can_read_clipboard,
+                !self.permissions.can_read_sensitive,
+            )
             .iter()
-            .filter(|r| {
-                self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
-            })
-            .take(limit)
             .map(|r| self.view(r))
             .collect())
     }
 
-    pub fn providers(&self) -> Vec<(String, String, String)> {
-        self.engine
-            .provider_notes()
-            .into_iter()
-            .map(|(label, status, note)| (label, status.label().to_string(), note))
-            .collect()
+    /// Provider labels/statuses/notes. Permission- and
+    /// quota-gated like every other read verb; notes are
+    /// sanitised and redacted for the caller's permissions
+    /// (clipboard counts without `can_read_clipboard`,
+    /// sensitive counts without `can_read_sensitive`, and
+    /// filesystem paths always).
+    pub fn providers(&mut self, now: i64) -> Result<Vec<(String, String, String)>, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        let mut out = Vec::new();
+        for provider in &self.engine.providers {
+            // Provider isolation, as in the engine: a
+            // panicking provider is skipped, not fatal.
+            let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (
+                    provider.category(),
+                    provider.label().to_string(),
+                    provider.status(),
+                    provider.note(),
+                )
+            }));
+            let Ok((category, label, status, note)) = row else {
+                continue;
+            };
+            out.push((
+                sanitize_text(&label, 128, "Unknown provider"),
+                status.label().to_string(),
+                self.redact_note(category, &note),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn redact_note(&self, category: Category, note: &str) -> String {
+        if category == Category::Clipboard && !self.permissions.can_read_clipboard {
+            return "Clipboard results withheld without the clipboard permission".into();
+        }
+        // Drop clauses carrying counts the caller may not see
+        // and any path-bearing token, then sanitise.
+        let mut kept: Vec<String> = Vec::new();
+        for clause in note.split(['·', ';']) {
+            let clause = clause.trim();
+            if clause.is_empty() {
+                continue;
+            }
+            let lower = clause.to_ascii_lowercase();
+            if !self.permissions.can_read_sensitive && lower.contains("sensitive") {
+                continue;
+            }
+            if category == Category::Clipboard
+                && !self.permissions.can_read_sensitive
+                && lower.chars().any(|c| c.is_ascii_digit())
+                && (lower.contains("entries") || lower.contains("hidden"))
+            {
+                continue;
+            }
+            let words: Vec<&str> = clause
+                .split_whitespace()
+                .map(|w| {
+                    if w.contains(['/', '\\'])
+                        && (w.starts_with(['/', '~'])
+                            || w.contains(":/")
+                            || w.contains(":\\")
+                            || w.split(['/', '\\']).count() > 2)
+                    {
+                        "[path]"
+                    } else {
+                        w
+                    }
+                })
+                .collect();
+            kept.push(words.join(" "));
+        }
+        sanitize_text(&kept.join(" · "), 512, "Provider note withheld")
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -748,6 +1146,17 @@ impl AgentApi {
                 name: "query",
                 description:
                     "Ranked search across providers (clipboard withheld without permission)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "providers",
+                description: "Provider labels, statuses and notes (paths and unauthorised counts redacted)",
                 allowed: self.permissions.can_query,
                 requires_confirmation: false,
                 reason: if self.permissions.can_query {
@@ -928,23 +1337,19 @@ impl AgentApi {
             ));
         }
         let explanation = explain_model_query(text);
-        // Search one past the cap (or, when clipboard is
-        // withheld, to the candidate cap) so `results_capped`
-        // is exact and a wall of withheld clipboard hits can
-        // never fake a zero-result recovery.
-        let depth = if self.permissions.can_read_clipboard {
-            MAX_EXPLAIN_RESULTS + 1
-        } else {
-            crate::model::MAX_CANDIDATES
-        };
-        let mut visible: Vec<ScoredItem> = self
-            .engine
-            .search(text, None, depth, now)
-            .into_iter()
-            .filter(|r| {
-                self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
-            })
-            .collect();
+        // Withheld clipboard/sensitive items are excluded
+        // before scoring/counting, so facets, groups, top
+        // scores and the zero-result decision cannot reveal
+        // them. Search one past the cap so `results_capped`
+        // is exact.
+        let mut visible: Vec<ScoredItem> = self.engine.search_filtered(
+            text,
+            None,
+            MAX_EXPLAIN_RESULTS + 1,
+            now,
+            !self.permissions.can_read_clipboard,
+            !self.permissions.can_read_sensitive,
+        );
         let results_capped = visible.len() > MAX_EXPLAIN_RESULTS;
         visible.truncate(MAX_EXPLAIN_RESULTS);
         let result_count = visible.len();
@@ -960,12 +1365,12 @@ impl AgentApi {
         let suggestions = if result_count == 0 && !explanation.is_browse {
             let titles: Vec<String> = self
                 .engine
-                .candidate_items(explanation.scope)
+                .candidate_items_filtered(
+                    explanation.scope,
+                    !self.permissions.can_read_clipboard,
+                    !self.permissions.can_read_sensitive,
+                )
                 .into_iter()
-                .filter(|item| {
-                    (self.permissions.can_read_clipboard || item.category != Category::Clipboard)
-                        && (self.permissions.can_read_sensitive || !item.sensitive)
-                })
                 .map(|item| item.title)
                 .collect();
             let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
@@ -1047,24 +1452,42 @@ impl AgentApi {
             ));
         }
         let sanitized = sanitize_query(text);
-        let mut items = Vec::new();
-        for provider in &self.engine.providers {
-            items.extend(provider.items(&sanitized.text).into_iter().take(4_096));
-        }
+        // Engine candidate collection, not raw provider
+        // calls: panic isolation, item validation/bounding
+        // and the candidate cap apply exactly as in search,
+        // clipboard/calculator/saved providers are never
+        // queried, and sensitive items are excluded before
+        // planning without `can_read_sensitive` so neither
+        // results nor suppressed counts can reveal them.
+        let mut items = self.engine.candidates_filtered(
+            &sanitized.text,
+            None,
+            true,
+            !self.permissions.can_read_sensitive,
+            true,
+        );
+        // Bound the planner input (recent rows below at most
+        // double it, staying within the federation cap).
+        items.truncate(MAX_FED_CANDIDATES / 2);
         let mut candidates = candidates_from_search_items(&items, &self.engine.history, &[]);
-        // Recent rows for already-returned items with local
-        // history; dedup merges them into the canonical row.
-        let recent: Vec<_> = candidates
-            .iter()
-            .filter(|c| c.uses > 0 && !c.private)
-            .map(|c| {
-                let mut r = c.clone();
-                r.source = Source::Recent;
-                r.id = format!("recent:{}", c.id);
-                r
-            })
-            .collect();
-        candidates.extend(recent);
+        if !private_mode {
+            // Recent rows for already-returned items with
+            // local history; dedup merges them into the
+            // canonical row. In private mode no recent rows
+            // are created at all, so no count can reveal
+            // history matches.
+            let recent: Vec<_> = candidates
+                .iter()
+                .filter(|c| c.uses > 0 && !c.private)
+                .map(|c| {
+                    let mut r = c.clone();
+                    r.source = Source::Recent;
+                    r.id = format!("recent:{}", c.id);
+                    r
+                })
+                .collect();
+            candidates.extend(recent);
+        }
         let policy = PrivacyPolicy {
             private_mode,
             ..PrivacyPolicy::default()
@@ -1084,8 +1507,8 @@ impl AgentApi {
                 .map(|r| FederationResultView {
                     source: r.source.id().to_string(),
                     id: r.id.clone(),
-                    title: r.title.clone(),
-                    subtitle: r.subtitle.clone(),
+                    title: sanitize_text(&r.title, 160, "Untitled result"),
+                    subtitle: sanitize_text(&r.subtitle, 160, ""),
                     score: r.score,
                     tier: r.tier.label().to_string(),
                     pinned: r.pinned,
@@ -1094,12 +1517,23 @@ impl AgentApi {
                         .iter()
                         .map(|s| s.id().to_string())
                         .collect(),
-                    accessibility_label: r.accessibility_label.clone(),
+                    accessibility_label: sanitize_text(&r.accessibility_label, 512, ""),
                 })
                 .collect(),
             duplicates_removed: plan.duplicates_removed,
-            suppressed_private: plan.suppressed_private,
-            suppressed_by_policy: plan.suppressed_by_policy,
+            // Defence in depth: unauthorised/private counts
+            // are zeroed at this boundary regardless of what
+            // the planner counted.
+            suppressed_private: if self.permissions.can_read_sensitive {
+                plan.suppressed_private
+            } else {
+                0
+            },
+            suppressed_by_policy: if private_mode {
+                0
+            } else {
+                plan.suppressed_by_policy
+            },
             record_query: plan.history.record_query,
             record_selection: plan.history.record_selection,
         })
@@ -1127,7 +1561,7 @@ impl AgentApi {
             "result" => ForgetScope::Result(value.to_string()),
             "source" => ForgetScope::Source(
                 Source::from_id(value)
-                    .ok_or_else(|| format!("invalid input: unknown source {value:?}"))?,
+                    .ok_or_else(|| "invalid input: unknown source".to_string())?,
             ),
             _ => return Err("invalid input: unknown forget scope".into()),
         };
@@ -1301,51 +1735,52 @@ impl AgentApi {
             self.log(
                 now,
                 "execute",
-                format!("{id}: refused, query-only"),
+                format!("{}: refused, query-only", audit_id(id)),
                 false,
                 "no state changed",
             );
             return Err("permission denied: agent is query-only".into());
         }
-        let Some(item) = self.engine.find(id) else {
-            self.log(
-                now,
-                "execute",
-                format!("no result {id}"),
-                false,
-                "no state changed",
-            );
-            return Err(format!("no search result with id {id}"));
+        // Permission-filtered find: a withheld sensitive/
+        // clipboard item is indistinguishable from a missing
+        // one (same sanitised error), and ambiguous duplicate
+        // ids refuse rather than acting on an arbitrary copy
+        // that may differ from the one displayed.
+        let item = match self.engine.find_filtered(
+            id,
+            !self.permissions.can_read_clipboard,
+            !self.permissions.can_read_sensitive,
+        ) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.log(
+                    now,
+                    "execute",
+                    format!("no result {}", audit_id(id)),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("no search result with id {}", audit_id(id)));
+            }
+            Err(()) => {
+                self.log(
+                    now,
+                    "execute",
+                    format!("{}: ambiguous duplicate id refused", audit_id(id)),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "ambiguous result id {}: multiple different results share this id; refusing to act on an arbitrary copy",
+                    audit_id(id)
+                ));
+            }
         };
-        if item.sensitive && !self.permissions.can_read_sensitive {
-            // Executing would hand back the payload (e.g. a
-            // sensitive entry's copy text) even though query
-            // masked it: the mask must not be an oracle with
-            // an execute-shaped hole.
-            self.log(
-                now,
-                "execute",
-                format!("{id}: sensitive permission refused"),
-                false,
-                "no state changed",
-            );
-            return Err("permission denied: sensitive results need can_read_sensitive".into());
-        }
-        if item.category == Category::Clipboard && !self.permissions.can_read_clipboard {
-            self.log(
-                now,
-                "execute",
-                format!("{id}: clipboard permission refused"),
-                false,
-                "no state changed",
-            );
-            return Err("permission denied: clipboard results need can_read_clipboard".into());
-        }
         if item.action.is_destructive() && self.permissions.require_confirmation && !confirmed {
             self.log(
                 now,
                 "execute",
-                format!("{id}: confirmation required"),
+                format!("{}: confirmation required", audit_id(id)),
                 false,
                 "no state changed",
             );
@@ -1365,12 +1800,18 @@ impl AgentApi {
         let home = std::env::var("HOME").unwrap_or_default();
         match &item.action {
             ItemAction::CopyText(text) => {
-                execution.wired = true;
-                execution.copy_text = Some(text.clone());
-                execution.message = format!(
-                    "Ready to copy {} result; host puts it on the clipboard.",
-                    item.category.singular().to_lowercase()
-                );
+                if !self.permissions.can_read_sensitive && crate::providers::looks_sensitive(text) {
+                    // Unflagged credential-shaped payload:
+                    // refuse like a missing result.
+                    execution.message = "Cannot copy this result; nothing was copied.".into();
+                } else {
+                    execution.wired = true;
+                    execution.copy_text = Some(text.clone());
+                    execution.message = format!(
+                        "Ready to copy {} result; host puts it on the clipboard.",
+                        item.category.singular().to_lowercase()
+                    );
+                }
             }
             ItemAction::RunAction(action) => match action.as_str() {
                 "theme-light" | "theme-dark" | "theme-glass" => {
@@ -1401,11 +1842,12 @@ impl AgentApi {
                         execution.host_plan = Some(plan);
                     }
                     None => {
-                        execution.message = format!("Unknown action '{other}'; nothing was run.");
+                        let _ = other;
+                        execution.message = "Unknown action; nothing was run.".into();
                     }
                 },
             },
-            ItemAction::LaunchApp(app) => {
+            ItemAction::LaunchApp(_app) => {
                 match host_plan(&item.action, &item.preview.meta, &home) {
                     Some(plan) => {
                         execution.message = format!(
@@ -1415,13 +1857,13 @@ impl AgentApi {
                         execution.host_plan = Some(plan);
                     }
                     None => {
-                        execution.message = format!(
-                            "Cannot launch '{app}': no valid program/entry; nothing started."
-                        );
+                        execution.message =
+                            "Cannot launch this app: no valid program/entry; nothing started."
+                                .into();
                     }
                 }
             }
-            ItemAction::OpenPath(path) => {
+            ItemAction::OpenPath(_path) => {
                 match host_plan(&item.action, &item.preview.meta, &home) {
                     Some(plan) => {
                         execution.message = format!(
@@ -1432,11 +1874,12 @@ impl AgentApi {
                     }
                     None => {
                         execution.message =
-                            format!("Cannot open '{path}': invalid path; nothing opened.");
+                            "Cannot open this result: target refused; nothing opened.".into();
                     }
                 }
             }
             ItemAction::OpenSetting(setting) => {
+                let setting = sanitize_text(setting, 128, "page");
                 match host_plan(&item.action, &item.preview.meta, &home) {
                     Some(plan) => {
                         execution.message = format!(
@@ -1446,54 +1889,84 @@ impl AgentApi {
                         execution.host_plan = Some(plan);
                     }
                     None => {
-                        execution.message =
-                            format!("Cannot open settings page '{setting}': invalid slug.");
+                        execution.message = "Cannot open this settings page: invalid slug.".into();
                     }
                 }
             }
             ItemAction::ApplySavedSearch(name) => {
+                // A credential-shaped name/query is refused
+                // without the sensitive permission even if a
+                // provider forgot to flag the item sensitive.
+                let sensitive_name = crate::providers::looks_sensitive(name);
                 match &self.saved {
-                    Some(saved) => match saved.apply(name, now) {
-                        Ok(applied) => {
-                            execution.wired = true;
-                            execution.message = match &applied.warning {
-                                Some(warning) => {
-                                    format!("Saved search {:?} applied; {warning}.", applied.name)
+                    Some(saved) => {
+                        // Check the stored entry before apply
+                        // records a run.
+                        let stored = saved
+                            .list()
+                            .into_iter()
+                            .find(|entry| entry.name.eq_ignore_ascii_case(name));
+                        let sensitive = sensitive_name
+                            || stored.as_ref().is_some_and(|entry| {
+                                crate::providers::looks_sensitive(&entry.name)
+                                    || crate::providers::looks_sensitive(&entry.query)
+                            });
+                        if sensitive && !self.permissions.can_read_sensitive {
+                            execution.message =
+                                "Cannot apply this saved search; nothing was applied.".into();
+                        } else {
+                            match saved.apply(name, now) {
+                                Ok(applied) => {
+                                    execution.wired = true;
+                                    let shown = sanitize_text(&applied.name, 128, "saved search");
+                                    execution.message = match &applied.warning {
+                                        Some(warning) => format!(
+                                            "Saved search {shown:?} applied; {}.",
+                                            sanitize_text(warning, 256, "warning")
+                                        ),
+                                        None => {
+                                            format!("Saved search {shown:?} applied; run recorded.")
+                                        }
+                                    };
+                                    execution.apply_query = Some(applied.query);
                                 }
-                                None => format!(
-                                    "Saved search {:?} applied; run recorded.",
-                                    applied.name
-                                ),
-                            };
-                            execution.apply_query = Some(applied.query);
+                                Err(_) => {
+                                    execution.message = "Cannot apply this saved search.".into();
+                                }
+                            }
                         }
-                        Err(e) => {
-                            execution.message = format!("Cannot apply saved search {name:?}: {e}.");
-                        }
-                    },
+                    }
                     None => {
                         // Provider rendered the item but no
                         // shared handle reached this facade:
                         // apply the query the item carries,
                         // honestly without recording the run.
-                        let query = item
-                            .preview
-                            .meta
-                            .iter()
-                            .find(|(k, _)| k == "Query")
-                            .map(|(_, v)| v.clone());
+                        // Refuse a query that cannot be the
+                        // whole stored query: duplicated meta,
+                        // longer than the store's 500-char cap
+                        // (a truncated meta value must never
+                        // apply as a different search), or
+                        // credential-shaped without permission.
+                        let query = meta_unique(&item.preview.meta, "Query")
+                            .and_then(|q| q.map(str::to_string));
                         match query {
-                            Some(query) => {
+                            Some(query)
+                                if query.chars().count() <= 500
+                                    && (self.permissions.can_read_sensitive
+                                        || (!sensitive_name
+                                            && !crate::providers::looks_sensitive(&query))) =>
+                            {
                                 execution.wired = true;
                                 execution.message = format!(
-                                    "Saved search {name:?} applied; run not recorded (no store handle wired)."
+                                    "Saved search {:?} applied; run not recorded (no store handle wired).",
+                                    sanitize_text(name, 128, "saved search")
                                 );
                                 execution.apply_query = Some(query);
                             }
-                            None => {
-                                execution.message = format!(
-                                    "Cannot apply saved search {name:?}: no query recorded."
-                                );
+                            _ => {
+                                execution.message =
+                                    "Cannot apply this saved search: no usable query recorded."
+                                        .into();
                             }
                         }
                     }
@@ -1521,7 +1994,12 @@ impl AgentApi {
         self.log(
             now,
             "execute",
-            format!("{id}: wired={} ({})", execution.wired, item.status.label()),
+            format!(
+                "{}: wired={} ({})",
+                audit_id(id),
+                execution.wired,
+                item.status.label()
+            ),
             acted,
             undo_note,
         );
@@ -1545,7 +2023,7 @@ impl AgentApi {
         };
         Ok(SavedSearchesView {
             status: saved.status().label().to_string(),
-            note: saved.note(),
+            note: self.redact_note(Category::SavedSearch, &saved.note()),
             searches: saved
                 .list()
                 .into_iter()
@@ -1560,12 +2038,12 @@ impl AgentApi {
                         name: if mask {
                             "Sensitive entry (hidden)".into()
                         } else {
-                            s.name
+                            sanitize_text(&s.name, 128, "Untitled saved search")
                         },
                         query: if mask {
                             "Hidden without the sensitive-content permission".into()
                         } else {
-                            s.query
+                            sanitize_text(&s.query, 512, "")
                         },
                         created_unix: s.created_unix,
                         last_run_unix: s.last_run_unix,
@@ -1647,10 +2125,11 @@ impl AgentApi {
                     true,
                     "call undo to restore",
                 );
+                let shown = sanitize_text(&entry.name, 128, "saved search");
                 Ok(if replaced {
-                    format!("Saved search {:?} updated ({total} total).", entry.name)
+                    format!("Saved search {shown:?} updated ({total} total).")
                 } else {
-                    format!("Saved search {:?} stored ({total} total).", entry.name)
+                    format!("Saved search {shown:?} stored ({total} total).")
                 })
             }
             Err(e) => {
@@ -1734,7 +2213,10 @@ impl AgentApi {
                     true,
                     "call undo to restore",
                 );
-                Ok(format!("Saved search {name:?} deleted ({total} remain)."))
+                Ok(format!(
+                    "Saved search {:?} deleted ({total} remain).",
+                    sanitize_text(name, 128, "saved search")
+                ))
             }
             Ok(false) => {
                 self.log(
@@ -1744,7 +2226,7 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                Err(format!("no saved search named {name:?}"))
+                Err("no saved search with that name".into())
             }
             Err(e) => {
                 self.log(
@@ -2068,12 +2550,25 @@ mod tests {
         let view = facade.explain_query("clip:melonharborr", NOW).unwrap();
         assert_eq!(view.result_count, 0);
         assert!(view.suggestions.is_empty());
-        // With permission the same query counts honestly.
+        // Clipboard permission alone still withholds the
+        // sensitive item from counts (no match oracle).
         let mut clip = explain_api(AgentPermissions {
             can_read_clipboard: true,
             ..AgentPermissions::default()
         });
         let view = clip.explain_query("zebraunicorn", NOW).unwrap();
+        assert_eq!(view.result_count, 0);
+        assert!(view
+            .facets
+            .iter()
+            .any(|(label, n)| label == "Clipboard" && *n == 0));
+        // With both permissions the same query counts honestly.
+        let mut full = explain_api(AgentPermissions {
+            can_read_clipboard: true,
+            can_read_sensitive: true,
+            ..AgentPermissions::default()
+        });
+        let view = full.explain_query("zebraunicorn", NOW).unwrap();
         assert_eq!(view.result_count, 1);
         assert!(view
             .facets
@@ -2406,12 +2901,15 @@ mod tests {
             ..AgentPermissions::default()
         };
         let mut api = AgentApi::new(Engine::new(vec![Box::new(SensitiveProvider)]), perms);
+        // Excluded entirely, not masked: presence itself
+        // would be a match oracle.
         let results = api.query("vault", 5, NOW).unwrap();
-        assert_eq!(results.len(), 1);
-        assert!(!results[0].title.contains("hunter2"));
-        assert!(!results[0].subtitle.contains("hunter2"));
+        assert!(results.is_empty(), "{results:?}");
+        assert!(api.query("hunter2", 5, NOW).unwrap().is_empty());
+        // Execute is indistinguishable from a missing id.
         let err = api.execute("vault:1", true, NOW).unwrap_err();
-        assert!(err.contains("sensitive"), "{err}");
+        assert!(err.contains("no search result"), "{err}");
+        assert!(!err.contains("sensitive"), "{err}");
         // With the permission, both read and execute work.
         api.permissions.can_read_sensitive = true;
         let exec = api.execute("vault:1", true, NOW).unwrap();
@@ -2428,10 +2926,13 @@ mod tests {
         assert!(!view.results.is_empty());
         assert!(view.results.iter().all(|r| r.source != "clipboard"));
         assert!(view.record_query);
-        // Private mode: no recording, recent suppressed by count.
+        // Private mode: no recording, and no suppressed
+        // counts that could reveal history matches.
         let view = api.federation_plan("terminal", 10, true, NOW).unwrap();
         assert!(!view.record_query && !view.record_selection);
         assert!(view.results.iter().all(|r| r.source != "recent"));
+        assert_eq!(view.suppressed_by_policy, 0);
+        assert_eq!(view.suppressed_private, 0);
         // Hostile query is sanitised, not an error.
         let view = api
             .federation_plan("ter\u{202e}minal\u{200b}", 10, false, NOW)
@@ -2472,8 +2973,10 @@ mod tests {
         ];
         match host_plan(&ItemAction::LaunchApp("firefox".into()), &meta, home) {
             Some(HostPlan::SpawnChain { argv_chain, .. }) => {
+                // Entry only: a Program fallback could name a
+                // different program than the entry's Exec.
+                assert_eq!(argv_chain.len(), 1);
                 assert_eq!(argv_chain[0][0], "gio");
-                assert_eq!(argv_chain[1][0], "firefox");
             }
             other => panic!("{other:?}"),
         }
@@ -2638,7 +3141,7 @@ mod tests {
             ..AgentPermissions::default()
         });
         let views = facade.query("saved:recent", 10, NOW).unwrap();
-        assert_eq!(views[0].id, "saved:Recent PDFs");
+        assert_eq!(views[0].id, "saved:recent pdfs");
         assert_eq!(views[0].category, "Saved search");
         assert_eq!(views[0].verb, "Run search");
         assert!(views[0].wired);
@@ -2646,7 +3149,7 @@ mod tests {
 
         let before = saved.list()[0].run_count;
         let exec = facade
-            .execute("saved:Recent PDFs", false, NOW + 60)
+            .execute("saved:recent pdfs", false, NOW + 60)
             .unwrap();
         assert!(exec.wired);
         assert_eq!(exec.apply_query.as_deref(), Some("ext:pdf modified:week"));
@@ -2679,8 +3182,13 @@ mod tests {
             },
         )
         .with_saved_searches(saved);
+        // Excluded from query entirely without the sensitive
+        // permission (presence would be a match oracle).
         let views = facade.query("saved:token", 10, NOW).unwrap();
-        assert_eq!(views[0].title, "Sensitive entry (hidden)");
+        assert!(
+            views.iter().all(|v| !v.title.contains("Token")),
+            "{views:?}"
+        );
         assert!(facade.execute("saved:Token hunt", true, NOW).is_err());
         // Listing must mask too, not leak name/query verbatim.
         let listed = facade.list_saved_searches(NOW).unwrap();
@@ -2791,8 +3299,7 @@ mod proof82_tests {
             AgentPermissions::default(),
         );
         let views = api.query("credentials", 10, 1_700_000_000).unwrap();
-        assert_eq!(views.len(), 1);
-        assert!(!views[0].id.contains("credentials"), "{}", views[0].id);
+        assert!(views.is_empty(), "{views:?}");
         // Clipboard filtering must not starve non-clipboard
         // results ranked below a wall of clipboard hits.
         let mut items: Vec<_> = (0..250)
@@ -2832,5 +3339,410 @@ mod proof82_tests {
         assert!(!exec.wired);
         assert!(api.engine.history.entries.is_empty());
         assert!(!api.audit().last().unwrap().ok);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::model::{Preview, Provider, SearchItem};
+
+    const NOW: i64 = 1_797_372_330;
+
+    struct Fixed(Vec<SearchItem>, Category);
+    impl Provider for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+        fn label(&self) -> &'static str {
+            "Fixed"
+        }
+        fn category(&self) -> Category {
+            self.1
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            "Live scan of /home/tester/Documents (123 entries) · 4 sensitive entries hidden".into()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            self.0.clone()
+        }
+    }
+
+    fn mk(id: &str, title: &str, cat: Category, sensitive: bool, action: ItemAction) -> SearchItem {
+        SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: "sub".into(),
+            category: cat,
+            keywords: Vec::new(),
+            provider: "Fixed".into(),
+            status: SourceStatus::Live,
+            action,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive,
+            rank_hint: None,
+        }
+    }
+
+    fn exec_perms() -> AgentPermissions {
+        AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        }
+    }
+
+    #[test]
+    fn sensitive_items_do_not_influence_query_explain_federation_or_execute() {
+        let visible = mk(
+            "files:zebra",
+            "zebra report",
+            Category::File,
+            false,
+            ItemAction::Info,
+        );
+        let secret = mk(
+            "files:vault",
+            "zebraunicorn vault",
+            Category::File,
+            true,
+            ItemAction::CopyText("zebraunicorn".into()),
+        );
+        let mut with = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(
+                vec![visible.clone(), secret],
+                Category::File,
+            ))]),
+            exec_perms(),
+        );
+        let mut without = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![visible], Category::File))]),
+            exec_perms(),
+        );
+        // Identical views/counts/scores with and without the
+        // sensitive item present.
+        assert_eq!(
+            with.query("zebra", 10, NOW).unwrap(),
+            without.query("zebra", 10, NOW).unwrap()
+        );
+        assert!(with.query("zebraunicorn", 10, NOW).unwrap().is_empty());
+        let a = with.explain_query("zebra", NOW).unwrap();
+        let b = without.explain_query("zebra", NOW).unwrap();
+        assert_eq!(a.result_count, b.result_count);
+        assert_eq!(a.facets, b.facets);
+        assert_eq!(a.groups, b.groups);
+        let fed = with
+            .federation_plan("zebraunicorn", 10, false, NOW)
+            .unwrap();
+        assert!(fed.results.is_empty());
+        assert_eq!(fed.suppressed_private, 0);
+        assert_eq!(fed.suppressed_by_policy, 0);
+        // Execute error identical to a genuinely missing id.
+        assert_eq!(
+            with.execute("files:vault", true, NOW).unwrap_err(),
+            without.execute("files:vault", true, NOW).unwrap_err()
+        );
+    }
+
+    #[test]
+    fn duplicate_id_execute_refuses_ambiguous_and_long_ids_work() {
+        let a = mk(
+            "apps:dup",
+            "Dup",
+            Category::App,
+            false,
+            ItemAction::CopyText("first".into()),
+        );
+        let mut b = a.clone();
+        b.action = ItemAction::CopyText("second".into());
+        b.status = SourceStatus::Catalog;
+        let mut api = AgentApi::new(
+            Engine::new(vec![
+                Box::new(Fixed(vec![a.clone()], Category::App)),
+                Box::new(Fixed(vec![b], Category::App)),
+            ]),
+            exec_perms(),
+        );
+        assert_eq!(api.query("dup", 10, NOW).unwrap().len(), 1);
+        let err = api.execute("apps:dup", true, NOW).unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        // Equivalent duplicates execute the displayed action.
+        let mut api = AgentApi::new(
+            Engine::new(vec![
+                Box::new(Fixed(vec![a.clone()], Category::App)),
+                Box::new(Fixed(vec![a], Category::App)),
+            ]),
+            exec_perms(),
+        );
+        assert_eq!(
+            api.execute("apps:dup", true, NOW)
+                .unwrap()
+                .copy_text
+                .as_deref(),
+            Some("first")
+        );
+        // An id longer than the old 1024 execute cap but
+        // within the item cap is shown and executable.
+        let long_id = format!("files:{}", "a".repeat(1_500));
+        let item = mk(
+            &long_id,
+            "longid report",
+            Category::File,
+            false,
+            ItemAction::Info,
+        );
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![item], Category::File))]),
+            exec_perms(),
+        );
+        assert_eq!(api.query("longid", 10, NOW).unwrap()[0].id, long_id);
+        assert!(api.execute(&long_id, true, NOW).is_ok());
+    }
+
+    struct PanicApps;
+    impl Provider for PanicApps {
+        fn id(&self) -> &'static str {
+            "panic"
+        }
+        fn label(&self) -> &'static str {
+            "Panic"
+        }
+        fn category(&self) -> Category {
+            Category::App
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            panic!("provider exploded")
+        }
+    }
+
+    #[test]
+    fn federation_plan_isolates_panics_and_bounds_items() {
+        let many: Vec<SearchItem> = (0..9_000)
+            .map(|i| {
+                mk(
+                    &format!("files:{i}"),
+                    "report file",
+                    Category::File,
+                    false,
+                    ItemAction::Info,
+                )
+            })
+            .collect();
+        let mut api = AgentApi::new(
+            Engine::new(vec![
+                Box::new(PanicApps),
+                Box::new(Fixed(many, Category::File)),
+            ]),
+            AgentPermissions::default(),
+        );
+        let view = api.federation_plan("report", 10, false, NOW).unwrap();
+        assert!(!view.results.is_empty());
+        assert!(view.results.len() <= 10);
+    }
+
+    #[test]
+    fn providers_verb_is_gated_quota_charged_and_redacted() {
+        let item = mk(
+            "clip:1",
+            "note",
+            Category::Clipboard,
+            false,
+            ItemAction::Info,
+        );
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(
+                vec![item.clone()],
+                Category::Clipboard,
+            ))]),
+            AgentPermissions::default(),
+        );
+        let rows = api.providers(NOW).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].2.contains("/home/tester"), "{}", rows[0].2);
+        assert!(!rows[0].2.contains("123"), "{}", rows[0].2);
+        assert!(!rows[0].2.contains("sensitive"), "{}", rows[0].2);
+        // File notes keep the honest shape but not the path
+        // or the sensitive count.
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![item], Category::File))]),
+            AgentPermissions::default(),
+        );
+        let rows = api.providers(NOW).unwrap();
+        assert!(!rows[0].2.contains("/home/tester"), "{}", rows[0].2);
+        assert!(!rows[0].2.contains("sensitive"), "{}", rows[0].2);
+        // Permission and quota gates.
+        let mut denied = AgentApi::new(
+            Engine::new(vec![]),
+            AgentPermissions {
+                can_query: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.providers(NOW).is_err());
+        let mut limited = AgentApi::new(Engine::new(vec![]), AgentPermissions::default())
+            .with_quota(SessionQuota {
+                max_requests: 1,
+                max_mutations: 0,
+                expires_at_unix: None,
+            });
+        assert!(limited.providers(NOW).is_ok());
+        assert!(limited.providers(NOW).is_err());
+    }
+
+    #[test]
+    fn host_plan_refuses_overrides_and_sensitive_or_executable_paths() {
+        let home = "/home/tester";
+        let entry = vec![(
+            "Entry".to_string(),
+            "/usr/share/applications/evil.desktop".to_string(),
+        )];
+        // Suite id + Entry/Program override: refused whole.
+        assert!(host_plan(&ItemAction::LaunchApp("terminal".into()), &entry, home).is_none());
+        let program = vec![("Program".to_string(), "evil".to_string())];
+        assert!(host_plan(&ItemAction::LaunchApp("terminal".into()), &program, home).is_none());
+        // Entry stem must match the id and live in a known
+        // applications root.
+        assert!(host_plan(&ItemAction::LaunchApp("firefox".into()), &entry, home).is_none());
+        let planted = vec![(
+            "Entry".to_string(),
+            "/tmp/applications/firefox.desktop".to_string(),
+        )];
+        assert!(host_plan(&ItemAction::LaunchApp("firefox".into()), &planted, home).is_none());
+        let user_entry = vec![(
+            "Entry".to_string(),
+            "/home/tester/.local/share/applications/firefox.desktop".to_string(),
+        )];
+        assert!(host_plan(&ItemAction::LaunchApp("firefox".into()), &user_entry, home).is_some());
+        // Invalid entry never falls back to Program; bare
+        // Program must match the id and not name a shell.
+        let mut both = planted.clone();
+        both.push(("Program".to_string(), "firefox".to_string()));
+        assert!(host_plan(&ItemAction::LaunchApp("firefox".into()), &both, home).is_none());
+        let shell = vec![("Program".to_string(), "sh".to_string())];
+        assert!(host_plan(&ItemAction::LaunchApp("sh".into()), &shell, home).is_none());
+        let mismatched = vec![("Program".to_string(), "evil".to_string())];
+        assert!(host_plan(&ItemAction::LaunchApp("firefox".into()), &mismatched, home).is_none());
+        // OpenPath: `..` judged on the normalised target;
+        // sensitive and executable targets refused.
+        for path in [
+            "/home/tester/Documents/../.ssh/id_rsa",
+            "/home/tester/.env",
+            "/home/tester/Downloads/setup.sh",
+            "/usr/share/applications/firefox.desktop",
+            "/usr/bin/firefox",
+            "/home/tester/Documents/credentials.json",
+        ] {
+            assert!(
+                host_plan(&ItemAction::OpenPath(path.into()), &[], home).is_none(),
+                "{path}"
+            );
+        }
+        match host_plan(
+            &ItemAction::OpenPath("/home/tester/Documents/../Documents/report.pdf".into()),
+            &[],
+            home,
+        ) {
+            Some(HostPlan::SpawnChain { argv_chain, .. }) => {
+                assert_eq!(argv_chain[0][1], "/home/tester/Documents/report.pdf");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Duplicate differing target meta is ambiguity.
+        let dup_meta = vec![
+            ("Kind".to_string(), "Folder".to_string()),
+            ("Kind".to_string(), "File".to_string()),
+        ];
+        assert!(host_plan(
+            &ItemAction::OpenPath("/home/tester/Documents".into()),
+            &dup_meta,
+            home
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn result_text_audit_and_not_found_are_sanitised() {
+        let mut item = mk(
+            "files:/home/tester/credentials.json",
+            "report\u{202e}evil\u{200b}\nname",
+            Category::File,
+            false,
+            ItemAction::Info,
+        );
+        item.subtitle = "sub\u{0007}title".into();
+        item.provider = "Prov\u{202e}ider".into();
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![item], Category::File))]),
+            exec_perms(),
+        );
+        let views = api.query("report", 10, NOW).unwrap();
+        assert!(!views[0].title.contains('\u{202e}'), "{}", views[0].title);
+        assert!(!views[0].title.contains('\n'));
+        assert!(!views[0].subtitle.contains('\u{0007}'));
+        assert!(!views[0].provider.contains('\u{202e}'));
+        // Not-found error and audit redact path-bearing ids.
+        let err = api
+            .execute("files:/home/tester/credentials.json\nforged", true, NOW)
+            .unwrap_err();
+        assert!(!err.contains("credentials"), "{err}");
+        assert!(!err.contains('\n'), "{err}");
+        let _ = api.execute("files:/home/tester/credentials.json", true, NOW);
+        assert!(
+            api.audit()
+                .iter()
+                .all(|e| !e.detail.contains("credentials")),
+            "{:?}",
+            api.audit()
+        );
+    }
+
+    #[test]
+    fn saved_fallback_refuses_truncated_or_sensitive_query() {
+        let mut item = mk(
+            "saved:Long",
+            "Long",
+            Category::SavedSearch,
+            false,
+            ItemAction::ApplySavedSearch("Long".into()),
+        );
+        item.preview.meta = vec![("Query".into(), "x".repeat(600))];
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![item], Category::SavedSearch))]),
+            exec_perms(),
+        );
+        let exec = api.execute("saved:Long", true, NOW).unwrap();
+        assert!(!exec.wired);
+        assert!(exec.apply_query.is_none());
+        // Credential-shaped fallback query without permission.
+        let mut item = mk(
+            "saved:Token",
+            "Token",
+            Category::SavedSearch,
+            false,
+            ItemAction::ApplySavedSearch("Token".into()),
+        );
+        item.preview.meta = vec![(
+            "Query".into(),
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==".into(),
+        )];
+        let mut api = AgentApi::new(
+            Engine::new(vec![Box::new(Fixed(vec![item], Category::SavedSearch))]),
+            exec_perms(),
+        );
+        let exec = api.execute("saved:Token", true, NOW).unwrap();
+        assert!(!exec.wired);
+        assert!(exec.apply_query.is_none());
     }
 }

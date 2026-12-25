@@ -38,6 +38,23 @@ pub fn sanitize_query_text(raw: &str) -> String {
         .collect()
 }
 
+/// Clean untrusted text (a scan-root name, a render path)
+/// for a terminal line: control/format characters (ESC,
+/// bidi overrides, newlines) are dropped so the text cannot
+/// inject escape sequences or forge extra log lines, and
+/// the result is bounded. Display-only; never use the
+/// result as a path.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            c if c.is_control() || crate::model::is_format_char(c) => None,
+            c => Some(c),
+        })
+        .take(512)
+        .collect()
+}
+
 // ---------- hotkey chord ----------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -700,5 +717,24 @@ mod proof82_tests {
         o.selected = usize::MAX - 1;
         assert!(o.move_selection(1).is_some());
         assert!(o.selected < usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_text_strips_escapes_bidi_and_newlines() {
+        let hostile = "root\u{1b}[31mred\u{202e}evil\nforged line\u{2066}";
+        let clean = sanitize_terminal_text(hostile);
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\u{2066}'));
+        assert!(clean.starts_with("root[31mred"));
+        assert_eq!(
+            sanitize_terminal_text(&"x".repeat(2_000)).chars().count(),
+            512
+        );
     }
 }

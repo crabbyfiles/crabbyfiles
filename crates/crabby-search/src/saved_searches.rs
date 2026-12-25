@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use crate::file_search::{SavedSearch, SavedSearchStore};
+use crate::file_search::{saved_name_key, SavedSearch, SavedSearchStore};
 use crate::model::{
     relative_time, Category, ItemAction, Preview, Provider, SearchItem, SourceStatus,
 };
@@ -545,8 +545,12 @@ impl SavedSearches {
 /// so the name is percent-encoded byte-wise outside a small
 /// safe set; the action carries the real name.
 pub fn saved_item_id(name: &str) -> String {
+    // Identity is case-folded (Unicode) everywhere else,
+    // so the item id folds too: `Äpfel` and `äpfel` are
+    // one saved search and must not mint two item ids.
+    let key = saved_name_key(name);
     let mut out = String::from("saved:");
-    for byte in name.bytes() {
+    for byte in key.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b' ' | b'-' | b'_' | b'.' => {
                 out.push(byte as char)
@@ -823,5 +827,33 @@ mod tests {
         assert_eq!(handle.len(), 1);
         assert_eq!(SavedSearches::from_path(path, NOW).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod name_identity_tests {
+    use super::*;
+
+    #[test]
+    fn saved_item_id_folds_unicode_identity() {
+        assert_eq!(saved_item_id("Äpfel"), saved_item_id("äpfel"));
+        assert_eq!(saved_item_id("Straße"), saved_item_id("STRASSE"));
+        assert_eq!(saved_item_id("Recent PDFs"), saved_item_id("recent pdfs"));
+        assert_ne!(saved_item_id("Äpfel"), saved_item_id("Apfel"));
+    }
+
+    #[test]
+    fn handle_save_apply_delete_unicode_identity() {
+        let handle = SavedSearches::demo(1_000);
+        // Demo handle: memory-only mutations, same identity
+        // rules as the store-backed path.
+        let (_entry, replaced) = handle.save("Äpfel", "ext:pdf", 1_000).unwrap();
+        assert!(!replaced);
+        let (_entry, replaced) = handle.save("äPFEL", "ext:txt", 1_100).unwrap();
+        assert!(replaced, "Unicode variant must replace, not duplicate");
+        let applied = handle.apply("ÄPFEL", 1_200).unwrap();
+        assert_eq!(applied.query, "ext:txt");
+        assert!(handle.delete("äpfel").unwrap());
+        assert!(handle.apply("Äpfel", 1_300).is_err());
     }
 }

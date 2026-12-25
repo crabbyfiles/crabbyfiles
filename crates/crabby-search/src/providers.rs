@@ -580,6 +580,15 @@ pub fn conversion_item_from_id(id: &str) -> Option<SearchItem> {
 /// matches nothing: there is no match oracle. Deliberately
 /// no `Debug` derive: entry text must not reach logs
 /// through formatting.
+/// Per-entry size cap (bytes): an oversized entry is
+/// excluded whole, never truncated into a different copy
+/// payload, and never scanned/cloned into a snapshot.
+pub const MAX_CLIPBOARD_ENTRY_BYTES: usize = 262_144;
+/// Entries examined per snapshot build, accepted or not: a
+/// store flooded with sensitive/oversized entries must not
+/// make startup scan it whole.
+pub const MAX_CLIPBOARD_SNAPSHOT_SCAN: usize = 5_000;
+
 struct ClipboardEntrySnapshot {
     id: u64,
     text: String,
@@ -601,7 +610,9 @@ fn clipboard_entry_is_sensitive(entry: &crabby_clipboard::Entry) -> bool {
 }
 
 fn snapshot_entry(entry: &crabby_clipboard::Entry) -> Option<ClipboardEntrySnapshot> {
-    if clipboard_entry_is_sensitive(entry) {
+    // Size first: do not scan or clone an oversized entry
+    // even to decide whether it is sensitive.
+    if entry.text.len() > MAX_CLIPBOARD_ENTRY_BYTES || clipboard_entry_is_sensitive(entry) {
         return None;
     }
     Some(ClipboardEntrySnapshot {
@@ -743,10 +754,15 @@ impl ClipboardProvider {
     fn sanitise_strings(
         texts: Vec<String>,
         source_label: Option<&'static str>,
-    ) -> (Vec<ClipboardEntrySnapshot>, usize) {
+    ) -> (Vec<ClipboardEntrySnapshot>, usize, usize) {
         let mut hidden = 0;
+        let mut oversized = 0;
         let mut entries = Vec::new();
         for (i, text) in texts.into_iter().take(MAX_CLIPBOARD_SNAPSHOT).enumerate() {
+            if text.len() > MAX_CLIPBOARD_ENTRY_BYTES {
+                oversized += 1;
+                continue;
+            }
             let entry = crabby_clipboard::Entry {
                 id: i as u64,
                 kind: crabby_clipboard::classify(&text),
@@ -766,11 +782,11 @@ impl ClipboardProvider {
                 None => hidden += 1,
             }
         }
-        (entries, hidden)
+        (entries, hidden, oversized)
     }
 
     pub fn demo() -> Self {
-        let (entries, hidden) = Self::sanitise_strings(
+        let (entries, hidden, oversized) = Self::sanitise_strings(
             vec![
                 "https://crabbyfiles.com/download".into(),
                 "cargo test --manifest-path crates/crabby-search/Cargo.toml".into(),
@@ -783,6 +799,9 @@ impl ClipboardProvider {
         let mut note = "Demo entries; not your real clipboard".to_string();
         if hidden > 0 {
             note.push_str(&format!(" · {hidden} sensitive entries hidden"));
+        }
+        if oversized > 0 {
+            note.push_str(&format!(" · {oversized} oversized entries hidden"));
         }
         Self::from_snapshot(entries, SourceStatus::Demo, note, 0)
     }
@@ -800,13 +819,16 @@ impl ClipboardProvider {
     }
 
     pub fn injected(entries: Vec<String>) -> Self {
-        let (entries, hidden) = Self::sanitise_strings(entries, None);
+        let (entries, hidden, oversized) = Self::sanitise_strings(entries, None);
         let mut note = format!(
             "Entries supplied by the host app · {} entries",
             entries.len()
         );
         if hidden > 0 {
             note.push_str(&format!(" · {hidden} sensitive entries hidden"));
+        }
+        if oversized > 0 {
+            note.push_str(&format!(" · {oversized} oversized entries hidden"));
         }
         Self::from_snapshot(entries, SourceStatus::Live, note, 0)
     }
@@ -840,9 +862,16 @@ impl ClipboardProvider {
         // as hidden-sensitive.
         let mut entries: Vec<ClipboardEntrySnapshot> = Vec::new();
         let mut hidden = sensitive_dropped;
-        for entry in &history.entries {
+        let mut oversized = 0usize;
+        // Bounded scan as well as bounded snapshot: entries
+        // past the scan cap are neither shown nor counted.
+        for entry in history.entries.iter().take(MAX_CLIPBOARD_SNAPSHOT_SCAN) {
             if entries.len() >= MAX_CLIPBOARD_SNAPSHOT {
                 break;
+            }
+            if entry.text.len() > MAX_CLIPBOARD_ENTRY_BYTES {
+                oversized += 1;
+                continue;
             }
             match snapshot_entry(entry) {
                 Some(snap) => entries.push(snap),
@@ -865,6 +894,9 @@ impl ClipboardProvider {
         }
         if hidden > 0 {
             note.push_str(&format!(" · {hidden} sensitive entries hidden"));
+        }
+        if oversized > 0 {
+            note.push_str(&format!(" · {oversized} oversized entries hidden"));
         }
         if skipped > 0 {
             note.push_str(&format!(" · {skipped} corrupt lines skipped"));
@@ -1143,18 +1175,46 @@ impl Provider for ClipboardProvider {
                 .collect::<String>()
                 .to_lowercase();
             let body_match = tokens.iter().all(|t| lower.contains(t.as_str()));
-            let mut it = self.entry_item(entry, state.status, state.now_unix);
-            if body_match {
-                // Trust the provider match when the generic
-                // scorer cannot see it (token only in body);
-                // when title/keywords also match, keep normal
-                // scoring and highlighting.
-                if crate::model::score_item(query, &it).is_none() {
+            // Judge title/keyword fuzzy on a probe item with
+            // no copy payload: constructing the real item
+            // (full CopyText clone + preview) for every
+            // non-matching entry is wasted work and copies
+            // entry text into items that are then dropped.
+            let probe = SearchItem {
+                id: format!("clipboard:{}", entry.id),
+                title: entry.title.clone(),
+                subtitle: format!(
+                    "Clipboard · {}{} · Enter copies",
+                    entry.kind.label(),
+                    if entry.pinned { " · Pinned" } else { "" }
+                ),
+                category: Category::Clipboard,
+                keywords: vec![
+                    "copy".to_string(),
+                    "paste".to_string(),
+                    entry.kind.label().to_ascii_lowercase(),
+                ],
+                provider: "Clipboard".into(),
+                status: state.status,
+                action: ItemAction::Info,
+                preview: Preview {
+                    heading: String::new(),
+                    body: Vec::new(),
+                    meta: Vec::new(),
+                },
+                sensitive: false,
+                rank_hint: None,
+            };
+            let title_match = crate::model::score_item(query, &probe).is_some();
+            if body_match || title_match {
+                let mut it = self.entry_item(entry, state.status, state.now_unix);
+                if body_match && !title_match {
+                    // Trust the provider match when the generic
+                    // scorer cannot see it (token only in body);
+                    // when title/keywords also match, keep normal
+                    // scoring and highlighting.
                     it.rank_hint = Some(350);
                 }
-                out.push(it);
-            } else if crate::model::score_item(query, &it).is_some() {
-                // Preserve fuzzy title/keyword matching.
                 out.push(it);
             }
         }
@@ -1167,36 +1227,118 @@ impl Provider for ClipboardProvider {
 /// `clipboard_entry_is_sensitive`).
 pub fn looks_sensitive(text: &str) -> bool {
     let t = text.trim();
-    const PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "sk-",
-        "AKIA",
-        "xoxb-",
-        "-----BEGIN",
-    ];
-    // Embedded, not only at the start: "token: ghp_…" pasted
-    // from a log line is still a credential.
-    if PREFIXES.iter().any(|p| t.contains(p)) {
-        return true;
-    }
     let lower = t.to_ascii_lowercase();
-    if lower.contains("private key-----") {
+    // Prefixed credential shapes, embedded ("token: ghp_…"
+    // pasted from a log line is still a credential) but at a
+    // word boundary with a plausible token body: "task-123"
+    // and "disk-space" contain "sk-" without being keys, and
+    // a bare "sk-" mention is not a secret either.
+    const PREFIXES: &[(&str, usize)] = &[
+        ("ghp_", 16),
+        ("gho_", 16),
+        ("github_pat_", 16),
+        ("sk-", 16),
+        ("akia", 12),
+        ("xoxb-", 10),
+        ("xoxp-", 10),
+    ];
+    for (prefix, min_body) in PREFIXES {
+        let mut from = 0;
+        while let Some(off) = lower[from..].find(prefix) {
+            let pos = from + off;
+            let boundary = pos == 0
+                || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && !matches!(lower.as_bytes()[pos - 1], b'_' | b'-');
+            let body: String = t[pos + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            // AKIA keys are uppercase in the original text.
+            let case_ok = *prefix != "akia" || t[pos..].starts_with("AKIA");
+            if boundary && case_ok && body.len() >= *min_body {
+                return true;
+            }
+            from = pos + prefix.len();
+        }
+    }
+    if lower.contains("-----begin") && lower.contains("private key") {
         return true;
     }
-    // `Bearer <long token>` authorization headers.
-    // Every occurrence: a benign first "bearer x" must not
-    // shield a real token later in the same text.
-    let mut from = 0;
-    while let Some(off) = lower[from..].find("bearer ") {
-        let pos = from + off;
-        let token = t[pos + 7..].trim_start();
-        let token = token.split_whitespace().next().unwrap_or("");
-        if token.len() >= 16 {
-            return true;
+    // `Bearer <long token>` / `Authorization: Basic <base64>`
+    // headers. Every occurrence: a benign first "bearer x"
+    // must not shield a real token later in the same text.
+    for scheme in ["bearer ", "basic "] {
+        let mut from = 0;
+        while let Some(off) = lower[from..].find(scheme) {
+            let pos = from + off;
+            let token = t[pos + scheme.len()..].trim_start();
+            let token = token
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                .next()
+                .unwrap_or("");
+            let auth_context = lower[..pos].trim_end().ends_with("authorization:")
+                || lower[..pos].trim_end().ends_with("authorization")
+                || scheme == "bearer ";
+            if auth_context
+                && token.len() >= 12
+                && token.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
+                })
+                && (scheme == "basic "
+                    || token.len() >= 16
+                    || token.chars().any(|c| c.is_ascii_digit()))
+            {
+                return true;
+            }
+            from = pos + scheme.len();
         }
-        from = pos + 7;
+    }
+    // JWT: three base64url segments, header segment starting
+    // with the usual `eyJ` ({"alg"…). Also embedded in text.
+    for token in t.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
+    }) {
+        let token = token.trim_matches(|c| matches!(c, '.' | ':' | '='));
+        let mut parts = token.split('.');
+        if let (Some(a), Some(b), Some(c), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            let seg = |v: &str| {
+                v.len() >= 8
+                    && v.chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            };
+            if a.starts_with("eyJ") && seg(a) && seg(b) && seg(c) {
+                return true;
+            }
+        }
+    }
+    // Credential URL: scheme://user:password@host (including
+    // redis://:password@host). A bare user@host is not enough.
+    {
+        let mut from = 0;
+        while let Some(off) = lower[from..].find("://") {
+            let start = from + off + 3;
+            let rest = &t[start..];
+            let authority = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+                .next()
+                .unwrap_or("");
+            if let Some((userinfo, host)) = authority.rsplit_once('@') {
+                if !host.is_empty() {
+                    if let Some((user, pass)) = userinfo.split_once(':') {
+                        if !pass.is_empty() && (!user.is_empty() || pass.len() >= 4) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            from = start;
+        }
     }
     if (lower.contains("api_key")
         || lower.contains("apikey")
@@ -1446,7 +1588,7 @@ impl Provider for FilesProvider {
                 } else {
                     "unknown".into()
                 };
-                item(
+                let mut it = item(
                     format!("files:{}", e.path.display()),
                     &name,
                     format!("{kind} · {parent}"),
@@ -1469,7 +1611,13 @@ impl Provider for FilesProvider {
                             ("Modified", modified),
                         ],
                     ),
-                )
+                );
+                // A credential-named entry (injected past the
+                // walk's skip, or a sensitive parent dir) is
+                // flagged so agent reads exclude it entirely.
+                it.sensitive =
+                    crabby_agent_types::is_sensitive_file_name(&e.path.display().to_string());
+                it
             })
             .collect()
     }
@@ -2464,5 +2612,103 @@ mod proof82_tests {
         ));
         assert!(!looks_sensitive("the password field is empty"));
         assert!(!looks_sensitive("Bearer of good news"));
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn looks_sensitive_basic_jwt_credential_url_and_sk_boundary() {
+        // False negatives fixed.
+        assert!(looks_sensitive("Authorization: Basic dXNlcjpwYXNzd29yZA=="));
+        assert!(looks_sensitive("authorization basic dXNlcjpwYXNzd29yZA=="));
+        assert!(looks_sensitive(
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123"
+        ));
+        assert!(looks_sensitive(
+            "saved postgres://alice:hunter2pass@db.example.com/app"
+        ));
+        assert!(looks_sensitive("redis://:hunter2pass@cache.example.com"));
+        assert!(looks_sensitive("key sk-proj-1234567890abcdefghij"));
+        // sk- false positives: embedded in ordinary words or
+        // too short to be a key.
+        assert!(!looks_sensitive("task-123 is done"));
+        assert!(!looks_sensitive("disk-space report"));
+        assert!(!looks_sensitive("ask-me about the sk- prefix"));
+        assert!(!looks_sensitive("basic principles of design"));
+        assert!(!looks_sensitive("https://alice@example.com/docs"));
+        assert!(!looks_sensitive("version 1.2.3 release notes"));
+    }
+
+    #[test]
+    fn clipboard_oversized_entries_excluded_and_scan_capped() {
+        let big = "x".repeat(MAX_CLIPBOARD_ENTRY_BYTES + 1);
+        let provider = ClipboardProvider::injected(vec![big, "ordinary note".into()]);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "ordinary note");
+        assert!(
+            provider.note().contains("1 oversized"),
+            "{}",
+            provider.note()
+        );
+        // Snapshot scan cap: a valid entry past the scan bound
+        // (behind a flood of sensitive entries) is not shown,
+        // and the hidden count stops at the bound.
+        let mut entries: Vec<crabby_clipboard::Entry> = (0..MAX_CLIPBOARD_SNAPSHOT_SCAN)
+            .map(|i| {
+                let mut e = clip_entry_for_test(i as u64, "ordinary");
+                e.sensitive = true;
+                e
+            })
+            .collect();
+        entries.push(clip_entry_for_test(999_999, "past the scan cap"));
+        let provider = ClipboardProvider::from_history(history_for_test(entries), NOW);
+        assert!(provider.items("").is_empty());
+        assert!(
+            provider
+                .note()
+                .contains(&format!("{MAX_CLIPBOARD_SNAPSHOT_SCAN} sensitive")),
+            "{}",
+            provider.note()
+        );
+    }
+
+    #[test]
+    fn clipboard_non_matching_entries_are_not_returned() {
+        let provider = ClipboardProvider::injected(vec![
+            "alpha meeting note".into(),
+            "beta shopping list".into(),
+        ]);
+        assert!(provider.items("zebraunicorn").is_empty());
+        let items = provider.items("alpha");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].action,
+            ItemAction::CopyText("alpha meeting note".into())
+        );
+    }
+
+    fn clip_entry_for_test(id: u64, text: &str) -> crabby_clipboard::Entry {
+        crabby_clipboard::Entry {
+            id,
+            kind: crabby_clipboard::classify(text),
+            text: text.to_string(),
+            pinned: false,
+            created_unix: NOW,
+            source: crabby_clipboard::Source::Captured,
+            sensitive: false,
+            copy_count: 0,
+        }
+    }
+
+    fn history_for_test(entries: Vec<crabby_clipboard::Entry>) -> crabby_clipboard::History {
+        let mut history = crabby_clipboard::History::default();
+        history.entries = entries;
+        history
     }
 }
