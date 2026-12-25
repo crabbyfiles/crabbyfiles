@@ -165,7 +165,14 @@ impl TailWatcher {
                 cut -= 1;
             }
             if cut == 0 {
-                break;
+                // Every byte up to the cap is a UTF-8 continuation
+                // byte (e.g. an all-0x80 stream): there is no char
+                // boundary to back off to, and breaking here would
+                // retain `rest` unbounded across polls. Flush a
+                // cap-sized chunk lossily instead — invalid bytes
+                // become replacement chars, but the partial stays
+                // bounded and no data is silently dropped.
+                cut = MAX_PARTIAL;
             }
             complete.push_str(&String::from_utf8_lossy(&rest[..cut]));
             complete.push('\n');
@@ -234,6 +241,29 @@ mod tests {
         assert!(!b.events.is_empty(), "oversized partial flushed, not held");
         assert!(b.events.iter().all(|e| e.message.len() <= 64 * 1024 + 64));
         assert!(w.partial.len() <= 64 * 1024);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn partial_line_all_continuation_bytes_stays_bounded() {
+        // All-0x80: every byte is a UTF-8 continuation byte, so
+        // backing the cut off to a char boundary reached 0 and
+        // the old code broke, retaining the partial unbounded
+        // across polls.
+        let p = tmp("cont");
+        std::fs::write(&p, vec![0x80u8; 200_000]).unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        let b = w.poll().unwrap();
+        assert!(!b.events.is_empty(), "oversized partial flushed lossily");
+        assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        // Another huge unterminated continuation-byte chunk:
+        // still bounded after the next poll.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(&vec![0x80u8; 200_000]).unwrap();
+        drop(f);
+        let b = w.poll().unwrap();
+        assert!(!b.events.is_empty());
+        assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
         let _ = std::fs::remove_file(&p);
     }
 

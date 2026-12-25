@@ -141,22 +141,32 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
 /// Histogram of events over time: `buckets` equal slices between the
 /// oldest and newest sort_key. All-zero when there is nothing (or a
 /// single instant) to plot — the UI labels that honestly.
+///
+/// `buckets` is clamped to `1..=4096` before any allocation, so a
+/// hostile/huge request (e.g. `usize::MAX`) cannot force a giant
+/// allocation; the returned vec is at most 4096 long. Span/offset
+/// math saturates, so `i64::MIN`/`i64::MAX` sort_keys cannot
+/// overflow.
 pub fn time_histogram(events: &[Event], buckets: usize) -> Vec<usize> {
-    let buckets = buckets.max(1);
-    let mut out = vec![0usize; buckets];
+    const MAX_BUCKETS: usize = 4096;
+    let buckets = buckets.clamp(1, MAX_BUCKETS);
+    // Empty check before allocating the (capped) bucket vec.
     if events.is_empty() {
-        return out;
+        return vec![0usize; buckets];
     }
+    let mut out = vec![0usize; buckets];
     let lo = events.iter().map(|e| e.sort_key).min().unwrap_or(0);
     let hi = events.iter().map(|e| e.sort_key).max().unwrap_or(0);
     if hi <= lo {
         out[buckets - 1] = events.len();
         return out;
     }
-    let span = (hi - lo) as f64;
+    let span = hi.saturating_sub(lo) as f64;
     for e in events {
-        let i = (((e.sort_key - lo) as f64 / span) * buckets as f64) as usize;
-        out[i.min(buckets - 1)] += 1;
+        let offset = e.sort_key.saturating_sub(lo) as f64;
+        let i = ((offset / span) * buckets as f64) as usize;
+        let cell = &mut out[i.min(buckets - 1)];
+        *cell = cell.saturating_add(1);
     }
     out
 }
@@ -324,6 +334,28 @@ mod tests {
         assert_eq!(h.iter().sum::<usize>(), 10);
         assert_eq!(h, [2, 2, 2, 2, 2]);
         assert_eq!(time_histogram(&[], 4), [0, 0, 0, 0]);
+        assert_eq!(time_histogram(&evs[..1], 4), [0, 0, 0, 1]);
+    }
+    #[test]
+    fn histogram_caps_buckets_and_saturates_extreme_keys() {
+        let evs = vec![
+            ev(1, i64::MIN, Level::Info, "p", "m"),
+            ev(2, i64::MAX, Level::Info, "p", "m"),
+        ];
+        // usize::MAX buckets: capped, no giant allocation/panic,
+        // and MIN/MAX span/offset math does not overflow.
+        let h = time_histogram(&evs, usize::MAX);
+        assert_eq!(h.len(), 4096);
+        assert_eq!(h.iter().sum::<usize>(), 2);
+        assert_eq!(h[0], 1, "i64::MIN lands in the first bucket");
+        assert_eq!(h[h.len() - 1], 1, "i64::MAX lands in the last bucket");
+        // Empty input with a huge request is likewise capped.
+        let empty = time_histogram(&[], usize::MAX);
+        assert_eq!(empty.len(), 4096);
+        assert!(empty.iter().all(|n| *n == 0));
+        // Zero buckets clamps to one; extremes in one bucket.
+        assert_eq!(time_histogram(&evs, 0), [2]);
+        // Single extreme instant: last bucket, no overflow.
         assert_eq!(time_histogram(&evs[..1], 4), [0, 0, 0, 1]);
     }
     #[test]
