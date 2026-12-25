@@ -36,12 +36,16 @@
 //! or single-operation forms already accurate), and
 //! chirp mass at a subnormal mass (powf error about
 //! 1e-14 relative, inside tolerance), and shear modulus,
-//! Brune corner frequency, rupture duration, deep-water
-//! phase speed/period, Eddington accretion rate, and
-//! Roche limits (their positive caps refuse subnormal
-//! inputs, so the first formed product is at worst
-//! shallow-subnormal with grid error below tolerance,
-//! or a single correctly-rounded product).
+//! rupture duration, deep-water phase speed/period, and
+//! Eddington accretion rate (their positive caps refuse
+//! subnormal inputs, so the first formed product is at
+//! worst shallow-subnormal with grid error below
+//! tolerance, or a single correctly-rounded product).
+//! Brune corner frequency, Hill/tidal radii, and Roche
+//! limits were first checked in the restoring direction
+//! only; the underflowing direction (a tiny cube-root
+//! factor formed before the division that restores it)
+//! is seeded below.
 //!
 //! Tests only; fixes live with the code. Each test was
 //! seeded and reproduced failing before its fix (guards
@@ -547,6 +551,92 @@ mod tests {
         close_rel(
             inverse_compton_cooling_time23(1.0e4, 1.0e-12).unwrap(),
             3.078_851_715_639_279_3e14,
+            1.0e-12,
+        );
+    }
+
+    #[test]
+    fn proof31_brune_corner_freq_scaled() {
+        use crate::leap23::brune_corner_freq23;
+        // 0.49 * vs * cbrt(stress_drop) underflowed although
+        // dividing by the equally tiny cbrt(M0) restores
+        // range; pre-fix a false zero.
+        close_rel(
+            brune_corner_freq23(1.0e-300, f64::MIN_POSITIVE, f64::MIN_POSITIVE).unwrap(),
+            4.9e-301,
+            1.0e-12,
+        );
+        // Guard: ordinary values.
+        close_rel(
+            brune_corner_freq23(3_500.0, 3.0e6, 1.0e18).unwrap(),
+            0.247_345_801_307_720_54,
+            1.0e-12,
+        );
+    }
+
+    #[test]
+    fn proof31_hill_radius_scaled() {
+        use crate::leap23::hill_radius23;
+        // a * cbrt(body) underflowed although dividing by
+        // the equally tiny cbrt(3 central) restores range;
+        // pre-fix a false zero.
+        close_rel(
+            hill_radius23(1.0e-300, f64::MIN_POSITIVE, f64::MIN_POSITIVE).unwrap(),
+            6.933_612_743_506_347e-301,
+            1.0e-12,
+        );
+        // Guard: Earth-Sun Hill radius about 1.5e9 m.
+        close_rel(
+            hill_radius23(1.496e11, 5.972e24, 1.989e30).unwrap(),
+            1_496_417_737.093_084_4,
+            1.0e-12,
+        );
+    }
+
+    #[test]
+    fn proof31_tidal_disruption_radius_scaled() {
+        use crate::leap23::tidal_disruption_radius23;
+        // R * cbrt(hole) underflowed although dividing by
+        // the equally tiny cbrt(star) restores range;
+        // pre-fix a false zero.
+        close_rel(
+            tidal_disruption_radius23(1.0e-300, f64::MIN_POSITIVE, f64::MIN_POSITIVE).unwrap(),
+            1.0e-300,
+            1.0e-12,
+        );
+        // Guard: solar-type star, 1e37 kg hole.
+        close_rel(
+            tidal_disruption_radius23(6.957e8, 1.989e30, 1.0e37).unwrap(),
+            119_181_928_624.993_47,
+            1.0e-12,
+        );
+    }
+
+    #[test]
+    fn proof31_roche_limits_scaled() {
+        use crate::leap23::{roche_limit_fluid23, roche_limit_rigid23};
+        // 1.26 * R * cbrt(rho_primary) underflowed although
+        // dividing by the equally tiny cbrt(rho_satellite)
+        // restores range; pre-fix false zeros.
+        close_rel(
+            roche_limit_rigid23(f64::MIN_POSITIVE, f64::MIN_POSITIVE, f64::MIN_POSITIVE).unwrap(),
+            2.803_593_061_719_073_7e-308,
+            1.0e-12,
+        );
+        close_rel(
+            roche_limit_fluid23(f64::MIN_POSITIVE, f64::MIN_POSITIVE, f64::MIN_POSITIVE).unwrap(),
+            5.429_180_214_757_571e-308,
+            1.0e-12,
+        );
+        // Guards: Earth-like primary, lunar density.
+        close_rel(
+            roche_limit_rigid23(6.371e6, 5_500.0, 3_300.0).unwrap(),
+            9_517_606.242_020_6,
+            1.0e-12,
+        );
+        close_rel(
+            roche_limit_fluid23(6.371e6, 5_500.0, 3_300.0).unwrap(),
+            18_430_920.024_230_367,
             1.0e-12,
         );
     }
