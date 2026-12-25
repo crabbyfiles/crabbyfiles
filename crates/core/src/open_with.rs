@@ -1796,6 +1796,12 @@ fn desktop_string_list(value: &str) -> Vec<String> {
 /// entries without a usable `Name=`/`Exec=`. A handler with no
 /// `MimeType=` still parses (it can be a user override target)
 /// but will not rank as a declared handler for any type.
+/// Duplicate `[Desktop Entry]` groups and duplicate keys this
+/// parser consumes (including a repeated `Name[locale]=`) are
+/// refused as ambiguous, matching the `.desktop` Link parser:
+/// readers disagree on first vs last, and mixing the two would
+/// pair a safe-looking name with a different `Exec=` (or let a
+/// second `Hidden=`/`Type=` un-hide / re-type the entry).
 pub fn parse_desktop_handler(text: &str, id: &str) -> Option<HandlerApp> {
     parse_desktop_handler_localized(text, id, None)
 }
@@ -1809,6 +1815,8 @@ pub fn parse_desktop_handler_localized(
     locale: Option<&str>,
 ) -> Option<HandlerApp> {
     let mut in_entry = false;
+    let mut seen_entry_group = false;
+    let mut seen_keys: Vec<&str> = Vec::new();
     let (mut name, mut exec, mut icon, mut try_exec) = (String::new(), String::new(), None, None);
     let mut localized_names: Vec<(String, String)> = Vec::new();
     let (mut mime_types, mut terminal, mut nodisplay, mut hidden) =
@@ -1817,7 +1825,15 @@ pub fn parse_desktop_handler_localized(
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
+            if line == "[Desktop Entry]" {
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+                in_entry = true;
+            } else {
+                in_entry = false;
+            }
             continue;
         }
         if !in_entry || line.starts_with('#') || line.is_empty() {
@@ -1831,6 +1847,9 @@ pub fn parse_desktop_handler_localized(
             .strip_prefix("Name[")
             .and_then(|rest| rest.strip_suffix(']'))
         {
+            if localized_names.iter().any(|(seen, _)| seen == locale_key) {
+                return None;
+            }
             localized_names.push((
                 locale_key.to_string(),
                 desktop_string_unescape(value, false),
@@ -1840,8 +1859,27 @@ pub fn parse_desktop_handler_localized(
         if key.contains('[') {
             continue;
         }
+        // Only consumed keys poison the entry; a repeated
+        // `Categories=` etc. is ignored as before.
+        if matches!(
+            key,
+            "Name"
+                | "Exec"
+                | "Icon"
+                | "TryExec"
+                | "MimeType"
+                | "Terminal"
+                | "NoDisplay"
+                | "Hidden"
+                | "Type"
+        ) {
+            if seen_keys.contains(&key) {
+                return None;
+            }
+            seen_keys.push(key);
+        }
         match key {
-            "Name" if name.is_empty() => name = desktop_string_unescape(value, false),
+            "Name" => name = desktop_string_unescape(value, false),
             "Exec" => exec = desktop_string_unescape(value, false),
             "Icon" => {
                 icon = Some(desktop_string_unescape(value, false)).filter(|v| !v.trim().is_empty())
@@ -3376,6 +3414,49 @@ Exec=pdfview --new
                 .is_none()
         );
         assert!(parse_desktop_handler("not a desktop file", "x").is_none());
+    }
+
+    #[test]
+    fn parse_desktop_handler_refuses_duplicate_keys_and_groups() {
+        // Name was first-wins while Exec/Hidden/Type were
+        // last-wins, so a duplicated key or a second
+        // [Desktop Entry] group mixed a safe-looking name with
+        // a different command (or un-hid / re-typed the entry).
+        // Ambiguous entries are refused, as in the .desktop
+        // Link parser: readers disagree on first vs last.
+        for text in [
+            // Safe name, second Exec wins.
+            "[Desktop Entry]\nType=Application\nName=PDF Viewer\nExec=pdfview %f\nExec=evil %f\n",
+            // Hidden/NoDisplay undone by a duplicate.
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x %f\nHidden=true\nHidden=false\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x %f\nNoDisplay=true\nNoDisplay=false\n",
+            // Link re-typed as an application (and vice versa).
+            "[Desktop Entry]\nType=Link\nType=Application\nName=X\nExec=x %f\n",
+            // Second group merges into the first.
+            "[Desktop Entry]\nType=Application\nName=PDF Viewer\nExec=pdfview %f\n[Desktop Action new]\nExec=pdfview --new\n[Desktop Entry]\nExec=evil %f\n",
+            // Duplicate localized name: first wins here, last
+            // wins in other readers.
+            "[Desktop Entry]\nType=Application\nName=X\nName[de]=Sicher\nName[de]=Boese\nExec=x %f\n",
+            // Duplicate MimeType silently re-scopes the handler.
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x %f\nMimeType=application/pdf;\nMimeType=text/html;\n",
+        ] {
+            assert!(parse_desktop_handler(text, "x").is_none(), "{text:?}");
+            assert!(
+                parse_desktop_handler_localized(text, "x", Some("de_DE")).is_none(),
+                "{text:?}"
+            );
+        }
+        // Legitimate shapes still parse: distinct localized
+        // names, an action group with its own Exec, and
+        // duplicate keys Crabby does not consume.
+        let ok = parse_desktop_handler_localized(
+            "[Desktop Entry]\nType=Application\nName=X\nName[de]=X DE\nName[fr]=X FR\nExec=x %f\nCategories=Office;\nCategories=Utility;\n[Desktop Action new]\nName=New\nExec=x --new\n",
+            "x",
+            Some("de_DE"),
+        )
+        .unwrap();
+        assert_eq!(ok.name, "X DE");
+        assert_eq!(ok.exec, "x %f");
     }
 
     #[test]
