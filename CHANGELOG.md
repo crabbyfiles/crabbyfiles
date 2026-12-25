@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 09:37 EST: correctness fixes
+
+- Core: desktop-entry string values in handler parsing are
+  unescaped per spec (`\s`, `\n`, `\\`, `\;` in lists) before
+  name/icon/Exec use, so spec-conformant `.desktop` files no
+  longer show literal escapes or launch with doubled backslashes.
+- Browser: CSP `'self'` matches a `blob:` URL only when its
+  inner URL is same-origin; cross-origin, opaque, and malformed
+  blob URLs no longer inherit same-origin trust.
+- Mail: RFC 2047 encoded-word payload specials (`, ; : < > ( ) "`)
+  are data, not address-list syntax, so legal encoded display
+  names parse and decode instead of mangling or swallowing
+  neighbours (#912 corpus, stays open).
+- Office: non-finite formula results (overflow, `POWER(-8,1/3)`,
+  `=1E999`, array spill overflow) are `#NUM!` errors, not
+  infinite/NaN Numbers, so `ISERROR`/`IFERROR` catch them.
+- Shell: the Wi-Fi toggle, its confirmation, and the Network
+  row follow the effective state under airplane mode; one tap
+  on a tile showing off turns Wi-Fi on and exits airplane mode
+  even when the stored bit was on.
+
 ### Chief cycle 2026-12-25 08:41 EST: parser/transaction hardening
 
 - Core: malformed plist external entity identifiers (illegal
