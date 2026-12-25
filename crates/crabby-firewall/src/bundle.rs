@@ -7,8 +7,13 @@
 //! only writes Crabby's own prefs/audit files; analysis is pure.
 
 use crate::{Action, AuditEntry, Direction, Profile, Rule, Snapshot};
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+use std::io::Read;
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------------ file IO
@@ -449,9 +454,42 @@ fn read_bytes_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn read_bytes_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    // Path-based fallback: no-follow/nonblocking open decided by
-    // the open itself (not a prior metadata check), fstat
-    // regular check, post-read identity recheck on Unix.
+    read_bytes_bounded_fallback(path, cap)
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: set on symlinks, junctions,
+/// and every other Windows reparse point.
+#[cfg(any(windows, test))]
+fn windows_reparse_point(file_attributes: u32) -> bool {
+    file_attributes & 0x0000_0400 != 0
+}
+
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn read_bytes_bounded_fallback(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    // Path-based fallback: refuse a symlinked/reparse final
+    // component by metadata before opening (on Windows a plain
+    // open follows it to the target, so a planted prefs/audit
+    // symlink would be read through), then make the open itself
+    // no-follow — O_NOFOLLOW on Unix, FILE_FLAG_OPEN_REPARSE_POINT
+    // on Windows — so a swap between the metadata check and the
+    // open still cannot redirect the read; the opened handle is
+    // re-checked before any bytes are read.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "{} is not a regular file (symlinks refused)",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: not found", path.display()));
+        }
+        Err(e) => return Err(e.to_string()),
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -460,6 +498,13 @@ fn read_bytes_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
         // O_NOFOLLOW|O_NONBLOCK, BSD values (Linux/Android/macOS
         // take the fd-relative path above).
         opts.custom_flags(0x0100 | 0x0004);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the reparse point
+        // itself instead of following it to its target.
+        opts.custom_flags(0x0020_0000);
     }
     let handle = opts.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -472,8 +517,21 @@ fn read_bytes_bounded(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
         }
     })?;
     let meta = handle.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if windows_reparse_point(meta.file_attributes()) {
+            return Err(format!(
+                "{} is not a regular file (symlinks refused)",
+                path.display()
+            ));
+        }
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file (symlinks refused)",
+            path.display()
+        ));
     }
     let mut buf = Vec::new();
     (&handle)
@@ -2190,6 +2248,32 @@ mod firewall2_toctou_tests {
             "keep"
         );
         assert!(!dir.join("real/new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_read_refuses_symlinked_prefs_and_audit() {
+        // Glint #1240 follow-up: the non-fd-relative fallback
+        // (Windows) opened by path and followed a planted
+        // prefs/audit symlink to its target. The fallback must
+        // refuse the link itself; the reparse attribute check
+        // covers junctions/other reparse points too.
+        assert!(windows_reparse_point(0x0000_0400));
+        assert!(windows_reparse_point(0x0000_0420));
+        assert!(!windows_reparse_point(0x0000_0020));
+        assert!(!windows_reparse_point(0));
+        let dir = fixture("fallback-link");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        assert_eq!(read_bytes_bounded_fallback(&victim, 1024).unwrap(), b"keep");
+        #[cfg(unix)]
+        for name in ["prefs.txt", "audit.txt"] {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(read_bytes_bounded_fallback(&link, 1024).is_err(), "{name}");
+            assert!(read_text_bounded(&link, 1024).is_err(), "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
