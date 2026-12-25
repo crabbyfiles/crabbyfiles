@@ -714,7 +714,14 @@ impl SelectionHistory {
         if self.stack.len() >= MAX_SELECTION_HISTORY {
             self.stack.remove(0);
         }
-        self.stack.push(current);
+        // Remember the clamped range expand_selection used,
+        // not the hostile original: shrink() handed back
+        // offsets outside the document (proof32).
+        let remembered = (
+            clamp_boundary(text, current.0.min(current.1)),
+            clamp_boundary(text, current.0.max(current.1)),
+        );
+        self.stack.push(remembered);
         Some(next)
     }
 

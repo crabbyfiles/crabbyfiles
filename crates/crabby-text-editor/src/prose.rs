@@ -219,6 +219,16 @@ fn fence_step(in_fence: &mut Option<(char, usize)>, line: &str) -> bool {
     }
 }
 
+/// Setext underline: a run of `=` or `-` (indent <= 3).
+fn is_setext_underline(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return false;
+    }
+    let t = t.trim_end();
+    !t.is_empty() && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-'))
+}
+
 fn is_atx_heading(line: &str) -> bool {
     let t = line.trim_start_matches(' ');
     if line.len() - t.len() > 3 {
@@ -287,10 +297,24 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
                 || fence_marker(next).is_some()
                 || is_atx_heading(next)
                 || list_prefix(next).is_some()
+                || is_setext_underline(next)
             {
                 break;
             }
             j += 1;
+        }
+        // A paragraph directly over a setext underline is a
+        // heading, not prose: reflowing it merged title and
+        // underline into one line (proof32). Emit verbatim.
+        if j < src.len()
+            && is_setext_underline(src[j])
+            && list_prefix(line).is_none()
+            && !line.trim_start().starts_with('>')
+        {
+            out.extend(src[i..=j].iter().map(|l| l.to_string()));
+            i = j + 1;
+            block_start = true;
+            continue;
         }
         out.extend(reflow_paragraph(&src[i..j], width, mode));
         i = j;

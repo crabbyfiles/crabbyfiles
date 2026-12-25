@@ -1026,36 +1026,65 @@ impl GapBuf {
     }
 
     fn word_left(&mut self, caret: usize) -> Result<usize, String> {
+        // Word = alphanumeric/`_` run or punctuation run
+        // (Vim-style classes). The old loops only skipped
+        // whitespace then word chars, so a caret after
+        // punctuation never moved (proof32).
+        let class = |c: char| {
+            if c.is_alphanumeric() || c == '_' {
+                1
+            } else if c.is_whitespace() {
+                0
+            } else {
+                2
+            }
+        };
         let mut i = caret;
         while i > 0 {
             let prev = self.char_before(i).unwrap_or(' ');
-            if !prev.is_whitespace() {
+            if class(prev) != 0 {
                 break;
             }
             i -= prev.len_utf8();
         }
-        while i > 0 {
-            let prev = self.char_before(i).unwrap_or(' ');
-            if !(prev.is_alphanumeric() || prev == '_') {
-                break;
+        if i > 0 {
+            let want = class(self.char_before(i).unwrap_or(' '));
+            while i > 0 {
+                let prev = self.char_before(i).unwrap_or(' ');
+                if class(prev) != want {
+                    break;
+                }
+                i -= prev.len_utf8();
             }
-            i -= prev.len_utf8();
         }
         self.charge(caret - i)?;
         Ok(i)
     }
 
     fn word_right(&mut self, caret: usize) -> Result<usize, String> {
-        let mut i = caret;
-        while let Some(c) = self.char_at(i) {
+        let class = |c: char| {
             if c.is_alphanumeric() || c == '_' {
-                i += c.len_utf8();
+                1
+            } else if c.is_whitespace() {
+                0
             } else {
-                break;
+                2
+            }
+        };
+        let mut i = caret;
+        if let Some(first) = self.char_at(i) {
+            let want = class(first);
+            if want != 0 {
+                while let Some(c) = self.char_at(i) {
+                    if class(c) != want {
+                        break;
+                    }
+                    i += c.len_utf8();
+                }
             }
         }
         while let Some(c) = self.char_at(i) {
-            if c.is_whitespace() {
+            if class(c) == 0 {
                 i += c.len_utf8();
             } else {
                 break;

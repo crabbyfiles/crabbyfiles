@@ -542,6 +542,40 @@ pub struct BracketMark {
     pub partner: Option<usize>,
 }
 
+/// `'x'` / `'\\n'` / `'\\u{1f600}'` shape (same rule as
+/// brackets.rs): a lifetime or apostrophe is not a literal.
+fn is_char_literal(text: &str, offset: usize) -> bool {
+    let rest = &text[offset + 1..];
+    let mut chars = rest.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return false;
+    };
+    if first == '\\' {
+        let Some((_, second)) = chars.next() else {
+            return false;
+        };
+        let mut end = offset + 1 + 1 + second.len_utf8();
+        if second == 'u' && text[end..].starts_with('{') {
+            let mut window_end = (end + 10).min(text.len());
+            while window_end > end && !text.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
+            match text[end..window_end].find('}') {
+                Some(j) => end += j + 1,
+                None => return false,
+            }
+        } else if second == 'x' {
+            end += 2;
+        }
+        end <= text.len() && text.is_char_boundary(end) && text[end..].starts_with('\'')
+    } else if first == '\'' || first == '\n' {
+        false
+    } else {
+        let end = offset + 1 + first.len_utf8();
+        text[end..].starts_with('\'')
+    }
+}
+
 /// Rainbow bracket data for `text` under `lang`'s comment/string
 /// rules. Angle brackets are deliberately excluded (comparison
 /// operators make them noise outside generics-aware parsing).
@@ -587,8 +621,18 @@ pub fn bracket_pairs(text: &str, lang: Language) -> (Vec<BracketMark>, bool) {
                 .unwrap_or(bytes.len());
             continue;
         }
-        // String / char literal?
-        if matches!(ch, '"' | '\'' | '`') {
+        // String / char literal? In Rust/C/C++/Go a single
+        // quote opens only a char literal ('x', '\\n'); a
+        // lifetime ('a) treated as a string delimiter
+        // swallowed the parameter list (proof32, cf.
+        // brackets.rs proof27).
+        let char_literal_lang = matches!(
+            lang,
+            Language::Rust | Language::C | Language::Cpp | Language::Go
+        );
+        if matches!(ch, '"' | '`')
+            || (ch == '\'' && (!char_literal_lang || is_char_literal(text, i)))
+        {
             let quote = ch;
             i += 1;
             while i < bytes.len() {

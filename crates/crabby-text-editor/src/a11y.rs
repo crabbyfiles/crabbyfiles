@@ -257,7 +257,11 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
     let mut chars = text.chars().peekable();
     let mut pending_space = false;
     let push_word = |out: &mut String, word: &str, pending: &mut bool| {
-        if *pending && !out.is_empty() {
+        // A spoken token is its own word even when glued to
+        // its neighbour in the source ("5kg" -> "five kg",
+        // proof32); pending_space alone lost the boundary
+        // after number/word/emoji tokens.
+        if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
         *pending = false;
@@ -842,6 +846,11 @@ pub fn audit_accessibility(text: &str) -> A11yReport {
 
     // Link/image issues via the shared extractor.
     let links = audit_links(text);
+    // Stored-link truncation means unexamined links may hold
+    // issues: the report must not claim clean (proof32).
+    if links.truncated {
+        report.truncated = true;
+    }
     report.links = links.stats.links;
     report.images = links.stats.images;
     for link in &links.links {

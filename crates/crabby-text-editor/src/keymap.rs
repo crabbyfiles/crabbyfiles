@@ -1723,6 +1723,7 @@ pub fn plan_emacs(input: &str) -> Result<KeymapPlan, String> {
         return Err(format!("too many strokes (max {MAX_SEQUENCE_STROKES})"));
     }
     let mut typed = String::new();
+    let mut prev_bare_word = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let token = tokens[i];
@@ -1732,11 +1733,19 @@ pub fn plan_emacs(input: &str) -> Result<KeymapPlan, String> {
         let stroke = match parse_stroke(token) {
             Ok(s) => s,
             Err(_) if token.chars().count() > 1 => {
+                // Consecutive bare words were separated by
+                // whitespace in the input; dropping it glued
+                // "hello world" into "helloworld" (proof32).
+                if prev_bare_word && !typed.is_empty() && !typed.ends_with(' ') {
+                    typed.push(' ');
+                }
                 typed.push_str(token);
+                prev_bare_word = true;
                 continue;
             }
             Err(e) => return Err(e),
         };
+        prev_bare_word = false;
         if stroke.ctrl && stroke.key == Key::Char('x') {
             if !typed.is_empty() {
                 plan.actions

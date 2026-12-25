@@ -114,19 +114,27 @@ pub fn tokenize(text: &str, case_fold: bool) -> TokenStream {
     let scanned = &text[..scan_end];
     let mut line = 1usize;
     let mut sentence = 0usize;
+    // Sentence index of the most recent counted token, and
+    // the token total at the last boundary: terminal or
+    // leading punctuation created phantom sentences and
+    // shifted the first token's index (proof32).
+    let mut last_token_sentence: Option<usize> = None;
+    let mut tokens_at_boundary = 0usize;
     let mut current: Option<(usize, String)> = None; // (start, word)
     let mut prev_was_newline = false;
 
     let flush = |stream: &mut TokenStream,
                  current: &mut Option<(usize, String)>,
                  line: usize,
-                 sentence: usize| {
+                 sentence: usize,
+                 last_token_sentence: &mut Option<usize>| {
         if let Some((start, raw)) = current.take() {
             let word = raw
                 .trim_matches(|c| c == '\'' || c == '-' || c == '\u{2019}')
                 .to_string();
             if word.chars().any(|c| c.is_alphabetic()) {
                 stream.total_tokens += 1;
+                *last_token_sentence = Some(sentence);
                 if stream.tokens.len() < MAX_TOKENS {
                     stream.tokens.push(Token {
                         word,
@@ -166,17 +174,27 @@ pub fn tokenize(text: &str, case_fold: bool) -> TokenStream {
             prev_was_newline = false;
             continue;
         }
-        flush(&mut stream, &mut current, line, sentence);
+        flush(
+            &mut stream,
+            &mut current,
+            line,
+            sentence,
+            &mut last_token_sentence,
+        );
         match ch {
             '\n' => {
                 line += 1;
-                if prev_was_newline {
+                if prev_was_newline && stream.total_tokens > tokens_at_boundary {
                     sentence += 1;
+                    tokens_at_boundary = stream.total_tokens;
                 }
                 prev_was_newline = true;
             }
             '.' | '!' | '?' => {
-                sentence += 1;
+                if stream.total_tokens > tokens_at_boundary {
+                    sentence += 1;
+                    tokens_at_boundary = stream.total_tokens;
+                }
                 prev_was_newline = false;
             }
             _ => {
@@ -186,12 +204,14 @@ pub fn tokenize(text: &str, case_fold: bool) -> TokenStream {
             }
         }
     }
-    flush(&mut stream, &mut current, line, sentence);
-    stream.sentences = if stream.total_tokens == 0 {
-        0
-    } else {
-        sentence + 1
-    };
+    flush(
+        &mut stream,
+        &mut current,
+        line,
+        sentence,
+        &mut last_token_sentence,
+    );
+    stream.sentences = last_token_sentence.map_or(0, |s| s + 1);
     stream
 }
 
@@ -620,7 +640,11 @@ mod tests {
         );
         assert_eq!(s.tokens[0].sentence, 0);
         assert_eq!(s.tokens[4].sentence, 1);
-        assert_eq!(s.tokens[6].sentence, 3, "blank line is a boundary");
+        // Blank line after a full stop is the same boundary,
+        // not a second one: indices stay dense so `sentences`
+        // is an exact count (proof32; was 3, skipping 2).
+        assert_eq!(s.tokens[6].sentence, 2, "blank line is a boundary");
+        assert_eq!(s.sentences, 3);
         assert_eq!(s.tokens[6].line, 3);
     }
 

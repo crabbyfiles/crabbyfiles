@@ -1269,12 +1269,14 @@ impl<'a> CborReader<'a> {
                     // encoding, charged to the node budget.
                     let encoded = cbor_encode(&key)?;
                     if reader.options.strict_canonical {
-                        // Deterministic ordering (proof20:
-                        // strict mode accepted out-of-order
-                        // keys its own encoder would sort):
-                        // shorter encoding first, then bytewise.
+                        // Deterministic ordering: RFC 8949
+                        // core deterministic encoding compares
+                        // encoded keys bytewise (proof28 fixed
+                        // the encoder; the strict decoder kept
+                        // RFC 7049 length-first and rejected
+                        // canonical output, proof32).
                         if let Some(prev) = prev_key.as_ref() {
-                            if (encoded.len(), &encoded) <= (prev.len(), prev) {
+                            if encoded.as_slice() <= prev.as_slice() {
                                 return Err(err("cbor map keys out of canonical order"));
                             }
                         }

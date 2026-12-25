@@ -479,6 +479,12 @@ impl<'a> TomlParser<'a> {
         let mut index: HashMap<usize, MemberEntry> = HashMap::new();
         let mut children: HashMap<usize, HashMap<String, usize>> = HashMap::new();
         let mut parents: Vec<usize> = vec![0];
+        // Intermediate paths created by dotted keys in this
+        // inline table: only those may be extended by later
+        // dotted keys. `{a = {b = 1}, a.c = 2}` added a key
+        // to a self-contained inline table from outside its
+        // braces (proof32).
+        let mut dotted_paths: HashSet<Vec<String>> = HashSet::new();
         self.skip_ws();
         if self.eat('}') {
             return Ok(table);
@@ -490,6 +496,38 @@ impl<'a> TomlParser<'a> {
                 return Err(self.err("expected '=' in inline table"));
             }
             let value = self.parse_value(depth + 1)?;
+            for cut in 1..key.len() {
+                let prefix = &key[..cut];
+                if dotted_paths.contains(prefix) {
+                    continue;
+                }
+                // Does the prefix already exist as a member?
+                let mut cur = &table;
+                let mut exists = true;
+                for segment in prefix {
+                    match cur {
+                        JsonValue::Object(members) => {
+                            match members.iter().find(|(k, _)| k == segment) {
+                                Some((_, v)) => cur = v,
+                                None => {
+                                    exists = false;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            exists = false;
+                            break;
+                        }
+                    }
+                }
+                if exists {
+                    return Err(self.err(format!(
+                        "key {:?} extends an inline table defined as a value",
+                        prefix.join(".")
+                    )));
+                }
+            }
             insert_dotted(
                 &mut table,
                 &key,
@@ -500,6 +538,9 @@ impl<'a> TomlParser<'a> {
                 0,
             )
             .map_err(|e| self.err(e.message))?;
+            for cut in 1..key.len() {
+                dotted_paths.insert(key[..cut].to_vec());
+            }
             self.skip_ws();
             if self.eat(',') {
                 self.skip_ws();
@@ -1742,11 +1783,19 @@ impl YamlParser {
             }
             let inner = &body[1..body.len() - 1];
             let mut items = Vec::new();
-            for part in split_flow(inner)? {
+            let parts = split_flow(inner)?;
+            for (idx, part) in parts.iter().enumerate() {
                 if part.trim().is_empty() {
-                    continue;
+                    // Only a trailing comma (or the empty
+                    // collection) may leave an empty part;
+                    // `[1,,2]` silently dropped an entry
+                    // position (proof32).
+                    if idx + 1 == parts.len() {
+                        continue;
+                    }
+                    return Err(err("empty entry in flow sequence"));
                 }
-                items.push(self.parse_inline(&part, depth + 1)?);
+                items.push(self.parse_inline(part, depth + 1)?);
             }
             JsonValue::Array(items)
         } else if body.starts_with('{') {
@@ -1756,9 +1805,13 @@ impl YamlParser {
             let inner = &body[1..body.len() - 1];
             let mut members: Vec<(String, JsonValue)> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            for part in split_flow(inner)? {
+            let parts = split_flow(inner)?;
+            for (idx, part) in parts.iter().enumerate() {
                 if part.trim().is_empty() {
-                    continue;
+                    if idx + 1 == parts.len() {
+                        continue;
+                    }
+                    return Err(err("empty entry in flow mapping"));
                 }
                 let (k, v) = split_yaml_key(part.trim())
                     .ok_or_else(|| err("flow mapping entry needs ':'"))?;
@@ -1929,16 +1982,51 @@ fn split_flow(inner: &str) -> Res<Vec<String>> {
     Ok(parts)
 }
 fn parse_yaml_single_quoted(body: &str) -> Res<String> {
-    if body.len() < 2 || !body.ends_with('\'') {
-        return Err(err("unterminated single-quoted scalar"));
+    // The closing quote must end the scalar: `'x' junk'`
+    // absorbed the junk into the value (proof32). `''` is
+    // an escaped quote inside.
+    let inner = body.strip_prefix('\'').unwrap_or(body);
+    let mut out = String::new();
+    let mut chars = inner.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if inner[idx + 1..].starts_with('\'') {
+                out.push('\'');
+                chars.next();
+                continue;
+            }
+            if inner[idx + 1..].trim().is_empty() {
+                return Ok(out);
+            }
+            return Err(err("trailing characters after quoted scalar"));
+        }
+        out.push(ch);
     }
-    Ok(body[1..body.len() - 1].replace("''", "'"))
+    Err(err("unterminated single-quoted scalar"))
 }
 fn parse_yaml_double_quoted(body: &str) -> Res<String> {
-    if body.len() < 2 || !body.ends_with('"') {
-        return Err(err("unterminated double-quoted scalar"));
+    // As single-quoted: the closing quote must end the
+    // scalar (`"x" junk"` absorbed the junk, proof32).
+    let rest = body.strip_prefix('"').unwrap_or(body);
+    let mut end = None;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            end = Some(idx);
+            break;
+        }
     }
-    let inner = &body[1..body.len() - 1];
+    let Some(end) = end else {
+        return Err(err("unterminated double-quoted scalar"));
+    };
+    if !rest[end + 1..].trim().is_empty() {
+        return Err(err("trailing characters after quoted scalar"));
+    }
+    let inner = &rest[..end];
     let mut out = String::new();
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
@@ -2394,10 +2482,32 @@ impl<'a> XmlParser<'a> {
         while let Some(amp) = rest.find('&') {
             out.push_str(&rest[..amp].replace("\r\n", "\n").replace('\r', "\n"));
             let after = &rest[amp + 1..];
-            let semi = after
-                .find(';')
-                .filter(|&s| s <= 12)
-                .ok_or_else(|| Leap18Error::at(base + consumed + amp, "unterminated entity"))?;
+            // Scan the reference shape: a name, or `#`/`#x`
+            // plus digits (any number of leading zeroes --
+            // the old 12-byte ';' window rejected valid
+            // `&#000000000065;`, proof32).
+            let entity_len = if let Some(digits) = after.strip_prefix('#') {
+                let (radix_digits, prefix) = match digits.strip_prefix(['x', 'X']) {
+                    Some(hex) => (hex.bytes().take_while(u8::is_ascii_hexdigit).count(), 2),
+                    None => (digits.bytes().take_while(u8::is_ascii_digit).count(), 1),
+                };
+                if radix_digits == 0 {
+                    return Err(Leap18Error::at(
+                        base + consumed + amp,
+                        "bad character reference",
+                    ));
+                }
+                prefix + radix_digits
+            } else {
+                after.bytes().take_while(u8::is_ascii_alphanumeric).count()
+            };
+            if after.as_bytes().get(entity_len) != Some(&b';') {
+                return Err(Leap18Error::at(
+                    base + consumed + amp,
+                    "unterminated entity",
+                ));
+            }
+            let semi = entity_len;
             let entity = &after[..semi];
             let ch = match entity {
                 "amp" => '&',
@@ -2406,16 +2516,22 @@ impl<'a> XmlParser<'a> {
                 "quot" => '"',
                 "apos" => '\'',
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    let code = u32::from_str_radix(&entity[2..], 16).map_err(|_| {
-                        Leap18Error::at(base + consumed + amp, "bad character reference")
-                    })?;
+                    let digits = entity[2..].trim_start_matches('0');
+                    let code = if digits.len() > 6 {
+                        u32::MAX
+                    } else {
+                        u32::from_str_radix(digits, 16).unwrap_or(u32::MAX)
+                    };
                     xml_char(code)
                         .ok_or_else(|| Leap18Error::at(base + consumed + amp, "bad character"))?
                 }
                 _ if entity.starts_with('#') => {
-                    let code: u32 = entity[1..].parse().map_err(|_| {
-                        Leap18Error::at(base + consumed + amp, "bad character reference")
-                    })?;
+                    let digits = entity[1..].trim_start_matches('0');
+                    let code: u32 = if digits.len() > 7 {
+                        u32::MAX
+                    } else {
+                        digits.parse().unwrap_or(0)
+                    };
                     xml_char(code)
                         .ok_or_else(|| Leap18Error::at(base + consumed + amp, "bad character"))?
                 }

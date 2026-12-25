@@ -712,6 +712,15 @@ fn plan_from_events(
                             },
                             &mut truncated,
                         );
+                        // Decrement counts for every opener
+                        // the truncation drops (matched one
+                        // included): stale positive counts
+                        // sent every later stray closer into
+                        // a full-stack rposition scan
+                        // (proof32; scan() already did this).
+                        for &(_, k) in &stack[pos..] {
+                            counts[k as usize] -= 1;
+                        }
                         stack.truncate(pos);
                     } else {
                         // No opener anywhere: insertion cannot

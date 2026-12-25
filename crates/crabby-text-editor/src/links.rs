@@ -903,13 +903,20 @@ fn parse_definition(sc: &mut Scanner, line: &str, line_no: usize) -> bool {
 /// Scan one line (outside fenced code) for link constructs.
 /// `base` is the byte offset of the line start in the document.
 fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
+    scan_line_at(sc, line, base, line_no, 0)
+}
+
+/// `col_offset` is the char count before `line` within its
+/// document line (footnote-definition tails): columns are
+/// 1-based in the original line, not the tail (proof32).
+fn scan_line_at(sc: &mut Scanner, line: &str, base: usize, line_no: usize, col_offset: usize) {
     let b = line.as_bytes();
     let mut i = 0usize;
-    let mut col_cache = (0usize, 0usize); // (byte idx, chars before it)
-                                          // Inline code spans, precomputed: a backtick run opens
-                                          // a span only when an equal-length run later closes it.
-                                          // An unmatched run is literal text (proof25: it put the
-                                          // rest of the line in code state and hid unsafe links).
+    let mut col_cache = (0usize, col_offset); // (byte idx, chars before it)
+                                              // Inline code spans, precomputed: a backtick run opens
+                                              // a span only when an equal-length run later closes it.
+                                              // An unmatched run is literal text (proof25: it put the
+                                              // rest of the line in code state and hid unsafe links).
     let code_spans: Vec<(usize, usize)> = {
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut j = 0usize;
@@ -1240,7 +1247,13 @@ pub fn audit_links(text: &str) -> LinkReport {
                     if trimmed.starts_with("[^") {
                         if let Some(colon) = line.find(':') {
                             let tail = &line[colon + 1..];
-                            scan_line(&mut sc, tail, base + colon + 1, line_no);
+                            scan_line_at(
+                                &mut sc,
+                                tail,
+                                base + colon + 1,
+                                line_no,
+                                line[..colon + 1].chars().count(),
+                            );
                         }
                     }
                 } else {

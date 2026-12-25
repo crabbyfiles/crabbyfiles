@@ -552,23 +552,31 @@ fn heading_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
     };
     // Headings inside fenced code blocks are code, not sections.
     let mut fenced = vec![false; lines.len()];
-    let mut fence: Option<&str> = None;
+    // (char, run): a ```` fence is closed only by a run at
+    // least as long; storing the fixed "```" let a shorter
+    // inner fence close it (proof32, cf. prose proof21).
+    let mut fence: Option<(char, usize)> = None;
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
+        let marker = t.chars().next().and_then(|c| {
+            if c == '`' || c == '~' {
+                let run = t.chars().take_while(|&x| x == c).count();
+                (run >= 3).then_some((c, run))
+            } else {
+                None
+            }
+        });
         match fence {
-            Some(f) => {
+            Some((fc, run)) => {
                 fenced[i] = true;
-                if t.starts_with(f) {
+                if marker.is_some_and(|(c, r)| c == fc && r >= run) {
                     fence = None;
                 }
             }
             None => {
-                for f in ["```", "~~~"] {
-                    if t.starts_with(f) {
-                        fence = Some(f);
-                        fenced[i] = true;
-                        break;
-                    }
+                if let Some(m) = marker {
+                    fence = Some(m);
+                    fenced[i] = true;
                 }
             }
         }
