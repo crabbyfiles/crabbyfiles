@@ -705,6 +705,23 @@ fn ucs2_32(text: &str) -> Vec<u8> {
 /// holding A.TXT at 23; `extra` appends to the subdir.
 fn joliet_tree32(data: &mut [u8], extra: &dyn Fn(&mut [u8], usize)) {
     supp32(data, 25, 21);
+    // Joliet path table at sector 20 naming root and SUB
+    // (round 33 judges table/tree agreement below the
+    // root; the fixture originally pointed at the primary
+    // table, which names neither).
+    let desc = 19 * 2048;
+    data[desc + 132..desc + 136].copy_from_slice(&24u32.to_le_bytes());
+    data[desc + 136..desc + 140].copy_from_slice(&24u32.to_be_bytes());
+    data[desc + 140..desc + 144].copy_from_slice(&20u32.to_le_bytes());
+    let table = 20 * 2048;
+    data[table] = 1;
+    data[table + 2..table + 6].copy_from_slice(&21u32.to_le_bytes());
+    data[table + 6..table + 8].copy_from_slice(&1u16.to_le_bytes());
+    let second = table + 10;
+    data[second] = 6;
+    data[second + 2..second + 6].copy_from_slice(&22u32.to_le_bytes());
+    data[second + 6..second + 8].copy_from_slice(&1u16.to_le_bytes());
+    data[second + 8..second + 14].copy_from_slice(&ucs2_32("SUB"));
     let mut at = 21 * 2048;
     at += iso_record32(data, at, 21, 2048, 2, &[0]);
     at += iso_record32(data, at, 21, 2048, 2, &[1]);

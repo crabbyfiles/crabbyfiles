@@ -105,12 +105,7 @@ fn proof33_rar5_service_data_record_contents() {
     // service's own data: an empty record names nothing,
     // and a comment service's record is UTF-8 text like
     // its data area.
-    let service = rar5_block33(
-        3,
-        &rar5_fields33(0, 1, b"QO"),
-        &rar5_extra33(7, &[]),
-        &[1],
-    );
+    let service = rar5_block33(3, &rar5_fields33(0, 1, b"QO"), &rar5_extra33(7, &[]), &[1]);
     let data = rar5_33(vec![rar5_main33(), service, rar5_end33()]);
     assert!(
         warn33("x.rar", &data, &["service-data record"]),
@@ -198,7 +193,10 @@ fn proof33_rar5_empty_extra_records() {
             probe_archive("x.rar", &data).warnings
         );
     }
-    for (record, needle) in [(1u64, "locator record carries no"), (2, "metadata record carries no")] {
+    for (record, needle) in [
+        (1u64, "locator record carries no"),
+        (2, "metadata record carries no"),
+    ] {
         let main = rar5_block33(1, &[0], &rar5_extra33(record, &[0]), &[]);
         let data = rar5_33(vec![main, rar5_end33()]);
         assert!(
@@ -613,7 +611,11 @@ fn proof33_iso_boot_id_string() {
         boot_entry33(data, 20 * 2048 + 96, 21);
     });
     assert!(
-        warn33("x.iso", &data, &["boot catalog", "boot section", "id string"]),
+        warn33(
+            "x.iso",
+            &data,
+            &["boot catalog", "boot section", "id string"]
+        ),
         "iso boot section id non-printable probed clean: {:?}",
         probe_archive("x.iso", &data).warnings
     );
@@ -623,7 +625,11 @@ fn proof33_iso_boot_id_string() {
         boot_entry33(data, 20 * 2048 + 96, 21);
     });
     assert!(
-        !warn33("x.iso", &data, &["boot catalog", "boot section", "id string"]),
+        !warn33(
+            "x.iso",
+            &data,
+            &["boot catalog", "boot section", "id string"]
+        ),
         "iso agreeing boot id flagged: {:?}",
         probe_archive("x.iso", &data).warnings
     );
@@ -722,11 +728,7 @@ fn ucs2_33(text: &str) -> Vec<u8> {
 /// holding A.TXT at 23, and a Joliet path table at sector
 /// 20 naming root and SUB; `extra` appends to the subdir,
 /// `pt` rewrites the path table.
-fn joliet_tree33(
-    data: &mut [u8],
-    extra: &dyn Fn(&mut [u8], usize),
-    pt: &dyn Fn(&mut [u8]),
-) {
+fn joliet_tree33(data: &mut [u8], extra: &dyn Fn(&mut [u8], usize), pt: &dyn Fn(&mut [u8])) {
     supp33(data, 25, 21);
     let desc = 19 * 2048;
     // Path table: root record (10 bytes) + SUB record

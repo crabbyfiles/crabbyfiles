@@ -3355,6 +3355,79 @@ fn sevenzip_streams_walk(
         *at = crc_end;
         Some(values)
     }
+    // Decode a single size-preserving coder (Copy, Delta,
+    // PPC/SPARC/ARM branch) so folder/substream CRCs can
+    // be verified against the unpacked bytes. Bounded:
+    // past the cap the CRC stays unverified rather than
+    // allocating attacker-sized buffers.
+    fn decode_size_preserving<'a>(
+        coder: &[u8],
+        props: &[u8],
+        bytes: &'a [u8],
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        const CAP: usize = 64 * 1024 * 1024;
+        if bytes.len() > CAP {
+            return None;
+        }
+        match coder {
+            [0x00] => Some(std::borrow::Cow::Borrowed(bytes)),
+            [0x03] => {
+                let distance = *props.first()? as usize + 1;
+                let mut state = vec![0u8; distance];
+                let mut out = Vec::with_capacity(bytes.len());
+                for (i, &b) in bytes.iter().enumerate() {
+                    state[i % distance] = state[i % distance].wrapping_add(b);
+                    out.push(state[i % distance]);
+                }
+                Some(std::borrow::Cow::Owned(out))
+            }
+            [0x03, 0x03, 0x02, 0x05] | [0x03, 0x03, 0x08, 0x05] => {
+                // PPC BL / SPARC CALL, big-endian words
+                // storing the absolute target.
+                let mut out = bytes.to_vec();
+                for (i, word) in out.chunks_exact_mut(4).enumerate() {
+                    let pc = (i * 4) as u32;
+                    let instr = u32::from_be_bytes(word.try_into().unwrap());
+                    let decoded = if coder == [0x03, 0x03, 0x02, 0x05] {
+                        if instr & 0xfc00_0003 == 0x4800_0001 {
+                            let dest = instr & 0x03ff_fffc;
+                            let offset = dest.wrapping_sub(pc) & 0x03ff_fffc;
+                            Some(0x4800_0001 | offset)
+                        } else {
+                            None
+                        }
+                    } else if instr >> 30 == 1 {
+                        let dest = (instr & 0x3fff_ffff) << 2;
+                        let offset = dest.wrapping_sub(pc);
+                        Some(0x4000_0000 | ((offset >> 2) & 0x3fff_ffff))
+                    } else {
+                        None
+                    };
+                    if let Some(decoded) = decoded {
+                        word.copy_from_slice(&decoded.to_be_bytes());
+                    }
+                }
+                Some(std::borrow::Cow::Owned(out))
+            }
+            [0x03, 0x03, 0x05, 0x01] => {
+                // ARM BL, little-endian words storing the
+                // absolute target >> 2 (pc+8 pipeline).
+                let mut out = bytes.to_vec();
+                for (i, word) in out.chunks_exact_mut(4).enumerate() {
+                    let pc = (i * 4) as u32;
+                    let instr = u32::from_le_bytes(word.try_into().unwrap());
+                    if instr & 0x0f00_0000 == 0x0b00_0000 {
+                        let dest = (instr & 0x00ff_ffff) << 2;
+                        let offset = dest.wrapping_sub(pc.wrapping_add(8));
+                        let decoded = (instr & 0xff00_0000) | ((offset >> 2) & 0x00ff_ffff);
+                        word.copy_from_slice(&decoded.to_le_bytes());
+                    }
+                }
+                Some(std::borrow::Cow::Owned(out))
+            }
+            _ => None,
+        }
+    }
     const KNOWN_CODERS: &[&[u8]] = &[
         &[0x00],
         &[0x03, 0x01, 0x01],
@@ -3387,6 +3460,7 @@ fn sevenzip_streams_walk(
     let mut pack_crcs: Vec<Option<u32>> = Vec::new();
     let mut folder_crcs: Vec<Option<u32>> = Vec::new();
     let mut folder_coders: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut folder_coder_props: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut folder_packed_counts: Vec<usize> = Vec::new();
     let mut substream_sizes: Vec<Vec<u64>> = Vec::new();
     let mut substream_crcs: Vec<Option<u32>> = Vec::new();
@@ -3488,14 +3562,31 @@ fn sevenzip_streams_walk(
                     } else {
                         sub_count
                     };
-                    if coders.len() == 1 && coders[0].as_slice() == [0x00] {
-                        if let Some(bytes) = archive.get(
-                            folder_at as usize..folder_at.saturating_add(packed_total) as usize,
-                        ) {
+                    let decoded = if coders.len() == 1 {
+                        archive
+                            .get(
+                                folder_at as usize..folder_at.saturating_add(packed_total) as usize,
+                            )
+                            .and_then(|bytes| {
+                                decode_size_preserving(
+                                    &coders[0],
+                                    folder_coder_props
+                                        .get(folder)
+                                        .and_then(|props| props.first())
+                                        .map(|props| props.as_slice())
+                                        .unwrap_or(&[]),
+                                    bytes,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(bytes) = decoded.as_deref() {
+                        {
                             if let Some(Some(crc)) = folder_crcs.get(folder) {
                                 if crate::strict::crc32(bytes) != *crc {
                                     warnings.push(format!(
-                                        "7z folder CRC32 does not match copy folder {folder} bytes"
+                                        "7z folder CRC32 does not match folder {folder} bytes"
                                     ));
                                 }
                             }
@@ -3527,7 +3618,7 @@ fn sevenzip_streams_walk(
                                         ) {
                                             if crate::strict::crc32(slice) != *crc {
                                                 warnings.push(format!(
-                                                    "7z substream CRC32 does not match copy folder {folder} substream {item} bytes"
+                                                    "7z substream CRC32 does not match folder {folder} substream {item} bytes"
                                                 ));
                                             }
                                         }
@@ -3675,6 +3766,7 @@ fn sevenzip_streams_walk(
                     }
                     let (mut total_in, mut total_out) = (0u64, 0u64);
                     let mut coders: Vec<Vec<u8>> = Vec::new();
+                    let mut coder_props: Vec<Vec<u8>> = Vec::new();
                     for _ in 0..num_coders {
                         let main = *next_header.get(at)?;
                         at += 1;
@@ -3688,6 +3780,7 @@ fn sevenzip_streams_walk(
                         let coder_id = next_header.get(at..at + id_size)?;
                         at += id_size;
                         coders.push(coder_id.to_vec());
+                        coder_props.push(Vec::new());
                         if !KNOWN_CODERS.contains(&coder_id) {
                             warnings.push(format!(
                                 "7z folder carries unknown coder id {coder_id:02x?}"
@@ -3841,6 +3934,12 @@ fn sevenzip_streams_walk(
                                     );
                                 }
                             }
+                            if let Some(slot) = coder_props.last_mut() {
+                                *slot = next_header
+                                    .get(at..at.saturating_add(props_size as usize))
+                                    .unwrap_or(&[])
+                                    .to_vec();
+                            }
                             at = at.checked_add(props_size as usize)?;
                             if at > next_header.len() {
                                 warnings.push(
@@ -3884,6 +3983,7 @@ fn sevenzip_streams_walk(
                     }
                     folder_packed_counts.push((total_in - bind_pairs) as usize);
                     folder_coders.push(coders);
+                    folder_coder_props.push(coder_props);
                     folder_outs.push(total_out);
                 }
                 if next_header.get(at) != Some(&0x0c) {
@@ -4886,6 +4986,17 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     .saturating_sub(extra_size.unwrap_or(0) as usize)
                     .min(header_end);
                 let mut f = fields;
+                {
+                    let mut k = fields;
+                    let _ = vint(data, &mut k, &mut noncanonical);
+                    let _ = vint(data, &mut k, &mut noncanonical);
+                    if data.get(k).is_some_and(|&kdf| kdf > 24) {
+                        warnings.push(
+                            "RAR encryption header kdf count exceeds the writer range (derivation denial of service)"
+                                .to_string(),
+                        );
+                    }
+                }
                 let valid = (|| {
                     let version = vint(data, &mut f, &mut noncanonical)?;
                     let enc_flags = vint(data, &mut f, &mut noncanonical)?;
@@ -4905,6 +5016,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     );
                 }
             }
+            let mut service_data_records: Vec<&[u8]> = Vec::new();
             if let Some(extra) = extra_size {
                 if extra > header_end.saturating_sub(fields) as u64 {
                     warnings.push(format!(
@@ -4965,6 +5077,11 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     let mut offsets: Vec<(&'static str, u64, u64)> = Vec::new();
                                     let valid = (|| {
                                         let locator_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        if locator_flags == 0 {
+                                            warnings.push(
+                                                "RAR locator record carries no offsets".to_string(),
+                                            );
+                                        }
                                         if locator_flags & !0x03 != 0 {
                                             return Some(false);
                                         }
@@ -5000,6 +5117,12 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     let mut f = at;
                                     let valid = (|| {
                                         let meta_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        if meta_flags == 0 {
+                                            warnings.push(
+                                                "RAR metadata record carries no name or time"
+                                                    .to_string(),
+                                            );
+                                        }
                                         if meta_flags & !0x03 != 0 {
                                             return Some(false);
                                         }
@@ -5029,6 +5152,19 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     }
                                 }
                                 if matches!(header_type, 2 | 3) && record_type == 1 {
+                                    // KDF count byte follows
+                                    // the version/flags vints.
+                                    {
+                                        let mut f = at;
+                                        let _ = vint(data, &mut f, &mut noncanonical);
+                                        let _ = vint(data, &mut f, &mut noncanonical);
+                                        if data.get(f).is_some_and(|&kdf| kdf > 24) {
+                                            warnings.push(
+                                                "RAR encryption record kdf count exceeds the writer range (derivation denial of service)"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
                                     // Encryption record:
                                     // version, flags, kdf count
                                     // byte, 16-byte salt, and a
@@ -5076,6 +5212,11 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     let mut f = at;
                                     let valid = (|| {
                                         let time_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        if time_flags & 0x0e == 0 {
+                                            warnings.push(
+                                                "RAR time record carries no times".to_string(),
+                                            );
+                                        }
                                         if time_flags & !0x0f != 0 {
                                             return Some(false);
                                         }
@@ -5106,8 +5247,18 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                         if version_flags & !0x01 != 0 {
                                             return Some(false);
                                         }
+                                        if version_flags & 0x01 == 0 {
+                                            warnings.push(
+                                                "RAR version record carries no version".to_string(),
+                                            );
+                                        }
                                         if version_flags & 0x01 != 0 {
-                                            vint(data, &mut f, &mut noncanonical)?;
+                                            if vint(data, &mut f, &mut noncanonical) == Some(0) {
+                                                warnings.push(
+                                                    "RAR version record claims version zero"
+                                                        .to_string(),
+                                                );
+                                            }
                                         }
                                         Some(f == record_end)
                                     })()
@@ -5129,6 +5280,12 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     let mut f = at;
                                     let valid = (|| {
                                         let owner_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        if owner_flags == 0 {
+                                            warnings.push(
+                                                "RAR owner record carries no names or ids"
+                                                    .to_string(),
+                                            );
+                                        }
                                         if owner_flags & !0x0f != 0 {
                                             return Some(false);
                                         }
@@ -5172,6 +5329,12 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                         "RAR service header carries a file extra record type {record_type} (version/redirection/owner)"
                                     ));
                                 }
+                                if header_type == 3 && record_type == 7 {
+                                    // Judged against the
+                                    // service name once the
+                                    // fields are parsed.
+                                    service_data_records.push(payload);
+                                }
                                 if header_type == 2 && record_type == 7 {
                                     // Service data belongs to a
                                     // service header; on a file
@@ -5190,22 +5353,24 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     let mut f = at;
                                     let parsed = (|| {
                                         let redir_type = vint(data, &mut f, &mut noncanonical)?;
-                                        let _redir_flags = vint(data, &mut f, &mut noncanonical)?;
+                                        let redir_flags = vint(data, &mut f, &mut noncanonical)?;
                                         let name_len = vint(data, &mut f, &mut noncanonical)?;
-                                        Some((redir_type, name_len, f))
+                                        Some((redir_type, redir_flags, name_len, f))
                                     })();
-                                    let valid =
-                                        parsed.is_some_and(|(redir_type, name_len, name_at)| {
+                                    let valid = parsed.is_some_and(
+                                        |(redir_type, redir_flags, name_len, name_at)| {
                                             (1..=5).contains(&redir_type)
+                                                && redir_flags & !0x01 == 0
                                                 && name_len > 0
                                                 && name_at.saturating_add(name_len as usize)
                                                     == record_end
                                                 && std::str::from_utf8(&data[name_at..record_end])
                                                     .is_ok()
-                                        });
+                                        },
+                                    );
                                     if !valid {
                                         warnings.push(
-                                            "RAR redirection record carries an unassigned type or a malformed target name"
+                                            "RAR redirection record carries an unassigned type, reserved flags, or a malformed target name"
                                                 .to_string(),
                                         );
                                     }
@@ -5374,7 +5539,34 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                         // quick-open/recovery/authenticity
                         // services exist only for their
                         // data area.
+                        for payload in &service_data_records {
+                            if payload.is_empty() {
+                                warnings.push(
+                                    "RAR service-data record is empty (carries no service data)"
+                                        .to_string(),
+                                );
+                            } else if service == Some(b"CMT".as_slice())
+                                && std::str::from_utf8(payload).is_err()
+                            {
+                                warnings.push(
+                                    "RAR comment service-data record is not valid UTF-8"
+                                        .to_string(),
+                                );
+                            }
+                        }
                         match service {
+                            Some(b"CMT") if data_size == 0 => warnings.push(
+                                "RAR comment service header carries no comment data".to_string(),
+                            ),
+                            Some(b"ACL") if data_size == 0 => warnings
+                                .push("RAR ACL service header carries no ACL data".to_string()),
+                            Some(b"STM") if data_size == 0 => warnings.push(
+                                "RAR stream service header carries no stream data".to_string(),
+                            ),
+                            Some(b"UOW") if data_size == 0 => warnings
+                                .push("RAR owner service header carries no owner data".to_string()),
+                            Some(b"EA2") if data_size == 0 => warnings
+                                .push("RAR EA service header carries no EA data".to_string()),
                             Some(b"CMT") if method == 0 && file_flags & 0x08 == 0 => {
                                 if let Some(bytes) =
                                     data.get(header_end..header_end.saturating_add(data_size))
@@ -5574,6 +5766,8 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut claimed_comment = false;
         let mut saw_comment = false;
         let mut seen_old_headers: Vec<u8> = Vec::new();
+        let mut subblock_file_open = false;
+        let mut seen_subblock_subtypes: Vec<u16> = Vec::new();
         let mut seen_services4: Vec<Vec<u8>> = Vec::new();
         for _ in 0..100_000 {
             if at + 7 > data.len() {
@@ -5862,11 +6056,41 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
             }
             if header_type == 0x77 && size >= 14 {
                 // Subblock subtypes are the assigned
-                // EA/owner/ACL/stream values.
+                // EA/owner/ACL/stream values. A subblock
+                // describes the file header before it: one
+                // with no preceding file, no data, or a
+                // subtype already given for that file
+                // describes nothing readers agree on.
                 let subtype = u16::from_le_bytes(data[at + 11..at + 13].try_into().unwrap());
                 if !(0x0100..=0x0103).contains(&subtype) {
                     warnings.push(format!("RAR subblock subtype {subtype:#06x} is unassigned"));
                 }
+                if !subblock_file_open {
+                    warnings.push(
+                        "RAR subblock header has no preceding file header (orphan subblock)"
+                            .to_string(),
+                    );
+                }
+                if seen_subblock_subtypes.contains(&subtype) {
+                    warnings.push(format!(
+                        "RAR duplicate subblock subtype {subtype:#06x} for one file (readers split on which one counts)"
+                    ));
+                }
+                seen_subblock_subtypes.push(subtype);
+                let add_size = u32::from_le_bytes(data[at + 7..at + 11].try_into().unwrap());
+                if add_size == 0 {
+                    warnings.push(
+                        "RAR subblock header carries no data area (empty subblock)".to_string(),
+                    );
+                }
+            }
+            match header_type {
+                0x74 => {
+                    subblock_file_open = true;
+                    seen_subblock_subtypes.clear();
+                }
+                0x77 => {}
+                _ => subblock_file_open = false,
             }
             if matches!(header_type, 0x76 | 0x79) && size >= 11 {
                 let add_size = u32::from_le_bytes(data[at + 7..at + 11].try_into().unwrap());
@@ -6095,6 +6319,24 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                         ));
                     }
                     seen_services4.push(name.to_vec());
+                }
+                if pack_size == 0
+                    && matches!(
+                        service,
+                        Some(b"CMT")
+                            | Some(b"QO")
+                            | Some(b"RR")
+                            | Some(b"AV")
+                            | Some(b"ACL")
+                            | Some(b"STM")
+                            | Some(b"UOW")
+                            | Some(b"EA2")
+                    )
+                {
+                    warnings.push(format!(
+                        "RAR {} service header carries no data",
+                        String::from_utf8_lossy(service.unwrap_or(b""))
+                    ));
                 }
                 match service {
                     Some(b"CMT") => saw_comment = true,
@@ -7321,6 +7563,10 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                     if supp_opt_loc_m != 0 && supp_opt_loc_m != supp_opt_loc {
                         joliet_tables.push((supp_opt_loc_m, true));
                     }
+                    // The type-L table's records, for the
+                    // path-table/directory agreement check
+                    // below the root.
+                    let mut joliet_pt_records: Vec<(Vec<u8>, u64, u64)> = Vec::new();
                     for (loc, big_endian) in joliet_tables {
                         if loc == 0 || supp_pt_size == 0 {
                             continue;
@@ -7396,6 +7642,9 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                         .to_string(),
                                 );
                             }
+                            if loc == supp_pt_loc && !big_endian {
+                                joliet_pt_records.push((name.to_vec(), extent, parent));
+                            }
                             pos += record_len;
                             if records > 1_000_000 {
                                 break;
@@ -7421,6 +7670,7 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                         let mut queue: Vec<(usize, usize, usize)> =
                             vec![(root_extent, root_length, root_extent)];
                         let mut visited: HashSet<usize> = HashSet::new();
+                        let mut joliet_tree_dirs: Vec<(Vec<u8>, u64, u64)> = Vec::new();
                         while let Some((extent, length, parent)) = queue.pop() {
                             if !visited.insert(extent) {
                                 warnings.push(
@@ -7443,6 +7693,7 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                 let mut pos = 0usize;
                                 let mut index = 0usize;
                                 let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                                let mut prev_multi: Option<Vec<u8>> = None;
                                 while pos < dir.len() {
                                     let block_end = (pos / SECTOR + 1) * SECTOR;
                                     let record_len = dir[pos] as usize;
@@ -7470,6 +7721,8 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                     }
                                     let record = &dir[pos..pos + record_len];
                                     let name_len = record[32] as usize;
+                                    let mut continuation = false;
+                                    let mut record_name: Vec<u8> = Vec::new();
                                     if name_len == 0 || 33 + name_len > record_len {
                                         warnings.push(
                                         "ISO joliet directory record name length does not fit the record"
@@ -7490,19 +7743,40 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                         );
                                         }
                                         if index >= 2 {
+                                            record_name = name.to_vec();
                                             if name_len % 2 == 1 || !valid_ucs2be(name) {
                                                 warnings.push(
                                                     "ISO joliet directory name is not UCS-2BE"
                                                         .to_string(),
                                                 );
                                             }
-                                            if !seen.insert(name.to_vec()) {
+                                            // A multi-extent
+                                            // continuation repeats
+                                            // the name by design;
+                                            // any other repeat is
+                                            // a duplicate, and a
+                                            // continuation naming
+                                            // another file is a
+                                            // broken extent chain.
+                                            continuation = prev_multi.as_deref() == Some(name);
+                                            if prev_multi.is_some() && !continuation {
+                                                warnings.push(
+                                                    "ISO joliet multi-extent directory record continuation names a different file"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if !continuation && !seen.insert(name.to_vec()) {
                                                 warnings.push(
                                                 "ISO joliet duplicate directory record name in one directory"
                                                     .to_string(),
                                             );
                                             }
                                         }
+                                        prev_multi = if record[25] & 0x80 != 0 {
+                                            Some(name.to_vec())
+                                        } else {
+                                            None
+                                        };
                                     }
                                     let rec_extent =
                                         u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
@@ -7556,11 +7830,18 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                         && rec_length > 0
                                         && (volume_blocks == 0 || rec_extent < volume_blocks)
                                     {
-                                        queue.push((
-                                            rec_extent as usize,
-                                            rec_length as usize,
-                                            extent,
-                                        ));
+                                        if !continuation {
+                                            joliet_tree_dirs.push((
+                                                record_name.clone(),
+                                                rec_extent,
+                                                extent as u64,
+                                            ));
+                                            queue.push((
+                                                rec_extent as usize,
+                                                rec_length as usize,
+                                                extent,
+                                            ));
+                                        }
                                     }
                                     index += 1;
                                     pos += record_len;
@@ -7568,11 +7849,52 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                         break;
                                     }
                                 }
+                                if prev_multi.is_some() {
+                                    warnings.push(
+                                        "ISO joliet multi-extent directory record has no continuation record"
+                                            .to_string(),
+                                    );
+                                }
                                 if index < 2 && length > 0 {
                                     warnings.push(
                                     "ISO joliet directory record set lacks the dot/dot-dot records"
                                         .to_string(),
                                 );
+                                }
+                            }
+                        }
+                        // Path-table/directory agreement
+                        // below the root: every directory
+                        // in the tree is in the type-L
+                        // table with the same extent and a
+                        // parent naming the tree parent.
+                        if !joliet_pt_records.is_empty() {
+                            for (name, extent, parent_extent) in &joliet_tree_dirs {
+                                match joliet_pt_records
+                                    .iter()
+                                    .find(|(pt_name, _, _)| pt_name == name)
+                                {
+                                    None => warnings.push(
+                                        "ISO joliet directory is missing from the joliet path table (path table/directory disagreement)"
+                                            .to_string(),
+                                    ),
+                                    Some((_, pt_extent, pt_parent)) => {
+                                        if pt_extent != extent {
+                                            warnings.push(
+                                                "ISO joliet path table extent disagrees with the directory record extent"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        let parent_record_extent = joliet_pt_records
+                                            .get(pt_parent.saturating_sub(1) as usize)
+                                            .map(|(_, e, _)| *e);
+                                        if parent_record_extent != Some(*parent_extent) {
+                                            warnings.push(
+                                                "ISO joliet path table parent disagrees with the directory tree parent"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7641,6 +7963,30 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                                 (sector_count * 512).div_ceil(2048),
                                             ) > volume_blocks))
                             };
+                            // The id string (bytes 4..28)
+                            // is printable ASCII,
+                            // zero-padded; a UEFI-named id
+                            // belongs to the EFI platform.
+                            let boot_id_bad = |entry: &[u8]| {
+                                let id = &entry[4..28];
+                                let mut padded = false;
+                                let shape_bad = id.iter().any(|&b| {
+                                    if b == 0 {
+                                        padded = true;
+                                        false
+                                    } else {
+                                        padded || !(0x20..=0x7e).contains(&b)
+                                    }
+                                });
+                                shape_bad
+                                    || (id.windows(4).any(|w| w == b"UEFI") && entry[1] != 0xef)
+                            };
+                            if boot_id_bad(&cat[..32]) {
+                                warnings.push(
+                                    "ISO boot catalog validation entry id string is not printable zero-padded ASCII for its platform"
+                                        .to_string(),
+                                );
+                            }
                             let word_sum: u32 = (0..16)
                                 .map(|i| u16::from_le_bytes([cat[i * 2], cat[i * 2 + 1]]) as u32)
                                 .sum();
@@ -7679,6 +8025,7 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                             let mut section_entries = 0usize;
                             let mut pending_more = false;
                             let mut terminated = false;
+                            let mut seen_section_platforms: Vec<u8> = Vec::new();
                             while entry_at + 32 <= cat.len() {
                                 let entry = &cat[entry_at..entry_at + 32];
                                 if entry.iter().all(|&b| b == 0) {
@@ -7723,6 +8070,19 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                                 .to_string(),
                                         );
                                     }
+                                    if boot_id_bad(entry) {
+                                        warnings.push(
+                                            "ISO boot catalog section header id string is not printable zero-padded ASCII for its platform"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if seen_section_platforms.contains(&entry[1]) {
+                                        warnings.push(format!(
+                                            "ISO boot catalog duplicate section platform {:#04x} (firmware splits on which section boots)",
+                                            entry[1]
+                                        ));
+                                    }
+                                    seen_section_platforms.push(entry[1]);
                                     saw_final_section = entry[0] == 0x90;
                                     pending_more = entry[0] == 0x91;
                                     in_section = true;
@@ -8138,7 +8498,10 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                         | "venmo" | "paypal" | "metamask" | "intent" | "figma" | "raycast"
                         | "windsurf" | "sgnl" | "element" | "threema" | "brave" | "arc"
                         | "opera" | "vivaldi" | "thunderbird" | "calshow" | "comgooglemaps"
-                        | "xbox" | "ms-screenclip"
+                        | "xbox" | "ms-screenclip" | "webex" | "gotomeeting"
+                        | "ringcentral" | "h323" | "ms-outlook" | "ms-project"
+                        | "onedrive" | "sharepoint" | "googlechrome" | "firefox"
+                        | "safari" | "tidal" | "twitch" | "github"
                 )
             })
         || (target.starts_with('%')
@@ -12875,6 +13238,10 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".msg",
             ".onepkg",
             ".glb",
+            ".mtz",
+            ".lottie",
+            ".skp",
+            ".amf",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);
