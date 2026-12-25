@@ -1386,9 +1386,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// a signed SampleFormat), a DOUBLE bound not
 /// NaN and, beside a stated integer
 /// SampleFormat, a finite integer inside that
-/// format's stated depth range, and a palette or
+/// format's stated depth range, beside a stated
+/// floating-point SampleFormat and depth a
+/// finite value inside that float depth's finite
+/// range, a palette or
 /// indexed first-sample bound inside the stated
-/// ColorMap), those
+/// ColorMap, and an ExtraSamples alpha sample's
+/// DOUBLE bound never negative), those
 /// per-sample counts agreeing with each
 /// other, SamplesPerPixel, and the BitsPerSample
 /// count when they state, and ColorMap three SHORT
@@ -4425,6 +4429,40 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // A DOUBLE bound beside a stated
+        // floating-point SampleFormat (3) and
+        // BitsPerSample depth likewise is a value
+        // such a sample holds: a finite bound lies
+        // inside that float depth's finite range
+        // (65504 for 16 bits, the f32 maximum for
+        // 32), as an integer bound above states
+        // inside its format's range. Either side
+        // alone, a bound at the finite range end,
+        // an infinite bound (a value a float sample
+        // holds), and a bound past that range
+        // beside another format state as before.
+        // (Counts already agree above, so each
+        // bound's sample is the format/depth at
+        // its index.)
+        if let (Some(formats), Some(bps)) = (&sample_format_values, &bps_values) {
+            let float_bound = |bound: &Option<Vec<f64>>| {
+                bound.as_ref().is_none_or(|values| {
+                    values.iter().enumerate().all(|(i, value)| {
+                        if formats.get(i) != Some(&3) || !value.is_finite() {
+                            return true;
+                        }
+                        match bps.get(i) {
+                            Some(16) => value.abs() <= 65504.0,
+                            Some(32) => value.abs() <= f64::from(f32::MAX),
+                            _ => true,
+                        }
+                    })
+                })
+            };
+            if !float_bound(&smin_values) || !float_bound(&smax_values) {
+                return false;
+            }
+        }
         // A SHORT bound beside a stated signed
         // SampleFormat (2) and BitsPerSample depth
         // likewise is a value such a sample holds:
@@ -4484,6 +4522,34 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 {
                     return false;
                 }
+            }
+        }
+        // ExtraSamples states each sample past the
+        // photometric components, 1 associated or
+        // 2 unassociated alpha: that sample states
+        // opacity, so a stated DOUBLE bound for it
+        // is never negative, as a palette index
+        // bound above is never below the first
+        // colour. The extra samples are the last
+        // samples, so a bound stating at least as
+        // many samples names the alpha sample at
+        // its place among them. Either side alone,
+        // a negative bound for a colour or
+        // unspecified extra sample, a fractional or
+        // above-one alpha bound, and a negative
+        // zero alpha bound state as before.
+        if let Some(extra) = &extra_values {
+            let alpha_bound = |bound: &Option<Vec<f64>>| {
+                bound.as_ref().is_none_or(|values| {
+                    values.len() < extra.len()
+                        || extra.iter().enumerate().all(|(place, kind)| {
+                            !matches!(kind, 1 | 2)
+                                || values[values.len() - extra.len() + place] >= 0.0
+                        })
+                })
+            };
+            if !alpha_bound(&smin_values) || !alpha_bound(&smax_values) {
+                return false;
             }
         }
         if let Some(bps) = &bps_values {
@@ -52437,9 +52503,6 @@ mod proof223b_tests {
             .filter(|(got, want, _)| got != want)
             .map(|(_, _, label)| *label)
             .collect();
-        assert!(
-            bad.is_empty(),
-            "PNG eXIf alpha bound cases wrong: {bad:?}"
-        );
+        assert!(bad.is_empty(), "PNG eXIf alpha bound cases wrong: {bad:?}");
     }
 }
