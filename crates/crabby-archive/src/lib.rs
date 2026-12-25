@@ -177,6 +177,8 @@ mod proof29;
 #[cfg(test)]
 mod proof3;
 #[cfg(test)]
+mod proof30;
+#[cfg(test)]
 mod proof4;
 #[cfg(test)]
 mod proof5;
@@ -2483,7 +2485,11 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                             if let Some(records) = read_vli(data, &mut pos) {
                                 let mut parsed: Vec<(u64, u64)> = Vec::new();
                                 let mut padded_total: u64 = 0;
-                                for _ in 0..records.min(1024) {
+                                // Records are bounded by the
+                                // index bytes themselves (two
+                                // VLIs each); the old 1024 cap
+                                // left later blocks unjudged.
+                                for _ in 0..records.min(1_000_000) {
                                     let Some(unpadded) = read_vli(data, &mut pos) else {
                                         break;
                                     };
@@ -2495,8 +2501,10 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                                     parsed.push((unpadded, uncompressed));
                                 }
                                 let region = start.saturating_sub(stream_start + 12) as u64;
-                                if parsed.len() as u64 == records.min(1024)
-                                    && (records > 1024 || padded_total == region)
+                                if parsed.len() as u64 == records.min(1_000_000)
+                                    && records <= 1_000_000
+                                    && pos <= at - 4
+                                    && padded_total == region
                                 {
                                     found = Some((at, parsed));
                                     break;
@@ -3188,7 +3196,7 @@ fn sevenzip_streams_walk(
     next_offset: u64,
     archive_len: u64,
     warnings: &mut Vec<String>,
-) -> Option<usize> {
+) -> Option<(usize, Option<u64>)> {
     fn read7z(data: &[u8], at: &mut usize) -> Option<u64> {
         let first = *data.get(*at)?;
         *at += 1;
@@ -3327,7 +3335,19 @@ fn sevenzip_streams_walk(
                     "7z folder unpack size total {folder_unpack_total} exceeds the decompression ratio budget for {archive_len} archive byte(s)"
                 ));
             }
-            return Some(at);
+            // Total substreams across folders, for the
+            // FilesInfo agreement check: non-empty files
+            // and substreams are the same set.
+            let total_substreams = if folder_count > 0 {
+                Some(if substreams.is_empty() {
+                    folder_count
+                } else {
+                    substreams.iter().fold(0u64, |a, b| a.saturating_add(*b))
+                })
+            } else {
+                None
+            };
+            return Some((at, total_substreams));
         }
         let rank = match id {
             0x06 => 1,
@@ -3678,6 +3698,12 @@ fn sevenzip_streams_walk(
                 // at most once: the size/CRC counts are
                 // judged against the substream counts, so a
                 // repeat or reordering splits readers.
+                if folder_count == 0 {
+                    warnings.push(
+                        "7z substreamsinfo without folders (no unpackinfo describes its streams)"
+                            .to_string(),
+                    );
+                }
                 if substreams.is_empty() {
                     substreams = vec![1; folder_count as usize];
                 }
@@ -3722,6 +3748,12 @@ fn sevenzip_streams_walk(
                                     );
                                     return None;
                                 }
+                                if *slot > 1_000_000 {
+                                    warnings.push(format!(
+                                        "7z substream count {slot} for one folder is past the entry cap"
+                                    ));
+                                    return None;
+                                }
                             }
                         }
                         0x09 => {
@@ -3731,20 +3763,34 @@ fn sevenzip_streams_walk(
                             // unpack size.
                             for (folder, &count) in substreams.iter().enumerate() {
                                 let mut sum: u64 = 0;
+                                let mut zero_size = false;
                                 for _ in 1..count {
-                                    sum = sum.saturating_add(read7z(next_header, &mut at)?);
+                                    let size = read7z(next_header, &mut at)?;
+                                    zero_size |= size == 0;
+                                    sum = sum.saturating_add(size);
                                 }
                                 if let Some(&unpack) = folder_unpacks.get(folder) {
                                     if sum > unpack {
                                         warnings.push(format!(
                                             "7z substream sizes for folder {folder} sum to {sum}, past its {unpack}-byte unpack size"
                                         ));
+                                    } else if count > 1 && (zero_size || sum == unpack) {
+                                        // Sizes tile all but
+                                        // the last substream: a
+                                        // zero entry, or tiling
+                                        // the whole folder,
+                                        // leaves a zero-size
+                                        // substream file.
+                                        warnings.push(format!(
+                                            "7z substream sizes for folder {folder} leave a zero-size substream"
+                                        ));
                                     }
                                 }
                             }
                         }
                         _ => {
-                            let total: u64 = substreams.iter().sum();
+                            let total: u64 =
+                                substreams.iter().fold(0u64, |a, b| a.saturating_add(*b));
                             skip_crcs(next_header, &mut at, total, warnings)?;
                         }
                     }
@@ -3938,7 +3984,7 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                         data.len() as u64,
                                         &mut warnings,
                                     ) {
-                                        Some(end) => section_at = end,
+                                        Some((end, _)) => section_at = end,
                                         None => {
                                             section_at = next_header.len();
                                             break;
@@ -3948,9 +3994,10 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                             }
                         }
                         let mut files_at: Option<usize> = None;
+                        let mut main_substreams: Option<u64> = None;
                         match (next_header.first(), next_header.get(section_at)) {
                             (Some(&0x17), _) => {
-                                if let Some(end) = sevenzip_streams_walk(
+                                if let Some((end, _)) = sevenzip_streams_walk(
                                     next_header,
                                     2,
                                     next_offset,
@@ -3966,13 +4013,14 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                 }
                             }
                             (Some(&0x01), Some(&0x04)) => {
-                                if let Some(end) = sevenzip_streams_walk(
+                                if let Some((end, substreams)) = sevenzip_streams_walk(
                                     next_header,
                                     section_at + 1,
                                     next_offset,
                                     data.len() as u64,
                                     &mut warnings,
                                 ) {
+                                    main_substreams = substreams;
                                     match next_header.get(end) {
                                         Some(&0x05) => files_at = Some(end),
                                         Some(&0x04) => warnings.push(
@@ -4017,12 +4065,23 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                     Some(files) => {
                                         let mut seen_props: Vec<u8> = Vec::new();
                                         let mut empty_streams: Option<u64> = None;
+                                        let mut empty_file_vector: Vec<u8> = Vec::new();
+                                        let mut anti_vector: Vec<u8> = Vec::new();
                                         for _ in 0..64 {
                                             let Some(&prop) = next_header.get(at) else {
                                                 break;
                                             };
                                             at += 1;
                                             if prop == 0x00 {
+                                                if let Some(total) = main_substreams {
+                                                    let non_empty = files
+                                                        - empty_streams.unwrap_or(0).min(files);
+                                                    if non_empty != total {
+                                                        warnings.push(format!(
+                                                            "7z filesinfo declares {non_empty} non-empty file(s) but the folders carry {total} substream(s) (stream agreement lie)"
+                                                        ));
+                                                    }
+                                                }
                                                 if files > 0 && !seen_props.contains(&0x11) {
                                                     warnings.push(
                                                         "7z filesinfo carries no name property for its declared files (missing names)"
@@ -4330,6 +4389,26 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                                                             &mut warnings,
                                                             label,
                                                         );
+                                                        if prop == 0x0f {
+                                                            empty_file_vector = payload.to_vec();
+                                                        } else {
+                                                            anti_vector = payload.to_vec();
+                                                        }
+                                                        // A stream marked
+                                                        // both EmptyFile
+                                                        // and Anti splits
+                                                        // readers on
+                                                        // create-vs-delete.
+                                                        if empty_file_vector
+                                                            .iter()
+                                                            .zip(anti_vector.iter())
+                                                            .any(|(a, b)| a & b != 0)
+                                                        {
+                                                            warnings.push(
+                                                                "7z filesinfo marks a stream both EmptyFile and Anti (emptyfile/anti overlap)"
+                                                                    .to_string(),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4450,6 +4529,8 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut declared_unpacked: u64 = 0;
         let mut declared_warned = false;
         let mut seen_names: HashSet<String> = HashSet::new();
+        let mut locator_offsets: Vec<(&'static str, u64, u64)> = Vec::new();
+        let mut service_positions: Vec<(u64, Vec<u8>)> = Vec::new();
         for _ in 0..100_000 {
             let block_start = at;
             let Some(stored_crc) = data
@@ -4623,19 +4704,27 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     // recovery offset for each
                                     // flag bit, filling it.
                                     let mut f = at;
+                                    let mut offsets: Vec<(&'static str, u64, u64)> = Vec::new();
                                     let valid = (|| {
                                         let locator_flags = vint(data, &mut f, &mut noncanonical)?;
                                         if locator_flags & !0x03 != 0 {
                                             return Some(false);
                                         }
-                                        for bit in [0x01u64, 0x02] {
+                                        for (bit, label) in [(0x01u64, "QO"), (0x02, "RR")] {
                                             if locator_flags & bit != 0 {
-                                                vint(data, &mut f, &mut noncanonical)?;
+                                                offsets.push((
+                                                    label,
+                                                    block_start as u64,
+                                                    vint(data, &mut f, &mut noncanonical)?,
+                                                ));
                                             }
                                         }
                                         Some(f == record_end)
                                     })()
                                     .unwrap_or(false);
+                                    if valid {
+                                        locator_offsets.extend(offsets);
+                                    }
                                     if !valid {
                                         warnings.push(
                                             "RAR locator record does not carry the offsets its flags claim"
@@ -4947,6 +5036,9 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                         let service = data.get(
                             name_at..name_at.saturating_add(name_len as usize).min(fields_end),
                         );
+                        if let Some(name) = service {
+                            service_positions.push((block_start as u64, name.to_vec()));
+                        }
                         if !matches!(
                             service,
                             Some(b"CMT") | Some(b"AV") | Some(b"RR") | Some(b"QO")
@@ -5069,6 +5161,25 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     ));
                 }
                 break;
+            }
+        }
+        // Locator offsets are distances from the start
+        // of the main header (0 means none) and must land
+        // on the service header they name; an offset into
+        // a file header or past the end sends quick-open/
+        // recovery readers to the wrong bytes.
+        for (label, main_start, offset) in &locator_offsets {
+            if *offset == 0 {
+                continue;
+            }
+            let target = main_start.saturating_add(*offset);
+            let lands = service_positions
+                .iter()
+                .any(|(pos, name)| *pos == target && name == label.as_bytes());
+            if !lands {
+                warnings.push(format!(
+                    "RAR locator offset {offset} does not land on the {label} service header"
+                ));
             }
         }
         if noncanonical {
@@ -6649,6 +6760,45 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                 .to_string(),
                         );
                     }
+                    // Walk the catalog itself: validation
+                    // entry (header id, platform, word
+                    // checksum, 0x55/0xaa key bytes) and the
+                    // initial/default entry (boot indicator,
+                    // media type, sector count, load LBA
+                    // inside the volume).
+                    let catalog_at = (catalog as usize).saturating_mul(2048);
+                    if catalog > 0 && volume_blocks > 0 && catalog < volume_blocks {
+                        if let Some(cat) = data.get(catalog_at..catalog_at + 64) {
+                            let word_sum: u32 = (0..16)
+                                .map(|i| u16::from_le_bytes([cat[i * 2], cat[i * 2 + 1]]) as u32)
+                                .sum();
+                            if cat[0] != 1
+                                || !matches!(cat[1], 0 | 1 | 2 | 0xef)
+                                || word_sum & 0xffff != 0
+                                || cat[30] != 0x55
+                                || cat[31] != 0xaa
+                            {
+                                warnings.push(
+                                    "ISO boot catalog validation entry is not the header/platform/checksum/key shape"
+                                        .to_string(),
+                                );
+                            }
+                            let init = &cat[32..64];
+                            let sector_count = u16::from_le_bytes(init[6..8].try_into().unwrap());
+                            let load_lba =
+                                u32::from_le_bytes(init[8..12].try_into().unwrap()) as u64;
+                            if !matches!(init[0], 0x00 | 0x88)
+                                || init[1] > 4
+                                || (init[0] == 0x88 && sector_count == 0)
+                                || (init[0] == 0x88 && (load_lba == 0 || load_lba >= volume_blocks))
+                            {
+                                warnings.push(
+                                    "ISO boot catalog initial entry is not the boot-indicator/media/sector-count/load-LBA shape"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
                 }
                 3 => {
                     // Volume partition descriptor: the
@@ -7018,7 +7168,19 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                         | "webcal" | "sip" | "sips" | "xmpp" | "matrix" | "callto" | "skype"
                         | "steam" | "spotify" | "ms-settings" | "shell" | "pop3"
                         | "imap" | "finger" | "whois" | "nostr" | "lightning" | "monero"
-                        | "zcash" | "litecoin" | "dweb" | "dat" | "ssb"
+                        | "zcash" | "litecoin" | "dweb" | "dat" | "ssb" | "vnc" | "ed2k"
+                        | "coap" | "coaps" | "content" | "market" | "message" | "notes"
+                        | "hcp" | "ms-help" | "ms-officeapp" | "ms-visio" | "ms-access"
+                        | "ms-publisher" | "ms-infopath" | "microsoft-edge" | "ms-windows-store"
+                        | "facetime" | "facetime-audio" | "itms" | "itms-apps" | "macappstore"
+                        | "shortcuts" | "apt" | "aim" | "msnim" | "ymsgr" | "gg" | "jabber"
+                        | "im" | "pres" | "tn3270" | "pop" | "ipp" | "ipps" | "rsync" | "rtmp"
+                        | "rtsp" | "tftp" | "svn" | "cvs" | "fish" | "filesystem" | "resource"
+                        | "devtools" | "safari-extension" | "moz-icon" | "wyciwyg"
+                        | "chrome-search" | "onenote" | "obsidian" | "notion" | "discord"
+                        | "slack" | "tg" | "whatsapp" | "zoommtg" | "msteams"
+                        | "vscode-insiders" | "cursor" | "jetbrains" | "zotero" | "evernote"
+                        | "dogecoin" | "solana" | "hyper"
                 )
             })
         || (target.starts_with('%')
@@ -11704,6 +11866,49 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".tipa",
             ".mpkg",
             ".unity3d",
+            ".ar",
+            ".dotx",
+            ".potx",
+            ".ppsx",
+            ".xltx",
+            ".xlsb",
+            ".ott",
+            ".ots",
+            ".otp",
+            ".otg",
+            ".pages",
+            ".numbers",
+            ".sketch",
+            ".xd",
+            ".idml",
+            ".ora",
+            ".kra",
+            ".xmind",
+            ".asice",
+            ".bdoc",
+            ".nsz",
+            ".xcz",
+            ".nca",
+            ".psarc",
+            ".pup",
+            ".rgss3a",
+            ".ucas",
+            ".utoc",
+            ".ppkg",
+            ".ota",
+            ".avhd",
+            ".avhdx",
+            ".bkf",
+            ".mrimg",
+            ".v2i",
+            ".uha",
+            ".sqx",
+            ".hqx",
+            ".sis",
+            ".sisx",
+            ".hap",
+            ".wgt",
+            ".safariextz",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);

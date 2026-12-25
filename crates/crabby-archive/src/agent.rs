@@ -439,6 +439,30 @@ fn sensitive_name(name: &str) -> bool {
         ".ldaprc",
         "trustdb.gpg",
         "private-keys-v1.d",
+        "authorized_keys",
+        ".gitconfig",
+        ".hgrc",
+        ".cvspass",
+        ".subversion",
+        ".condarc",
+        "bunfig.toml",
+        ".renviron",
+        ".odbc.ini",
+        "access_tokens.db",
+        "terraform.tfvars.json",
+        "credentials.tfrc.json",
+        ".sentryclirc",
+        ".databrickscfg",
+        "kaggle.json",
+        "stored_tokens",
+        ".credentials.json",
+        "oauth_creds.json",
+        "signons.sqlite",
+        "key3.db",
+        "sessionstore.jsonlz4",
+        "tdata",
+        ".1password",
+        "default_wallet",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     // Hyphen spellings of the underscore credential names,
@@ -468,6 +492,11 @@ fn sensitive_name(name: &str) -> bool {
         || folded_lower.ends_with(".kdb")
         || folded_lower.ends_with(".keyring")
         || folded_lower.ends_with(".keytab")
+        || folded_lower.ends_with(".keychain")
+        || folded_lower.ends_with(".pkcs12")
+        || folded_lower.ends_with(".jceks")
+        || folded_lower.ends_with(".1pux")
+        || folded_lower.ends_with(".binarycookies")
         || (folded_lower.starts_with("ssh_host_") && folded_lower.ends_with("_key"))
     {
         return true;
@@ -585,6 +614,22 @@ fn sensitive_component(rel: &Path) -> Option<String> {
             || (parent == "com.vercel.cli" && leaf == "auth.json")
             || (parent == "atuin" && leaf == "history.db")
             || (parent == "logs" && leaf == "repl_history.jl")
+            || (parent == "cargo" && leaf == "config.toml")
+            || (parent == "signal" && leaf == "config.json")
+            || (parent == "dbt" && leaf == "profiles.yml")
+            || (parent == "snowflake" && leaf == "config.toml")
+            || (parent == "pypoetry" && leaf == "auth.toml")
+            || (parent == "argocd" && leaf == "config")
+            || (parent == "railway" && leaf == "config.json")
+            || (parent == "render" && leaf == "cli.yaml")
+            || (parent == "doppler" && leaf == ".doppler.yaml")
+            || (parent == "circleci" && leaf == "cli.yml")
+            || (parent == "travis" && leaf == "config.yml")
+            || (parent == "tea" && leaf == "config.yml")
+            || (parent == "github-copilot" && leaf == "hosts.json")
+            || (parent == "huggingface" && leaf == "token")
+            || (parent == "wandb" && leaf == "settings")
+            || (parent == "op" && leaf == "config")
         {
             return Some(pair[1].to_string());
         }

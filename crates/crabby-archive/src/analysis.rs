@@ -1407,6 +1407,47 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{33c6}' => Some("c/kg"),
         '\u{33de}' => Some("v/m"),
         '\u{33df}' => Some("a/m"),
+        // Ligature letters, letterlike signs, the last
+        // square units, modifier capitals, enclosed
+        // alphanumeric supplement, and segmented digits
+        // render as the plain spelling.
+        '\u{0132}' | '\u{0133}' => Some("ij"),
+        '\u{01c7}' | '\u{01c8}' | '\u{01c9}' => Some("lj"),
+        '\u{01ca}' | '\u{01cb}' | '\u{01cc}' => Some("nj"),
+        '\u{01f1}' | '\u{01f2}' | '\u{01f3}' => Some("dz"),
+        '\u{20a8}' => Some("rs"),
+        '\u{2128}' => Some("z"),
+        '\u{2139}' => Some("i"),
+        '\u{3250}' => Some("pte"),
+        '\u{33b9}' => Some("mv"),
+        '\u{33ba}' => Some("pw"),
+        '\u{33bb}' => Some("nw"),
+        '\u{33cd}' => Some("kk"),
+        '\u{33ce}' => Some("km"),
+        '\u{33d4}' => Some("mb"),
+        '\u{33da}' => Some("pr"),
+        '\u{a7f2}' => Some("c"),
+        '\u{a7f3}' => Some("f"),
+        '\u{a7f4}' => Some("q"),
+        '\u{107a5}' => Some("q"),
+        '\u{1f12b}' => Some("c"),
+        '\u{1f12c}' => Some("r"),
+        '\u{1f12d}' => Some("cd"),
+        '\u{1f12e}' => Some("wz"),
+        '\u{1f14a}' => Some("hv"),
+        '\u{1f14b}' => Some("mv"),
+        '\u{1f14c}' => Some("sd"),
+        '\u{1f14d}' => Some("ss"),
+        '\u{1f14e}' => Some("ppv"),
+        '\u{1f14f}' => Some("wc"),
+        '\u{1f16a}' => Some("mc"),
+        '\u{1f16b}' => Some("md"),
+        '\u{1f16c}' => Some("mr"),
+        '\u{1f190}' => Some("dj"),
+        '\u{1fbf0}'..='\u{1fbf9}' => {
+            out.push(char::from_u32(cp - 0x1fbf0 + '0' as u32).unwrap_or(c));
+            return true;
+        }
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -2304,6 +2345,75 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".sit",
         ".pea",
         ".lrz",
+        ".ar",
+        ".a",
+        ".tar.lz",
+        ".rz",
+        ".uha",
+        ".sqx",
+        ".hqx",
+        ".cpt",
+        ".sea",
+        ".smi",
+        ".lzfse",
+        ".dotx",
+        ".potx",
+        ".ppsx",
+        ".xltx",
+        ".xlsb",
+        ".ott",
+        ".ots",
+        ".otp",
+        ".otg",
+        ".odf",
+        ".pages",
+        ".numbers",
+        ".key",
+        ".sketch",
+        ".xd",
+        ".idml",
+        ".ora",
+        ".kra",
+        ".xmind",
+        ".ifczip",
+        ".asice",
+        ".bdoc",
+        ".car",
+        ".nw",
+        ".safariextz",
+        ".wgt",
+        ".tpk",
+        ".hap",
+        ".bar",
+        ".sis",
+        ".sisx",
+        ".cdi",
+        ".b6t",
+        ".wia",
+        ".gcz",
+        ".ciso",
+        ".nsz",
+        ".xcz",
+        ".nca",
+        ".psarc",
+        ".pup",
+        ".rgssad",
+        ".rgss2a",
+        ".rgss3a",
+        ".ucas",
+        ".utoc",
+        ".ppkg",
+        ".ota",
+        ".kdz",
+        ".ftf",
+        ".avhd",
+        ".avhdx",
+        ".vhds",
+        ".hds",
+        ".bkf",
+        ".mrimg",
+        ".pbf",
+        ".v2i",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2896,6 +3006,17 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | ".applehfs"
                         | ".disk_label"
                         | ".com.apple.timemachine.donotpresent"
+                        | "usrclass.dat.log1"
+                        | "usrclass.dat.log2"
+                        | ".localized"
+                        | ".volumeicon.icns"
+                        | ".hidden"
+                        | ".directory"
+                        | ".metadata_never_index_unless_rootfs"
+                        | ".com.apple.timemachine.supported"
+                        | "win.ini"
+                        | "system.ini"
+                        | "folder.htt"
                 )
                 // Explorer thumbnail/icon caches carry a
                 // size suffix (`thumbcache_96.db`).
@@ -2946,6 +3067,11 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "sendto"
                     | "nethood"
                     | "printhood"
+                    | "startup"
+                    | "locallow"
+                    | "inetcache"
+                    | "temporary internet files"
+                    | "webcache"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
@@ -3000,6 +3126,20 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                         | "syswow64"
                         | "system32"
                         | "inetpub"
+                        | "boot.ini"
+                        | "ntldr"
+                        | "ntdetect.com"
+                        | "autoexec.bat"
+                        | "config.sys"
+                        | "io.sys"
+                        | "msdos.sys"
+                        | "command.com"
+                        | "mach_kernel"
+                        | "applications"
+                        | "library"
+                        | "private"
+                        | "volumes"
+                        | "cores"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255
