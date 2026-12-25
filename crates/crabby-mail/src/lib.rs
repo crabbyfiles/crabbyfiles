@@ -846,49 +846,81 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         loop {
             s = s.trim_end_matches([' ', '\t']);
             if s.ends_with(']') {
-                let mut depth = 0i32;
-                let mut in_quotes = false;
-                let mut escaped = false;
-                let mut group_open = None;
-                let mut last_group = None;
-                for (i, ch) in s.char_indices() {
-                    if in_quotes {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            in_quotes = false;
-                        }
-                        continue;
-                    }
-                    match ch {
-                        '"' if depth == 0 => in_quotes = true,
-                        '[' => {
-                            if depth == 0 {
-                                group_open = Some(i);
+                // A bracket inside quoted, escaped, or
+                // parenthesised tag content (`[Ops "x]y"]`,
+                // `[Ops \] Team]`, `[Ops (x]y)]`) is tag data
+                // under that reading, while an unbalanced
+                // quote in a tag (`[Ops "x]`) only balances
+                // if quotes there are plain tag data. Try
+                // each reading; any one balancing exactly at
+                // the end strips. This only judges
+                // completeness: the entry itself keeps its
+                // closed reading either way, so a permissive
+                // reading can recover neighbours but can
+                // never make a refused entry parse.
+                let mut strip_to = None;
+                'readings: for quote_aware in [false, true] {
+                    for paren_aware in [false, true] {
+                        for escape_aware in [false, true] {
+                            let mut depth = 0i32;
+                            let mut paren_depth = 0i32;
+                            let mut in_quotes = false;
+                            let mut escaped = false;
+                            let mut group_open = None;
+                            let mut last_group = None;
+                            for (i, ch) in s.char_indices() {
+                                if in_quotes {
+                                    if escaped {
+                                        escaped = false;
+                                    } else if ch == '\\' {
+                                        escaped = true;
+                                    } else if ch == '"' {
+                                        in_quotes = false;
+                                    }
+                                    continue;
+                                }
+                                if escaped {
+                                    escaped = false;
+                                    continue;
+                                }
+                                match ch {
+                                    '\\' if escape_aware && depth > 0 => escaped = true,
+                                    '"' if depth == 0 || quote_aware => in_quotes = true,
+                                    '(' if paren_aware && depth > 0 => paren_depth += 1,
+                                    ')' if paren_aware && paren_depth > 0 => paren_depth -= 1,
+                                    '[' if paren_depth == 0 => {
+                                        if depth == 0 {
+                                            group_open = Some(i);
+                                        }
+                                        depth += 1;
+                                    }
+                                    ']' if depth > 0 && paren_depth == 0 => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            if let Some(open) = group_open.take() {
+                                                last_group = Some((open, i));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
-                            depth += 1;
-                        }
-                        ']' if depth > 0 => {
-                            depth -= 1;
-                            if depth == 0 {
-                                if let Some(open) = group_open.take() {
-                                    last_group = Some((open, i));
+                            // A bracket group directly after
+                            // '@' is a domain literal, part of
+                            // the mailbox itself, never
+                            // trailing material.
+                            if let Some((open, close)) = last_group {
+                                if close == s.len() - 1 && !s[..open].ends_with('@') {
+                                    strip_to = Some(open);
+                                    break 'readings;
                                 }
                             }
                         }
-                        _ => {}
                     }
                 }
-                match last_group {
-                    // A bracket group directly after '@' is a
-                    // domain literal, part of the mailbox
-                    // itself, never trailing material.
-                    Some((open, close)) if close == s.len() - 1 && !s[..open].ends_with('@') => {
-                        s = &s[..open]
-                    }
-                    _ => break,
+                match strip_to {
+                    Some(open) => s = &s[..open],
+                    None => break,
                 }
             } else if s.ends_with('"') {
                 let mut depth = 0i32;
@@ -940,11 +972,36 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             return true;
         }
         let stripped = strip_trailing_constructs(cur);
-        Address::parse(stripped).is_some()
+        if Address::parse(stripped).is_some()
             || stripped
                 .split([' ', '\t'])
                 .rfind(|token| !token.is_empty())
                 .is_some_and(is_valid_email)
+        {
+            return true;
+        }
+        // A bracket inside quoted tag content closes the
+        // tag early in the scanner (`[Ops "x]y"]`: the ']'
+        // pops the tag, so the closing '"' then opens a
+        // quoted string), so the construct that never
+        // closes can start before the trailing material
+        // does. Completeness still holds if cutting at a
+        // trailing '[' or '"' leaves a complete entry and
+        // the cut material carries no separator or angle
+        // bracket that would make it another entry. As
+        // above, this only records a resync point: the
+        // entry itself keeps its closed reading.
+        cur.char_indices()
+            .filter(|(_, ch)| *ch == '[' || *ch == '"')
+            .any(|(i, _)| {
+                let (prefix, suffix) = cur.split_at(i);
+                !suffix.contains([',', ';', '<', '>'])
+                    && (Address::parse(prefix).is_some()
+                        || prefix
+                            .split([' ', '\t'])
+                            .rfind(|token| !token.is_empty())
+                            .is_some_and(is_valid_email))
+            })
     }
     for ch in raw.chars() {
         if let Some((_, _, _, tail)) = &mut resync {
@@ -12232,6 +12289,105 @@ mod address_list_corpus_912_tests {
         // survive and the broken entry stays refused.
         let trailing = ["[EXTERNAL]", "\"tag\"", "[EXTERNAL] \"tag\""];
         let mut state: u64 = 0x9120_2026_1841;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let tag = trailing[(next() % trailing.len() as u64) as usize];
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str(&format!("maya@example.com {tag} (note"));
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: a closed trailing display tag
+    /// whose quoted, escaped, or parenthesised content
+    /// contains a bracket character is still closed trailing
+    /// material after a complete bare mailbox, so an
+    /// unterminated comment/quote opened after it must resync
+    /// and keep its neighbours, exactly as after a plain tag.
+    /// The broken entry keeps its closed reading (refused);
+    /// with no complete mailbox before the tag, the
+    /// unterminated tail stays untrusted.
+    #[test]
+    fn issue912_trailing_tag_with_bracket_content_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // ']' inside quotes / parens / an escape in the tag.
+            (
+                "maya@example.com [Ops \"x]y\"] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops (x]y)] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r"maya@example.com [Ops \] Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Same tag, then an unterminated quote instead.
+            (
+                "maya@example.com [Ops \"x]y\"] \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Bracket content in a tag after other trailing
+            // material, and before other trailing material.
+            (
+                "maya@example.com \"tag\" [Ops \"x]y\"] (note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops \"x]y\"] \"tag\" (note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // '[' inside quotes in the tag: already resyncs
+            // via the tag path, pinned so it stays that way.
+            (
+                "maya@example.com [Ops \"x[y\"] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // An unbalanced quote in the tag still counts as
+            // closed trailing material, as before.
+            (
+                "maya@example.com [Ops \"x] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No complete mailbox before the tag: untrusted.
+            ("Maya [Ops \"x]y\"] (tag, sam@example.com", &[]),
+            ("[Ops \"x]y\"] (tag, sam@example.com", &[]),
+            // Closed comment data after such a tag is never
+            // extracted.
+            (
+                "maya@example.com [Ops \"x]y\"] (see sam@example.com, lee@example.com), bob@example.com",
+                &["bob@example.com"],
+            ),
+            // No separator inside the unterminated tail:
+            // dropped whole.
+            ("maya@example.com [Ops \"x]y\"] (tag", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: whichever bracket-bearing tag
+        // follows the mailbox, the entries after the
+        // separator inside the unterminated comment survive
+        // and the broken entry stays refused.
+        let trailing = ["[Ops \"x]y\"]", "[Ops (x]y)]", r"[Ops \] Team]"];
+        let mut state: u64 = 0x9120_2026_1911;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;
