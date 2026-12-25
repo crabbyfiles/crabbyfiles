@@ -1001,6 +1001,23 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         {
             return true;
         }
+        // A complete mailbox after '<' whose '>' has not
+        // arrived yet (`Maya <maya@example.com`, also with a
+        // closed trailing tag stripped above) is complete
+        // enough for a resync point: a comment/quote/tag
+        // opening now is trailing material inside a broken
+        // angle-addr, not part of the mailbox, so an
+        // unterminated tail must not swallow the neighbours
+        // after its first separator. The broken entry itself
+        // still keeps its closed reading (refused: the '>'
+        // never came); only neighbours are recovered. An
+        // incomplete mailbox after '<' earns no resync.
+        if stripped
+            .rsplit_once('<')
+            .is_some_and(|(_, mailbox)| is_valid_email(mailbox.trim_matches([' ', '\t'])))
+        {
+            return true;
+        }
         // A bracket inside quoted tag content closes the
         // tag early in the scanner (`[Ops "x]y"]`: the ']'
         // pops the tag, so the closing '"' then opens a
