@@ -128,10 +128,7 @@ mod tests {
         nonempty.extend(chunk(b"IEND", b"junk"));
         assert_decodes("png nonempty iend", &nonempty);
 
-        assert_refused(
-            "png duplicate ihdr",
-            &png(vec![ihdr(1, 1, 8, 6)], vec![]),
-        );
+        assert_refused("png duplicate ihdr", &png(vec![ihdr(1, 1, 8, 6)], vec![]));
         assert_refused(
             "png unknown critical",
             &png(vec![chunk(b"ABCD", b"xy")], vec![]),
@@ -168,10 +165,7 @@ mod tests {
         assert_exempt(
             "png duplicate iccp",
             &png(
-                vec![
-                    chunk(b"iCCP", b"a\0\0junk"),
-                    chunk(b"iCCP", b"b\0\0junk"),
-                ],
+                vec![chunk(b"iCCP", b"a\0\0junk"), chunk(b"iCCP", b"b\0\0junk")],
                 vec![],
             ),
         );
@@ -267,10 +261,7 @@ mod tests {
             "png duplicate plte",
             &png_ct(
                 3,
-                vec![
-                    chunk(b"PLTE", &[255, 0, 0]),
-                    chunk(b"PLTE", &[0, 255, 0]),
-                ],
+                vec![chunk(b"PLTE", &[255, 0, 0]), chunk(b"PLTE", &[0, 255, 0])],
                 vec![],
             ),
         );
@@ -470,10 +461,7 @@ mod tests {
         );
         assert_exempt(
             "png exif after idat",
-            &png(
-                vec![],
-                vec![chunk(b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0")],
-            ),
+            &png(vec![], vec![chunk(b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0")]),
         );
         assert_exempt(
             "png duplicate exif",
@@ -504,10 +492,7 @@ mod tests {
         assert_exempt(
             "png xmp bad packet",
             &png(
-                vec![chunk(
-                    b"iTXt",
-                    b"XML:com.adobe.xmp\0\0\0\0\0not xml at all",
-                )],
+                vec![chunk(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0not xml at all")],
                 vec![],
             ),
         );
