@@ -422,8 +422,11 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// U+24B6..=U+24E9, squared capitals U+1F130..=U+1F149,
 /// squared/enclosed Latin abbreviations
 /// (U+1F12B..=U+1F12E, U+1F14A..=U+1F14F,
-/// U+1F16A..=U+1F16C, U+1F190) and the partnership sign
-/// U+3250, expanding to one-to-three ASCII letters,
+/// U+1F16A..=U+1F16C, U+1F190), the partnership sign
+/// U+3250, and the CJK-block enclosed/square Latin
+/// abbreviations (U+32CC..=U+32CF, U+3371..=U+337A;
+/// the dm2/dm3 forms expand to letters plus a digit),
+/// expanding to one-to-three ASCII letters,
 /// superscript/subscript digits and the ASCII letters of
 /// that block), and the mathematical alphanumeric
 /// letters/digits (U+1D400..=U+1D7FF bold/italic/script/
@@ -547,6 +550,25 @@ fn decode_host_spelling(host: &str) -> Option<String> {
                 mapped.push_str(SQUARED_M[(c as u32 - 0x1f16a) as usize]);
             }
             '\u{1f190}' => mapped.push_str("dj"),
+            // Enclosed/square Latin abbreviations in the
+            // CJK blocks: U+32CC..=U+32CF (Hg, erg, eV,
+            // LTD; neighbours U+32CB month sign and
+            // U+32D0 circled katakana map to non-ASCII)
+            // and the square unit abbreviations
+            // U+3371..=U+337A (hPa, da, AU, bar, oV, pc,
+            // dm, dm2, dm3, IU; neighbours U+3370 and
+            // U+337B map to non-ASCII and stay unmapped).
+            // Case kept, callers lowercase.
+            '\u{32cc}'..='\u{32cf}' => {
+                const CJK_ENCLOSED_ABBREV: [&str; 4] = ["Hg", "erg", "eV", "LTD"];
+                mapped.push_str(CJK_ENCLOSED_ABBREV[(c as u32 - 0x32cc) as usize]);
+            }
+            '\u{3371}'..='\u{337a}' => {
+                const SQUARE_UNIT_ABBREV: [&str; 10] = [
+                    "hPa", "da", "AU", "bar", "oV", "pc", "dm", "dm2", "dm3", "IU",
+                ];
+                mapped.push_str(SQUARE_UNIT_ABBREV[(c as u32 - 0x3371) as usize]);
+            }
             // Superscript digits (1/2/3 live in Latin-1).
             '\u{2070}' => mapped.push('0'),
             '\u{b9}' => mapped.push('1'),
@@ -3053,6 +3075,76 @@ mod tests {
         ] {
             let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
             assert_eq!(u.host, host, "{raw}");
+        }
+    }
+
+    #[test]
+    fn cjk_square_abbreviation_host_spellings_canonicalize() {
+        // The enclosed/square Latin abbreviations in the
+        // CJK blocks -- U+32CC..=U+32CF (Hg, erg, eV,
+        // LTD) and the square unit abbreviations
+        // U+3371..=U+337A (hPa, da, AU, bar, oV, pc, dm,
+        // dm2, dm3, IU) -- expand to plain ASCII in UTS46
+        // domain-to-ASCII, like the squared abbreviations
+        // above, so they are the same host as the ASCII
+        // spelling, never a distinct origin. (Verified
+        // against Node v24's WHATWG URL parser, codepoint
+        // by codepoint: all fourteen expand lowercased,
+        // plain and percent-encoded, including as the
+        // TLD; neighbours U+32CB, U+32D0, U+3370 and
+        // U+337B map to non-ASCII there and stay unmapped
+        // here.)
+        for (cp, expansion) in [
+            (0x32cc, "hg"),
+            (0x32cd, "erg"),
+            (0x32ce, "ev"),
+            (0x32cf, "ltd"),
+            (0x3371, "hpa"),
+            (0x3372, "da"),
+            (0x3373, "au"),
+            (0x3374, "bar"),
+            (0x3375, "ov"),
+            (0x3376, "pc"),
+            (0x3377, "dm"),
+            (0x3378, "dm2"),
+            (0x3379, "dm3"),
+            (0x337a, "iu"),
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{expansion}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+            // Embedded in a label and as the TLD (the
+            // dm2/dm3 labels are not all-digit, so no
+            // ends-in-a-number refusal).
+            let raw = format!("https://x{c}y.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{expansion}y.example.com"), "{raw}");
+            let raw = format!("https://example.{c}/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("example.{expansion}"), "{raw}");
+        }
+        // Percent-encoded UTF-8 decodes, then maps
+        // (U+32CC, U+3371, U+3378).
+        for (raw, host) in [
+            ("https://%e3%8b%8c.example.com/a", "hg.example.com"),
+            ("https://%e3%8d%b1.example.com/a", "hpa.example.com"),
+            ("https://%e3%8d%b8.example.com/a", "dm2.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+        // Neighbours mapping to non-ASCII stay unmapped,
+        // never expanded: they are symbols the label
+        // rules refuse, as Node keeps them distinct
+        // (punycode) hosts.
+        for cp in [0x32cb, 0x32d0, 0x3370, 0x337b] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(
+                parse_absolute(&format!("https://a{c}b.example.com/a")).is_none(),
+                "U+{cp:04X}"
+            );
         }
     }
 
