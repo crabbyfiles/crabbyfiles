@@ -107,14 +107,24 @@ impl ConfigValue {
         // kind_label) are the same framing token spelled out.
         match kind.to_ascii_lowercase().as_str() {
             // str:/list: are exact to end of line; num:/bool:
-            // have no whitespace-bearing form, so hand-edited
-            // space around the scalar payload (`num: 5`,
-            // `bool:\ttrue`) is framing and stays tolerated
-            // there. Whitespace inside the payload still
-            // fails the parse/match below.
+            // have no whitespace- or `#`-bearing form, so
+            // hand-edited space around the scalar payload
+            // (`num: 5`, `bool:\ttrue`) and a
+            // whitespace-separated inline comment after it
+            // (`num:5 # size`) are framing and stay tolerated
+            // there. Whitespace or bare junk inside the
+            // payload still fails the parse/match below.
             "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
-            "num" | "number" => rest.trim().parse().ok().map(ConfigValue::Number),
-            "bool" | "boolean" => match rest.trim().to_ascii_lowercase().as_str() {
+            "num" | "number" => strip_scalar_comment(rest)
+                .trim()
+                .parse()
+                .ok()
+                .map(ConfigValue::Number),
+            "bool" | "boolean" => match strip_scalar_comment(rest)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "true" => Some(ConfigValue::Bool(true)),
                 "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
@@ -472,6 +482,22 @@ fn config_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split(['\n', '\r'])
 }
 
+/// Drop a whitespace-separated inline `#` comment after a
+/// scalar (num:/bool:/wrapper) payload. Only a `#` preceded
+/// by a space or tab starts the comment: a glued
+/// `num:5#note` stays corrupt, and an empty payload before
+/// the comment (`num: # note`) still fails its parse.
+/// Never applied to str:/list:, where `#` is data.
+fn strip_scalar_comment(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t') {
+            return &rest[..i];
+        }
+    }
+    rest
+}
+
 fn esc(s: &str) -> String {
     s.replace('%', "%25")
         .replace('|', "%7C")
@@ -563,7 +589,11 @@ impl ConfigEditorSettings {
                 // and copying that format onto it must not
                 // flip the pref either.
                 Some(("config_editor.show_protected", v)) => {
-                    let v = v.trim();
+                    // Same inline-comment framing as the
+                    // scalar kinds in ConfigValue::from_text,
+                    // or an annotated wrapper line flips the
+                    // pref back to its default.
+                    let v = strip_scalar_comment(v.trim()).trim_end();
                     let lower = v.to_ascii_lowercase();
                     let bool_text = ["bool:", "boolean:"]
                         .iter()
@@ -1291,6 +1321,94 @@ mod tests {
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(skipped, 6);
+    }
+
+    #[test]
+    fn chief2111_scalar_inline_comment_round_trip() {
+        // Full-line `#` comments are uncounted framing, and
+        // scalar payloads already tolerate hand-edited space
+        // around them because num:/bool: have no
+        // whitespace-bearing form. The same hand editor
+        // annotating a line inline (`num:5 # size`) still
+        // counted corrupt and the setting was lost — on the
+        // wrapper line, silently flipping the pref back to
+        // its default. A whitespace-separated `#` after a
+        // scalar payload is unambiguous framing: the payload
+        // can never contain `#`, while str:/list: data after
+        // the colon stays byte-exact below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false # keep system hidden\n\
+             ui.size=num:5 # size\n\
+             ui.offset=number: -3\t# offset\n\
+             ui.glass=bool:true # glass on\n\
+             ui.muted=boolean:False # muted\n\
+             ui.theme=str:dark # not a comment\n\
+             ui.recent=list:a|b # also data",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "inline-comment lines counted corrupt");
+        assert!(!settings.show_protected, "wrapper pref lost to comment");
+        assert_eq!(settings.tree.get("ui.size"), Some(&ConfigValue::Number(5)));
+        assert_eq!(
+            settings.tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-3))
+        );
+        assert_eq!(
+            settings.tree.get("ui.glass"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            settings.tree.get("ui.muted"),
+            Some(&ConfigValue::Bool(false))
+        );
+        assert_eq!(
+            settings.tree.get("ui.theme"),
+            Some(&ConfigValue::Str("dark # not a comment".into())),
+            "str: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["a".into(), "b # also data".into()])),
+            "list: payload must stay exact"
+        );
+        // The wrapper kind-prefixed form takes a comment too,
+        // and a duplicate wrapper line still counts.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=bool:false # hidden\n\
+             config_editor.show_protected=true # duplicate",
+        )
+        .unwrap();
+        assert!(!settings.show_protected, "duplicate wrapper flipped pref");
+        assert_eq!(skipped, 1);
+        // Comment tolerance must not become a bypass: an
+        // inline-comment duplicate still counts (first wins),
+        // protected/reserved lines still refuse, a comment
+        // fabricates no following key, and payloads that are
+        // empty, glued to the `#`, or followed by bare junk
+        // stay corrupt as pinned before.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.size=num:5 # size\n\
+             ui.size=num:9 # duplicate\n\
+             system.version=num:1 # protected\n\
+             config_editor.show_protected.x=bool:true # reserved\n\
+             ui.a=num:5 # ui.glass=bool:true\n\
+             ui.b=num: # empty\n\
+             ui.c=num:5#glued\n\
+             ui.d=bool:true#glued\n\
+             ui.e=num:5 junk\n\
+             ui.f=bool:tr ue # split",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.size"),
+            Some(&ConfigValue::Number(5)),
+            "inline-comment duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("ui.a"), Some(&ConfigValue::Number(5)));
+        assert_eq!(tree.get("ui.glass"), None, "comment fabricated a key");
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 2);
+        assert_eq!(skipped, 8);
     }
 
     #[test]
