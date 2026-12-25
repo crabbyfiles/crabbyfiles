@@ -828,18 +828,52 @@ pub struct AttrPatch {
 
 impl AttrPatch {
     pub fn apply_to(&self, base: Attrs) -> Attrs {
+        // Exclusive pairs (proof32): blink/rapid and
+        // framed/encircled are one rendition slot each.
+        // A patch setting one side true clears the
+        // sibling (base included), so the later layer is
+        // what renders; both true canonicalises like
+        // rendering (rapid/encircled win).
+        let (mut blink, rapid_blink) = if self.rapid_blink == Some(true) {
+            (false, true)
+        } else if self.blink == Some(true) {
+            (true, false)
+        } else {
+            (
+                self.blink.unwrap_or(base.blink),
+                self.rapid_blink.unwrap_or(base.rapid_blink),
+            )
+        };
+        let (mut framed, encircled) = if self.encircled == Some(true) {
+            (false, true)
+        } else if self.framed == Some(true) {
+            (true, false)
+        } else {
+            (
+                self.framed.unwrap_or(base.framed),
+                self.encircled.unwrap_or(base.encircled),
+            )
+        };
+        // A forged both-true base canonicalises like
+        // rendering rather than surviving the patch.
+        if rapid_blink {
+            blink = false;
+        }
+        if encircled {
+            framed = false;
+        }
         Attrs {
             bold: self.bold.unwrap_or(base.bold),
             dim: self.dim.unwrap_or(base.dim),
             italic: self.italic.unwrap_or(base.italic),
             underline: self.underline.unwrap_or(base.underline),
-            blink: self.blink.unwrap_or(base.blink),
-            rapid_blink: self.rapid_blink.unwrap_or(base.rapid_blink),
+            blink,
+            rapid_blink,
             reverse: self.reverse.unwrap_or(base.reverse),
             hidden: self.hidden.unwrap_or(base.hidden),
             strike: self.strike.unwrap_or(base.strike),
-            framed: self.framed.unwrap_or(base.framed),
-            encircled: self.encircled.unwrap_or(base.encircled),
+            framed,
+            encircled,
             overline: self.overline.unwrap_or(base.overline),
             fg: self.fg.unwrap_or(base.fg),
             bg: self.bg.unwrap_or(base.bg),
@@ -850,18 +884,43 @@ impl AttrPatch {
 
     /// Patch that applies `self` then `next` (next wins per field).
     pub fn compose(self, next: AttrPatch) -> AttrPatch {
+        // Exclusive pairs compose as one slot (proof32):
+        // `next` setting one side true forces the sibling
+        // Some(false) (a base may carry it), instead of
+        // leaving both true for canonical rendering to
+        // silently drop the later layer.
+        let (blink, rapid_blink) = if next.rapid_blink == Some(true) {
+            (Some(false), Some(true))
+        } else if next.blink == Some(true) {
+            (Some(true), Some(false))
+        } else {
+            (
+                next.blink.or(self.blink),
+                next.rapid_blink.or(self.rapid_blink),
+            )
+        };
+        let (framed, encircled) = if next.encircled == Some(true) {
+            (Some(false), Some(true))
+        } else if next.framed == Some(true) {
+            (Some(true), Some(false))
+        } else {
+            (
+                next.framed.or(self.framed),
+                next.encircled.or(self.encircled),
+            )
+        };
         AttrPatch {
             bold: next.bold.or(self.bold),
             dim: next.dim.or(self.dim),
             italic: next.italic.or(self.italic),
             underline: next.underline.or(self.underline),
-            blink: next.blink.or(self.blink),
-            rapid_blink: next.rapid_blink.or(self.rapid_blink),
+            blink,
+            rapid_blink,
             reverse: next.reverse.or(self.reverse),
             hidden: next.hidden.or(self.hidden),
             strike: next.strike.or(self.strike),
-            framed: next.framed.or(self.framed),
-            encircled: next.encircled.or(self.encircled),
+            framed,
+            encircled,
             overline: next.overline.or(self.overline),
             fg: next.fg.or(self.fg),
             bg: next.bg.or(self.bg),

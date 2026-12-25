@@ -334,6 +334,20 @@ impl BidiReport {
         if self.max_depth > MAX_EMBEDDING_DEPTH {
             return false;
         }
+        // Counter consistency (proof32): isolates are a
+        // subset of explicit controls and each needs an
+        // opener plus a PDI; explicit controls are chars;
+        // depth needs openers and, to be finding-free,
+        // closers; a lone explicit control with no
+        // isolate is an unmatched embedding/terminator.
+        // None of these shapes is producible by analyze.
+        if self.isolates > self.explicit_controls / 2
+            || self.explicit_controls > self.chars
+            || (self.max_depth > 0 && self.explicit_controls <= self.max_depth)
+            || (self.isolates == 0 && self.explicit_controls % 2 == 1)
+        {
+            return false;
+        }
         self.worst_severity()
             .map(|s| s == Severity::Info)
             .unwrap_or(true)

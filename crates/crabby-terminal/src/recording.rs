@@ -1121,9 +1121,22 @@ fn parse_header(line: &str) -> Result<(CastHeader, (bool, usize, usize, bool)), 
         // cap (proof31): capping the declared count at
         // MAX_EVENTS made our own export unparseable.
         declared_count("crabby_dropped_events", 1_000_000_000_000)?,
-        declared_count("crabby_pending_bytes", MAX_RECORDING_BYTES as i64)?,
+        // The held tail is capped at 8192 by the
+        // producer (proof32): a larger declared tail is
+        // a state no Recorder exports.
+        declared_count("crabby_pending_bytes", 8192)?,
         declared_bool("crabby_pending_clipboard_drop")?,
     );
+    // Export invariants (proof32): clipboard-drop folds
+    // into truncated on export, and dropping carries no
+    // held tail. Either shape alone read as a complete
+    // cast while output was being discarded.
+    if declared.3 && !declared.0 {
+        return Err("header crabby_pending_clipboard_drop without truncation".to_string());
+    }
+    if declared.3 && declared.2 > 0 {
+        return Err("header crabby_pending_bytes while clipboard-dropping".to_string());
+    }
     // Env is intentionally not imported: replay does not need
     // the recorder's environment, and echoing it back into a
     // UI invites leaking whatever the file contains.

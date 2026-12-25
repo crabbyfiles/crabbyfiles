@@ -674,16 +674,31 @@ pub fn summary(plan: &PacingPlan) -> String {
         .map(|f| f.events.min(MAX_EVENTS))
         .sum::<usize>()
         .min(MAX_EVENTS);
+    // An honest frame can reach 2*MAX_EVENT_BYTES-1
+    // (pending just under the sanitized frame cap plus
+    // one max-size event); capping at MAX_EVENT_BYTES
+    // silently shaved bytes off honest plans (proof32).
+    let frame_byte_cap = 2 * MAX_EVENT_BYTES - 1;
     let bytes: usize = frames
         .iter()
-        .map(|f| f.bytes.min(MAX_EVENT_BYTES))
+        .map(|f| f.bytes.min(frame_byte_cap))
         .fold(0usize, usize::saturating_add)
-        .min(MAX_EVENTS.saturating_mul(MAX_EVENT_BYTES));
+        .min(MAX_EVENTS.saturating_mul(frame_byte_cap));
     let immediate = frames
         .iter()
         .filter(|f| f.reason == FlushReason::ImmediateEcho)
         .count();
-    let worst = frames.iter().map(|f| f.max_latency_ms).max().unwrap_or(0);
+    // Honest frame latency is bounded by the sanitized
+    // max_latency_ms cap; a forged u64::MAX was echoed
+    // as exact (proof32).
+    let worst = frames
+        .iter()
+        .map(|f| f.max_latency_ms.min(10_000))
+        .max()
+        .unwrap_or(0);
+    let forged_frames = frames
+        .iter()
+        .any(|f| f.bytes > frame_byte_cap || f.events > MAX_EVENTS || f.max_latency_ms > 10_000);
     format!(
         "pacing plan: {} event(s), {} byte(s) -> {} frame(s) ({} immediate), worst latency {} ms, coalescing {} permille{}",
         events,
@@ -696,7 +711,7 @@ pub fn summary(plan: &PacingPlan) -> String {
         // whether or not the forged flag says so
         // (proof31): the summary sliced them away while
         // claiming a complete trace.
-        if plan.truncated || plan.frames.len() > MAX_EVENTS {
+        if plan.truncated || plan.frames.len() > MAX_EVENTS || forged_frames {
             ", trace truncated"
         } else {
             ""

@@ -192,11 +192,18 @@ impl Announcer {
         }
         self.prune_expired(now_ms);
         // Coalesce into a pending identical announcement.
-        for pending in self.queue.iter_mut() {
-            if pending.category == category
-                && pending.text == text
-                && (0..COALESCE_WINDOW_MS as i128).contains(&age_ms(now_ms, pending.created_ms))
+        for idx in 0..self.queue.len() {
+            if self.queue[idx].category == category
+                && self.queue[idx].text == text
+                && (0..COALESCE_WINDOW_MS as i128)
+                    .contains(&age_ms(now_ms, self.queue[idx].created_ms))
             {
+                // Queue position tracks last activity
+                // (proof32): refreshing the timestamp in
+                // place left next()/eviction ordering by
+                // first arrival, so a just-upgraded entry
+                // jumped assertive items queued before it.
+                let mut pending = self.queue.remove(idx).expect("index in range");
                 pending.repeat_count = pending.repeat_count.saturating_add(1);
                 // Refresh the timestamp (proof31): the
                 // coalesce window and expiry run from the
@@ -211,6 +218,7 @@ impl Announcer {
                 if politeness > pending.politeness {
                     pending.politeness = politeness;
                 }
+                self.queue.push_back(pending);
                 self.coalesced += 1;
                 return false;
             }

@@ -323,6 +323,25 @@ fn regex_matches_reported(
         lines_dropped: lines.len().saturating_sub(MAX_SEARCH_LINES),
         ..SearchReport::default()
     };
+    // Pattern cap first, bounded (proof32): the
+    // whitespace early return below ran before
+    // Regex::new, so whitespace queries of any length
+    // bypassed the 512-char cap and trim() scanned the
+    // whole unbounded query.
+    if query
+        .chars()
+        .take(crate::regex::MAX_PATTERN_CHARS + 1)
+        .count()
+        > crate::regex::MAX_PATTERN_CHARS
+    {
+        return Err(crate::regex::RegexError {
+            message: format!(
+                "pattern longer than {} characters",
+                crate::regex::MAX_PATTERN_CHARS
+            ),
+            position: crate::regex::MAX_PATTERN_CHARS,
+        });
+    }
     // Whitespace-only queries match nothing in regex
     // mode too (proof31): the plain rule exists so a
     // find bar full of spaces does not highlight the

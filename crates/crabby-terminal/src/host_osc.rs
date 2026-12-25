@@ -370,7 +370,14 @@ impl NotificationAssembler {
         }
         match kind {
             "close" => {
-                self.pending.retain(|p| p.id != id);
+                // Only the canonical close form closes
+                // (proof32): d=0 promises more chunks and
+                // a payload is not a close; both refuse
+                // without touching pending state, like
+                // neighbouring malformed metadata.
+                if done && payload.is_empty() {
+                    self.pending.retain(|p| p.id != id);
+                }
                 return None;
             }
             "title" | "body" => {}
@@ -387,6 +394,19 @@ impl NotificationAssembler {
             // assembly: leaving it pending let a later body
             // chunk resurrect stale text (proof26).
             _ => {
+                // A non-text chunk is part of the assembly
+                // (proof32): its explicit u= counts, final
+                // or not, exactly as on a text chunk. It
+                // was dropped, so a critical alert
+                // announced on the completing icon chunk
+                // gated as normal.
+                if !id.is_empty() {
+                    if let Some(partial) = self.pending.iter_mut().find(|p| p.id == id) {
+                        if let Some(urgency) = urgency {
+                            partial.urgency = urgency;
+                        }
+                    }
+                }
                 if done && !id.is_empty() {
                     if let Some(idx) = self.pending.iter().position(|p| p.id == id) {
                         let partial = self.pending.remove(idx)?;
