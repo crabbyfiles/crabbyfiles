@@ -48801,4 +48801,496 @@ mod proof223b_tests {
             "PNG eXIf SubSec ordering agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof325_png_exif_gamma_color_space_agreement() {
+        // ColorSpace 1 states the sRGB colour space
+        // and 2 Adobe RGB, each defining a gamma of
+        // 2.2 (the sRGB transfer curve's stated
+        // approximation, Adobe RGB's exact value),
+        // and Gamma states the image's coefficient
+        // gamma, so beside either colour space a
+        // stated gamma more than a half from 2.2
+        // states a transfer curve that colour space
+        // denies. Either alone, 2.2 beside either,
+        // any gamma beside uncalibrated (0xFFFF),
+        // and a gamma exactly a half away state as
+        // before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif IFD states ColorSpace, then Gamma
+        // (its rational external after the Exif IFD).
+        let exif = |space: Option<u16>, gamma: Option<(u32, u32)>| {
+            let count = usize::from(space.is_some()) + usize::from(gamma.is_some());
+            let external = 26 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            if let Some(space) = space {
+                built.push(entry(0xA001, 3, 1, sh(space)));
+            }
+            if let Some((num, den)) = gamma {
+                built.push(entry(
+                    0xA500,
+                    5,
+                    1,
+                    ((external + rationals.len()) as u32).to_le_bytes(),
+                ));
+                rationals.extend_from_slice(&num.to_le_bytes());
+                rationals.extend_from_slice(&den.to_le_bytes());
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(1), None), "pin: sRGB ColorSpace alone"),
+            (exif(None, Some((1, 1))), "pin: linear Gamma alone"),
+            (exif(None, Some((45, 10))), "pin: steep Gamma alone"),
+            (exif(Some(1), Some((22, 10))), "pin: sRGB beside gamma 2.2"),
+            (
+                exif(Some(2), Some((22, 10))),
+                "pin: Adobe RGB beside gamma 2.2",
+            ),
+            (
+                exif(Some(1), Some((563, 256))),
+                "pin: sRGB beside gamma 563/256",
+            ),
+            (
+                exif(Some(0xFFFF), Some((1, 1))),
+                "pin: uncalibrated beside linear gamma",
+            ),
+            (
+                exif(Some(0xFFFF), Some((45, 10))),
+                "pin: uncalibrated beside steep gamma",
+            ),
+            (
+                exif(Some(1), Some((18, 10))),
+                "pin: gamma 1.8 inside the stated distance",
+            ),
+            (
+                exif(Some(1), Some((17, 10))),
+                "pin: gamma exactly a half below 2.2",
+            ),
+            (
+                exif(Some(2), Some((27, 10))),
+                "pin: gamma exactly a half above 2.2",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(1), Some((1, 1))), "sRGB beside linear gamma"),
+            (exif(Some(2), Some((1, 1))), "Adobe RGB beside linear gamma"),
+            (exif(Some(1), Some((45, 10))), "sRGB beside gamma 4.5"),
+            (exif(Some(2), Some((45, 10))), "Adobe RGB beside gamma 4.5"),
+            (
+                exif(Some(1), Some((169, 100))),
+                "gamma just past a half below 2.2",
+            ),
+            (
+                exif(Some(2), Some((271, 100))),
+                "gamma just past a half above 2.2",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Gamma ColorSpace agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof325_png_exif_focal_length_35mm_focal_plane_agreement() {
+        // FocalPlaneX/YResolution state the pixels
+        // per FocalPlaneResolutionUnit on the focal
+        // plane, so beside the pixel dimensions
+        // they state the sensor's width and height
+        // and its diagonal; FocalLengthIn35mmFilm
+        // states the focal length that gives the
+        // same view on 35mm film (a 43.27mm
+        // diagonal), so beside a stated FocalLength
+        // it states that length scaled by 43.27 over
+        // the sensor diagonal. A stated equivalent
+        // more than double, or less than half, that
+        // scaled length states a sensor the focal
+        // plane tags deny (the allowance covers the
+        // width/diagonal convention, aspect crops,
+        // and rounding). Any side alone, an unknown
+        // (zero) equivalent, no stated unit (1), and
+        // a stated digital zoom past one (which an
+        // equivalent may or may not include) state
+        // as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (FocalLength, pixel dimensions, focal
+        // plane resolutions and unit, digital zoom,
+        // 35mm equivalent), rationals external.
+        #[allow(clippy::too_many_arguments)]
+        let exif = |focal: Option<(u32, u32)>,
+                    pixel: Option<(u16, u16)>,
+                    plane: Option<((u32, u32), (u32, u32))>,
+                    unit: Option<u16>,
+                    zoom: Option<(u32, u32)>,
+                    equiv: Option<u16>| {
+            let count = usize::from(focal.is_some())
+                + 2 * usize::from(pixel.is_some())
+                + 2 * usize::from(plane.is_some())
+                + usize::from(unit.is_some())
+                + usize::from(zoom.is_some())
+                + usize::from(equiv.is_some());
+            let external = 26 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut rationals = Vec::new();
+            let rational =
+                |built: &mut Vec<Vec<u8>>, rationals: &mut Vec<u8>, tag: u16, pair: (u32, u32)| {
+                    built.push(entry(
+                        tag,
+                        5,
+                        1,
+                        ((external + rationals.len()) as u32).to_le_bytes(),
+                    ));
+                    rationals.extend_from_slice(&pair.0.to_le_bytes());
+                    rationals.extend_from_slice(&pair.1.to_le_bytes());
+                };
+            if let Some(pair) = focal {
+                rational(&mut built, &mut rationals, 0x920A, pair);
+            }
+            if let Some((width, height)) = pixel {
+                built.push(entry(0xA002, 3, 1, sh(width)));
+                built.push(entry(0xA003, 3, 1, sh(height)));
+            }
+            if let Some((x, y)) = plane {
+                rational(&mut built, &mut rationals, 0xA20E, x);
+                rational(&mut built, &mut rationals, 0xA20F, y);
+            }
+            if let Some(unit) = unit {
+                built.push(entry(0xA210, 3, 1, sh(unit)));
+            }
+            if let Some(pair) = zoom {
+                rational(&mut built, &mut rationals, 0xA404, pair);
+            }
+            if let Some(equiv) = equiv {
+                built.push(entry(0xA405, 3, 1, sh(equiv)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&rationals);
+            rgb(d)
+        };
+        // A 36x24mm sensor: 6000x4000 pixels at
+        // 500/3 pixels per millimetre (unit 4), so
+        // the equivalent states the focal length.
+        let full = (Some((6000, 4000)), Some(((500, 3), (500, 3))), Some(4));
+        let (pixel, plane, unit) = full;
+        for (png, label) in [
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(50)),
+                "pin: full-frame equivalent states the focal length",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(75)),
+                "pin: equivalent inside the stated factor",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(100)),
+                "pin: equivalent exactly double the scaled length",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(25)),
+                "pin: equivalent exactly half the scaled length",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(0)),
+                "pin: zero equivalent unknown",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, Some(1), None, Some(500)),
+                "pin: no focal plane unit stated",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, Some((4, 1)), Some(200)),
+                "pin: digital zoom beside a zoomed equivalent",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, Some((1, 1)), Some(50)),
+                "pin: digital zoom of one beside its equivalent",
+            ),
+            (
+                exif(None, pixel, plane, unit, None, Some(500)),
+                "pin: no focal length stated",
+            ),
+            (
+                exif(Some((50, 1)), None, plane, unit, None, Some(500)),
+                "pin: no pixel dimensions stated",
+            ),
+            (
+                exif(Some((50, 1)), pixel, None, unit, None, Some(500)),
+                "pin: no focal plane resolutions stated",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, None, None, Some(500)),
+                "pin: no focal plane unit tag stated",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, None),
+                "pin: no equivalent stated",
+            ),
+            // A 24x16mm sensor (250 pixels per
+            // millimetre) scales by three halves:
+            // 50mm states a 75mm equivalent.
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((250, 1), (250, 1))),
+                    unit,
+                    None,
+                    Some(75),
+                ),
+                "pin: cropped-sensor equivalent scaled by the diagonal",
+            ),
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((250, 1), (250, 1))),
+                    unit,
+                    None,
+                    Some(150),
+                ),
+                "pin: cropped-sensor equivalent exactly double",
+            ),
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((250, 1), (250, 1))),
+                    unit,
+                    None,
+                    Some(38),
+                ),
+                "pin: cropped-sensor equivalent inside the factor",
+            ),
+            // The same 36x24mm sensor in centimetres
+            // (unit 3), inches (unit 2), and
+            // micrometres (unit 5).
+            (
+                exif(
+                    Some((35, 1)),
+                    Some((3600, 2400)),
+                    Some(((100, 1), (100, 1))),
+                    Some(3),
+                    None,
+                    Some(35),
+                ),
+                "pin: centimetre focal plane unit",
+            ),
+            (
+                exif(
+                    Some((35, 1)),
+                    Some((3600, 2400)),
+                    Some(((2540, 1), (2540, 1))),
+                    Some(2),
+                    None,
+                    Some(35),
+                ),
+                "pin: inch focal plane unit",
+            ),
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((1, 6), (1, 6))),
+                    Some(5),
+                    None,
+                    Some(50),
+                ),
+                "pin: micrometre focal plane unit",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(101)),
+                "equivalent just past double the scaled length",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(24)),
+                "equivalent just past half the scaled length",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(500)),
+                "full-frame sensor beside a 500mm equivalent",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, None, Some(10)),
+                "full-frame sensor beside a 10mm equivalent",
+            ),
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((250, 1), (250, 1))),
+                    unit,
+                    None,
+                    Some(151),
+                ),
+                "cropped-sensor equivalent just past double",
+            ),
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((250, 1), (250, 1))),
+                    unit,
+                    None,
+                    Some(37),
+                ),
+                "cropped-sensor equivalent just past half",
+            ),
+            (
+                exif(
+                    Some((35, 1)),
+                    Some((3600, 2400)),
+                    Some(((100, 1), (100, 1))),
+                    Some(3),
+                    None,
+                    Some(200),
+                ),
+                "centimetre unit beside a far equivalent",
+            ),
+            (
+                exif(
+                    Some((35, 1)),
+                    Some((3600, 2400)),
+                    Some(((2540, 1), (2540, 1))),
+                    Some(2),
+                    None,
+                    Some(200),
+                ),
+                "inch unit beside a far equivalent",
+            ),
+            (
+                exif(
+                    Some((50, 1)),
+                    pixel,
+                    Some(((1, 6), (1, 6))),
+                    Some(5),
+                    None,
+                    Some(200),
+                ),
+                "micrometre unit beside a far equivalent",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, Some((1, 1)), Some(101)),
+                "digital zoom of one beside a far equivalent",
+            ),
+            (
+                exif(Some((50, 1)), pixel, plane, unit, Some((0, 1)), Some(101)),
+                "digital zoom unused beside a far equivalent",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf FocalLengthIn35mmFilm focal plane agreement cases wrong: {bad:?}"
+        );
+    }
 }
