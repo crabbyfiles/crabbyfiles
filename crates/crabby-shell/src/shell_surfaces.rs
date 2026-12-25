@@ -11889,8 +11889,7 @@ impl NetworkState {
         // load cellular stored on under airplane mode.
         if state.settings.airplane_mode && state.mobile_data_enabled {
             return Err(
-                "network state refused: mobile data cannot be on while airplane mode is on"
-                    .into(),
+                "network state refused: mobile data cannot be on while airplane mode is on".into(),
             );
         }
         // Same for the other extra field: always-on with no
