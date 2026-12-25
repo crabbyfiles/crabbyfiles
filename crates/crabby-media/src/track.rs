@@ -1481,6 +1481,14 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// image, so beside it a stated IFD0
 /// SamplesPerPixel states at least that many
 /// samples (more states an extra sample).
+/// ImageWidth/ImageLength state the main
+/// image's stored width and length and
+/// PixelXDimension/PixelYDimension its valid
+/// width and length in pixels, so a stated
+/// valid dimension past the stated stored
+/// dimension states valid pixels the stored
+/// image does not hold (a thumbnail IFD's
+/// stored dimensions state its own image).
 /// SubjectLocation and SubjectArea state the
 /// main subject's centre column and row (the
 /// one centre stated twice, so the two stated
@@ -1550,6 +1558,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // their agreement is checked after every IFD.
     let (mut main_photometric, mut components_ycbcr) = (None::<u16>, None::<bool>);
     let (mut main_samples, mut components_count) = (None::<u16>, None::<u16>);
+    // ImageWidth/ImageLength state in IFD0 and
+    // PixelXDimension/PixelYDimension in the Exif
+    // IFD, so their agreement is checked after
+    // every IFD; a thumbnail IFD's stored
+    // dimensions state its own image.
+    let (mut main_image_width, mut main_image_length) = (None::<u64>, None::<u64>);
+    let (mut exif_pixel_width, mut exif_pixel_height) = (None::<u64>, None::<u64>);
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -1997,8 +2012,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         _ => 0,
                     };
                     match tag {
-                        0x0100 => image_width = Some(stated),
-                        0x0101 => image_length = Some(stated),
+                        0x0100 => {
+                            image_width = Some(stated);
+                            if kind == Ifd::Main0 && stated > 0 {
+                                main_image_width = Some(stated);
+                            }
+                        }
+                        0x0101 => {
+                            image_length = Some(stated);
+                            if kind == Ifd::Main0 && stated > 0 {
+                                main_image_length = Some(stated);
+                            }
+                        }
                         _ => rows_per_strip = Some(stated),
                     }
                     dim(ty, n, value)
@@ -3011,8 +3036,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         };
                         if tag == 0xA002 {
                             pixel_width = stated;
+                            exif_pixel_width = stated;
                         } else {
                             pixel_height = stated;
+                            exif_pixel_height = stated;
                         }
                     }
                     dim(ty, n, value)
@@ -4482,6 +4509,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
         {
             return false;
         }
+    }
+    // ImageWidth/ImageLength state the main
+    // image's stored width and length and
+    // PixelXDimension/PixelYDimension its valid
+    // width and length in pixels, so a stated
+    // valid dimension past the stated stored
+    // dimension states valid pixels the stored
+    // image does not hold. Either alone, equal,
+    // and a valid dimension below the stored
+    // dimension (padding or a cropped valid
+    // area) state as before.
+    if exif_pixel_width
+        .zip(main_image_width)
+        .is_some_and(|(valid, stored)| valid > stored)
+        || exif_pixel_height
+            .zip(main_image_length)
+            .is_some_and(|(valid, stored)| valid > stored)
+    {
+        return false;
     }
     // ComponentsConfiguration states the primary
     // image's component colour model (1/2/3
