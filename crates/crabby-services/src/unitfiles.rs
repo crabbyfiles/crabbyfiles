@@ -203,6 +203,17 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         "signing_key",
         "encryption_key",
     ];
+    // Auth scheme words: the credential is the token after the
+    // scheme, so `Authorization: Token abc` must not redact the
+    // word `Token` and then leak `abc` as a plain argument.
+    fn auth_scheme(word: &str) -> bool {
+        let w = word
+            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+            .trim_end_matches([':', '=']);
+        ["bearer", "basic", "token", "digest"]
+            .iter()
+            .any(|s| w.eq_ignore_ascii_case(s))
+    }
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
     // A quoted credential containing spaces splits into several
@@ -235,7 +246,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
             // `Authorization: Bearer <token>`: the scheme word is
             // not the credential; keep waiting for the token.
-            if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
+            if auth_scheme(arg) {
                 out.push(arg.to_string());
             } else {
                 out.push("[redacted]".into());
@@ -246,10 +257,73 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         // `Authorization: Bearer <token>` and URL userinfo
         // (`scheme://user:pass@host`) carry credentials without a
         // key=value shape.
-        if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
+        if auth_scheme(arg) {
             out.push(arg.to_string());
             redact_next = true;
             continue;
+        }
+        // `-p` password forms (mysql-style): `-p value`,
+        // `-pvalue`, `-p=value`. `-p` is ambiguous across tools
+        // (port/profile/path), but this is display redaction:
+        // over-redacting an option value beats leaking a
+        // password. `--long` options are handled by key below.
+        if arg == "-p" {
+            out.push(arg.to_string());
+            redact_next = true;
+            continue;
+        }
+        if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
+            out.push("-p[redacted]".into());
+            continue;
+        }
+        // Scheme with the credential attached: `Bearer:abc`,
+        // `Bearer=abc`, `Token:abc` (the bare `token=`/`token:`
+        // key forms are also caught generically below).
+        {
+            let lower_arg = arg.to_ascii_lowercase();
+            let mut handled = false;
+            for scheme in ["bearer", "basic", "token", "digest"] {
+                if let Some(rest) = lower_arg.strip_prefix(scheme) {
+                    if let Some(value) = rest.strip_prefix([':', '=']) {
+                        if value.is_empty() {
+                            out.push(arg.to_string());
+                            redact_next = true;
+                        } else {
+                            out.push(format!("{}[redacted]", &arg[..scheme.len() + 1]));
+                        }
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if handled {
+                continue;
+            }
+            // Embedded Authorization header: the key is not at
+            // the arg start (`--header=Authorization:Bearer`,
+            // `{"Authorization":"Bearer`, `--header=Authorization:`),
+            // so the generic key=value check below misses it and
+            // the token after the scheme would leak. If the arg
+            // ends at the header name, an empty value, or a
+            // scheme word, the credential is the next argument;
+            // otherwise redact the value after the last separator.
+            if lower_arg.contains("authorization") {
+                let tail = arg.rsplit([':', '=']).next().unwrap_or(arg);
+                let tail_word = tail
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';' | ' ' | '\t'));
+                if tail_word.is_empty()
+                    || tail_word.eq_ignore_ascii_case("authorization")
+                    || auth_scheme(tail_word)
+                {
+                    out.push(arg.to_string());
+                    redact_next = true;
+                    continue;
+                }
+                if let Some(cut) = arg.rfind([':', '=']) {
+                    out.push(format!("{}[redacted]", &arg[..=cut]));
+                    continue;
+                }
+            }
         }
         if let Some((scheme, rest)) = arg.split_once("://") {
             if let Some((userinfo, host)) = rest.split_once('@') {
@@ -309,6 +383,13 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         };
         if let Some((k, v)) = lower.split_once('=') {
             if is_cred(k) {
+                // `--token=Bearer abc`: the value is the scheme,
+                // the credential is the next argument.
+                if auth_scheme(v) {
+                    out.push(arg.to_string());
+                    redact_next = true;
+                    continue;
+                }
                 out.push(format!(
                     "{}=[redacted]",
                     &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
@@ -327,12 +408,27 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                     }
                 }
                 continue;
+            } else if let Some((k2, v2)) = lower.split_once(':') {
+                // Embedded colon credential after a non-credential
+                // `=`: `--header=X-Api-Key:abc` must not leak just
+                // because the first separator was `=`.
+                if is_cred(k2) {
+                    if v2.is_empty() || auth_scheme(v2) {
+                        out.push(arg.to_string());
+                        redact_next = true;
+                    } else if let Some(cut) = arg.find(':') {
+                        out.push(format!("{}[redacted]", &arg[..=cut]));
+                    }
+                    continue;
+                }
             }
         } else if let Some((k, v)) = lower.split_once(':') {
             // Colon forms: `Password: value`, `--password:value`,
             // `X-Api-Key:value`, JSON `"password": "value"`.
             if is_cred(k) {
-                if v.is_empty() {
+                if v.is_empty() || auth_scheme(v) {
+                    // `auth:Token abc` / `Authorization:Bearer abc`:
+                    // scheme value, credential is the next argument.
                     redact_next = true;
                     out.push(arg.to_string());
                 } else {
@@ -798,12 +894,22 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
             // An oversized arg is blanked, not truncated: a cut
             // argv[0] must not become proc evidence, and the
             // lossy conversion must not allocate the whole arg.
-            // The cap matches the sanitize cap, so no arg is
-            // silently shortened into a different path.
+            // Identity is judged whole, never sanitize-repaired:
+            // `/usr/sbin/ss\u{200b}hd` or a control-suffixed
+            // argv[0] must not be cleaned into a matching path,
+            // and invalid UTF-8 is not lossy-repaired either.
             if p.len() > 512 {
-                String::new()
-            } else {
-                sanitize_text(&String::from_utf8_lossy(p), 512)
+                return String::new();
+            }
+            match std::str::from_utf8(p) {
+                Ok(s)
+                    if !s
+                        .chars()
+                        .any(|c| c.is_control() || crate::bundle::is_format_char(c)) =>
+                {
+                    s.to_string()
+                }
+                _ => String::new(),
             }
         })
         .collect()
@@ -813,15 +919,39 @@ fn basename(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
 
+/// Only a runnable `.service` unit (not a socket/timer/path,
+/// not a bare template) can be marked Running from /proc
+/// evidence: a timer whose file carries an ExecStart= line is
+/// not a running process.
+fn proc_evidence_eligible(u: &UnitFile) -> bool {
+    crate::units::parse_unit_name(&u.id)
+        .is_ok_and(|n| n.kind == crate::units::UnitKind::Service && !n.is_template)
+}
+
+fn clean_binary_path(bin: &str) -> bool {
+    bin.starts_with('/')
+        && bin.len() <= 512
+        && !basename(bin).is_empty()
+        && !bin
+            .chars()
+            .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+}
+
 /// Apply /proc evidence: a service is marked Running with a main PID
 /// only when exactly one process's argv[0] basename equals the
 /// ExecStart binary basename and no other unit claims the same
 /// binary. Ambiguity leaves state Unknown — never a guess.
+/// An over-cap process list is not truncated into a uniqueness
+/// proof: past the cap, a duplicate may be hiding, so nothing
+/// is marked.
 pub fn apply_proc_evidence(
     services: &mut [Service],
     units: &[UnitFile],
     procs: &[(u32, Vec<String>)],
 ) -> usize {
+    if procs.len() > 8192 {
+        return 0;
+    }
     // Linear maps, not per-service scans of units/procs (quadratic
     // on a full unit set). Duplicate service ids: only the first
     // is marked, so one PID is never claimed by two rows.
@@ -834,20 +964,28 @@ pub fn apply_proc_evidence(
             continue;
         }
         unit_by_id.insert(u.id.as_str(), u);
-        if u.masked {
+        if u.masked || !proc_evidence_eligible(u) {
             continue;
         }
         if let Some(bin) = u.exec_start.split_whitespace().next() {
             // systemd ExecStart binaries are absolute paths; a
             // relative name is not runnable evidence.
-            if bin.starts_with('/') && !basename(bin).is_empty() {
+            if clean_binary_path(bin) {
                 *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
             }
         }
     }
-    // basename -> distinct (pid, argv0) evidence.
+    // basename -> distinct (pid, argv0) evidence. No per-basename
+    // cap: capping the hit list could hide the second compatible
+    // process and mint Running on a truncated uniqueness proof
+    // (the whole list is already capped above).
     let mut proc_hits: HashMap<String, Vec<(u32, String)>> = HashMap::new();
-    for (pid, argv) in procs.iter().take(8192) {
+    // Basenames whose uniqueness is unproven: a spoofed argv0
+    // that would sanitize-repair into the basename, or one pid
+    // reported with two different argv0s.
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut argv0_by_pid: HashMap<u32, &str> = HashMap::new();
+    for (pid, argv) in procs {
         // PID 0 is the kernel/idle, never a service main pid.
         if *pid == 0 {
             continue;
@@ -856,11 +994,34 @@ pub fn apply_proc_evidence(
             if basename(a).is_empty() {
                 continue;
             }
-            let hits = proc_hits.entry(basename(a).to_string()).or_default();
-            // Duplicate evidence for the same pid is one process.
-            if hits.len() < 64 && !hits.iter().any(|(p, _)| p == pid) {
-                hits.push((*pid, a.clone()));
+            if a.chars()
+                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+            {
+                // Never sanitize-repair argv0 into a match; and
+                // if the repaired form claims a unit's binary,
+                // that binary's uniqueness is unproven.
+                let repaired = sanitize_text(a, 512);
+                if binary_owners.contains_key(basename(&repaired)) {
+                    ambiguous.insert(basename(&repaired).to_string());
+                }
+                continue;
             }
+            match argv0_by_pid.get(pid) {
+                // Duplicate evidence for the same pid is one process.
+                Some(prev) if *prev == a.as_str() => continue,
+                Some(prev) => {
+                    ambiguous.insert(basename(prev).to_string());
+                    ambiguous.insert(basename(a).to_string());
+                    continue;
+                }
+                None => {
+                    argv0_by_pid.insert(*pid, a.as_str());
+                }
+            }
+            proc_hits
+                .entry(basename(a).to_string())
+                .or_default()
+                .push((*pid, a.clone()));
         }
     }
     let mut matched = 0;
@@ -877,15 +1038,15 @@ pub fn apply_proc_evidence(
         let Some(u) = unit_by_id.get(svc.id.as_str()) else {
             continue;
         };
-        if u.masked {
+        if u.masked || !proc_evidence_eligible(u) {
             continue;
         }
         let Some(bin) = u.exec_start.split_whitespace().next() else {
             continue;
         };
         let base = basename(bin);
-        if !bin.starts_with('/')
-            || base.is_empty()
+        if !clean_binary_path(bin)
+            || ambiguous.contains(base)
             || binary_owners.get(base).copied().unwrap_or(0) != 1
         {
             continue;
@@ -923,30 +1084,90 @@ fn proc_pid_from_name(name: &str) -> Option<u32> {
 }
 
 pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
+    read_proc_cmdlines_in(Path::new("/proc"))
+}
+
+/// Scan a procfs root. Uniqueness is the whole point of this
+/// evidence, so an incomplete scan proves nothing and returns
+/// no evidence at all (rather than a truncated list that
+/// `apply_proc_evidence` would mint Running from): any cap
+/// exceeded (entries, pids, per-file or total bytes), any
+/// unreadable cmdline, a cmdline not NUL-terminated (truncated
+/// read), or an argv0 that is oversized / not clean UTF-8
+/// identity text makes the scan incomplete. The one exception
+/// is `NotFound`: the process exited between listing and
+/// opening, so it is not a running duplicate. An empty cmdline
+/// is a kernel thread / zombie — proven non-evidence, skipped.
+fn read_proc_cmdlines_in(dir: &Path) -> Vec<(u32, Vec<String>)> {
+    const MAX_ENTRIES: usize = 32_768;
+    const MAX_PIDS: usize = 8192;
+    const MAX_CMDLINE_BYTES: usize = 64 * 1024;
     // Total byte budget across all cmdlines, not just per-file.
     const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut scanned = 0usize;
+    let mut pids = 0usize;
     let mut total = 0usize;
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("/proc") {
-        for e in rd.flatten().take(8192) {
-            if total >= MAX_TOTAL_BYTES {
-                break;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(pid) = proc_pid_from_name(&name) {
-                use std::io::Read;
-                let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
-                    let mut b = Vec::new();
-                    f.by_ref().take(64 * 1024).read_to_end(&mut b).map(|_| b)
-                });
-                if let Ok(bytes) = bytes {
-                    total = total.saturating_add(bytes.len());
-                    let argv = parse_proc_cmdline(&bytes);
-                    if !argv.is_empty() {
-                        out.push((pid, argv));
-                    }
-                }
-            }
+    for entry in rd {
+        scanned += 1;
+        if scanned > MAX_ENTRIES {
+            return Vec::new();
+        }
+        let Ok(e) = entry else {
+            return Vec::new();
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = proc_pid_from_name(&name) else {
+            continue;
+        };
+        pids += 1;
+        if pids > MAX_PIDS {
+            return Vec::new();
+        }
+        use std::io::Read;
+        let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
+            let mut b = Vec::new();
+            f.by_ref()
+                .take((MAX_CMDLINE_BYTES + 1) as u64)
+                .read_to_end(&mut b)
+                .map(|_| b)
+        });
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Vec::new(),
+        };
+        if bytes.len() > MAX_CMDLINE_BYTES {
+            return Vec::new();
+        }
+        total = total.saturating_add(bytes.len());
+        if total > MAX_TOTAL_BYTES {
+            return Vec::new();
+        }
+        if bytes.is_empty() {
+            continue; // kernel thread / zombie: no argv0 evidence
+        }
+        if bytes.last() != Some(&0) || bytes.first() == Some(&0) {
+            // Not NUL-terminated (truncated) or an empty argv0:
+            // this process's identity is unproven.
+            return Vec::new();
+        }
+        let argv0_raw = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+        if argv0_raw.len() > 512
+            || std::str::from_utf8(argv0_raw).is_err()
+            || std::str::from_utf8(argv0_raw).is_ok_and(|s| {
+                s.chars()
+                    .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+            })
+        {
+            return Vec::new();
+        }
+        let argv = parse_proc_cmdline(&bytes);
+        if !argv.is_empty() && !argv[0].is_empty() {
+            out.push((pid, argv));
         }
     }
     out
@@ -1575,6 +1796,148 @@ mod resume1_guard_tests {
         assert!(!foo.description.contains("Vendor"), "{foo:?}");
         let bar = units.iter().find(|u| u.id == "bar.service").unwrap();
         assert!(bar.masked, "{bar:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod resume_services3_tests {
+    use super::*;
+
+    #[test]
+    fn redact_bearer_token_scheme_and_dash_p_forms() {
+        for exec in [
+            "/bin/x Authorization: Bearer hunter2",
+            "/bin/x Authorization: Token hunter2",
+            "/bin/x Authorization:Bearer hunter2",
+            "/bin/x Authorization=Bearer hunter2",
+            "/bin/x Authorization:Token hunter2",
+            "/bin/x --header=Authorization:Bearer hunter2",
+            "/bin/x --header=Authorization: hunter2",
+            "/bin/x --header Authorization: Token hunter2",
+            "/bin/x Bearer hunter2",
+            "/bin/x Token hunter2",
+            "/bin/x Bearer:hunter2",
+            "/bin/x Bearer=hunter2",
+            "/bin/x --token=Bearer hunter2",
+            "/bin/x --auth=Token hunter2",
+            "/bin/x --header=X-Api-Key:hunter2",
+            "/bin/mysql -p hunter2",
+            "/bin/mysql -phunter2",
+            "/bin/mysql -p=hunter2",
+            "/bin/mysql -u root -phunter2 --port 3306",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // Non-credential arguments survive.
+        assert!(redact_exec("/bin/x --port 8080 --verbose").contains("8080"));
+    }
+
+    fn daemon_unit(id: &str) -> UnitFile {
+        parse_unit_file(id, "/x", "[Service]\nExecStart=/usr/sbin/daemon -n\n")
+    }
+
+    #[test]
+    fn proc_evidence_only_service_units() {
+        let procs = vec![(42, vec!["/usr/sbin/daemon".to_string()])];
+        for id in ["a.timer", "a.socket", "a.path", "a.target", "a@.service"] {
+            let unit = daemon_unit(id);
+            let mut svcs = vec![unit.to_service()];
+            assert_eq!(
+                apply_proc_evidence(&mut svcs, &[unit], &procs),
+                0,
+                "{id} must not get proc Running"
+            );
+            assert_ne!(svcs[0].state, ServiceState::Running);
+        }
+        // Plain and instance services still match.
+        for id in ["a.service", "a@inst.service"] {
+            let unit = daemon_unit(id);
+            let mut svcs = vec![unit.to_service()];
+            assert_eq!(apply_proc_evidence(&mut svcs, &[unit], &procs), 1, "{id}");
+            assert_eq!(svcs[0].state, ServiceState::Running);
+        }
+    }
+
+    #[test]
+    fn proc_evidence_truncation_and_spoofed_argv0_unproven() {
+        let unit = daemon_unit("a.service");
+        // argv0 is judged whole: format/control spoofs are not
+        // sanitize-repaired into a match, alone or beside a
+        // genuine process (uniqueness unproven).
+        assert_eq!(
+            parse_proc_cmdline("/usr/sbin/da\u{200b}emon\0".as_bytes()),
+            vec![String::new()]
+        );
+        for procs in [
+            vec![(42, vec!["/usr/sbin/da\u{200b}emon".to_string()])],
+            vec![
+                (42, vec!["/usr/sbin/daemon".to_string()]),
+                (43, vec!["da\u{200b}emon".to_string()]),
+            ],
+            vec![
+                (42, vec!["/usr/sbin/daemon".to_string()]),
+                (43, vec!["daemon\u{1}".to_string()]),
+            ],
+        ] {
+            let mut svcs = vec![unit.to_service()];
+            assert_eq!(
+                apply_proc_evidence(&mut svcs, &[unit.clone()], &procs),
+                0,
+                "{procs:?}"
+            );
+        }
+        // A second compatible process hiding past a per-basename
+        // hit cap: 1 compatible, 64 same-basename other-path,
+        // then another compatible — not unique.
+        let mut procs: Vec<(u32, Vec<String>)> = vec![(1, vec!["daemon".into()])];
+        for i in 0..64 {
+            procs.push((100 + i, vec!["/tmp/daemon".into()]));
+        }
+        procs.push((999, vec!["daemon".into()]));
+        let mut svcs = vec![unit.to_service()];
+        assert_eq!(apply_proc_evidence(&mut svcs, &[unit.clone()], &procs), 0);
+        // Over-cap process list: truncated uniqueness proves
+        // nothing, even though the visible match looks unique.
+        let mut procs: Vec<(u32, Vec<String>)> = vec![(1, vec!["daemon".into()])];
+        for i in 0..8192 {
+            procs.push((1000 + i, vec![format!("other{i}")]));
+        }
+        let mut svcs = vec![unit.to_service()];
+        assert_eq!(apply_proc_evidence(&mut svcs, &[unit.clone()], &procs), 0);
+        assert_ne!(svcs[0].state, ServiceState::Running);
+    }
+
+    #[test]
+    fn proc_scan_unreadable_or_truncated_returns_no_evidence() {
+        let base = std::env::temp_dir().join(format!("crabby-proc-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mk = |pid: &str, cmdline: &[u8]| {
+            let d = base.join(pid);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("cmdline"), cmdline).unwrap();
+        };
+        mk("100", b"/usr/sbin/daemon\0-n\0");
+        mk("101", b""); // kernel-thread style: proven non-evidence
+        let scan = read_proc_cmdlines_in(&base);
+        assert_eq!(scan.len(), 1, "{scan:?}");
+        assert_eq!(scan[0].0, 100);
+        // Unreadable cmdline (a directory where the file belongs):
+        // the whole scan is unproven, no evidence at all.
+        std::fs::create_dir_all(base.join("102/cmdline")).unwrap();
+        assert!(read_proc_cmdlines_in(&base).is_empty());
+        std::fs::remove_dir_all(base.join("102")).unwrap();
+        // Truncated cmdline (over the per-file cap).
+        let mut big = b"/usr/sbin/daemon\0".to_vec();
+        big.resize(70_000, b'x');
+        big.push(0);
+        mk("103", &big);
+        assert!(read_proc_cmdlines_in(&base).is_empty());
+        std::fs::remove_dir_all(base.join("103")).unwrap();
+        // Not NUL-terminated: truncated read, unproven.
+        mk("104", b"/usr/sbin/daemon");
+        assert!(read_proc_cmdlines_in(&base).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -325,46 +325,149 @@ fn prefs_path_from(env: Option<&str>, home: Option<&str>) -> Option<std::path::P
     Some(home.join(".config/crabby-services/prefs.txt"))
 }
 
-pub fn load_prefs() -> Prefs {
-    use std::io::Read;
-    let Some(path) = prefs_path() else {
-        return Prefs::default();
-    };
-    // Open nonblocking and fstat the opened file: a stat-then-open
-    // race swapping in a FIFO must not block the UI.
+/// Prefs files are a few hundred bytes of writer output; anything
+/// past this is not ours to load or to clobber.
+const PREFS_MAX_BYTES: usize = 64 * 1024;
+
+/// Read at most `PREFS_MAX_BYTES + 1` bytes from an existing prefs
+/// file (the `+1` lets callers tell "exactly at the cap" from
+/// "over it" without ever loading an unbounded file). The final
+/// component is never followed: `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// (house pattern, raw values — no libc dep) closes the
+/// check-then-open race for a swapped-in symlink, and keeps a
+/// swapped-in FIFO from blocking the open; the opened handle is
+/// fstat-checked regular before any byte is read. Non-Unix relies
+/// on the `symlink_metadata` pre-check, which narrows but does not
+/// eliminate the race.
+fn read_prefs_bounded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "preferences path is not a regular file",
+        ));
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK raw value (no libc dep): Linux/Android
-        // 0o4000, macOS/BSD 0x0004. The Linux value is
-        // O_EXCL on macOS, so a FIFO would block the open.
+        // O_NOFOLLOW | O_NONBLOCK: Linux/Android vs macOS/BSD.
+        // The Linux O_NONBLOCK value is O_EXCL on macOS, so
+        // using it there would make a FIFO block the open.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
+        let flags = 0o400000 | 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
+        let flags = 0x0100 | 0x0004;
+        opts.custom_flags(flags);
     }
-    let Ok(mut f) = opts.open(&path) else {
-        return Prefs::default();
-    };
-    let Ok(meta) = f.metadata() else {
-        return Prefs::default();
-    };
-    if !meta.is_file() || meta.len() > 64 * 1024 {
-        return Prefs::default();
+    let mut f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "preferences path is not a regular file",
+        ));
     }
     let mut buf = Vec::new();
-    if f.by_ref()
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() > 64 * 1024
-    {
-        return Prefs::default();
+    f.by_ref()
+        .take(PREFS_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Does this existing file parse as Crabby Services preferences?
+/// Judged on the writer grammar, not on `parse_prefs` output: a
+/// default-valued prefs file parses to `Prefs::default()` yet is
+/// recognisably ours, while `foo=bar` also parses to the default
+/// and is not. Every non-empty line must be the header or a known
+/// key carrying a writer-shaped value, each key at most once.
+fn looks_like_prefs(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if text.contains('\r') {
+        return false;
     }
-    parse_prefs(&String::from_utf8_lossy(&buf))
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut recognised = false;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if line == "# crabby-services preferences" {
+            if !seen.insert(line) {
+                return false;
+            }
+            recognised = true;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return false;
+        };
+        if !seen.insert(k) {
+            return false;
+        }
+        let valid = match k {
+            "theme" => matches!(v, "" | "light" | "dark" | "glass"),
+            "filter" => parse_filter(v).is_some(),
+            "locale" => matches!(v, "en" | "fr" | "de" | "es"),
+            // The writer sanitises and caps the query; a value
+            // it could not have emitted is not our file.
+            "query" => sanitize_text(v, 200) == v,
+            "selected" => v.is_empty() || crate::validate_service_id(v).is_ok(),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        recognised = true;
+    }
+    recognised
+}
+
+/// Save-side guard: an existing prefs path may only be replaced
+/// when it is missing, empty, or recognisably our prefs. A
+/// non-empty foreign file is refused whatever it contains — an
+/// `=` in it or a size past the read cap does not make it ours —
+/// and a read failure is a refusal, never a silent pass.
+fn check_existing_prefs(path: &std::path::Path) -> Result<(), String> {
+    let existing = match read_prefs_bounded(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "refusing to overwrite preferences path {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    if existing.len() > PREFS_MAX_BYTES {
+        return Err(
+            "refusing to overwrite an oversized file that does not look like Crabby Services preferences"
+                .into(),
+        );
+    }
+    if !existing.is_empty() && !looks_like_prefs(&existing) {
+        return Err(
+            "refusing to overwrite a file that does not look like Crabby Services preferences"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn load_prefs() -> Prefs {
+    let Some(path) = prefs_path() else {
+        return Prefs::default();
+    };
+    // No-follow bounded read: a symlinked prefs path is not read
+    // through, and an oversized/non-regular file yields defaults
+    // rather than a partial parse.
+    match read_prefs_bounded(&path) {
+        Ok(buf) if buf.len() <= PREFS_MAX_BYTES => parse_prefs(&String::from_utf8_lossy(&buf)),
+        _ => Prefs::default(),
+    }
 }
 
 pub fn save_prefs(p: &Prefs) -> Result<(), String> {
@@ -398,23 +501,9 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     // Never rename over an existing non-regular file, and never
     // clobber a regular file that is not recognisably ours when
     // the env override points somewhere unexpected: an existing
-    // file must parse as prefs (or be empty).
-    if let Ok(md) = std::fs::symlink_metadata(&path) {
-        if !md.is_file() {
-            return Err("preferences path exists and is not a regular file".into());
-        }
-        let existing = std::fs::read(&path).unwrap_or_default();
-        if !existing.is_empty()
-            && existing.len() <= 64 * 1024
-            && parse_prefs(&String::from_utf8_lossy(&existing)) == Prefs::default()
-            && !String::from_utf8_lossy(&existing).contains('=')
-        {
-            return Err(
-                "refusing to overwrite a file that does not look like Crabby Services preferences"
-                    .into(),
-            );
-        }
-    }
+    // non-empty file must parse as prefs, whatever it contains
+    // and however large it is (bounded read, no-follow).
+    check_existing_prefs(&path)?;
     // Atomic save via unique create_new temp (0600 on Unix) + fsync +
     // rename: never follows a symlink at the prefs path.
     use std::io::Write;
@@ -445,6 +534,13 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
                 if let Err(e) = write {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e.to_string());
+                }
+                // Re-run the guard immediately before the rename:
+                // a foreign file swapped in while the temp was
+                // written must not be clobbered either.
+                if let Err(e) = check_existing_prefs(&path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
                 }
                 let renamed = std::fs::rename(&tmp, &path).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
@@ -479,18 +575,41 @@ fn csv_field(s: &str) -> String {
     // = + - @ as formulas, and importers may trim leading
     // whitespace (spaces, tabs, CR) first — so `" =cmd"`,
     // `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
-    // Detection also skips a leading BOM/zero-width char, which
-    // some importers strip before evaluating a formula.
-    let probe = s.trim_start_matches(['\u{feff}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2060}']);
-    let guarded = if probe.trim_start().starts_with(['=', '+', '-', '@', '|']) {
-        format!("'{s}")
-    } else {
-        s.to_string()
-    };
-    // RFC 4180 quoting; leading/trailing whitespace is quoted too
-    // so it survives parsers that trim unquoted fields, and a bare
-    // CR can never split the record.
-    if guarded.contains([',', '"', '\n', '\r'])
+    // (BOM/zero-width/bidi prefixes are already stripped by the
+    // cleaning above.) The same applies after a delimiter an
+    // importer might split on instead of the comma — `;` in
+    // semicolon-locale spreadsheets, tab in a paste, `|` in
+    // pipe-delimited imports, CR/LF as a record break: `x;=cmd`
+    // must not mint a formula cell when split there, so each
+    // dangerous segment gets the apostrophe text marker at its
+    // start, not just the field as a whole.
+    let mut guarded = String::with_capacity(s.len() + 1);
+    let mut segment_start = true;
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        if segment_start
+            && rest
+                .trim_start_matches(char::is_whitespace)
+                .starts_with(['=', '+', '-', '@', '|'])
+        {
+            guarded.push('\'');
+        }
+        segment_start = false;
+        let mut chars = rest.char_indices();
+        let (_, c) = chars.next().unwrap();
+        let next = chars.next().map(|(i, _)| i).unwrap_or(rest.len());
+        guarded.push(c);
+        if matches!(c, ',' | ';' | '\t' | '\r' | '\n' | '|') {
+            segment_start = true;
+        }
+        rest = &rest[next..];
+    }
+    // RFC 4180 quoting, extended to the alternate delimiters
+    // above so `;`/tab stay inside this field under those
+    // importers too; leading/trailing whitespace is quoted so it
+    // survives parsers that trim unquoted fields, and a bare CR
+    // can never split the record.
+    if guarded.contains([',', '"', '\n', '\r', ';', '\t', '|'])
         || s.starts_with(char::is_whitespace)
         || s.ends_with(char::is_whitespace)
     {
@@ -636,10 +755,17 @@ mod tests {
         svcs[1].description = "=2+2".into();
         assert!(export_csv(&svcs).contains("'=2+2"));
         // Whitespace-prefixed formulas + embedded CR quoting.
-        for evil in [" =cmd", "\t=cmd", "\r=cmd"] {
+        // Tab/CR are delimiters too, so the segment after them
+        // gets its own apostrophe: a tab-split of `'\t=cmd`
+        // would otherwise still mint a formula cell.
+        for (evil, guarded) in [
+            (" =cmd", "\"' =cmd\""),
+            ("\t=cmd", "\"'\t'=cmd\""),
+            ("\r=cmd", "\"'\r'=cmd\""),
+        ] {
             svcs[1].description = evil.into();
             let csv = export_csv(&svcs);
-            assert!(csv.contains(&format!("\"'{evil}\"")), "{evil:?} in {csv:?}");
+            assert!(csv.contains(guarded), "{evil:?} in {csv:?}");
         }
         svcs[1].description = "a\rb".into();
         assert!(export_csv(&svcs).contains("\"a\rb\""));
@@ -835,5 +961,122 @@ mod proof147_tests {
         assert_eq!(parse_locale("fr-FR"), Some(Locale::Fr));
         assert_eq!(parse_locale("de_DE"), Some(Locale::De));
         assert_eq!(parse_locale("es-419"), Some(Locale::Es));
+    }
+}
+
+#[cfg(test)]
+mod resume_guard_tests {
+    use super::*;
+
+    fn temp_base(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-services-bundle-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn prefs_overwrite_guard_refuses_foreign_regardless_of_equals_or_size() {
+        // Writer output is recognised even when every value is
+        // the default (parse_prefs alone cannot tell it from
+        // garbage), and a subset of writer lines is ours too.
+        assert!(looks_like_prefs(
+            serialize_prefs(&Prefs::default()).as_bytes()
+        ));
+        assert!(looks_like_prefs(b"theme=dark\nfilter=failed\n"));
+        assert!(looks_like_prefs(b"# crabby-services preferences\n"));
+        // Foreign content is not prefs: an '=' does not make it
+        // ours, and neither do padded/non-writer values, unknown
+        // keys, duplicates, CRLF or non-UTF8.
+        for foreign in [
+            &b"foo=bar\n"[..],
+            b"theme=neon\n",
+            b"theme= dark\n",
+            b"theme=dark\ntheme=light\n",
+            b"theme=dark\r\n",
+            b"just some text\n",
+            b"\xff\xfe theme=dark\n",
+            b"\n\n",
+        ] {
+            assert!(!looks_like_prefs(foreign), "{foreign:?}");
+        }
+
+        let base = temp_base("prefs-guard");
+        let path = base.join("prefs.txt");
+        // Missing and empty are replaceable.
+        assert!(check_existing_prefs(&path).is_ok());
+        std::fs::write(&path, b"").unwrap();
+        assert!(check_existing_prefs(&path).is_ok());
+        // Our own default-valued prefs are replaceable.
+        std::fs::write(&path, serialize_prefs(&Prefs::default())).unwrap();
+        assert!(check_existing_prefs(&path).is_ok());
+        // A foreign file containing '=' is refused, intact.
+        std::fs::write(&path, b"api_key=secret\n").unwrap();
+        assert!(check_existing_prefs(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"api_key=secret\n");
+        // Oversized is refused on a bounded read (cap + 1), not
+        // loaded whole and not waved through for its size.
+        std::fs::write(&path, vec![b'x'; PREFS_MAX_BYTES + 100_000]).unwrap();
+        assert_eq!(
+            read_prefs_bounded(&path).unwrap().len(),
+            PREFS_MAX_BYTES + 1
+        );
+        assert!(check_existing_prefs(&path).is_err());
+        // Non-regular is refused.
+        assert!(check_existing_prefs(&base).is_err());
+        assert!(read_prefs_bounded(&base).is_err());
+        #[cfg(unix)]
+        {
+            // A symlinked prefs path is never read through, even
+            // when the target is genuine prefs.
+            let target = base.join("real-prefs.txt");
+            std::fs::write(&target, serialize_prefs(&Prefs::default())).unwrap();
+            let link = base.join("link-prefs.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(read_prefs_bounded(&link).is_err());
+            assert!(check_existing_prefs(&link).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn csv_quotes_semicolon_tab_and_guards_formula_after_delimiters() {
+        let mut svcs = crate::demo_services();
+        // ';' and tab stay inside the field under alternate
+        // delimiter importers.
+        svcs[0].description = "a;b".into();
+        assert!(
+            export_csv(&svcs).contains("\"a;b\""),
+            "{}",
+            export_csv(&svcs)
+        );
+        svcs[0].description = "a\tb".into();
+        assert!(
+            export_csv(&svcs).contains("\"a\tb\""),
+            "{}",
+            export_csv(&svcs)
+        );
+        // A formula after a delimiter gets the apostrophe marker
+        // at its segment start, so splitting there cannot mint
+        // a formula cell.
+        for (evil, guarded) in [
+            ("x;=cmd", "\"x;'=cmd\""),
+            ("x; =cmd", "\"x;' =cmd\""),
+            ("x\t+cmd", "\"x\t'+cmd\""),
+            ("x,@cmd", "\"x,'@cmd\""),
+            ("x\n-cmd", "\"x\n'-cmd\""),
+            ("x|=cmd", "\"x|'=cmd\""),
+        ] {
+            svcs[0].description = evil.into();
+            let csv = export_csv(&svcs);
+            assert!(csv.contains(guarded), "{evil:?} in {csv:?}");
+        }
+        // Ordinary delimiter text is quoted but not apostrophised.
+        svcs[0].description = "a; b".into();
+        let csv = export_csv(&svcs);
+        assert!(csv.contains("\"a; b\"") && !csv.contains("';"), "{csv:?}");
     }
 }
