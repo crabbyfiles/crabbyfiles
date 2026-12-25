@@ -2439,6 +2439,46 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_conditional_section_inside_string_is_not_markup() {
+        // The conditional-section step-over covers the prolog,
+        // the root, and the array level, but a section spelled
+        // inside a `<string>` entry is the same illegal position
+        // (conditional sections exist only in an external DTD
+        // subset, and an IGNORE section's contents are excluded
+        // even there): comments and processing instructions
+        // inside an entry already contribute nothing, so a
+        // conditional section must contribute nothing either.
+        // Scanning it as entry text lets a `</string>` spelled
+        // inside it end the entry early and harvests the fake
+        // `<string>` after it as a file the sender never listed,
+        // mangling the real entry around it.
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<![IGNORE[</string>\
+                    <string>/evil.txt]]>a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\"><array>\
+                    <string>/tmp/<![INCLUDE[</string>]]>b.txt</string>\
+                    <string>/tmp/<![IGNORE[ <![IGNORE[</string>]]> \
+                    </string>]]>c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
     fn mac_plist_entity_expansion_is_bounded() {
         // Nested entities must not amplify a tiny payload into
         // unbounded work or memory (billion-laughs shape): an
