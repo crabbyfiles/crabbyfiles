@@ -1199,10 +1199,15 @@ pub fn read_network() -> (NetworkStatus, String) {
 /// `$XDG_DATA_HOME/crabby-shell/notifications.txt`, else
 /// `~/.local/share/crabby-shell/notifications.txt`.
 pub fn notifications_path() -> PathBuf {
+    // var_os, not var: a non-UTF-8 configured path is a
+    // real path, not an unset variable silently falling
+    // back to a different history file.
     notifications_path_from(
-        std::env::var("CRABBY_NOTIFICATIONS_FILE").ok().as_deref(),
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
+        std::env::var_os("CRABBY_NOTIFICATIONS_FILE")
+            .as_deref()
+            .map(Path::new),
+        std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
+        std::env::var_os("HOME").as_deref().map(Path::new),
     )
 }
 
@@ -1212,19 +1217,19 @@ pub fn notifications_path() -> PathBuf {
 /// read as the user's notifications. XDG also requires
 /// absolute paths and says relative ones are ignored.
 fn notifications_path_from(
-    env_file: Option<&str>,
-    xdg_data: Option<&str>,
-    home: Option<&str>,
+    env_file: Option<&Path>,
+    xdg_data: Option<&Path>,
+    home: Option<&Path>,
 ) -> PathBuf {
-    if let Some(p) = env_file.filter(|p| Path::new(p).is_absolute()) {
-        return PathBuf::from(p);
+    if let Some(p) = env_file.filter(|p| p.is_absolute()) {
+        return p.to_path_buf();
     }
     let data = xdg_data
-        .filter(|s| Path::new(s).is_absolute())
-        .map(PathBuf::from)
+        .filter(|s| s.is_absolute())
+        .map(Path::to_path_buf)
         .or_else(|| {
-            home.filter(|h| Path::new(h).is_absolute())
-                .map(|h| PathBuf::from(h).join(".local/share"))
+            home.filter(|h| h.is_absolute())
+                .map(|h| h.join(".local/share"))
         })
         .unwrap_or_else(|| PathBuf::from("/nonexistent/.local/share"));
     data.join("crabby-shell").join("notifications.txt")
@@ -1300,12 +1305,12 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     for line in &all_lines {
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() == 11 && f[3] == "1" {
+            // Leading zeros alias the same id for a read
+            // claim ("007" read suppresses unread 7): the
+            // writer never emits them, but a spliced read
+            // twin must fail closed, not resurrect content.
             let v = f[0];
-            if !v.is_empty()
-                && v.len() <= 19
-                && v.bytes().all(|b| b.is_ascii_digit())
-                && !(v.len() > 1 && v.starts_with('0'))
-            {
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
                 if let Ok(id) = v.parse::<u64>() {
                     read_ids.insert(id);
                 }
@@ -1317,9 +1322,15 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // it. Hash sets/index keep this linear in file size, and
     // output is still truncated to MAX_NOTIFICATIONS below.
     for line in all_lines {
-        if line.is_empty() || line.len() > 16384 {
+        if line.is_empty() {
             continue;
         }
+        // Overlong lines fall through to the claim/marking
+        // below before being refused: an overlong read twin
+        // still suppresses its unread twin and an overlong
+        // malformed twin still marks it sensitive. (The
+        // whole content is byte-bounded above, and the
+        // pre-scan already split every line.)
         let f: Vec<&str> = line.split('\t').collect();
         // A read row claims its id before any other
         // validation (length, urgency, timestamp): a
@@ -1329,10 +1340,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // the id as read (proof23): "01"/" 1" is a malformed
         // read marker, not an unread row.
         if f.len() >= 4 && f[3] != "0" {
-            if let Ok(id) = f[0].parse::<u64>() {
-                if f[0].bytes().all(|b| b.is_ascii_digit())
-                    && !(f[0].len() > 1 && f[0].starts_with('0'))
-                {
+            // Digits only, leading zeros aliasing the same
+            // id ("007" claims 7), as in the pre-scan.
+            if !f[0].is_empty() && f[0].bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = f[0].parse::<u64>() {
                     seen_ids.insert(id);
                     read_ids.insert(id);
                 }
@@ -1348,7 +1359,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         } else {
             None
         };
-        let mut mark_malformed = |malformed: &mut HashSet<u64>, out: &mut Vec<LockNotification>| {
+        let mark_malformed = |malformed: &mut HashSet<u64>, out: &mut Vec<LockNotification>| {
             if let Some(id) = alias_id {
                 malformed.insert(id);
                 if let Some(&slot) = out_index.get(&id) {
@@ -1384,6 +1395,11 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             continue;
         }
         let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
+            // Canonical spelling but out of range (e.g. a
+            // 19-digit timestamp past i64::MAX): malformed
+            // like any other refused twin, so a shown twin
+            // is marked sensitive, not left benign.
+            mark_malformed(&mut malformed_ids, &mut out);
             continue;
         };
         // Created must be a plausible, not future-dated time.
@@ -1398,10 +1414,15 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             seen_ids.insert(id);
             // A read row after its unread twin removes it: order
             // must not resurrect read content on the lock screen.
-            if let Some(slot) = out_index.remove(&id) {
-                out.remove(slot);
-                out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
-            }
+            // Tombstone, not Vec::remove + index rebuild (that
+            // was O(rows^2) over hostile history): the slot and
+            // its index stay, `read_ids` is the tombstone, and
+            // the final retain drops it. No later row can
+            // resurrect the id -- unread rows hit this branch
+            // first, malformed marking on the tombstone is
+            // discarded with it -- and the final sort keys
+            // (created, id) are unique per id, so slot order
+            // never affected output order or the cap.
             continue; // already read: not waiting on the lock screen
         }
         // Every field must unescape cleanly — including
@@ -1470,9 +1491,13 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
                 // (When either twin is sensitive, proof14 keeps
                 // one row with sensitivity ORed instead of
                 // dropping the sensitive classification.)
+                // Tombstone as for read rows above:
+                // `conflicted_ids` is checked before the
+                // duplicate-slot handling, so no later row
+                // resurrects the id, and the final retain
+                // drops the slot. Index stays stable, so
+                // parsing stays linear in file size.
                 conflicted_ids.insert(id);
-                out.remove(slot);
-                out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
             } else {
                 out[slot].sensitive = sensitive;
             }
@@ -1484,7 +1509,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             out.push(note);
         }
     }
-    out.retain(|n| !read_ids.contains(&n.id));
+    out.retain(|n| !read_ids.contains(&n.id) && !conflicted_ids.contains(&n.id));
     out.sort_by(|a, b| b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id)));
     out.truncate(MAX_NOTIFICATIONS);
     out
@@ -1603,16 +1628,43 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
         };
         // Write secret + NUL from a thread so a helper that never
         // reads cannot deadlock us; the copy is wiped after.
+        // The payload travels over a channel after the spawn
+        // succeeds, so a spawn failure (thread::spawn would
+        // panic; Builder::spawn returns the error) still
+        // leaves the payload here to wipe, with the helper
+        // killed and reaped and the verdict failing closed.
         let mut payload = secret.to_vec();
         payload.push(0);
         let mut stdin = child.stdin.take();
-        let writer = std::thread::spawn(move || {
-            if let Some(mut pipe) = stdin.take() {
-                let _ = pipe.write_all(&payload);
-                let _ = pipe.flush();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let writer = match std::thread::Builder::new()
+            .name("crabby-lock-chkpwd-writer".into())
+            .spawn(move || {
+                if let Ok(mut payload) = rx.recv() {
+                    if let Some(mut pipe) = stdin.take() {
+                        let _ = pipe.write_all(&payload);
+                        let _ = pipe.flush();
+                    }
+                    wipe_bytes(&mut payload);
+                }
+            }) {
+            Ok(writer) => writer,
+            Err(_) => {
+                wipe_bytes(&mut payload);
+                let _ = child.kill();
+                let _ = child.wait();
+                return AuthOutcome::BackendUnavailable;
             }
+        };
+        if let Err(std::sync::mpsc::SendError(mut payload)) = tx.send(payload) {
+            // Writer died before receiving: wipe the returned
+            // payload, kill+reap the helper, fail closed.
             wipe_bytes(&mut payload);
-        });
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return AuthOutcome::BackendUnavailable;
+        }
         let deadline = std::time::Instant::now() + self.timeout.min(Duration::from_secs(60));
         let code = loop {
             match child.try_wait() {
@@ -1844,8 +1896,28 @@ pub struct MprisPlayer {
 pub fn mpris_refresh(_conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
     Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
 }
+
+/// Per-call D-Bus timeout inside an overall deadline:
+/// `min(DBUS_TIMEOUT, remaining)`, or `None` once the
+/// deadline has passed (no further call is made).
+#[cfg(unix)]
+fn dbus_timeout_until(deadline: std::time::Instant, now: std::time::Instant) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(DBUS_TIMEOUT.min(remaining))
+}
+
 #[cfg(unix)]
 pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
+    // One overall budget for the whole refresh, ListNames
+    // included: hanging fake players must not freeze the
+    // lock UI for sequential per-call timeouts.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let Some(timeout) = dbus_timeout_until(deadline, std::time::Instant::now()) else {
+        return Err("MPRIS unavailable: D-Bus deadline exceeded".into());
+    };
     let names = conn
         .call_timeout(
             Some("org.freedesktop.DBus"),
@@ -1853,7 +1925,7 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
             Some("org.freedesktop.DBus"),
             "ListNames",
             &[],
-            DBUS_TIMEOUT,
+            timeout,
         )
         .map_err(|e| clean_error(&e))?;
     // Filter/dedupe over the whole (already received) name
@@ -1872,14 +1944,11 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
     }
     players.sort();
     players.truncate(64);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut best: Option<MprisPlayer> = None;
     for name in players {
-        // Overall budget: hanging fake players must not
-        // freeze the lock UI for 16 sequential timeouts.
-        if std::time::Instant::now() >= deadline {
+        let Some(timeout) = dbus_timeout_until(deadline, std::time::Instant::now()) else {
             break;
-        }
+        };
         if best
             .as_ref()
             .is_some_and(|b| b.session.state == PlaybackState::Playing)
@@ -1892,27 +1961,13 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
             Some("org.freedesktop.DBus.Properties"),
             "GetAll",
             &[Value::String("org.mpris.MediaPlayer2.Player".into())],
-            DBUS_TIMEOUT,
+            timeout,
         );
         let Ok(props) = props else { continue };
-        let identity = conn
-            .call_timeout(
-                Some(&name),
-                "/org/mpris/MediaPlayer2",
-                Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &[
-                    Value::String("org.mpris.MediaPlayer2".into()),
-                    Value::String("Identity".into()),
-                ],
-                DBUS_TIMEOUT,
-            )
-            .ok()
-            .and_then(|v| match v.first() {
-                Some(Value::Variant { value, .. }) => as_str(Some(value)),
-                other => as_str(other),
-            });
-        let Some(session) = extract_mpris(&props, identity.as_deref()) else {
+        // No Identity Get: extract_mpris discards it (the
+        // player's name is never track metadata), so the
+        // call only burned deadline budget per player.
+        let Some(session) = extract_mpris(&props, None) else {
             continue;
         };
         let rank = |s: PlaybackState| match s {
@@ -3192,15 +3247,23 @@ mod proof2_tests {
     #[test]
     fn notifications_path_requires_absolute_bases() {
         assert_eq!(
-            notifications_path_from(Some("relative.txt"), None, Some("/home/u")),
+            notifications_path_from(
+                Some(Path::new("relative.txt")),
+                None,
+                Some(Path::new("/home/u"))
+            ),
             PathBuf::from("/home/u/.local/share/crabby-shell/notifications.txt")
         );
         assert_eq!(
-            notifications_path_from(None, Some("relative"), Some("/home/u")),
+            notifications_path_from(
+                None,
+                Some(Path::new("relative")),
+                Some(Path::new("/home/u"))
+            ),
             PathBuf::from("/home/u/.local/share/crabby-shell/notifications.txt")
         );
         assert_eq!(
-            notifications_path_from(Some("/tmp/n.txt"), None, None),
+            notifications_path_from(Some(Path::new("/tmp/n.txt")), None, None),
             PathBuf::from("/tmp/n.txt")
         );
     }
@@ -4332,5 +4395,135 @@ mod proof24_tests {
                 "{shell} claimed the uid"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn row(id: &str, created: i64, read: &str, title: &str) -> String {
+        format!("{id}\t{created}\t1\t{read}\t0\tMail\t{title}\tbody\t\t\t\n")
+    }
+
+    #[test]
+    fn leading_zero_read_twin_claims_id_both_orders() {
+        let head = "crabby-shell-notifications 1\n";
+        let unread = row("7", 100, "0", "Hello");
+        let read_alias = row("007", 101, "1", "Hello");
+        for rows in [
+            format!("{unread}{read_alias}"),
+            format!("{read_alias}{unread}"),
+        ] {
+            assert!(
+                parse_notifications_at(&format!("{head}{rows}"), 200).is_empty(),
+                "007 read twin did not claim 7: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlong_twin_still_claims_read_and_malformed() {
+        let head = "crabby-shell-notifications 1\n";
+        let benign = row("7", 100, "0", "Hello");
+        let pad = "x".repeat(20_000);
+        // Overlong AND wrong arity, so neither the pre-scan
+        // (11 fields) nor a length skip may drop the claim.
+        let overlong_read = format!("7\t101\t1\t1\t0\tMail\t{pad}\tbody\t\t\t\textra\n");
+        assert!(
+            parse_notifications_at(&format!("{head}{benign}{overlong_read}"), 200).is_empty(),
+            "overlong read twin resurrected unread row"
+        );
+        let overlong_malformed = format!("7\t101\t1\t0\t0\tMail\t{pad}\tbody\t\t\t\textra\n");
+        for rows in [
+            format!("{benign}{overlong_malformed}"),
+            format!("{overlong_malformed}{benign}"),
+        ] {
+            let items = parse_notifications_at(&format!("{head}{rows}"), 200);
+            assert_eq!(items.len(), 1);
+            assert!(
+                items[0].sensitive,
+                "overlong malformed twin left row non-sensitive"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_overflow_twin_marks_sensitive_both_orders() {
+        let head = "crabby-shell-notifications 1\n";
+        let benign = row("7", 100, "0", "Hello");
+        // 19 digits, canonical spelling, past i64::MAX.
+        let overflow = "7\t9999999999999999999\t1\t0\t0\tMail\tHello\tbody\t\t\t\n";
+        for rows in [format!("{benign}{overflow}"), format!("{overflow}{benign}")] {
+            let items = parse_notifications_at(&format!("{head}{rows}"), 200);
+            assert_eq!(items.len(), 1);
+            assert!(
+                items[0].sensitive,
+                "timestamp-overflow twin left row non-sensitive"
+            );
+        }
+    }
+
+    #[test]
+    fn tombstoned_read_and_conflict_ids_never_resurrect() {
+        // Many ids with read/conflict removals interleaved:
+        // the tombstone parse must give exactly the
+        // remove-and-rebuild result (newest first, capped),
+        // and later duplicates must not resurrect a
+        // tombstoned id.
+        let mut content = String::from("crabby-shell-notifications 1\n");
+        for id in 1..=60u64 {
+            content.push_str(&row(&id.to_string(), id as i64, "0", "Hello"));
+        }
+        for id in (1..=60u64).step_by(2) {
+            content.push_str(&row(&id.to_string(), 100, "1", "Hello"));
+        }
+        for id in (10..=60u64).step_by(10) {
+            // Equal-time conflicting benign duplicate.
+            content.push_str(&row(&id.to_string(), id as i64, "0", "Other"));
+        }
+        for id in 1..=60u64 {
+            // Newer duplicate trying to resurrect every id;
+            // survivors just update, tombstones stay dead.
+            content.push_str(&row(&id.to_string(), 200, "0", "Hello"));
+        }
+        let items = parse_notifications_at(&content, 300);
+        let got: Vec<u64> = items.iter().map(|n| n.id).collect();
+        let want: Vec<u64> = (1..=60u64)
+            .filter(|id| id % 2 == 0 && id % 10 != 0)
+            .rev()
+            .take(20)
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notifications_path_honours_non_utf8_env_file() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = std::ffi::OsString::from_vec(b"/tmp/history-\xff.txt".to_vec());
+        assert_eq!(
+            notifications_path_from(Some(Path::new(&path)), None, None),
+            PathBuf::from(path)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dbus_timeout_capped_by_remaining_deadline() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            dbus_timeout_until(now + Duration::from_secs(3), now),
+            Some(DBUS_TIMEOUT)
+        );
+        assert_eq!(
+            dbus_timeout_until(now + Duration::from_millis(200), now),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(dbus_timeout_until(now, now), None);
+        assert_eq!(
+            dbus_timeout_until(now, now + Duration::from_millis(1)),
+            None
+        );
     }
 }

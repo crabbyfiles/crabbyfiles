@@ -36,6 +36,11 @@ const MAX_TREE_USERS: usize = 512;
 /// be walked in full looking for real text.
 const MAX_SANITIZE_SCAN_CHARS: usize = 8192;
 
+/// Bound on nodes considered by focus navigation, so a
+/// forged/restored node list cannot make stepping quadratic
+/// or unbounded.
+const MAX_FOCUS_NODES: usize = 4096;
+
 /// Strip control characters, bidi overrides/isolates and
 /// zero-width characters, collapse whitespace runs to one
 /// space, and cap the result at `max_chars` characters
@@ -72,6 +77,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // annotation anchors.
                     | '\u{2061}'..='\u{2065}' | '\u{206A}'..='\u{206F}'
                     | '\u{2800}' | '\u{FFF9}'..='\u{FFFB}'
+                    // Arabic/Syriac format marks, noncharacters:
+                    // invisible or unassigned code points with
+                    // no legitimate place in a lock-screen label.
+                    | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}'
+                    | '\u{0890}'..='\u{0891}' | '\u{08E2}'
+                    | '\u{FDD0}'..='\u{FDEF}' | '\u{FFFE}' | '\u{FFFF}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();
@@ -108,8 +119,21 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
 }
 
 /// True when `text` is already a safe single-line label.
+/// The length check counts at most `max_chars + 1`
+/// characters, so a hostile megabyte label is rejected
+/// without being walked in full.
 pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
-    text.chars().count() <= max_chars && sanitize_display_text(text, max_chars) == text
+    text.chars().take(max_chars.saturating_add(1)).count() <= max_chars
+        && sanitize_display_text(text, max_chars) == text
+}
+
+/// True when `id` is a usable focus-node id: non-empty,
+/// within the label cap, and already clean (no control,
+/// bidi or invisible characters). Forged/restored node
+/// lists may carry ids that must never be handed back as
+/// a focus target.
+fn is_valid_node_id(id: &str) -> bool {
+    !id.is_empty() && is_clean_label(id, MAX_LABEL_CHARS)
 }
 
 // ---------- accessibility / focus-order tree ----------
@@ -239,11 +263,22 @@ pub fn accessibility_tree(
         } else {
             "locked".into()
         },
-        controller.announcement.clone(),
+        // Sanitise by reference: the announcement may be
+        // hostile-length, so never clone it in full first.
+        sanitize_display_text(&controller.announcement, MAX_LABEL_CHARS * 2),
         true,
         false,
     )];
-    for (i, user) in controller.users.iter().take(MAX_TREE_USERS).enumerate() {
+    // First MAX_TREE_USERS accounts, plus the selected
+    // account when it sits beyond the cap: the person
+    // unlocking must always be able to find themselves.
+    let mut user_indices: Vec<usize> = (0..controller.users.len().min(MAX_TREE_USERS)).collect();
+    if controller.selected >= MAX_TREE_USERS && controller.selected < controller.users.len() {
+        user_indices.push(controller.selected);
+    }
+    let shown_users = user_indices.len();
+    for i in user_indices {
+        let user = &controller.users[i];
         let selected = i == controller.selected;
         let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
         nodes.push(node(
@@ -268,6 +303,17 @@ pub fn accessibility_tree(
             },
             policy.allow_user_switching || selected,
             true,
+        ));
+    }
+    if controller.users.len() > MAX_TREE_USERS {
+        nodes.push(node(
+            "status:users-truncated".into(),
+            AccessRole::Status,
+            "Users".into(),
+            format!("showing {shown_users} of {}", controller.users.len()),
+            "User list truncated".into(),
+            true,
+            false,
         ));
     }
     let credential_detail = match feedback {
@@ -305,13 +351,18 @@ pub fn accessibility_tree(
             "already unlocked (demo)".into()
         } else if locked_out {
             "locked out".into()
+        } else if controller.current_user().is_none() {
+            "no user selected".into()
         } else if controller.entry.is_submittable() {
             "ready".into()
         } else {
             "enter a credential first".into()
         },
         "Preview only: this does not lock your session".into(),
-        !locked_out && !unlocked && controller.entry.is_submittable(),
+        !locked_out
+            && !unlocked
+            && controller.current_user().is_some()
+            && controller.entry.is_submittable(),
         true,
     ));
     nodes.push(node(
@@ -421,10 +472,19 @@ pub fn accessibility_tree(
 /// credential field (when `focus_credential_first` is on, the
 /// default), else the first focusable node.
 pub fn initial_focus(nodes: &[AccessNode], a11y: &AccessibilitySettings) -> Option<String> {
-    if a11y.focus_credential_first && nodes.iter().any(|n| n.id == "credential" && n.focusable) {
+    if a11y.focus_credential_first
+        && nodes
+            .iter()
+            .take(MAX_FOCUS_NODES)
+            .any(|n| n.id == "credential" && n.focusable)
+    {
         return Some("credential".to_string());
     }
-    nodes.iter().find(|n| n.focusable).map(|n| n.id.clone())
+    nodes
+        .iter()
+        .take(MAX_FOCUS_NODES)
+        .find(|n| n.focusable && is_valid_node_id(&n.id))
+        .map(|n| n.id.clone())
 }
 
 /// Next focusable node id after `current`, wrapping at both
@@ -434,18 +494,12 @@ pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) ->
     // Duplicate ids (forged/restored node lists) collapse to
     // their first occurrence: stepping from "a" must reach the
     // next distinct node, not land on the second "a" and stick.
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let focusable: Vec<&AccessNode> = nodes
         .iter()
-        .filter(|n| n.focusable && !n.id.is_empty())
-        .filter(|n| {
-            if seen.contains(&n.id.as_str()) {
-                false
-            } else {
-                seen.push(n.id.as_str());
-                true
-            }
-        })
+        .take(MAX_FOCUS_NODES)
+        .filter(|n| n.focusable && is_valid_node_id(&n.id))
+        .filter(|n| seen.insert(n.id.as_str()))
         .collect();
     if focusable.is_empty() {
         return None;
@@ -542,6 +596,28 @@ pub fn diagnose(
                 DiagnosticSeverity::Warning,
                 "duplicate-user-id",
                 "Account list contains a duplicate user id".into(),
+            ));
+            break;
+        }
+    }
+    // Duplicate display labels make accounts
+    // indistinguishable on the lock screen (and to a screen
+    // reader). Compare the sanitised label actually shown,
+    // with the tree's positional fallback for empty names;
+    // each label is bounded by the sanitize cap.
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (i, user) in controller.users.iter().enumerate() {
+        let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
+        let label = if label.trim().is_empty() {
+            format!("User {}", i + 1)
+        } else {
+            label
+        };
+        if !seen_labels.insert(label) {
+            out.push(diag(
+                DiagnosticSeverity::Warning,
+                "duplicate-display-label",
+                "Account list contains duplicate display labels".into(),
             ));
             break;
         }
@@ -995,5 +1071,189 @@ mod proof23_tests {
     #[test]
     fn proof23_sanitise_truncation_through_space_is_marked() {
         assert_eq!(sanitize_display_text("ab c", 2), "a\u{2026}");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    fn node(id: &str) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: "Node".into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        }
+    }
+
+    fn tree(controller: &LockController) -> Vec<AccessNode> {
+        accessibility_tree(
+            controller,
+            0,
+            None,
+            &BatteryStatus::new(50, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            &AccessibilitySettings::default(),
+            1_000,
+        )
+    }
+
+    fn diags(controller: &LockController) -> Vec<Diagnostic> {
+        diagnose(
+            controller,
+            None,
+            &BatteryStatus::new(50, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            1_000,
+        )
+    }
+
+    #[test]
+    fn sanitize_strips_format_marks_and_noncharacters() {
+        for c in [
+            '\u{0600}', '\u{0605}', '\u{06dd}', '\u{070f}', '\u{0890}', '\u{0891}', '\u{08e2}',
+            '\u{fdd0}', '\u{fdef}', '\u{fffe}', '\u{ffff}',
+        ] {
+            assert_eq!(sanitize_display_text(&format!("a{c}b"), 80), "ab", "{c:?}");
+            assert!(!is_clean_label(&format!("a{c}b"), 80), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn is_clean_label_length_check_is_bounded() {
+        assert!(is_clean_label(
+            &"x".repeat(MAX_LABEL_CHARS),
+            MAX_LABEL_CHARS
+        ));
+        assert!(!is_clean_label(
+            &"x".repeat(MAX_LABEL_CHARS + 1),
+            MAX_LABEL_CHARS
+        ));
+        assert!(!is_clean_label(&"x".repeat(100_000), MAX_LABEL_CHARS));
+    }
+
+    #[test]
+    fn focus_skips_invalid_ids_and_caps_nodes_considered() {
+        let nodes = vec![
+            node("a\u{202e}b"),
+            node(""),
+            node(&"x".repeat(MAX_LABEL_CHARS + 1)),
+            node("a"),
+            node("b"),
+        ];
+        let a11y = AccessibilitySettings {
+            focus_credential_first: false,
+            ..AccessibilitySettings::default()
+        };
+        assert_eq!(initial_focus(&nodes, &a11y).as_deref(), Some("a"));
+        assert_eq!(next_focus(&nodes, None, true).as_deref(), Some("a"));
+        assert_eq!(next_focus(&nodes, Some("a"), true).as_deref(), Some("b"));
+
+        let mut many: Vec<AccessNode> = (0..MAX_FOCUS_NODES)
+            .map(|i| node(&format!("n{i}")))
+            .collect();
+        many.push(node("beyond-cap"));
+        let last = format!("n{}", MAX_FOCUS_NODES - 1);
+        assert_eq!(
+            next_focus(&many, Some(&last), true).as_deref(),
+            Some("n0"),
+            "nodes past the focus cap must not be considered"
+        );
+    }
+
+    #[test]
+    fn unlock_node_disabled_with_no_user_selected() {
+        let mut controller = LockController::new(vec![], CredentialKind::Pin);
+        for d in "1234".chars() {
+            controller.entry.push(d);
+        }
+        let nodes = tree(&controller);
+        let unlock = nodes.iter().find(|n| n.id == "unlock").unwrap();
+        assert!(!unlock.enabled);
+        assert_eq!(unlock.value, "no user selected");
+    }
+
+    #[test]
+    fn selected_user_beyond_cap_is_included_with_truncation_status() {
+        let users: Vec<UserAccount> = (0..600)
+            .map(|i| UserAccount::new(format!("u{i}"), format!("Name {i}"), "", true))
+            .collect();
+        let mut controller = LockController::new(users, CredentialKind::Pin);
+        controller.selected = 599;
+        let nodes = tree(&controller);
+        let selected = nodes.iter().find(|n| n.id == "user:599").unwrap();
+        assert_eq!(selected.value, "selected");
+        let truncated = nodes
+            .iter()
+            .find(|n| n.id == "status:users-truncated")
+            .unwrap();
+        assert_eq!(truncated.value, "showing 513 of 600");
+
+        controller.selected = 0;
+        let nodes = tree(&controller);
+        assert!(nodes.iter().all(|n| n.id != "user:599"));
+        let truncated = nodes
+            .iter()
+            .find(|n| n.id == "status:users-truncated")
+            .unwrap();
+        assert_eq!(truncated.value, "showing 512 of 600");
+    }
+
+    #[test]
+    fn diagnostics_warn_on_duplicate_sanitised_display_labels() {
+        let controller = LockController::new(
+            vec![
+                UserAccount::new("a", "Guest", "", false),
+                UserAccount::new("b", "Guest\u{202e}", "", false),
+            ],
+            CredentialKind::Pin,
+        );
+        assert!(diags(&controller)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
+
+        // Distinct labels, and distinct positional fallbacks
+        // for empty names, do not warn.
+        let controller = LockController::new(
+            vec![
+                UserAccount::new("a", "Alice", "", true),
+                UserAccount::new("b", "\u{202e}", "", false),
+                UserAccount::new("c", "  ", "", false),
+            ],
+            CredentialKind::Pin,
+        );
+        assert!(!diags(&controller)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
+
+        // An empty name whose fallback collides with a real
+        // label is a duplicate as displayed.
+        let controller = LockController::new(
+            vec![
+                UserAccount::new("a", "User 2", "", true),
+                UserAccount::new("b", "\u{202e}", "", false),
+            ],
+            CredentialKind::Pin,
+        );
+        assert!(diags(&controller)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
     }
 }

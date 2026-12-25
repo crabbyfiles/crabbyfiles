@@ -179,7 +179,208 @@ mod fdio {
             newpath: *const std::ffi::c_char,
         ) -> i32;
         fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
-        fn getuid() -> u32;
+        fn fchmod(fd: i32, mode: u32) -> i32;
+        fn fstatat(dirfd: i32, pathname: *const std::ffi::c_char, buf: *mut u8, flags: i32) -> i32;
+        fn geteuid() -> u32;
+    }
+
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+
+    fn effective_uid() -> u32 {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        // The effective uid is who the process acts as (and
+        // who newly created files belong to); the real uid
+        // would misjudge ownership under setuid helpers.
+        unsafe { geteuid() }
+    }
+
+    /// Authenticate a pinned directory fd. The final prefs
+    /// directory must belong to the effective user and not be
+    /// group/world-writable, or another local user could
+    /// plant/replace the prefs file inside it. A pre-existing
+    /// group-writable final directory owned by us (a
+    /// group-private umask such as 0007 creates 0770 dirs) is
+    /// repaired to 0700 on the save walk (`repair`); on the
+    /// read walk it is refused, so load fails closed to the
+    /// secure fallback until a save repairs it. Ancestors
+    /// may belong to anyone (root-owned `/`, `/home`, ...)
+    /// and may be group-writable (group-private homes are
+    /// legitimate; group members renaming the final
+    /// directory away remains a documented residual), but a
+    /// world-writable non-sticky ancestor lets any local
+    /// user rename components under us; sticky ancestors
+    /// (`/tmp`) are fine because only owners can rename
+    /// their entries.
+    fn check_dir_auth(dir: &File, is_final: bool, repair: bool) -> io::Result<()> {
+        let meta = dir.metadata()?;
+        let mode = meta.mode();
+        if is_final
+            && repair
+            && meta.is_dir()
+            && meta.uid() == effective_uid()
+            && mode & 0o002 == 0
+            && mode & 0o020 != 0
+        {
+            // SAFETY: dir is a live directory fd we own.
+            if unsafe { fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        let refused = if is_final {
+            !meta.is_dir() || meta.uid() != effective_uid() || mode & 0o022 != 0
+        } else {
+            !meta.is_dir() || (mode & 0o002 != 0 && mode & 0o1000 == 0)
+        };
+        if refused {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                if is_final {
+                    "prefs directory is not owned by the effective user or is group/world-writable"
+                } else {
+                    "prefs directory ancestor is world-writable and not sticky"
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` in the pinned directory:
+    /// `(mode, uid, dev, ino)` of the entry itself, `None`
+    /// when absent. The stat buffer is opaque; only the
+    /// fields above are read, at their libc offsets for the
+    /// supported layouts. Other architectures fall back to a
+    /// no-follow non-blocking open, which reports the same
+    /// fields (a symlink surfaces as ELOOP).
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    fn stat_at(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32, u64, u64)>> {
+        let cname = c_name(name)?;
+        let mut buf = [0u8; 256];
+        // SAFETY: cname is a valid NUL-terminated string, dir
+        // is a live directory fd, and buf is larger than any
+        // supported platform's struct stat.
+        let rc = unsafe {
+            fstatat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                buf.as_mut_ptr(),
+                AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let read_u32 = |off: usize| u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+        let read_u64 = |off: usize| u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap());
+        #[cfg(target_os = "macos")]
+        let fields = (
+            u32::from(u16::from_ne_bytes(buf[4..6].try_into().unwrap())),
+            read_u32(16),
+            i32::from_ne_bytes(buf[0..4].try_into().unwrap()) as u64,
+            read_u64(8),
+        );
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            target_arch = "x86_64"
+        ))]
+        let fields = (read_u32(24), read_u32(28), read_u64(0), read_u64(8));
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "riscv64")
+        ))]
+        let fields = (read_u32(16), read_u32(24), read_u64(0), read_u64(8));
+        Ok(Some(fields))
+    }
+
+    #[cfg(not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    fn stat_at(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32, u64, u64)>> {
+        match open_at(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0) {
+            Ok(handle) => {
+                let meta = handle.metadata()?;
+                Ok(Some((meta.mode(), meta.uid(), meta.dev(), meta.ino())))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            // ELOOP (40 on Linux/Android, 62 on macOS): the
+            // entry is a symlink; report it as one.
+            Err(e) if matches!(e.raw_os_error(), Some(40) | Some(62)) => {
+                Ok(Some((0o120_000, effective_uid(), 0, 0)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Before renaming over the prefs name, refuse an
+    /// existing destination that is neither an owned regular
+    /// file nor a symlink: renaming over a fifo/device/
+    /// directory or another user's file would destroy an
+    /// entry we do not own. Missing, owned-regular and
+    /// symlink (the link itself is replaced, never followed)
+    /// destinations are fine.
+    fn check_destination(dir: &File, file: &OsStr) -> io::Result<()> {
+        match stat_at(dir, file)? {
+            None => Ok(()),
+            Some((mode, _, _, _)) if mode & 0o170_000 == 0o120_000 => Ok(()),
+            Some((mode, uid, _, _)) if mode & 0o170_000 == 0o100_000 && uid == effective_uid() => {
+                Ok(())
+            }
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "existing prefs destination is not an owned regular file or symlink",
+            )),
+        }
+    }
+
+    /// Unlink our temp entry only when the name still points
+    /// at the inode we created: if it was swapped, the entry
+    /// now there is someone else's and must be left alone.
+    fn cleanup_temp(dir: &File, tmp: &OsStr, tmp_id: Option<(u64, u64)>) {
+        let Some((dev, ino)) = tmp_id else {
+            return;
+        };
+        if let Ok(Some((mode, _, entry_dev, entry_ino))) = stat_at(dir, tmp) {
+            if mode & 0o170_000 == 0o100_000 && entry_dev == dev && entry_ino == ino {
+                if let Ok(c_tmp) = c_name(tmp) {
+                    // SAFETY: c_tmp is valid; unlinkat in the
+                    // pinned directory names the verified entry.
+                    unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                }
+            }
+        }
     }
 
     fn c_name(name: &OsStr) -> io::Result<CString> {
@@ -203,17 +404,33 @@ mod fdio {
 
     /// Pin `parent` by walking each component from `/` (or
     /// `.` for a relative parent) with O_NOFOLLOW, creating
-    /// missing components 0700 first when `create` is set.
+    /// missing components first when `create` is set.
     /// A symlinked or non-directory component fails the walk
-    /// at the moment of use, not at an earlier check.
+    /// at the moment of use, not at an earlier check. Every
+    /// directory on the walk is authenticated (see
+    /// `check_dir_auth`): the final directory must be owned
+    /// by the effective user and not group/world-writable,
+    /// and no ancestor may be group/world-writable unless
+    /// sticky. Newly created directories are fchmodded 0700
+    /// so a restrictive umask cannot make them unloadable
+    /// (or a permissive one group/world-writable), and the
+    /// containing directory is fsynced after each creation.
     fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
         let parent = canonical_macos_parent(parent);
+        let components: Vec<Component<'_>> = parent.components().collect();
+        // The last Normal/ParentDir component names the final
+        // directory; with none (`/`, `.`) the starting fd is
+        // itself the final directory.
+        let final_idx = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(_) | Component::ParentDir));
         let mut cur = if parent.is_absolute() {
             File::open("/")?
         } else {
             File::open(".")?
         };
-        for comp in parent.components() {
+        check_dir_auth(&cur, final_idx.is_none(), create)?;
+        for (idx, comp) in components.into_iter().enumerate() {
             let name = match comp {
                 Component::RootDir | Component::CurDir => continue,
                 Component::ParentDir => OsStr::new(".."),
@@ -225,25 +442,42 @@ mod fdio {
                     ))
                 }
             };
+            let mut created = false;
             if create && name != ".." {
                 let cname = c_name(name)?;
                 // SAFETY: as open_at. EEXIST is fine: the
                 // no-follow open below verifies what is there
                 // is a real directory, not a planted link.
                 let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
-                if rc != 0 {
+                if rc == 0 {
+                    created = true;
+                    // Make the new entry durable in its parent.
+                    cur.sync_all()?;
+                } else {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() != Some(17) {
                         return Err(err);
                     }
                 }
             }
-            cur = open_at(
+            let next = open_at(
                 &cur,
                 name,
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                 0,
             )?;
+            if created {
+                // mkdirat's mode is masked by umask; pin the
+                // directory we just created to exactly 0700.
+                // SAFETY: next is a live directory fd.
+                let rc = unsafe { fchmod(next.as_raw_fd(), 0o700) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                next.sync_all()?;
+            }
+            check_dir_auth(&next, Some(idx) == final_idx, create)?;
+            cur = next;
         }
         Ok(cur)
     }
@@ -274,13 +508,16 @@ mod fdio {
         let Ok(meta) = file_handle.metadata() else {
             return PrefsRead::Refused;
         };
-        // A group/world-writable, foreign-owned or hardlinked
-        // prefs file can preselect the user/session or weaken
-        // lock policy; save writes 0600 owner-only with one
-        // link, so anything else was not written by us.
-        // SAFETY: getuid takes no arguments and cannot fail.
-        let euid = unsafe { getuid() };
-        if !meta.is_file() || meta.mode() & 0o022 != 0 || meta.uid() != euid || meta.nlink() != 1 {
+        // Anything but an exactly-0600, effective-user-owned,
+        // single-link regular file can preselect the
+        // user/session or weaken lock policy; save writes
+        // exactly that, so anything else (even a merely
+        // group/world-readable 0644) was not written by us.
+        if !meta.is_file()
+            || meta.mode() & 0o777 != 0o600
+            || meta.uid() != effective_uid()
+            || meta.nlink() != 1
+        {
             return PrefsRead::Refused;
         }
         // Read cap+1 bytes so oversize is proven, not
@@ -320,18 +557,24 @@ mod fdio {
     }
 
     /// Write via a fresh, exclusively-created temp file with
-    /// an unpredictable name inside the pinned parent
+    /// an unpredictable short name inside the pinned parent
     /// directory, then renameat over the prefs name and
     /// fsync the directory. A pre-planted symlink at any
     /// predictable temp path is never followed, truncated,
-    /// or removed; the temp is 0600. Renaming over a
-    /// symlinked prefs name replaces the link itself.
+    /// or removed. The temp is fchmodded exactly 0600 so
+    /// umask cannot make the saved prefs unloadable, the
+    /// existing destination is authenticated before the
+    /// rename (see `check_destination`), and a failed save
+    /// unlinks the temp name only while it still names the
+    /// inode we created — never after a successful rename,
+    /// when that name could be someone else's new entry.
+    /// Renaming over a symlinked prefs name replaces the
+    /// link itself.
     pub fn save_atomic(path: &Path, text: &str) -> io::Result<()> {
         let (parent, file) = super::split_parent_file(path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "prefs path has no file name")
         })?;
         let dir = open_parent(&parent, true)?;
-        let file_name = file.to_string_lossy().into_owned();
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
@@ -341,8 +584,11 @@ mod fdio {
         let mut last_err = None;
         for attempt in 0..16u32 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            // Short fixed prefix: embedding the prefs file
+            // name would push long (but legal) names past
+            // NAME_MAX and make them unsaveable.
             let tmp_name = format!(
-                ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+                ".crabby-lock.tmp-{}-{nonce}-{seq}-{attempt}",
                 std::process::id()
             );
             let tmp = OsStr::new(&tmp_name);
@@ -353,11 +599,18 @@ mod fdio {
                 0o600,
             ) {
                 Ok(mut handle) => {
-                    let result = handle
-                        .write_all(text.as_bytes())
-                        .and_then(|()| handle.sync_all());
-                    drop(handle);
-                    let result = result.and_then(|()| {
+                    let tmp_id = handle.metadata().ok().map(|m| (m.dev(), m.ino()));
+                    let mut renamed = false;
+                    let result = (|| -> io::Result<()> {
+                        // SAFETY: handle is a live file fd.
+                        // Pin exactly 0600 regardless of umask.
+                        let rc = unsafe { fchmod(handle.as_raw_fd(), 0o600) };
+                        if rc != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        handle.write_all(text.as_bytes())?;
+                        handle.sync_all()?;
+                        check_destination(&dir, &file)?;
                         let c_tmp = c_name(tmp)?;
                         let c_file = c_name(&file)?;
                         // SAFETY: both names are valid
@@ -374,14 +627,16 @@ mod fdio {
                         if rc != 0 {
                             return Err(io::Error::last_os_error());
                         }
+                        renamed = true;
+                        // A sync failure here is reported, but
+                        // the rename already landed: the temp
+                        // name must not be unlinked below.
                         dir.sync_all()
-                    });
+                    })();
+                    drop(handle);
                     if let Err(e) = result {
-                        if let Ok(c_tmp) = c_name(tmp) {
-                            // SAFETY: c_tmp valid; unlinkat in
-                            // the pinned directory only ever
-                            // names our own temp entry.
-                            unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                        if !renamed {
+                            cleanup_temp(&dir, tmp, tmp_id);
                         }
                         return Err(e);
                     }
@@ -415,6 +670,20 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 // still closed by deciding Missing vs Refused from the open
 // itself; component-swap TOCTOU on these platforms remains
 // an honest limit (no dirfd-relative rename in std).
+#[cfg(all(
+    not(any(target_os = "linux", target_os = "android", target_os = "macos")),
+    unix
+))]
+fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    // The effective uid is who the process acts as (and who
+    // newly created files belong to).
+    unsafe { geteuid() }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn read_prefs(path: &Path) -> PrefsRead {
     let Some((parent, _)) = split_parent_file(path) else {
@@ -422,6 +691,17 @@ fn read_prefs(path: &Path) -> PrefsRead {
     };
     if check_parent_components(&parent).is_err() {
         return PrefsRead::Refused;
+    }
+    // Refuse a symlinked final file before opening it: on
+    // Windows a reparse point would otherwise be followed
+    // (std has no no-follow open there), and save replaces
+    // the link itself, so load must not trust its target.
+    // A missing file falls through to the open, which still
+    // decides Missing vs Refused without a racy pre-check.
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            return PrefsRead::Refused;
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -444,12 +724,9 @@ fn read_prefs(path: &Path) -> PrefsRead {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        extern "C" {
-            fn getuid() -> u32;
-        }
-        // SAFETY: getuid takes no arguments and cannot fail.
-        let euid = unsafe { getuid() };
-        if meta.mode() & 0o022 != 0 || meta.uid() != euid || meta.nlink() != 1 {
+        // Exactly 0600, effective-user-owned, single link:
+        // anything else was not written by save.
+        if meta.mode() & 0o777 != 0o600 || meta.uid() != effective_uid() || meta.nlink() != 1 {
             return PrefsRead::Refused;
         }
     }
@@ -493,21 +770,127 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
             ));
         }
     }
+    // Authenticate the final directory where the platform
+    // exposes ownership/mode: it must belong to the
+    // effective user and not be group/world-writable, or
+    // another local user could plant the prefs file. A
+    // missing final directory is not refused here — the
+    // caller's open (read) or creation (save) decides.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(&parent) {
+            Ok(md) => {
+                if md.uid() != effective_uid() || md.mode() & 0o002 != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "prefs directory is not owned by the effective user or is group/world-writable",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
+}
+
+/// Fallback destination authentication before rename:
+/// refuse an existing entry that is neither an owned
+/// regular file nor a symlink (fifo, device, directory, or
+/// another user's file). Missing is fine; a symlink is
+/// replaced itself, never followed.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn check_destination(path: &Path) -> std::io::Result<()> {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if md.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "existing prefs destination is not an owned regular file or symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.uid() != effective_uid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "existing prefs destination is not an owned regular file or symlink",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Unlink our temp file only while the name still points
+/// at the inode we created (Unix); never called after a
+/// successful rename.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn remove_temp_if_same(tmp: &Path, tmp_id: Option<(u64, u64)>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dev, ino)) = tmp_id else {
+            return;
+        };
+        if let Ok(md) = std::fs::symlink_metadata(tmp) {
+            if md.dev() == dev && md.ino() == ino {
+                let _ = std::fs::remove_file(tmp);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tmp_id;
+        let _ = std::fs::remove_file(tmp);
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let (parent, file) = split_parent_file(path).ok_or_else(|| {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let (parent, _file) = split_parent_file(path).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "prefs path has no file name",
         )
     })?;
     check_parent_components(&parent)?;
+    // Remember which directories creation will add so they
+    // can be pinned 0700 afterwards: create_dir_all's modes
+    // are masked by umask, which must not make the prefs
+    // directory unloadable or group/world-writable.
+    #[cfg(unix)]
+    let missing_dirs: Vec<PathBuf> = {
+        let mut missing = Vec::new();
+        let mut cur = PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp.as_os_str());
+            if matches!(
+                std::fs::symlink_metadata(&cur),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                missing.push(cur.clone());
+            }
+        }
+        missing
+    };
     std::fs::create_dir_all(&parent)?;
+    #[cfg(unix)]
+    for dir in &missing_dirs {
+        // Best-effort: the final-directory authentication
+        // below still refuses a group/world-writable result.
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     check_parent_components(&parent)?;
-    let file_name = file.to_string_lossy().into_owned();
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
@@ -517,8 +900,10 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let mut last_err = None;
     for attempt in 0..16u32 {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Short fixed prefix: embedding the prefs file name
+        // would push long (but legal) names past NAME_MAX.
         let tmp_name = format!(
-            ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+            ".crabby-lock.tmp-{}-{nonce}-{seq}-{attempt}",
             std::process::id()
         );
         let tmp = parent.join(&tmp_name);
@@ -531,18 +916,36 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         }
         match options.open(&tmp) {
             Ok(mut handle) => {
-                let result = handle
-                    .write_all(text.as_bytes())
-                    .and_then(|()| handle.sync_all());
+                let tmp_id: Option<(u64, u64)> = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        handle.metadata().ok().map(|m| (m.dev(), m.ino()))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        None
+                    }
+                };
+                let result = (|| -> std::io::Result<()> {
+                    // Pin exactly 0600 regardless of umask so
+                    // the saved prefs stay loadable.
+                    #[cfg(unix)]
+                    handle.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    handle.write_all(text.as_bytes())?;
+                    handle.sync_all()?;
+                    check_destination(path)
+                })();
                 drop(handle);
                 if let Err(e) = result {
-                    let _ = std::fs::remove_file(&tmp);
+                    remove_temp_if_same(&tmp, tmp_id);
                     return Err(e);
                 }
                 if let Err(e) = std::fs::rename(&tmp, path) {
-                    let _ = std::fs::remove_file(&tmp);
+                    remove_temp_if_same(&tmp, tmp_id);
                     return Err(e);
                 }
+                // Renamed: never unlink the temp name now.
                 #[cfg(unix)]
                 if let Ok(d) = std::fs::File::open(&parent) {
                     let _ = d.sync_all();
@@ -657,13 +1060,6 @@ impl LockPrefs {
         )
     }
 
-    /// Exact writer grammar, fail-safe: the file must be
-    /// exactly the nine LF-terminated rows `serialize` emits,
-    /// in order, with writer-range values. Anything else —
-    /// partial, CRLF, duplicated, reordered, padded or
-    /// junk-tailed — loads safe defaults whole, so weakening
-    /// values (idle never, suspend/lid off, show-all) in a
-    /// hand-edited or forged file never apply piecemeal.
     /// Fallback when an existing prefs file is refused or
     /// corrupt: stricter than first-run defaults, so
     /// corrupting the file cannot re-enable user switching
@@ -676,8 +1072,18 @@ impl LockPrefs {
         prefs
     }
 
+    /// Exact writer grammar, fail-closed: the text must be
+    /// exactly the nine LF-terminated rows `serialize` emits,
+    /// in order, with writer-range values. Anything else —
+    /// partial, CRLF, duplicated, reordered, padded or
+    /// junk-tailed — loads [`LockPrefs::secure_fallback`]
+    /// whole, never permissive first-run defaults, so
+    /// weakening values (idle never, suspend/lid off,
+    /// show-all) in a hand-edited or forged file never apply
+    /// piecemeal and corrupting the file cannot re-enable
+    /// media controls or user switching.
     pub fn deserialize(text: &str) -> LockPrefs {
-        Self::deserialize_strict(text).unwrap_or_default()
+        Self::deserialize_strict(text).unwrap_or_else(LockPrefs::secure_fallback)
     }
 
     fn deserialize_strict(text: &str) -> Option<LockPrefs> {
@@ -1020,19 +1426,19 @@ mod tests {
         // Union with main's exact writer grammar (chief-call:
         // refuse-never-repair wins over proof8 first-valid):
         // a malformed-first / junk-prefixed file is not the
-        // writer grammar, so safe defaults load whole and
-        // neither the malformed nor the later value applies
-        // piecemeal.
+        // writer grammar, so the secure fallback loads whole
+        // and neither the malformed nor the later value
+        // applies piecemeal.
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tgarbage\nidle\t1\nprivacy\tgarbage\nprivacy\thide-all\n",
         );
-        assert_eq!(prefs, LockPrefs::default());
+        assert_eq!(prefs, LockPrefs::secure_fallback());
         let mut text = String::from("crabby-lock\t1\n");
         for i in 0..200 {
             text.push_str(&format!("junk{i}\tx\n"));
         }
         text.push_str("idle\t2\n");
-        assert_eq!(LockPrefs::deserialize(&text), LockPrefs::default());
+        assert_eq!(LockPrefs::deserialize(&text), LockPrefs::secure_fallback());
     }
 
     #[test]
@@ -1063,11 +1469,13 @@ mod tests {
         prefs.accessibility.large_text = true;
         assert_eq!(LockPrefs::deserialize(&prefs.serialize()), prefs);
         // Out-of-writer-range values in a partial file are not
-        // clamped into a policy: defaults whole (proof154).
+        // clamped into a policy: secure fallback whole
+        // (proof154), never permissive first-run defaults.
         let forged =
             LockPrefs::deserialize("crabby-lock\t1\nidle\t0\ngrace\t99999\nprivacy\tbogus\n");
-        assert_eq!(forged, LockPrefs::default());
-        assert_eq!(LockPrefs::deserialize("junk"), LockPrefs::default());
+        assert_eq!(forged, LockPrefs::secure_fallback());
+        assert_eq!(LockPrefs::deserialize("junk"), LockPrefs::secure_fallback());
+        assert_ne!(LockPrefs::deserialize("junk"), LockPrefs::default());
     }
 
     #[test]
@@ -1126,21 +1534,24 @@ mod hostile_tests {
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tgarbage\nsuspend\tgarbage\nlid\tyes\ngrace\tgarbage\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(5), "default kept");
+        assert_eq!(prefs.policy.idle_minutes, Some(5), "fallback kept");
         assert!(prefs.policy.lock_on_suspend);
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
         // Duplicated keys in a partial file apply nothing:
-        // exact writer grammar or defaults whole (proof154).
+        // exact writer grammar or secure fallback whole
+        // (proof154).
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
         );
-        assert_eq!(prefs, LockPrefs::default());
-        // Garbage a11y keeps defaults whole.
+        assert_eq!(prefs, LockPrefs::secure_fallback());
+        // Garbage a11y keeps the fallback whole (its a11y is
+        // the default a11y).
         let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
+        assert_eq!(prefs, LockPrefs::secure_fallback());
         assert_eq!(prefs.accessibility, AccessibilitySettings::default());
         let huge = format!("crabby-lock\t1\nidle\tnever\n{}", "x".repeat(70_000));
-        assert_eq!(LockPrefs::deserialize(&huge), LockPrefs::default());
+        assert_eq!(LockPrefs::deserialize(&huge), LockPrefs::secure_fallback());
     }
 
     #[test]
@@ -1230,7 +1641,8 @@ mod hostile_tests {
             "untouched"
         );
         // A symlinked prefs file is not read through on load:
-        // valid prefs at the target still load as defaults.
+        // valid prefs at the target still load as the secure
+        // fallback.
         let target = victim.join("real-prefs.txt");
         let mut marked = LockPrefs::default();
         marked.policy.idle_minutes = None;
@@ -1249,7 +1661,8 @@ mod hostile_tests {
         if made {
             assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::secure_fallback());
         }
-        // An oversized prefs file loads as defaults whole,
+        // An oversized prefs file loads as the secure
+        // fallback whole,
         // never truncated into a parseable prefix; padding to
         // exactly the cap is not writer grammar either.
         let big = base.join("big-prefs.txt");
@@ -1257,7 +1670,8 @@ mod hostile_tests {
         text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
         std::fs::write(&big, &text).unwrap();
         // Owner-only like save writes: a group-writable file
-        // would load as defaults for that reason alone.
+        // would load as the secure fallback for that reason
+        // alone.
         std::fs::set_permissions(&big, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
         assert_eq!(LockPrefs::load_from(&big), LockPrefs::secure_fallback());
@@ -1500,9 +1914,11 @@ mod proof10_tests {
             )
         };
         let p = LockPrefs::deserialize(&full("+480", "+300"));
+        assert_eq!(p, LockPrefs::secure_fallback());
         assert_eq!(p.policy.idle_minutes, Some(5));
         assert_eq!(p.policy.grace_secs, 0);
         let p = LockPrefs::deserialize(&full("0480", "0300"));
+        assert_eq!(p, LockPrefs::secure_fallback());
         assert_eq!(p.policy.idle_minutes, Some(5));
         assert_eq!(p.policy.grace_secs, 0);
         let p = LockPrefs::deserialize(&full("30", "10"));
@@ -1517,10 +1933,11 @@ mod proof14_tests {
     #[test]
     fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
         let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
-        let d = LockPrefs::default();
+        let d = LockPrefs::secure_fallback();
         // Main's exact writer grammar (proof154) supersedes
         // proof24's stricter-duplicate rule: conflicting
-        // duplicates are not writer shape, defaults stand.
+        // duplicates are not writer shape, the secure
+        // fallback stands whole.
         assert_eq!(
             prefs.policy.idle_minutes, d.policy.idle_minutes,
             "weaker idle won"
@@ -1541,7 +1958,7 @@ mod proof37_tests {
         for bad in ["+1", "01", "-5", " 5"] {
             let prefs =
                 LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
-            assert_eq!(prefs, LockPrefs::default(), "{bad:?}");
+            assert_eq!(prefs, LockPrefs::secure_fallback(), "{bad:?}");
         }
     }
 }
@@ -1554,7 +1971,7 @@ mod proof15_tests {
         // Adapted to main's exact writer grammar (proof154),
         // which supersedes proof14/15 per-key fallback: a
         // garbage duplicate makes the file non-canonical, so
-        // safe defaults load whole. The proof15 invariant
+        // the secure fallback loads whole. The proof15 invariant
         // retained is that a malformed duplicate never lets a
         // weaker-than-default value apply.
         let strict = "crabby-lock\t1\nidle\t1\nsuspend\t1\nlid\t1\ngrace\t0\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n";
@@ -1566,7 +1983,11 @@ mod proof15_tests {
             strict.replace("privacy\thide-all\n", "privacy\thide-all\nprivacy\tgarbage\n"),
             "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n".to_string(),
         ] {
-            assert_eq!(LockPrefs::deserialize(&bad), LockPrefs::default(), "{bad:?}");
+            assert_eq!(
+                LockPrefs::deserialize(&bad),
+                LockPrefs::secure_fallback(),
+                "{bad:?}"
+            );
         }
     }
 }
@@ -1587,8 +2008,8 @@ mod proof154_tests {
         let prefs = LockPrefs::deserialize(&weakened());
         assert_eq!(prefs.policy.idle_minutes, None);
         assert!(!prefs.policy.lock_on_suspend);
-        // Any deviation from the writer grammar loads safe
-        // defaults whole: weakening values in a partial,
+        // Any deviation from the writer grammar loads the
+        // secure fallback whole: weakening values in a partial,
         // CRLF, duplicated, reordered, padded or junk-tailed
         // file must not apply.
         let good = weakened();
@@ -1611,7 +2032,7 @@ mod proof154_tests {
         ] {
             assert_eq!(
                 LockPrefs::deserialize(&bad),
-                LockPrefs::default(),
+                LockPrefs::secure_fallback(),
                 "{bad:?}"
             );
         }
@@ -1627,14 +2048,14 @@ mod proof24_tests {
         // stricter than proof24's stricter-duplicate rule and
         // supersedes it: a file with conflicting duplicates is
         // not writer shape, so nothing in it applies and the
-        // defaults stand whole -- a duplicate can never weaken
+        // secure fallback stands whole -- a duplicate can never weaken
         // (or strengthen) any field piecemeal.
         let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\
                     privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\
                     suspend\t1\nsuspend\t0\ngrace\t0\ngrace\t60\n";
-        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::secure_fallback());
         let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
-        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::secure_fallback());
     }
 }
 
@@ -1647,9 +2068,18 @@ mod resume1_tests {
         let dir = std::env::temp_dir().join(format!("crabby-lock-resume1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // Simulate the owner-only directory save creates
+        // (a group-private umask would leave it 0770, from
+        // which load fails closed instead).
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         let path = dir.join("prefs");
         assert_eq!(LockPrefs::load_from(&path), LockPrefs::default());
         std::fs::write(&path, "garbage\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         let loaded = LockPrefs::load_from(&path);
         assert_eq!(loaded, LockPrefs::secure_fallback());
         assert!(!loaded.policy.allow_user_switching);
@@ -1706,5 +2136,176 @@ mod resume1_tests {
         );
         assert!(prefs.save_to(&under_file).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_corrupt_is_secure_fallback_not_default() {
+        for bad in [
+            "",
+            "junk",
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\n",
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t0\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n\n",
+        ] {
+            let prefs = LockPrefs::deserialize(bad);
+            assert_eq!(prefs, LockPrefs::secure_fallback(), "{bad:?}");
+            assert_ne!(prefs, LockPrefs::default(), "{bad:?}");
+            assert!(!prefs.policy.show_media_controls);
+            assert!(!prefs.policy.allow_user_switching);
+            assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        }
+        // A writer-shaped file still parses strict, weakening
+        // values and all: only strict failures fall back.
+        let good = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t0\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n",
+        );
+        assert_eq!(good.policy.idle_minutes, None);
+        assert!(good.policy.allow_user_switching);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_0644_prefs_refused_exact_0600_required() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = None;
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        // Merely group/world-readable is still not what save
+        // writes: refuse, do not load the weakening values.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_prefs_filename_saves_and_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Near NAME_MAX: a temp name embedding the file name
+        // would overflow it and fail with ENAMETOOLONG.
+        let path = dir.join(format!("{}.txt", "p".repeat(240)));
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(9);
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_final_dir_load_refused_save_repairs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-lock-audit-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("crabby");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(9);
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        // Another group member could replace the prefs file
+        // in a group-writable final directory: load refuses
+        // (secure fallback). Save repairs an owned
+        // group-writable directory to 0700 (group-private
+        // umasks create 0770 dirs) and then succeeds; a
+        // world-writable directory is refused outright.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        prefs.save_to(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        assert!(prefs.save_to(&path).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn world_writable_nonsticky_ancestor_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-lock-audit-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("shared").join("crabby");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let prefs = LockPrefs::default();
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        // The final directory stays owner-only, but a
+        // world-writable non-sticky ancestor lets any local
+        // user rename it away: refuse both ways. (Sticky
+        // /tmp above the base is fine and exercised by
+        // every test here; group-writable ancestors are
+        // allowed for group-private homes.)
+        std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        assert!(prefs.save_to(&path).is_err());
+        std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_fifo_destination_and_cleans_temp() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = LockPrefs::default();
+        // A fifo at the destination is not an owned regular
+        // file or symlink: save must refuse, leave the fifo
+        // in place, and clean up its temp file.
+        let fifo = dir.join("prefs.txt");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            assert!(prefs.save_to(&fifo).is_err());
+            assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+            let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+            assert_eq!(entries.len(), 1, "temp file cleaned up");
+        }
+        // An owned regular destination is replaced even when
+        // unreadable (mode 000): authentication is by stat,
+        // not by opening it.
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "old").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        prefs.save_to(&locked).unwrap();
+        assert_eq!(LockPrefs::load_from(&locked), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
