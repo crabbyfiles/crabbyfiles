@@ -1935,22 +1935,61 @@ pub fn normalize_handler_id(id: &str) -> String {
         .to_string()
 }
 
+/// An environment path that may be honoured: per the XDG
+/// basedir spec every path in these variables must be
+/// absolute, and a relative (or empty) one is invalid and
+/// ignored — honouring it would scan a cwd-relative
+/// `applications/` directory for `Exec=` handlers, or read a
+/// cwd-relative `mimeapps.list`, from wherever the app was
+/// launched. Same rule `Trash::home` and
+/// `entry::xdg_user_dir_with` already apply.
+fn absolute_env_path(value: Option<&str>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// The absolute entries of a colon-separated XDG dirs
+/// variable, or `default` when it is unset or empty (the
+/// spec's defaults apply only then; a set-but-all-relative
+/// value contributes nothing rather than falling back). The
+/// defaults themselves are taken as written: they are the
+/// spec's absolute POSIX paths, kept verbatim on platforms
+/// where that spelling is not absolute.
+fn xdg_dirs_list(value: Option<&str>, default: &str) -> Vec<PathBuf> {
+    match value {
+        Some(v) if !v.is_empty() => v
+            .split(':')
+            .filter_map(|dir| absolute_env_path(Some(dir)))
+            .collect(),
+        _ => default.split(':').map(PathBuf::from).collect(),
+    }
+}
+
 /// XDG application directories, most specific first.
 pub fn desktop_handler_dirs() -> Vec<PathBuf> {
+    let data_home = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    desktop_handler_dirs_with(data_home.as_deref(), home.as_deref(), data_dirs.as_deref())
+}
+
+/// Pure core of [`desktop_handler_dirs`]: environment values
+/// are injected so tests never depend on (or mutate) the
+/// process environment. A relative/empty `XDG_DATA_HOME`
+/// falls back to `HOME` instead of suppressing it, and a
+/// relative `HOME` is never a handler source.
+fn desktop_handler_dirs_with(
+    data_home: Option<&str>,
+    home: Option<&str>,
+    data_dirs: Option<&str>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("XDG_DATA_HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join("applications"));
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join(".local/share/applications"));
-        }
+    if let Some(data_home) = absolute_env_path(data_home) {
+        dirs.push(data_home.join("applications"));
+    } else if let Some(home) = absolute_env_path(home) {
+        dirs.push(home.join(".local/share/applications"));
     }
-    let xdg =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for dir in xdg.split(':').filter(|d| !d.is_empty()) {
-        dirs.push(Path::new(dir).join("applications"));
+    for dir in xdg_dirs_list(data_dirs, "/usr/local/share:/usr/share") {
+        dirs.push(dir.join("applications"));
     }
     dirs
 }
@@ -2107,21 +2146,33 @@ impl MimeApps {
 /// Directories searched for `mimeapps.list`, most specific
 /// first (XDG config, then the legacy data-dir location).
 pub fn mimeapps_dirs() -> Vec<PathBuf> {
+    let config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let config_dirs = std::env::var("XDG_CONFIG_DIRS").ok();
+    mimeapps_dirs_with(
+        config_home.as_deref(),
+        home.as_deref(),
+        config_dirs.as_deref(),
+    )
+}
+
+/// Pure core of [`mimeapps_dirs`], with the same
+/// absolute-path rule as [`desktop_handler_dirs_with`]: a
+/// relative/empty `XDG_CONFIG_HOME` falls back to `HOME`, and
+/// relative `XDG_CONFIG_DIRS` entries are dropped.
+fn mimeapps_dirs_with(
+    config_home: Option<&str>,
+    home: Option<&str>,
+    config_dirs: Option<&str>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
-        if !config.is_empty() {
-            dirs.push(PathBuf::from(config));
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(&home).join(".config"));
-            dirs.push(PathBuf::from(home).join(".local/share/applications"));
-        }
+    if let Some(config) = absolute_env_path(config_home) {
+        dirs.push(config);
+    } else if let Some(home) = absolute_env_path(home) {
+        dirs.push(home.join(".config"));
+        dirs.push(home.join(".local/share/applications"));
     }
-    let xdg = std::env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc/xdg".into());
-    for dir in xdg.split(':').filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(dir));
-    }
+    dirs.extend(xdg_dirs_list(config_dirs, "/etc/xdg"));
     dirs
 }
 
@@ -3823,5 +3874,77 @@ Exec=pdfview --new
             ),
             OpenDecision::SystemDefault { .. }
         ));
+    }
+
+    #[test]
+    fn xdg_handler_and_mimeapps_dirs_ignore_relative_paths() {
+        // Basedir spec: every XDG path must be absolute; a
+        // relative one is invalid and ignored. Honouring it
+        // would scan a cwd-relative `applications/` directory
+        // for `Exec=` handlers (or read a cwd-relative
+        // `mimeapps.list`), and an empty/relative
+        // `XDG_DATA_HOME` must not suppress the HOME fallback.
+        #[cfg(not(windows))]
+        let (home, data, config, share) = ("/home/u", "/data", "/cfg", "/opt/share");
+        #[cfg(windows)]
+        let (home, data, config, share) = ("C:/Users/u", "C:/data", "C:/cfg", "//server/share");
+        let home_apps = Path::new(home).join(".local/share/applications");
+        let share_apps = Path::new(share).join("applications");
+        for bad_data_home in [Some("relative/data"), Some("")] {
+            assert_eq!(
+                desktop_handler_dirs_with(bad_data_home, Some(home), Some(share)),
+                vec![home_apps.clone(), share_apps.clone()],
+                "{bad_data_home:?}"
+            );
+        }
+        // An absolute XDG_DATA_HOME wins; unset XDG_DATA_DIRS
+        // keeps the spec defaults.
+        assert_eq!(
+            desktop_handler_dirs_with(Some(data), Some(home), None),
+            vec![
+                Path::new(data).join("applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        // Relative XDG_DATA_DIRS entries are dropped, not
+        // resolved against the cwd; empty means the defaults.
+        let mixed = format!("relative:{share}:./x");
+        assert_eq!(
+            desktop_handler_dirs_with(None, None, Some(&mixed)),
+            vec![share_apps.clone()]
+        );
+        assert_eq!(
+            desktop_handler_dirs_with(None, None, Some("")),
+            vec![
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        // A relative HOME is never a handler source either.
+        assert_eq!(
+            desktop_handler_dirs_with(None, Some("relative/home"), Some(share)),
+            vec![share_apps]
+        );
+        // mimeapps.list lookup mirrors the same rules.
+        for bad_config_home in [Some("relative/cfg"), Some("")] {
+            assert_eq!(
+                mimeapps_dirs_with(bad_config_home, Some(home), Some(share)),
+                vec![
+                    Path::new(home).join(".config"),
+                    home_apps.clone(),
+                    PathBuf::from(share),
+                ],
+                "{bad_config_home:?}"
+            );
+        }
+        assert_eq!(
+            mimeapps_dirs_with(Some(config), Some(home), Some("")),
+            vec![PathBuf::from(config), PathBuf::from("/etc/xdg")]
+        );
+        assert_eq!(
+            mimeapps_dirs_with(None, Some("relative/home"), Some("relative/xdg")),
+            Vec::<PathBuf>::new()
+        );
     }
 }
