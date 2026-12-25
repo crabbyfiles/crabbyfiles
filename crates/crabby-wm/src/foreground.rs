@@ -115,10 +115,14 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
     }
     // An active window on another desktop is not the
     // foreground app here (proof22); sticky (None) is.
-    if let (Some(current), Some(desktop)) = (snap.current_desktop, window.desktop) {
-        if desktop != current {
-            return None;
-        }
+    // Unknown current desktop establishes nothing for a
+    // desktop-bound window: absent/invalid
+    // _NET_CURRENT_DESKTOP must not publish an identity
+    // for a window that may be on a hidden desktop.
+    match (snap.current_desktop, window.desktop) {
+        (_, None) => {}
+        (Some(current), Some(desktop)) if current < snap.desktop_count && desktop == current => {}
+        _ => return None,
     }
     normalize_identity(&window.app)
 }
@@ -756,5 +760,43 @@ mod proof170_tests {
             normalize_identity("Reader: Kids").as_deref(),
             Some("Reader: Kids")
         );
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+    #[test]
+    fn unknown_current_desktop_publishes_nothing() {
+        let snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: None,
+            desktop_count: 4,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 7,
+                title: "t".into(),
+                app: "Firefox".into(),
+                desktop: Some(3),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        assert_eq!(identity_from_snapshot(&snap), None);
+        // Sticky still publishes.
+        let mut sticky = snap.clone();
+        sticky.windows[0].desktop = None;
+        assert_eq!(identity_from_snapshot(&sticky).as_deref(), Some("Firefox"));
     }
 }

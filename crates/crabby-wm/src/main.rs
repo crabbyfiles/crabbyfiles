@@ -46,6 +46,14 @@ use ui::ThemeKind;
 
 const SIDEBAR_W: f32 = 252.0;
 
+/// Externally sourced labels (titles/app ids/output names)
+/// never reach terminal/dialog raw: ESC/newline/bidi in a
+/// title was terminal injection / forged listing lines /
+/// misleading close-confirmation text.
+fn clean_label(text: &str) -> String {
+    crabby_wm::shell::sanitize_display_text(text, 256)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Tiling,
@@ -1380,7 +1388,7 @@ fn draw_confirm(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     let (title, app_name) = app
         .wm
         .window(id)
-        .map(|win| (win.title.clone(), win.app.clone()))
+        .map(|win| (clean_label(&win.title), clean_label(&win.app)))
         .unwrap_or_default();
     let dw = 460.0;
     let dh = 208.0;
@@ -1591,7 +1599,21 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    parse_args_from(std::env::args().skip(1))
+    // args_os: std::env::args() panics on non-UTF-8 argv.
+    let mut out = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if out.len() >= 64 {
+            return Err("too many arguments".into());
+        }
+        let arg = arg
+            .into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())?;
+        if arg.len() > 4096 {
+            return Err("argument too long".into());
+        }
+        out.push(arg);
+    }
+    parse_args_from(out)
 }
 
 /// Strict parser: unknown flags, duplicates, values attached
@@ -2001,7 +2023,7 @@ fn run_wayland_list_windows() -> i32 {
                 println!(
                     "output {i}: id={} {}",
                     out.id,
-                    out.name.as_deref().unwrap_or("(unnamed)")
+                    clean_label(out.name.as_deref().unwrap_or("(unnamed)"))
                 );
             }
             for (i, top) in snap.toplevels.iter().enumerate() {
@@ -2034,11 +2056,11 @@ fn run_wayland_list_windows() -> i32 {
                     "{i} handle={} [{}] {} outputs=[{}]{}",
                     top.handle,
                     if top.app_id.is_empty() {
-                        "(no app_id)"
+                        "(no app_id)".to_string()
                     } else {
-                        &top.app_id
+                        clean_label(&top.app_id)
                     },
-                    top.title,
+                    clean_label(&top.title),
                     outputs,
                     if flags.is_empty() {
                         String::new()
@@ -2158,7 +2180,7 @@ fn run_wayland_list_workspaces() -> i32 {
                 println!(
                     "{i} handle={} id={} name={:?} coordinates={:?}{}",
                     ws.handle,
-                    ws.id.as_deref().unwrap_or("-"),
+                    clean_label(ws.id.as_deref().unwrap_or("-")),
                     ws.name,
                     ws.coordinates,
                     if flags.is_empty() {
@@ -2491,6 +2513,56 @@ fn run_publish_foreground_app(path: &str, display: Option<&str>, watch_secs: Opt
     }
 }
 
+fn write_render_png(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(md) = std::fs::symlink_metadata(parent) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "render parent is a symlink; refusing",
+                ));
+            }
+        }
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW|O_NONBLOCK (Linux/macOS values differ
+        // for NONBLOCK only in name; use libc-free constants
+        // per target).
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        opts.custom_flags(FLAGS).mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "render destination is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "render destination is hardlinked; refusing",
+            ));
+        }
+    }
+    f.set_len(0)?;
+    f.write_all(png)?;
+    f.sync_all()
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -2541,8 +2613,8 @@ fn main() {
                         win.id,
                         desktop,
                         rect,
-                        win.app,
-                        win.title,
+                        clean_label(&win.app),
+                        clean_label(&win.title),
                         win.pid
                             .map(|p| format!("pid {p}"))
                             .unwrap_or_else(|| "pid ?".into()),
@@ -2613,13 +2685,14 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = std::path::PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        // No-follow, no-FIFO-hang, no panic: fs::write
+        // truncated through symlinks, blocked on FIFOs and
+        // expect() panicked on unwritable paths.
+        if let Err(e) = write_render_png(std::path::Path::new(&path), &png) {
+            eprintln!("crabby-wm: cannot write render {}: {e}", clean_label(&path));
+            std::process::exit(1);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", clean_label(&path));
         return;
     }
 
@@ -2921,5 +2994,28 @@ mod cli_tests {
         assert_eq!(app.status, status);
         app.activate("snap-layout:+1");
         assert_eq!(app.status, status);
+    }
+}
+
+#[cfg(test)]
+mod wm2_tests {
+    use super::*;
+    #[test]
+    fn labels_cleaned_and_render_refuses_symlink() {
+        assert!(!clean_label("a\u{1b}[2Jb\nc").contains('\u{1b}'));
+        assert!(!clean_label("a\nb").contains('\n'));
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("crabby-wm2r-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let victim = dir.join("victim.png");
+            std::fs::write(&victim, b"keep").unwrap();
+            let link = dir.join("link.png");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_render_png(&link, b"png").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
