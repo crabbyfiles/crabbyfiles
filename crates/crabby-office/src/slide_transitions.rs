@@ -279,6 +279,16 @@ impl SlideTransitionsBook {
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record or step refused by
+        // book-level validation leaves the book unchanged
+        // instead of sticking the pushed/updated entry.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("retime:") {
             let parts: Vec<&str> = rest.split(':').collect();
@@ -616,6 +626,32 @@ mod tests {
             "1|fade|100|on-click|0|none|no"
         )
         .is_err());
+    }
+    #[test]
+    fn refused_transition_record_on_padded_deck_leaves_book_unchanged() {
+        // Seeded: book-level validation refuses (padded deck)
+        // only after record_entry has pushed the new entry.
+        let mut book = SlideTransitionsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("3|wipe|500|on-click|0|none|no").is_err());
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_transition_retime_on_padded_deck_leaves_book_unchanged() {
+        let mut book = SlideTransitionsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("retime:1:900").is_err());
+        assert_eq!(book, before, "refused retime must not stick");
+    }
+    #[test]
+    fn refused_transition_advance_on_padded_deck_leaves_book_unchanged() {
+        let mut book = SlideTransitionsBook::demo();
+        book.deck = " Q1 Review ".into();
+        let before = book.clone();
+        assert!(book.apply_record("advance:1:after:3000").is_err());
+        assert_eq!(book, before, "refused advance must not stick");
     }
     #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
