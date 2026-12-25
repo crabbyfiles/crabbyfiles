@@ -42068,4 +42068,155 @@ mod proof223b_tests {
             "PNG eXIf YCbCr component cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof303_png_exif_ink_samples() {
+        // The ink tags state a separated image, one
+        // sample per ink: InkSet 1 states the four
+        // CMYK inks (proof292), NumberOfInks its
+        // count, InkNames one name per ink, and
+        // DotRange more than one pair one pair per
+        // ink. Beside a stated SamplesPerPixel below
+        // that ink count they state inks the sample
+        // count denies, as the YCbCr tags state their
+        // three components (proof302). Alone, beside
+        // at least as many samples (an extra sample
+        // past the inks states as before), and where
+        // no ink count is stated (InkSet 2, one shared
+        // DotRange pair) they state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // Entries in tag order (SamplesPerPixel, then
+        // the ink tag), external values past the IFD.
+        let main = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = if *ty == 3 { 2 } else { 1 };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let shorts = |values: &[u16]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let spp = |v: u16| (0x0115u16, 3u16, shorts(&[v]));
+        let ink_set = |v: u16| (0x014Cu16, 3u16, shorts(&[v]));
+        let inks = |v: u16| (0x014Du16, 3u16, shorts(&[v]));
+        let names = |list: &[&str]| {
+            let mut bytes = Vec::new();
+            for name in list {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(0);
+            }
+            (0x014Eu16, 2u16, bytes)
+        };
+        let dot = |pairs: usize| {
+            let mut values = Vec::new();
+            for _ in 0..pairs {
+                values.extend_from_slice(&[0u16, 255]);
+            }
+            (0x0150u16, 3u16, shorts(&values))
+        };
+        for (png, label) in [
+            (main(&[ink_set(1)]), "pin: InkSet CMYK alone"),
+            (main(&[spp(4), ink_set(1)]), "pin: InkSet CMYK SPP4"),
+            (main(&[spp(5), ink_set(1)]), "pin: InkSet CMYK SPP5"),
+            (main(&[spp(1), ink_set(2)]), "pin: InkSet not CMYK SPP1"),
+            (main(&[inks(4)]), "pin: four inks alone"),
+            (main(&[spp(4), inks(4)]), "pin: four inks SPP4"),
+            (main(&[spp(5), inks(4)]), "pin: four inks SPP5"),
+            (main(&[spp(1), inks(1)]), "pin: one ink SPP1"),
+            (
+                main(&[spp(4), names(&["Cyan", "Magenta", "Yellow", "Black"])]),
+                "pin: four ink names SPP4",
+            ),
+            (
+                main(&[names(&["Cyan", "Magenta", "Yellow", "Black"])]),
+                "pin: four ink names alone",
+            ),
+            (main(&[spp(4), dot(4)]), "pin: DotRange four pairs SPP4"),
+            (main(&[dot(4)]), "pin: DotRange four pairs alone"),
+            (main(&[spp(1), dot(1)]), "pin: DotRange one pair SPP1"),
+            (main(&[spp(2), dot(2)]), "pin: DotRange two pairs SPP2"),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (main(&[spp(3), ink_set(1)]), "InkSet CMYK SPP3"),
+            (main(&[spp(1), ink_set(1)]), "InkSet CMYK SPP1"),
+            (main(&[spp(3), inks(4)]), "four inks SPP3"),
+            (main(&[spp(1), inks(2)]), "two inks SPP1"),
+            (
+                main(&[spp(3), names(&["Cyan", "Magenta", "Yellow", "Black"])]),
+                "four ink names SPP3",
+            ),
+            (
+                main(&[spp(1), names(&["Cyan", "Magenta"])]),
+                "two ink names SPP1",
+            ),
+            (main(&[spp(3), dot(4)]), "DotRange four pairs SPP3"),
+            (main(&[spp(1), dot(2)]), "DotRange two pairs SPP1"),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf ink sample cases wrong: {bad:?}");
+    }
 }
