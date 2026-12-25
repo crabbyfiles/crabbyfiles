@@ -42,7 +42,12 @@ enum PakeState {
     Responder(PakeResponder),
 }
 
-static STATES: Mutex<Option<HashMap<i64, PakeState>>> = Mutex::new(None);
+struct Entry {
+    state: PakeState,
+    created: std::time::Instant,
+}
+
+static STATES: Mutex<Option<HashMap<i64, Entry>>> = Mutex::new(None);
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 /// Live PAKE states are bounded: a caller that starts states
@@ -51,29 +56,64 @@ static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 /// without limit.
 const MAX_STATES: usize = 64;
 
-fn lock_states() -> std::sync::MutexGuard<'static, Option<HashMap<i64, PakeState>>> {
+/// Abandoned states expire: a PAKE handshake completes in
+/// seconds, so a state older than this is dead weight holding
+/// secret material — and without expiry, 64 abandoned starts
+/// would block every future handshake until process restart.
+const MAX_STATE_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
+}
+
+fn prune_expired(map: &mut HashMap<i64, Entry>, now: std::time::Instant) {
+    map.retain(|_, entry| now.duration_since(entry.created) < MAX_STATE_AGE);
+}
+
+fn lock_states() -> std::sync::MutexGuard<'static, Option<HashMap<i64, Entry>>> {
     // A poisoned lock must not panic across the FFI boundary;
     // the map itself is still structurally sound.
     STATES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn next_handle(counter: &AtomicI64) -> Option<i64> {
+    // Checked: a wrapping counter would spin through negative
+    // values while holding the registry lock. Fail closed at
+    // the end of the handle space instead.
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |h| h.checked_add(1))
+        .ok()
+        .filter(|h| *h > 0)
+}
+
 fn register(state: PakeState) -> Option<i64> {
     let mut states = lock_states();
     let map = states.get_or_insert_with(HashMap::new);
+    prune_expired(map, std::time::Instant::now());
     if map.len() >= MAX_STATES {
         return None;
     }
     loop {
-        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-        if handle > 0 && !map.contains_key(&handle) {
-            map.insert(handle, state);
+        let handle = next_handle(&NEXT_HANDLE)?;
+        if !map.contains_key(&handle) {
+            map.insert(
+                handle,
+                Entry {
+                    state,
+                    created: std::time::Instant::now(),
+                },
+            );
             return Some(handle);
         }
     }
 }
 
 fn take(handle: i64) -> Option<PakeState> {
-    lock_states().as_mut()?.remove(&handle)
+    let mut states = lock_states();
+    let map = states.as_mut()?;
+    prune_expired(map, std::time::Instant::now());
+    map.remove(&handle).map(|entry| entry.state)
 }
 
 /// Take a state only if it has the expected role: a wrong-role
@@ -81,11 +121,21 @@ fn take(handle: i64) -> Option<PakeState> {
 fn take_initiator(handle: i64) -> Option<PakeInitiator> {
     let mut states = lock_states();
     let map = states.as_mut()?;
-    if !matches!(map.get(&handle), Some(PakeState::Initiator(_))) {
+    prune_expired(map, std::time::Instant::now());
+    if !matches!(
+        map.get(&handle),
+        Some(Entry {
+            state: PakeState::Initiator(_),
+            ..
+        })
+    ) {
         return None;
     }
     match map.remove(&handle) {
-        Some(PakeState::Initiator(state)) => Some(state),
+        Some(Entry {
+            state: PakeState::Initiator(state),
+            ..
+        }) => Some(state),
         _ => None,
     }
 }
@@ -93,11 +143,21 @@ fn take_initiator(handle: i64) -> Option<PakeInitiator> {
 fn take_responder(handle: i64) -> Option<PakeResponder> {
     let mut states = lock_states();
     let map = states.as_mut()?;
-    if !matches!(map.get(&handle), Some(PakeState::Responder(_))) {
+    prune_expired(map, std::time::Instant::now());
+    if !matches!(
+        map.get(&handle),
+        Some(Entry {
+            state: PakeState::Responder(_),
+            ..
+        })
+    ) {
         return None;
     }
     match map.remove(&handle) {
-        Some(PakeState::Responder(state)) => Some(state),
+        Some(Entry {
+            state: PakeState::Responder(state),
+            ..
+        }) => Some(state),
         _ => None,
     }
 }
@@ -119,8 +179,14 @@ fn secret_string(bytes: &[u8]) -> Option<String> {
 }
 
 fn initiator_start(secret: &[u8]) -> Option<Vec<u8>> {
-    let secret = secret_string(secret)?;
-    let (state, payload) = PakeInitiator::start(&secret).ok()?;
+    let mut secret = secret_string(secret)?;
+    let started = PakeInitiator::start(&secret);
+    // Our copy of the PIN/token must not linger in freed heap.
+    wipe(unsafe { secret.as_mut_vec() });
+    let (state, payload) = started.ok()?;
+    if payload.len() != 33 {
+        return None;
+    }
     let handle = register(PakeState::Initiator(state))?;
     let mut out = handle.to_be_bytes().to_vec();
     out.extend_from_slice(&payload);
@@ -134,15 +200,25 @@ fn initiator_finish(handle: i64, payload: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let state = take_initiator(handle)?;
-    let (psk, c_a) = state.finish(payload).ok()?;
+    let (mut psk, mut c_a) = state.finish(payload).ok()?;
     let mut out = psk.to_vec();
     out.extend_from_slice(&c_a);
+    wipe(&mut psk);
+    wipe(&mut c_a);
     Some(out)
 }
 
 fn responder_start(secret: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
-    let secret = secret_string(secret)?;
-    let (state, reply) = PakeResponder::start(&secret, payload).ok()?;
+    if payload.len() != 33 {
+        return None;
+    }
+    let mut secret = secret_string(secret)?;
+    let started = PakeResponder::start(&secret, payload);
+    wipe(unsafe { secret.as_mut_vec() });
+    let (state, reply) = started.ok()?;
+    if reply.len() != 64 {
+        return None;
+    }
     let handle = register(PakeState::Responder(state))?;
     let mut out = handle.to_be_bytes().to_vec();
     out.extend_from_slice(&reply);
@@ -152,7 +228,10 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
 fn responder_verify(handle: i64, c_a: &[u8]) -> Option<Vec<u8>> {
     let c_a: [u8; 32] = c_a.try_into().ok()?;
     let state = take_responder(handle)?;
-    Some(state.verify(&c_a).ok()?.to_vec())
+    let mut psk = state.verify(&c_a).ok()?;
+    let out = psk.to_vec();
+    wipe(&mut psk);
+    Some(out)
 }
 
 // ------------------------------------------------------------ JNI plumbing
@@ -211,6 +290,9 @@ unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Opt
 /// # Safety
 /// `env` must be a valid JNI interface pointer from the VM.
 unsafe fn write_byte_array(env: JNIEnv, bytes: &[u8]) -> JByteArray {
+    if bytes.len() > JSize::MAX as usize {
+        return std::ptr::null_mut();
+    }
     let Some(new_array) = vtable_fn::<unsafe extern "system" fn(JNIEnv, JSize) -> JByteArray>(
         env,
         IDX_NEW_BYTE_ARRAY,
@@ -235,8 +317,17 @@ unsafe fn write_byte_array(env: JNIEnv, bytes: &[u8]) -> JByteArray {
 /// # Safety
 /// `env` must be a valid JNI interface pointer from the VM.
 unsafe fn jni_result(env: JNIEnv, f: impl FnOnce() -> Option<Vec<u8>>) -> JByteArray {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(Some(bytes)) => write_byte_array(env, &bytes),
+    // The write is inside the unwind guard too: no panic may
+    // cross into the JVM. Output bytes can carry the PSK, so
+    // our copy is wiped once the Java array holds it.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut bytes = f()?;
+        let array = write_byte_array(env, &bytes);
+        wipe(&mut bytes);
+        Some(array)
+    }));
+    match result {
+        Ok(Some(array)) => array,
         _ => std::ptr::null_mut(),
     }
 }
@@ -251,7 +342,12 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
     _class: JObject,
     secret: JByteArray,
 ) -> JByteArray {
-    jni_result(env, || initiator_start(&read_byte_array(env, secret, 36)?))
+    jni_result(env, || {
+        let mut secret = read_byte_array(env, secret, 36)?;
+        let out = initiator_start(&secret);
+        wipe(&mut secret);
+        out
+    })
 }
 
 /// `NativePake.nativeInitiatorFinish(handle: Long, payload: ByteArray): ByteArray?`
@@ -266,7 +362,10 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
     payload: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        initiator_finish(handle, &read_byte_array(env, payload, 64)?)
+        let mut payload = read_byte_array(env, payload, 64)?;
+        let out = initiator_finish(handle, &payload);
+        wipe(&mut payload);
+        out
     })
 }
 
@@ -282,10 +381,12 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
     payload: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        responder_start(
-            &read_byte_array(env, secret, 36)?,
-            &read_byte_array(env, payload, 33)?,
-        )
+        let mut secret = read_byte_array(env, secret, 36)?;
+        let mut payload = read_byte_array(env, payload, 33)?;
+        let out = responder_start(&secret, &payload);
+        wipe(&mut secret);
+        wipe(&mut payload);
+        out
     })
 }
 
@@ -301,7 +402,10 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
     c_a: JByteArray,
 ) -> JByteArray {
     jni_result(env, || {
-        responder_verify(handle, &read_byte_array(env, c_a, 32)?)
+        let mut c_a = read_byte_array(env, c_a, 32)?;
+        let out = responder_verify(handle, &c_a);
+        wipe(&mut c_a);
+        out
     })
 }
 
@@ -570,6 +674,32 @@ mod tests {
         for h in handles {
             let _ = take(h);
         }
+    }
+
+    #[test]
+    fn expired_states_are_pruned_and_handle_space_fails_closed() {
+        let _serial = PROOF46_SERIAL.lock().unwrap();
+        // Backdate a live state past the TTL: take must refuse
+        // (and drop) it instead of finishing a stale handshake.
+        let init = initiator_start(b"123456").unwrap();
+        let handle = handle_of(&init);
+        {
+            let mut states = lock_states();
+            let entry = states.as_mut().unwrap().get_mut(&handle).unwrap();
+            entry.created -= MAX_STATE_AGE + std::time::Duration::from_secs(1);
+        }
+        assert!(take_initiator(handle).is_none());
+        // Handle counter at the end of its space fails closed
+        // rather than wrapping into a lock-holding spin.
+        let counter = AtomicI64::new(i64::MAX - 1);
+        assert_eq!(next_handle(&counter), Some(i64::MAX - 1));
+        assert_eq!(next_handle(&counter), None);
+        let counter = AtomicI64::new(-5);
+        assert_eq!(next_handle(&counter), None);
+        // Wipe actually clears.
+        let mut buf = [7u8; 8];
+        wipe(&mut buf);
+        assert_eq!(buf, [0u8; 8]);
     }
 
     #[test]
