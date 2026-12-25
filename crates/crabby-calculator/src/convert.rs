@@ -951,7 +951,8 @@ fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     };
     // A positive economy that underflows to zero is
     // undefined, not a zero result.
-    result.to_f64().filter(|v| v.is_finite() && *v > 0.0)}
+    result.to_f64().filter(|v| v.is_finite() && *v > 0.0)
+}
 
 /// Every unit in a category converted from one value, in
 /// category order: (unit, converted value). Units whose
