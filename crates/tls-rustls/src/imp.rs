@@ -32,7 +32,15 @@ impl fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::Rustls(e) => Some(e),
+            Error::Invalid(_) => None,
+        }
+    }
+}
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(e)
@@ -142,22 +150,34 @@ pub fn provider() -> CryptoProvider {
 /// plus (added, skipped) counts; unparseable blocks are skipped,
 /// mirroring `foundation::tls_client::RootStore::add_pem_bundle`.
 pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
+    // Count BEGIN markers ourselves: `pem_blocks` drops its
+    // malformed-block count, so deriving `skipped` only from
+    // blocks it returns would silently hide malformed, oversized,
+    // duplicate, and over-cap certificates from the caller.
+    let markers = count_pem_markers(pem, "CERTIFICATE");
     let mut roots = RootCertStore::empty();
-    let (mut added, mut skipped) = (0, 0);
+    let mut added = 0;
     if pem.len() > 4 * 1024 * 1024 {
-        return (roots, 0, 1);
+        return (roots, 0, markers);
     }
-    for der in pem_blocks(pem, "CERTIFICATE").into_iter().take(512) {
-        if der.len() > 64 * 1024 {
-            skipped += 1;
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for der in pem_blocks(pem, "CERTIFICATE").into_iter().take(2048) {
+        if added >= 512 || der.len() > 64 * 1024 || seen.contains(&der) {
             continue;
         }
-        match roots.add(CertificateDer::from(der)) {
-            Ok(()) => added += 1,
-            Err(_) => skipped += 1,
+        seen.push(der.clone());
+        if roots.add(CertificateDer::from(der)).is_ok() {
+            added += 1;
         }
     }
-    (roots, added, skipped)
+    (roots, added, markers.saturating_sub(added))
+}
+
+fn count_pem_markers(pem: &[u8], label: &str) -> usize {
+    let begin = format!("-----BEGIN {label}-----");
+    pem.windows(begin.len())
+        .filter(|w| *w == begin.as_bytes())
+        .count()
 }
 
 /// Convert our own TLS client's root store, so the prototype trusts
@@ -165,18 +185,20 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
 /// point of the evaluation).
 pub fn roots_from_foundation(store: &RootStore) -> (RootCertStore, usize, usize) {
     let mut roots = RootCertStore::empty();
-    let (mut added, mut skipped) = (0, 0);
-    for cert in store.certificates().iter().take(512) {
-        if cert.raw.len() > 64 * 1024 {
-            skipped += 1;
+    let mut added = 0;
+    let total = store.certificates().len();
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for cert in store.certificates().iter().take(2048) {
+        if added >= 512 || cert.raw.len() > 64 * 1024 || seen.contains(&cert.raw.as_slice()) {
             continue;
         }
-        match roots.add(CertificateDer::from(cert.raw.clone())) {
-            Ok(()) => added += 1,
-            Err(_) => skipped += 1,
+        seen.push(&cert.raw);
+        if roots.add(CertificateDer::from(cert.raw.clone())).is_ok() {
+            added += 1;
         }
     }
-    (roots, added, skipped)
+    // Over-cap and duplicate anchors are skipped, not invisible.
+    (roots, added, total.saturating_sub(added))
 }
 
 /// System roots via the same discovery as the shipped TLS
@@ -272,24 +294,70 @@ pub fn server_config_from_pem(
         .into_iter()
         .map(CertificateDer::from)
         .collect();
-    if certs.is_empty() || certs.len() > 16 || certs.iter().any(|c| c.len() > 64 * 1024) {
+    if certs.is_empty()
+        || certs.len() > 16
+        || certs.iter().any(|c| c.len() > 64 * 1024)
+        || certs
+            .iter()
+            .enumerate()
+            .any(|(i, c)| certs[..i].contains(c))
+        // Malformed blocks pem_blocks dropped must not vanish:
+        // every CERTIFICATE marker must yield exactly one cert.
+        || count_pem_markers(cert_chain_pem, "CERTIFICATE") != certs.len()
+        // rustls does not parse intermediates at config time;
+        // a junk extra cert would otherwise be served as-is.
+        || certs
+            .iter()
+            .any(|c| foundation::tls::parse_certificate(c.as_ref()).is_err())
+    {
         return Err(Error::Invalid("cert chain size out of bounds".into()));
     }
     // Exactly one private-key block: ambiguity about which key
     // is in use is a fail-closed error, not first-wins.
-    let mut keys: Vec<Vec<u8>> = ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"]
+    let mut keys: Vec<(&str, Vec<u8>)> = ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"]
         .iter()
-        .flat_map(|label| pem_blocks(key_pem, label))
+        .flat_map(|label| {
+            pem_blocks(key_pem, label)
+                .into_iter()
+                .map(move |der| (*label, der))
+        })
         .collect();
-    if keys.len() != 1 {
-        for k in &mut keys {
+    // Encrypted or malformed key blocks are invisible to
+    // pem_blocks; any PRIVATE KEY marker beyond the one usable
+    // block is ambiguity and fails closed.
+    let key_markers = key_pem
+        .split(|b| *b == b'\n')
+        .filter(|line| {
+            line.starts_with(b"-----BEGIN ")
+                && line
+                    .windows(b"PRIVATE KEY".len())
+                    .any(|w| w == b"PRIVATE KEY")
+        })
+        .count();
+    if keys.len() != 1 || key_markers != 1 {
+        for (_, k) in &mut keys {
             k.iter_mut().for_each(|b| *b = 0);
         }
         return Err(Error::Invalid(
             "expected exactly one private key block".into(),
         ));
     }
-    let key = keys.remove(0);
+    let (label, key) = keys.remove(0);
+    // The PEM label must agree with the DER format rustls
+    // detects; a mislabelled key is ambiguity, not a repair job.
+    let format_ok = match PrivateKeyDer::try_from(key.as_slice()) {
+        Ok(PrivateKeyDer::Pkcs8(_)) => label == "PRIVATE KEY",
+        Ok(PrivateKeyDer::Sec1(_)) => label == "EC PRIVATE KEY",
+        Ok(PrivateKeyDer::Pkcs1(_)) => label == "RSA PRIVATE KEY",
+        _ => false,
+    };
+    if !format_ok {
+        let mut key = key;
+        key.iter_mut().for_each(|b| *b = 0);
+        return Err(Error::Invalid(
+            "private key label does not match key format".into(),
+        ));
+    }
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(versions)?
         .with_no_client_auth()
@@ -297,7 +365,13 @@ pub fn server_config_from_pem(
             certs,
             PrivateKeyDer::try_from(key).map_err(|e| Error::Invalid(e.to_string()))?,
         )?;
+    // No resumption of either flavour and no 0-RTT, matching
+    // the client: TLS 1.3 tickets off, TLS 1.2 session-id
+    // storage explicitly disabled (not just builder default),
+    // early data refused.
     config.send_tls13_tickets = 0;
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.max_early_data_size = 0;
     Ok(Arc::new(config))
 }
 
@@ -343,8 +417,17 @@ impl PrototypeTlsStream {
     /// cannot be mistaken for a complete response.
     pub fn shutdown(&mut self) -> Result<()> {
         self.inner.conn.send_close_notify();
+        // Bounded: a peer that never reads must not wedge
+        // shutdown forever on a blocking socket.
+        self.inner
+            .sock
+            .set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut written = 0usize;
         while self.inner.conn.wants_write() {
-            self.inner.conn.write_tls(&mut self.inner.sock)?;
+            written += self.inner.conn.write_tls(&mut self.inner.sock)?;
+            if written > 64 * 1024 {
+                break;
+            }
         }
         self.inner.sock.shutdown(std::net::Shutdown::Both)?;
         Ok(())
@@ -399,31 +482,41 @@ pub fn connect_with_timeout(
     // Try every resolved address (localhost may resolve to ::1
     // first while the server listens on 127.0.0.1 only), each
     // bounded by the time remaining to the deadline.
-    let mut last_err: Option<io::Error> = None;
-    let mut sock = None;
     // DNS itself is not deadline-bounded by std; resolved
     // addresses are capped so a hostile answer cannot make us
     // dial unbounded endpoints.
     let addrs: Vec<_> = (host, port).to_socket_addrs()?.take(16).collect();
+    if addrs.is_empty() {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot resolve {host}"),
+        )));
+    }
+    // Try each address through the full handshake, not just
+    // TCP: a stale/wrong service answering on the first address
+    // must not mask a good one on the next. Every attempt is
+    // verified against the same hostname, so fallback cannot
+    // weaken authentication; the shared deadline bounds all.
+    let mut last_err: Option<Error> = None;
     for addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
         match TcpStream::connect_timeout(&addr, remaining) {
-            Ok(s) => {
-                sock = Some(s);
-                break;
-            }
-            Err(e) => last_err = Some(e),
+            Ok(sock) => match handshake_over(sock, host, config.clone(), deadline) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            },
+            Err(e) => last_err = Some(Error::Io(e)),
         }
     }
-    let sock = sock.ok_or_else(|| {
-        Error::Io(last_err.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"))
-        }))
-    })?;
-    handshake_over(sock, host, config, deadline)
+    Err(last_err.unwrap_or_else(|| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "tls connect deadline exceeded",
+        ))
+    }))
 }
 
 /// Handshake over an already-connected TCP stream (e.g. through
@@ -449,6 +542,10 @@ fn handshake_over(
     config: Arc<ClientConfig>,
     deadline: Instant,
 ) -> Result<PrototypeTlsStream> {
+    // A caller-supplied nonblocking socket would make
+    // complete_io fail with WouldBlock instead of honouring
+    // the deadline; the handshake loop is blocking by design.
+    sock.set_nonblocking(false)?;
     let server_name = ServerName::try_from(server_name.to_string())
         .map_err(|_| Error::Invalid("invalid server name".into()))?;
     let conn = ClientConnection::new(config, server_name)?;
@@ -471,6 +568,11 @@ fn handshake_over(
             .complete_io(&mut stream.inner.sock)
             .map_err(Error::Io)?;
     }
+    // The handshake deadline must not leak into the data phase
+    // as a surprise idle timeout; callers set their own via
+    // set_read_timeout/set_write_timeout.
+    stream.inner.sock.set_read_timeout(None)?;
+    stream.inner.sock.set_write_timeout(None)?;
     Ok(stream)
 }
 
@@ -492,6 +594,23 @@ fn validate_host(host: &str) -> Result<()> {
         {
             return Err(Error::Invalid("invalid host name".into()));
         }
+    }
+    // IP-ish forms resolvers reinterpret (127.1, 2130706433,
+    // 0x7f000001, 0177.0.0.1): the final label of a DNS name is
+    // never all-numeric, and a lone hex label is not a hostname
+    // we will put in SNI while the resolver dials an address.
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let hex_label = |l: &str| {
+        l.len() > 2
+            && l[..2].eq_ignore_ascii_case("0x")
+            && l[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if last.bytes().all(|b| b.is_ascii_digit())
+        || host
+            .split('.')
+            .all(|l| l.bytes().all(|b| b.is_ascii_digit()) || hex_label(l))
+    {
+        return Err(Error::Invalid("invalid host name".into()));
     }
     Ok(())
 }
