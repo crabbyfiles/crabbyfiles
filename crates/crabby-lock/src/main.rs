@@ -161,7 +161,18 @@ struct App {
     /// Auto-lock policy/accessibility prefs file (live mode
     /// only; demo/render never load or save it).
     prefs_path: Option<std::path::PathBuf>,
-    prefs_dirty: bool,
+    /// Last loaded/persisted prefs, updated only by a change
+    /// made while unlocked (or in demo, which never saves).
+    /// Accessibility changes at a live locked screen diverge
+    /// from this snapshot for the session only: they are
+    /// never merged into it, so neither Close nor a later
+    /// authorized change to a different field can persist
+    /// an unauthenticated person's toggles.
+    prefs_authorized: LockPrefs,
+    /// Authorized snapshot awaiting a successful save
+    /// (set on an authorized change, cleared on save).
+    /// `persist_prefs` writes only this, never live state.
+    prefs_pending: Option<LockPrefs>,
 }
 
 impl App {
@@ -386,7 +397,8 @@ impl App {
             caps_lock: false,
             shake_started: None,
             prefs_path: if demo { None } else { prefs_path },
-            prefs_dirty: false,
+            prefs_authorized: LockPrefs::default(),
+            prefs_pending: None,
         };
         if !app.demo {
             app.refresh_media();
@@ -437,21 +449,29 @@ impl App {
         let prefs = LockPrefs::load_from(path);
         self.policy = prefs.policy;
         self.a11y = prefs.accessibility;
+        self.prefs_authorized = prefs;
     }
 
     fn persist_prefs(&mut self) {
-        if self.demo || !self.prefs_dirty {
+        // Defense in depth: demo never loads/saves prefs,
+        // and a live locked screen never writes them -- not
+        // even on Close. Only a snapshot captured from a
+        // change made while unlocked is ever written, and
+        // that write happens at change time while still
+        // unlocked; a pending snapshot left by a failed
+        // save is retried only while unlocked, never
+        // flushed by an unauthenticated Close.
+        if self.demo || self.controller.phase == LockPhase::Locked {
             return;
         }
+        let Some(prefs) = self.prefs_pending.clone() else {
+            return;
+        };
         let Some(path) = self.prefs_path.clone() else {
             return;
         };
-        let prefs = LockPrefs {
-            policy: self.policy.clone(),
-            accessibility: self.a11y,
-        };
         match prefs.save_to(&path) {
-            Ok(()) => self.prefs_dirty = false,
+            Ok(()) => self.prefs_pending = None,
             Err(e) => {
                 self.status = format!("Could not save lock preferences: {e}");
             }
@@ -771,16 +791,41 @@ impl App {
         // external change with stale in-memory state.
         let before = (self.policy, self.a11y);
         self.activate_inner(id);
-        if (self.policy, self.a11y) != before {
-            self.prefs_dirty = true;
-            // Accessibility changes at a live locked screen
-            // are session-only: an unauthenticated person
-            // must not persistently disable announcements or
-            // change contrast/motion. They persist on the
-            // next post-unlock change via prefs_dirty.
-            if self.demo || self.controller.phase != LockPhase::Locked {
-                self.persist_prefs();
+        if (self.policy, self.a11y) != before
+            && !self.demo
+            && self.controller.phase != LockPhase::Locked
+        {
+            // Authorized change: merge only this change's
+            // delta into the authorized snapshot. Policy
+            // cannot change while locked, so a changed
+            // policy is wholly authorized; accessibility
+            // merges field by field so an earlier locked
+            // (session-only) toggle of another field stays
+            // out of the snapshot. A locked change merges
+            // nothing and sets no pending snapshot, so
+            // Close has nothing unauthenticated to flush.
+            if self.policy != before.0 {
+                self.prefs_authorized.policy = self.policy;
             }
+            let (was, now) = (before.1, self.a11y);
+            let auth = &mut self.prefs_authorized.accessibility;
+            if now.large_text != was.large_text {
+                auth.large_text = now.large_text;
+            }
+            if now.high_contrast != was.high_contrast {
+                auth.high_contrast = now.high_contrast;
+            }
+            if now.reduce_motion != was.reduce_motion {
+                auth.reduce_motion = now.reduce_motion;
+            }
+            if now.announcements != was.announcements {
+                auth.announcements = now.announcements;
+            }
+            if now.focus_credential_first != was.focus_credential_first {
+                auth.focus_credential_first = now.focus_credential_first;
+            }
+            self.prefs_pending = Some(self.prefs_authorized.clone());
+            self.persist_prefs();
         }
     }
 
@@ -2217,7 +2262,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
 
 struct Args {
     theme: Option<ThemeKind>,
-    render: Option<String>,
+    render: Option<std::path::PathBuf>,
     demo: bool,
     auth_chkpwd: bool,
     help: bool,
@@ -2248,7 +2293,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     // missing value, not a path/theme/state).
     fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(_) => Err(format!("{name} takes no value")),
             None => Ok(()),
         }
     }
@@ -2325,7 +2370,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.auth_chkpwd, "--auth")?;
                 let v = value(&mut it, "--auth", false)?;
                 if v != "unix-chkpwd" {
-                    return Err(format!("unknown auth backend {v:?} (only unix-chkpwd)"));
+                    return Err("unknown auth backend (only unix-chkpwd)".into());
                 }
                 a.auth_chkpwd = true;
             }
@@ -2334,12 +2379,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                        .ok_or_else(|| "unknown theme (light|dark|glass)".to_string())?,
                 );
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
-                a.render = Some(value(&mut it, "--render", false)?);
+                a.render = Some(std::path::PathBuf::from(value(&mut it, "--render", false)?));
             }
             "--state" => {
                 dup(seen_state, "--state")?;
@@ -2354,7 +2399,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     "lockout" => SeedState::Lockout,
                     "error" => SeedState::Error,
                     "unlocked" => SeedState::Unlocked,
-                    _ => return Err(format!("unknown state {v:?}")),
+                    _ => return Err("unknown state".into()),
                 };
                 a.demo = true;
             }
@@ -2362,13 +2407,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
                 if !canonical_number(&v) {
-                    return Err(format!("--offset-min needs minutes, got {v:?}"));
+                    return Err("--offset-min needs minutes".into());
                 }
                 let n: i32 = v
                     .parse()
-                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
+                    .map_err(|_| "--offset-min needs minutes".to_string())?;
                 if !(-720..=840).contains(&n) {
-                    return Err(format!("--offset-min out of range -720..=840, got {n}"));
+                    return Err("--offset-min out of range -720..=840".into());
                 }
                 a.offset_min = Some(n);
             }
@@ -2380,20 +2425,20 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
                 if !canonical_number(&v) {
-                    return Err(format!("--now needs Unix seconds, got {v:?}"));
+                    return Err("--now needs Unix seconds".into());
                 }
                 let n: i64 = v
                     .parse()
-                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                    .map_err(|_| "--now needs Unix seconds".to_string())?;
                 // Bounded so civil-date conversion and seed
                 // arithmetic stay in range: an i64::MAX freeze
                 // time is a panic path, not a QA clock.
                 if !(0..=253_402_300_799).contains(&n) {
-                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
+                    return Err("--now out of range 0..=253402300799".into());
                 }
                 a.now = Some(n);
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            _ => return Err("unknown argument (try --help)".into()),
         }
     }
     if a.help && count > 1 {
@@ -2406,6 +2451,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         // A frozen clock would freeze family-gate evaluation
         // and lockout timing against the real backend.
         return Err("--now cannot be combined with --auth=unix-chkpwd".into());
+    }
+    if a.auth_chkpwd && a.offset_min.is_some() {
+        // An explicit offset likewise shifts family-gate
+        // evaluation (allowed hours/days) against the real
+        // backend; only the discovered system offset stands.
+        return Err("--offset-min cannot be combined with --auth=unix-chkpwd".into());
     }
     Ok(a)
 }
@@ -2430,7 +2481,8 @@ Usage: crabby-lock [--theme light|dark|glass] [--demo]
                    characters enter a capped secure buffer,
                    wiped on submit/clear/switch/exit. Refused
                    for any other selected user. Cannot combine
-                   with --demo/--state/--render.
+                   with --demo/--state/--render, --now,
+                   --offset-min or CRABBY_TZ_OFFSET_SECS.
   --state <name>   Seed a preview state (implies --demo)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
@@ -2458,10 +2510,7 @@ discarded (length only). See docs/LOCK_SCREEN.md.
 fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
-            ));
+            return Err("refusing symlinked/non-regular render destination".into());
         }
     }
     let mut cur = path.parent();
@@ -2479,16 +2528,10 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                             .map(|c| c.starts_with("/private/"))
                             .unwrap_or(false);
                     if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
+                        return Err("refusing symlinked render parent".into());
                     }
                 } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
+                    return Err("render parent is not a directory".into());
                 }
             }
             // A missing component must not stop the walk: a
@@ -2502,8 +2545,7 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
-    let dest = std::path::Path::new(path);
+fn write_render_png(dest: &std::path::Path, png: &[u8]) -> Result<(), String> {
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2531,6 +2573,59 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("write screenshot png: {e}"))?;
     file.write_all(png)
         .map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// `CRABBY_LOCK_RENDER` as a path: a non-UTF-8 value is a
+/// real destination, not an unset variable (`env::var`
+/// would error and silently drop the render request).
+/// Only unset/empty means no render, as before.
+fn render_path_from_env(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// `CRABBY_LOCK_PREFS` as a path, same non-UTF-8 rule.
+/// Whitespace-only UTF-8 stays unset, as before; a
+/// non-UTF-8 value is a path, never whitespace-trimmed.
+fn prefs_path_from_env(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    v.filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
+        .map(std::path::PathBuf::from)
+}
+
+/// Whether the offset env override must be refused:
+/// `--auth=unix-chkpwd` with a non-empty
+/// `CRABBY_TZ_OFFSET_SECS` (the override
+/// `discover_offset_min` would honour) shifts family-gate
+/// evaluation against the real backend, like `--now` /
+/// `--offset-min`. The value is never echoed.
+fn auth_offset_env_refused(auth_chkpwd: bool, v: Option<&std::ffi::OsStr>) -> bool {
+    auth_chkpwd && v.is_some_and(|v| !v.is_empty())
+}
+
+/// Physical framebuffer geometry for a logical window size
+/// and platform scale factor. A non-finite or non-positive
+/// scale is not a scale (fall back to 1.0); the effective
+/// scale is capped so each physical dimension is at most
+/// 16384 and the total is at most 64M pixels, whatever
+/// the window/scale claim. Returns
+/// `(physical_w, physical_h, effective_scale)`; drawing
+/// with the effective scale keeps the logical mapping
+/// inside the clamped buffer.
+fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    const MAX_DIM: f64 = 16384.0;
+    const MAX_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let (lw, lh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let cap = (MAX_DIM / lw)
+        .min(MAX_DIM / lh)
+        .min((MAX_PIXELS / (lw * lh)).sqrt());
+    let scale = scale.min(cap);
+    let pw = ((lw * scale) as u32).clamp(1, MAX_DIM as u32);
+    let ph = ((lh * scale) as u32).clamp(1, MAX_DIM as u32);
+    (pw, ph, scale as f32)
 }
 
 fn main() {
@@ -2561,14 +2656,20 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_LOCK_RENDER")
-            .ok()
-            .filter(|v| !v.is_empty())
-    });
+    let render = args
+        .render
+        .clone()
+        .or_else(|| render_path_from_env(std::env::var_os("CRABBY_LOCK_RENDER")));
     let demo = args.demo || render.is_some();
     if args.auth_chkpwd && demo {
         eprintln!("crabby-lock: --auth=unix-chkpwd cannot be combined with --demo/--render");
+        std::process::exit(2);
+    }
+    if auth_offset_env_refused(
+        args.auth_chkpwd,
+        std::env::var_os("CRABBY_TZ_OFFSET_SECS").as_deref(),
+    ) {
+        eprintln!("crabby-lock: CRABBY_TZ_OFFSET_SECS cannot be combined with --auth=unix-chkpwd");
         std::process::exit(2);
     }
     let (offset_min, offset_source) = match args.offset_min {
@@ -2582,12 +2683,8 @@ fn main() {
         args.prefs
             .clone()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CRABBY_LOCK_PREFS")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
             .map(std::path::PathBuf::from)
+            .or_else(|| prefs_path_from_env(std::env::var_os("CRABBY_LOCK_PREFS")))
             .or_else(default_path)
     };
     let mut app = App::new(
@@ -2611,7 +2708,7 @@ fn main() {
             eprintln!("crabby-lock: {e}");
             std::process::exit(2);
         }
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", path.display());
         return;
     }
 
@@ -2628,6 +2725,10 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // One framebuffer reused across frames: resize (which
+    // reuses the pixel allocation when it fits) only when
+    // the clamped physical size actually changes.
+    let mut fb = Framebuffer::new(1, 1);
     loop {
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => {
@@ -2693,9 +2794,10 @@ fn main() {
         app.tick();
         // Clock, media progress and lockout countdown move with
         // time, so redraw every tick (250 ms).
-        let scale = window.scale_factor();
-        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+        let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
+        if fb.width() != pw || fb.height() != ph {
+            fb.resize(pw, ph);
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         window.present(fb.pixels(), pw, ph);
     }
@@ -3052,5 +3154,162 @@ mod proof23_tests {
         assert!(p(&["--offset-min", "-800"]).is_err());
         assert!(p(&["--offset-min", "-720"]).is_ok());
         assert!(p(&["--offset-min", "840"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn cli_errors_never_echo_supplied_values() {
+        // A mistyped secret on the command line must not be
+        // reflected into stderr/logs by the usage error.
+        let secret = "s3cr3t-sentinel";
+        for bad in [
+            vec![secret],
+            vec!["--theme", secret],
+            vec!["--auth", secret],
+            vec!["--state", secret],
+            vec!["--offset-min", secret],
+            vec!["--offset-min", "9999"],
+            vec!["--now", secret],
+            vec!["--now", "253402300800"],
+        ] {
+            let err = p(&bad).err().expect("must refuse");
+            assert!(!err.contains(secret), "{bad:?} echoed value: {err}");
+            assert!(!err.contains("9999"), "{bad:?} echoed value: {err}");
+            assert!(!err.contains("253402300800"), "{bad:?} echoed value: {err}");
+        }
+        let inline = format!("--demo={secret}");
+        let err = p(&[inline.as_str()]).err().expect("must refuse");
+        assert!(!err.contains(secret), "inline value echoed: {err}");
+    }
+
+    #[test]
+    fn auth_refuses_offset_min_and_env_override() {
+        assert!(p(&["--auth=unix-chkpwd", "--offset-min", "60"]).is_err());
+        assert!(p(&["--offset-min=60", "--auth=unix-chkpwd"]).is_err());
+        assert!(p(&["--auth=unix-chkpwd"]).is_ok());
+        assert!(p(&["--offset-min", "60"]).is_ok());
+        use std::ffi::OsStr;
+        assert!(super::auth_offset_env_refused(
+            true,
+            Some(OsStr::new("3600"))
+        ));
+        assert!(!super::auth_offset_env_refused(true, Some(OsStr::new(""))));
+        assert!(!super::auth_offset_env_refused(true, None));
+        assert!(!super::auth_offset_env_refused(
+            false,
+            Some(OsStr::new("3600"))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_render_and_prefs_paths_honour_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let render = std::ffi::OsString::from_vec(b"/tmp/out-\xff.png".to_vec());
+        assert_eq!(
+            super::render_path_from_env(Some(render.clone())),
+            Some(std::path::PathBuf::from(render))
+        );
+        assert_eq!(super::render_path_from_env(Some("".into())), None);
+        assert_eq!(super::render_path_from_env(None), None);
+        let prefs = std::ffi::OsString::from_vec(b"/tmp/prefs-\xff.txt".to_vec());
+        assert_eq!(
+            super::prefs_path_from_env(Some(prefs.clone())),
+            Some(std::path::PathBuf::from(prefs))
+        );
+        assert_eq!(super::prefs_path_from_env(Some("  ".into())), None);
+        assert_eq!(super::prefs_path_from_env(None), None);
+    }
+
+    #[test]
+    fn framebuffer_geometry_validates_scale_and_clamps() {
+        assert_eq!(
+            super::framebuffer_geometry(1280, 820, 2.0),
+            (2560, 1640, 2.0)
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -2.0] {
+            assert_eq!(
+                super::framebuffer_geometry(1280, 820, bad),
+                (1280, 820, 1.0),
+                "scale {bad}"
+            );
+        }
+        for (w, h, scale) in [
+            (1280, 820, 1.0e30),
+            (u32::MAX, u32::MAX, 1.0),
+            (100_000, 100_000, 4.0),
+            (0, 0, 2.0),
+            (1, u32::MAX, 8.0),
+        ] {
+            let (pw, ph, eff) = super::framebuffer_geometry(w, h, scale);
+            assert!((1..=16384).contains(&pw), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!((1..=16384).contains(&ph), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!(
+                u64::from(pw) * u64::from(ph) <= 64 * 1024 * 1024,
+                "{w}x{h}@{scale} -> {pw}x{ph} over pixel cap"
+            );
+            assert!(eff.is_finite() && eff > 0.0, "effective scale {eff}");
+        }
+    }
+
+    #[test]
+    fn locked_a11y_change_never_persists_on_close_or_later_change() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::model::LockPhase;
+        use crabby_lock::persist::LockPrefs;
+        use crabby_lock::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        LockPrefs::default().save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        // Unauthenticated toggles apply to the session...
+        app.activate("a11y-announce");
+        app.activate("a11y-contrast");
+        assert!(!app.a11y.announcements && app.a11y.high_contrast);
+        // ...but Close (persist_prefs while locked) writes
+        // nothing.
+        app.persist_prefs();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // An authorized change to a different field persists
+        // that field only; the locked toggles are not
+        // ratified by it.
+        app.controller.phase = LockPhase::UnlockedVerified;
+        app.activate("a11y-large");
+        let saved = LockPrefs::load_from(&path);
+        assert!(saved.accessibility.large_text, "authorized change lost");
+        assert!(
+            saved.accessibility.announcements,
+            "locked announcements-off persisted"
+        );
+        assert!(
+            !saved.accessibility.high_contrast,
+            "locked contrast persisted"
+        );
+        // Relock, toggle again, Close: still nothing new.
+        app.controller.phase = LockPhase::Locked;
+        app.activate("a11y-motion");
+        let before_close = std::fs::read(&path).unwrap();
+        app.persist_prefs();
+        assert_eq!(std::fs::read(&path).unwrap(), before_close);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
