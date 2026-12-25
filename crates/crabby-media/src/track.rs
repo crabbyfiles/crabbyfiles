@@ -1436,7 +1436,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// planar configuration 2 instead, each states
 /// one plane in turn, the luma plane and any
 /// extra sample planes whole and each chroma
-/// plane subsampled by H across and V down.
+/// plane subsampled by H across and V down; a
+/// planar tile beside no stated image size
+/// still states some stated plane's block.
 /// GPS references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -5386,8 +5388,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // samples, edge tiles included, and
                 // planar tiles one sample plane each
                 // in turn beside the stated image
-                // size. Any side alone states as
-                // before.
+                // size; beside no stated image size
+                // the tiles per plane are unknown,
+                // but each tile still states some
+                // stated plane's whole block at its
+                // stated depth. Any side alone
+                // states as before.
                 if compression == Some(1)
                     && matches!(photometric, Some(0 | 1 | 2 | 3))
                     && planar.is_some()
@@ -5403,6 +5409,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                 _ => None,
                             };
                             let packed = counts.iter().enumerate().all(|(i, count)| {
+                                if planar == Some(2) && per_plane.is_none() {
+                                    return bps.iter().any(|depth| {
+                                        let row_bytes =
+                                            (u128::from(tile_w) * u128::from(*depth)).div_ceil(8);
+                                        u128::from(*count) == row_bytes * u128::from(tile_l)
+                                    });
+                                }
                                 let bits: u128 = if planar == Some(2) {
                                     match per_plane {
                                         Some(per_plane) if per_plane > 0 => {
@@ -5478,52 +5491,58 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // sample plane past the three colour
                 // components is not subsampled, so
                 // its tiles state whole blocks like
-                // the luma plane's. Any side alone
-                // states as before.
+                // the luma plane's. Beside no stated
+                // image size each tile still states
+                // some stated plane's block, as the
+                // non-YCbCr planar tiles above do.
+                // Any side alone states as before.
                 if compression == Some(1)
                     && photometric == Some(6)
                     && planar == Some(2)
                     && spp_value.is_some_and(|spp| spp >= 3)
                 {
-                    if let (
-                        Some(width),
-                        Some(length),
-                        Some(tile_w),
-                        Some(tile_l),
-                        Some(bps),
-                        Some(spp),
-                        Some((h, v)),
-                    ) = (
-                        image_width,
-                        image_length,
+                    if let (Some(tile_w), Some(tile_l), Some(bps), Some(spp), Some((h, v))) = (
                         tile_width,
                         tile_length,
                         &bps_values,
                         spp_value,
                         ycbcr_subsampling,
                     ) {
-                        if bps.len() == usize::from(spp) && width > 0 && length > 0 {
-                            let per_plane = width.div_ceil(tile_w) * length.div_ceil(tile_l);
-                            if per_plane > 0
-                                && counts.len() as u128 == u128::from(per_plane) * u128::from(spp)
-                            {
-                                let packed = counts.iter().enumerate().all(|(i, count)| {
-                                    let plane = i / per_plane as usize;
-                                    let (samples, plane_rows) = if matches!(plane, 1 | 2) {
-                                        (
-                                            tile_w.div_ceil(u64::from(h)),
-                                            tile_l.div_ceil(u64::from(v)),
-                                        )
-                                    } else {
-                                        (tile_w, tile_l)
-                                    };
-                                    let row_bytes =
-                                        (u128::from(samples) * u128::from(bps[plane])).div_ceil(8);
-                                    u128::from(*count) == row_bytes * u128::from(plane_rows)
-                                });
-                                if !packed {
-                                    return false;
+                        if bps.len() == usize::from(spp) {
+                            let plane_bytes = |plane: usize| {
+                                let (samples, plane_rows) = if matches!(plane, 1 | 2) {
+                                    (tile_w.div_ceil(u64::from(h)), tile_l.div_ceil(u64::from(v)))
+                                } else {
+                                    (tile_w, tile_l)
+                                };
+                                let row_bytes =
+                                    (u128::from(samples) * u128::from(bps[plane])).div_ceil(8);
+                                row_bytes * u128::from(plane_rows)
+                            };
+                            let per_plane = match (image_width, image_length) {
+                                (Some(width), Some(length)) if width > 0 && length > 0 => {
+                                    Some(width.div_ceil(tile_w) * length.div_ceil(tile_l))
                                 }
+                                _ => None,
+                            };
+                            let packed = match per_plane {
+                                Some(per_plane)
+                                    if per_plane > 0
+                                        && counts.len() as u128
+                                            == u128::from(per_plane) * u128::from(spp) =>
+                                {
+                                    counts.iter().enumerate().all(|(i, count)| {
+                                        u128::from(*count) == plane_bytes(i / per_plane as usize)
+                                    })
+                                }
+                                Some(_) => true,
+                                None => counts.iter().all(|count| {
+                                    (0..bps.len())
+                                        .any(|plane| u128::from(*count) == plane_bytes(plane))
+                                }),
+                            };
+                            if !packed {
+                                return false;
                             }
                         }
                     }
