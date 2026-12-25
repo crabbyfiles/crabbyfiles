@@ -251,6 +251,18 @@ mod fdio {
                 format!("{}: {e}", path.display())
             }
         })?;
+        // Same parent-trust rule as writes: a group/world-
+        // writable parent means the entry could have been
+        // swapped by another account; do not trust its bytes.
+        {
+            let meta = dir.metadata().map_err(|e| e.to_string())?;
+            if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
+                return Err(format!(
+                    "{}: parent directory is world-writable; refusing to trust the file",
+                    path.display()
+                ));
+            }
+        }
         let handle = open_final(&dir, &file)
             .map_err(|e| {
                 format!(
@@ -327,6 +339,19 @@ mod fdio {
         let (parent, file) = split_parent_file(path)
             .ok_or_else(|| format!("{} has no file name", path.display()))?;
         let dir = open_parent(&parent, true).map_err(|e| e.to_string())?;
+        // A pre-existing group/world-writable final parent lets
+        // another account delete/replace the audit/prefs entry
+        // between runs (rollback/fork the no-clobber logic cannot
+        // see) and plant temp names: refuse to persist there.
+        {
+            let meta = dir.metadata().map_err(|e| e.to_string())?;
+            if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
+                return Err(format!(
+                    "{}: parent directory is world-writable; refusing to save audit/preferences there",
+                    path.display()
+                ));
+            }
+        }
         let before = destination_identity(&dir, &file, path)?;
         let file_name = file.to_string_lossy().into_owned();
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -360,6 +385,16 @@ mod fdio {
                     unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
                 }
             };
+            // Exact mode regardless of umask (an extreme umask
+            // otherwise leaves a 0000 file reported as saved).
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Err(e) = handle.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                    drop(handle);
+                    cleanup(&dir, tmp);
+                    return Err(e.to_string());
+                }
+            }
             if let Err(e) = handle.write_all(bytes).and_then(|()| handle.sync_all()) {
                 drop(handle);
                 cleanup(&dir, tmp);
@@ -431,7 +466,11 @@ mod fdio {
             // Fsync the directory so the rename itself is
             // durable; without it a crash can resurrect the old
             // audit/prefs file after a reported save.
-            let _ = dir.sync_all();
+            // Durability is part of the save claim: if the
+            // directory cannot be synced, say so instead of
+            // reporting a save a crash can resurrect away.
+            dir.sync_all()
+                .map_err(|e| format!("saved {} but directory sync failed: {e}", path.display()))?;
             return Ok(());
         }
         Err("could not create a unique temp file".into())
@@ -464,11 +503,48 @@ fn windows_reparse_point(file_attributes: u32) -> bool {
     file_attributes & 0x0000_0400 != 0
 }
 
+/// Refuse symlinked/reparse parent components in the fallback
+/// path too: only checking the final component let a planted
+/// parent link redirect prefs/audit reads and writes into
+/// another directory in steady state, not just in a swap window.
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn refuse_symlinked_parents(path: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = path.components().collect();
+    for (i, comp) in comps.iter().enumerate() {
+        if i + 1 == comps.len() {
+            break; // final component checked by callers
+        }
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            #[cfg(windows)]
+            let reparse = {
+                use std::os::windows::fs::MetadataExt as _;
+                windows_reparse_point(meta.file_attributes())
+            };
+            #[cfg(not(windows))]
+            let reparse = false;
+            if meta.file_type().is_symlink() || reparse {
+                return Err(format!(
+                    "{}: parent component {} is a symlink/reparse point; refused",
+                    path.display(),
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(
     test,
     not(any(target_os = "linux", target_os = "android", target_os = "macos"))
 ))]
 fn read_bytes_bounded_fallback(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    refuse_symlinked_parents(path)?;
     // Path-based fallback: refuse a symlinked/reparse final
     // component by metadata before opening (on Windows a plain
     // open follows it to the target, so a planted prefs/audit
@@ -622,10 +698,14 @@ fn write_bytes_atomic_fallback(
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let _ = mode;
+    refuse_symlinked_parents(path)?;
     let existed_before = destination_check_fallback(path)?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            // create_dir_all traverses planted links happily;
+            // re-check what now stands before writing through it.
+            refuse_symlinked_parents(path)?;
         }
     }
     let name = path
@@ -726,13 +806,13 @@ impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
         // "en", "en-US", "en_US.UTF-8" are locales; "en-", "en-!!"
         // and other garbage are not.
+        if s.len() > 32 {
+            return None; // length first: never allocate over hostile input
+        }
         let lower = s.to_ascii_lowercase();
         let mut parts = lower.split(['-', '_']);
         let lang = parts.next()?;
         if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return None;
-        }
-        if s.len() > 32 {
             return None;
         }
         for part in parts {
@@ -971,7 +1051,10 @@ impl Prefs {
 /// a relative XDG_CONFIG_HOME / HOME is refused (per XDG spec a
 /// relative value is invalid and would write relative to cwd).
 fn config_file(env_key: &str, name: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env_key) {
+    // An explicit override that is relative or non-UTF8 is an
+    // error state (None: callers block/report), never a silent
+    // fallthrough to a path the operator did not name.
+    if let Some(p) = std::env::var_os(env_key) {
         let p = PathBuf::from(p);
         return p.is_absolute().then_some(p);
     }
@@ -1103,7 +1186,9 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if i != 0 {
                 return Err("audit checkpoint must be the first line".into());
             }
-            let f: Vec<&str> = rest.split('\t').collect();
+            // Bounded split: a 16 MiB all-tabs line must not
+            // amplify into a Vec of millions of slices first.
+            let f: Vec<&str> = rest.splitn(4, '\t').collect();
             if f.len() != 3 {
                 return Err("bad audit checkpoint line".into());
             }
@@ -1129,16 +1214,20 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if anchor_seq > 0 && anchor_hash == "genesis" {
                 return Err("audit checkpoint genesis anchor mismatch".into());
             }
-            if anchor_hash
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-                || crate::has_identity_format_char(&anchor_hash)
-            {
+            // Writer alphabet only: genesis or 64 lowercase hex.
+            // Tab/newline-bearing anchors escaped in-file but raw
+            // in any UI that prints the field (forged lines).
+            let anchor_ok = !anchor_hash.is_empty()
+                && anchor_hash.len() <= 128
+                && anchor_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            if !anchor_ok {
                 return Err("bad checkpoint anchor hash".into());
             }
             continue;
         }
-        let f: Vec<&str> = line.split('\t').collect();
+        let f: Vec<&str> = line.splitn(10, '\t').collect();
         if f.len() != 9 {
             return Err(format!("audit line {}: {} fields, want 9", i + 1, f.len()));
         }
@@ -1168,11 +1257,14 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             if v.is_empty() || v.chars().count() > 128 {
                 return Err("bad audit hash field".into());
             }
-            if v.chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-                || crate::has_identity_format_char(&v)
-            {
-                return Err("audit hash field contains control/format characters".into());
+            let hash_ok = !v.is_empty()
+                && v.len() <= 128
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            if !hash_ok {
+                return Err(
+                    "audit hash field contains characters outside the writer alphabet".into(),
+                );
             }
             Ok(v)
         };
@@ -1187,6 +1279,11 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             prev_hash: hash_field(f[7])?,
             hash: hash_field(f[8])?,
         });
+    }
+    // Checkpoint-only: save refuses it, load must too — a log
+    // truncated to its header is not a verified empty history.
+    if anchor_seq > 0 && out.is_empty() {
+        return Err("audit checkpoint-only log (anchor with no entries); refusing".into());
     }
     Ok((out, dropped, anchor_seq, anchor_hash))
 }
@@ -1212,6 +1309,26 @@ pub fn save_audit_checkpoint(
     // history nothing in the file can vouch for.
     if entries.is_empty() && anchor_seq > 0 {
         return Err("refusing to save a checkpoint-only audit log (anchor with no entries)".into());
+    }
+    // Bound before serializing: a huge in-memory list must be
+    // refused without first allocating its full text form.
+    if entries.len() > crate::AUDIT_CAP {
+        return Err("proposed audit log exceeds the entry cap; not saved".into());
+    }
+    if entries.iter().any(|e| {
+        [
+            &e.actor,
+            &e.action,
+            &e.target,
+            &e.outcome,
+            &e.detail,
+            &e.prev_hash,
+            &e.hash,
+        ]
+        .iter()
+        .any(|f| f.chars().count() > crate::AUDIT_FIELD_CAP.max(128))
+    }) {
+        return Err("proposed audit log has an over-cap field; not saved".into());
     }
     let proposed_text = audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash);
     if proposed_text.len() > 16 * 1024 * 1024 {
@@ -1397,7 +1514,14 @@ pub struct LogEvent {
 pub const MAX_LOG_EVENTS: usize = 100_000;
 pub fn parse_log(text: &str) -> Vec<LogEvent> {
     let mut out = Vec::new();
+    // Total scan budget: event/line caps alone let unbounded
+    // non-event text be scanned line by line forever.
+    let mut scanned: usize = 0;
     for line in text.lines() {
+        scanned = scanned.saturating_add(line.len() + 1);
+        if scanned > 64 * 1024 * 1024 {
+            break;
+        }
         if out.len() >= MAX_LOG_EVENTS {
             break;
         }
@@ -1500,7 +1624,14 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         // Interface fields, when present at all, are authoritative:
         // a stray " IN " in a comment must not flip an outbound
         // (OUT=eth0) event to inbound.
-        let has_iface = field("IN=").is_some() || field("OUT=").is_some();
+        // Presence is tracked separately from a known value:
+        // duplicate/overlong IN= makes field() unknown, but the
+        // token was still there and plain-shape direction must
+        // not be fabricated over conflicting interface evidence.
+        let has_iface = line.split(' ').any(|w| {
+            w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("IN="))
+                || w.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("OUT="))
+        });
         let direction = if in_nonempty && out_nonempty {
             "unknown"
         } else if in_nonempty {
@@ -1530,10 +1661,23 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         }
         // Address/proto fields are validated, not copied on
         // trust: a hostname/garbage/empty value is unknown.
-        let addr = |k: &str| field(k).filter(|v| v.parse::<std::net::IpAddr>().is_ok());
-        let proto = field("PROTO=").filter(|v| {
+        // Normalized spellings: mapped IPv6 collapses to IPv4
+        // and proto is uppercased, so downstream string matching
+        // cannot miss the same address/protocol in another form.
+        let addr = |k: &str| {
+            field(k).and_then(|v| {
+                v.parse::<std::net::IpAddr>().ok().map(|ip| match ip {
+                    std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                        Some(v4) => std::net::IpAddr::V4(v4).to_string(),
+                        None => ip.to_string(),
+                    },
+                    v4 => v4.to_string(),
+                })
+            })
+        };
+        let proto = field("PROTO=").map(|v| v.to_ascii_uppercase()).filter(|v| {
             matches!(
-                v.to_ascii_uppercase().as_str(),
+                v.as_str(),
                 "TCP" | "UDP" | "ICMP" | "ICMPV6" | "IGMP" | "GRE" | "ESP" | "AH"
             )
         });
@@ -1615,10 +1759,10 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
         v.push(A11yNode {
             role: "alert",
             label: t(locale, "unavailable").into(),
-            state: snap.status.detail.clone(),
+            state: clean_text(&snap.status.detail, 300),
         });
     }
-    for r in &snap.rules {
+    for r in snap.rules.iter().take(crate::analysis::MAX_ANALYZE_RULES) {
         v.push(A11yNode {
             role: "row",
             label: rule_a11y_label(r, locale),
@@ -1634,18 +1778,25 @@ pub fn a11y_tree(snap: &Snapshot, locale: Locale, selected: Option<&str>) -> Vec
     v
 }
 pub fn rule_a11y_label(r: &Rule, locale: Locale) -> String {
-    format!(
-        "{}: {} {} {}, profile {}",
-        r.name,
-        action_label(locale, r.action),
-        direction_label(locale, r.direction),
-        r.target_label(),
-        profile_label(locale, r.profile)
+    clean_text(
+        &format!(
+            "{}: {} {} {}, profile {}",
+            r.name,
+            action_label(locale, r.action),
+            direction_label(locale, r.direction),
+            r.target_label(),
+            profile_label(locale, r.profile)
+        ),
+        512,
     )
 }
 pub fn announcement(snap: &Snapshot, locale: Locale) -> String {
     if !snap.status.available {
-        return format!("{}: {}", t(locale, "unavailable"), snap.status.detail);
+        return format!(
+            "{}: {}",
+            t(locale, "unavailable"),
+            clean_text(&snap.status.detail, 300)
+        );
     }
     format!("{}; {} rules", snap.status.headline(), snap.rules.len())
 }
@@ -1669,12 +1820,34 @@ fn json_escape_local(s: &str) -> String {
     out
 }
 pub fn health_json(snap: &Snapshot) -> String {
-    let (total, allow, block) = snap.counts();
-    let other = total - allow - block;
-    format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"privileged\":{}}}",
+    // Enabled counts only: a disabled Allow is not exposure, and
+    // counting it as allow made partial/off rulesets read clean.
+    // Warnings count and capture time ride along so staleness /
+    // partial reads are visible to automation.
+    let enabled = snap.rules.iter().filter(|r| r.enabled).count();
+    let allow = snap
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Allow)
+        .count();
+    let block = snap
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Block)
+        .count();
+    let other = enabled - allow - block;
+    format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"rules\":{},\"enabled_rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"warnings\":{},\"captured_at\":{},\"privileged\":{}}}",
         json_escape_local(snap.status.backend.label()), snap.status.available,
         snap.status.enabled.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
-        snap.rules.len(), allow, block, other, snap.status.privileged)
+        snap.rules.len(), enabled, allow, block, other, snap.warnings.len(),
+        snap.captured_at, snap.status.privileged)
+}
+
+/// Sanitize+cap untrusted text for analysis/a11y output (same
+/// discipline as finding messages): newline/ESC/bidi in backend
+/// text must not forge lines or terminal escapes.
+fn clean_text(s: &str, max_chars: usize) -> String {
+    crate::sanitize_untrusted(s, max_chars)
 }
 /// Exposure warnings across the whole set (pure analysis).
 pub fn analyze(snap: &Snapshot) -> Vec<String> {
@@ -1682,21 +1855,34 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
     // Parser warnings and unknown enabled state are findings, not
     // a clean bill: a partial/conflicting ruleset must not analyse
     // as empty.
-    for w in &snap.warnings {
-        out.push(w.clone());
+    for w in snap.warnings.iter().take(64) {
+        out.push(clean_text(w, 300));
+    }
+    if snap.warnings.len() > 64 {
+        out.push(format!(
+            "…[truncated: showing 64 of {} warnings]",
+            snap.warnings.len()
+        ));
     }
     if snap.status.available && snap.status.enabled.is_none() {
         out.push("firewall enabled state is unknown; rules may not be enforced".into());
     }
     if snap.status.available && snap.status.enabled == Some(false) {
-        out.push("firewall is OFF while rules exist; rules are not being enforced".into());
+        if snap.rules.is_empty() {
+            out.push("firewall is OFF and no rules are configured".into());
+        } else {
+            out.push("firewall is OFF while rules exist; rules are not being enforced".into());
+        }
     }
     if !snap.status.available {
-        out.push(format!("backend unavailable: {}", snap.status.detail));
+        out.push(format!(
+            "backend unavailable: {}",
+            clean_text(&snap.status.detail, 300)
+        ));
     }
-    for r in &snap.rules {
+    for r in snap.rules.iter().take(crate::analysis::MAX_ANALYZE_RULES) {
         for w in r.warnings() {
-            out.push(format!("{}: {w}", r.name));
+            out.push(format!("{}: {w}", clean_text(&r.name, 128)));
         }
     }
     // Duplicate/shadowed/conflicting rules are exposure-relevant:
@@ -1932,10 +2118,12 @@ mod tests {
         };
         let text = audit_to_text(&[e.clone()]);
         assert_eq!(text.lines().count(), 1, "{text:?}");
-        assert_eq!(audit_from_text(&text).unwrap(), vec![e]);
+        // Hash fields outside the writer alphabet are refused
+        // on load even though esc() kept them on one line.
+        assert!(audit_from_text(&text).is_err());
         let ck = audit_to_text_checkpoint(&[], 9, 9, "anchor\nforged");
         assert_eq!(ck.lines().count(), 1, "{ck:?}");
-        assert_eq!(audit_from_text_checkpoint(&ck).unwrap().3, "anchor\nforged");
+        assert!(audit_from_text_checkpoint(&ck).is_err());
         // dropped/anchor disagreement is tampering, not a valid checkpoint.
         assert!(audit_from_text_checkpoint("#checkpoint\t0\t9\tanchorhash").is_err());
         assert!(audit_from_text_checkpoint("#checkpoint\t9\t0\tanchorhash").is_err());
@@ -2161,7 +2349,8 @@ mod proof158_tests {
         // chain at a forged prev_hash for seq anchor+1.
         assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
         assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tgenesis").is_err());
-        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tanchorhash").is_ok());
+        // Checkpoint-only (anchor, no entries) is refused.
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tanchorhash").is_err());
     }
 
     #[test]
@@ -2429,5 +2618,70 @@ mod resume2_bundle_tests {
             short_temp_name("prefs.txt", 1, 1, 0),
             short_temp_name("audit.txt", 1, 1, 0)
         );
+    }
+}
+
+#[cfg(test)]
+mod firewall4_bundle_tests {
+    use super::*;
+    use crate::{Backend, FirewallStatus};
+
+    #[test]
+    fn checkpoint_only_and_hash_alphabet_refused() {
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tanchorhash").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
+    }
+
+    #[test]
+    fn log_direction_conflicting_iface_and_normalization() {
+        let ev = parse_log("BLOCK IN IN=eth0 IN=eth1 SRC=::ffff:1.2.3.4 DPT=22 PROTO=tcp\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].direction, "unknown");
+        assert_eq!(ev[0].src.as_deref(), Some("1.2.3.4"));
+        assert_eq!(ev[0].proto.as_deref(), Some("TCP"));
+    }
+
+    #[test]
+    fn health_counts_enabled_only_and_analyze_sanitizes() {
+        let mut snap = Snapshot {
+            captured_at: 123,
+            status: FirewallStatus {
+                backend: Backend::Ufw,
+                available: true,
+                enabled: Some(false),
+                profile: Profile::All,
+                default_inbound: None,
+                default_outbound: None,
+                detail: "off\u{1b}[31m\nforged".into(),
+                privileged: false,
+            },
+            rules: vec![],
+            warnings: vec!["warn\u{202e}ing\nline".into()],
+        };
+        let mut disabled = Rule::new_port(
+            "web",
+            Action::Allow,
+            Direction::Inbound,
+            crate::Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            Backend::Ufw,
+        );
+        disabled.enabled = false;
+        snap.rules.push(disabled);
+        let health = health_json(&snap);
+        assert!(health.contains("\"allow\":0"), "{health}");
+        assert!(health.contains("\"warnings\":1"), "{health}");
+        let out = analyze(&snap).join("\n");
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out:?}"
+        );
+        assert!(out.contains("firewall is OFF while rules exist"), "{out}");
+    }
+
+    #[test]
+    fn locale_length_checked() {
+        assert_eq!(Locale::parse(&"en-".repeat(100)), None);
     }
 }
