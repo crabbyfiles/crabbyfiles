@@ -764,8 +764,10 @@ pub fn is_valid_email(email: &str) -> bool {
 /// (`@[...`) drops that entry and resyncs at the next
 /// comma/semicolon, so one broken entry cannot swallow the rest
 /// of the field. An unterminated comment or quote opened after
-/// a complete entry resyncs the same way, but only once it is
-/// known never to close: a separator inside a closed
+/// a complete entry (including after closed trailing tag or
+/// quoted material following a bare mailbox) resyncs the same
+/// way, but only once it is known never to close: a separator
+/// inside a closed
 /// comment/quote is data, never a resync point.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     parse_address_list_inner(raw, 0)
@@ -833,12 +835,113 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // bool would leave an inner label (`Outer: Inner: a@x;`)
     // as data and lose the inner group's first member.
     let mut group_depth = 0i32;
+    // Strip closed trailing display tags / quoted strings
+    // (`maya@example.com [EXTERNAL] "tag"` -> the mailbox),
+    // so completeness below is judged on the entry before
+    // that material. Quotes inside a tag are tag data, as
+    // in the scanner; a trailing construct that does not
+    // balance exactly at the end strips nothing.
+    fn strip_trailing_constructs(cur: &str) -> &str {
+        let mut s = cur;
+        loop {
+            s = s.trim_end_matches([' ', '\t']);
+            if s.ends_with(']') {
+                let mut depth = 0i32;
+                let mut in_quotes = false;
+                let mut escaped = false;
+                let mut group_open = None;
+                let mut last_group = None;
+                for (i, ch) in s.char_indices() {
+                    if in_quotes {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_quotes = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' if depth == 0 => in_quotes = true,
+                        '[' => {
+                            if depth == 0 {
+                                group_open = Some(i);
+                            }
+                            depth += 1;
+                        }
+                        ']' if depth > 0 => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if let Some(open) = group_open.take() {
+                                    last_group = Some((open, i));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match last_group {
+                    // A bracket group directly after '@' is a
+                    // domain literal, part of the mailbox
+                    // itself, never trailing material.
+                    Some((open, close)) if close == s.len() - 1 && !s[..open].ends_with('@') => {
+                        s = &s[..open]
+                    }
+                    _ => break,
+                }
+            } else if s.ends_with('"') {
+                let mut depth = 0i32;
+                let mut in_quotes = false;
+                let mut escaped = false;
+                let mut quote_open = 0usize;
+                let mut last_pair = None;
+                for (i, ch) in s.char_indices() {
+                    if in_quotes {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_quotes = false;
+                            last_pair = Some((quote_open, i));
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' if depth == 0 => {
+                            in_quotes = true;
+                            quote_open = i;
+                        }
+                        '[' => depth += 1,
+                        ']' if depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                }
+                match last_pair {
+                    Some((open, close)) if close == s.len() - 1 => s = &s[..open],
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+        s
+    }
     // Whether the entry read so far is complete enough that
-    // a comment/quote opening now is trailing material, not
-    // part of the entry still being read.
+    // a comment/quote/tag opening now is trailing material,
+    // not part of the entry still being read. Closed
+    // trailing tags/quoted strings after a bare mailbox do
+    // not make it incomplete again, and a quoted local part
+    // containing a space (`"a b"@example.com`) is a complete
+    // mailbox even though no single whitespace token is.
     fn entry_is_complete(cur: &str, angle_closed: bool) -> bool {
-        angle_closed
-            || cur
+        if angle_closed {
+            return true;
+        }
+        let stripped = strip_trailing_constructs(cur);
+        Address::parse(stripped).is_some()
+            || stripped
                 .split([' ', '\t'])
                 .rfind(|token| !token.is_empty())
                 .is_some_and(is_valid_email)
@@ -913,12 +1016,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             }
             '[' if !in_quotes => {
                 let domain_literal = cur.trim_end_matches([' ', '\t']).ends_with('@');
-                if !domain_literal
-                    && cur
-                        .split([' ', '\t'])
-                        .rfind(|token| !token.is_empty())
-                        .is_some_and(is_valid_email)
-                {
+                if !domain_literal && entry_is_complete(&cur, angle_closed) {
                     tag_after_mailbox = true;
                 }
                 if bracket_stack.len() < 8 {
@@ -12021,6 +12119,136 @@ mod address_list_corpus_912_tests {
             }
             raw.push_str("maya@example.com (tag");
             expected.push("maya@example.com".to_string());
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: a complete bare mailbox followed
+    /// by closed trailing material (a display tag and/or a
+    /// quoted string) is still a complete entry, so an
+    /// unterminated comment/quote/tag opened after that
+    /// material must resync and keep its neighbours, exactly
+    /// as one opened directly after the mailbox does. The
+    /// broken entry keeps its closed reading (trailing tag /
+    /// quoted material after a bare mailbox is refused); a
+    /// quoted local part containing a space is a complete
+    /// mailbox too. With no complete mailbox before the
+    /// trailing material, the unterminated tail stays
+    /// untrusted exactly as the corpus above pins.
+    #[test]
+    fn issue912_complete_entry_before_trailing_constructs_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Closed trailing tag / quoted string, then an
+            // unterminated comment or quote: entry refused as
+            // closed, neighbours recovered.
+            (
+                "maya@example.com [EXTERNAL] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com \"Maya Chen\" (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1] [EXTERNAL] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [[Ops] Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] \"tag\" (note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                r#"maya@example.com "ta\"g" (tag, sam@example.com"#,
+                &["sam@example.com"],
+            ),
+            // Closed trailing material, then an unterminated
+            // display tag: same resync as a tag opened
+            // directly after the mailbox.
+            (
+                "maya@example.com \"tag\" [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] \"tag\" [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A quoted local part containing a space is a
+            // complete mailbox: it parses before a comment,
+            // and a tag after it resyncs.
+            (
+                "\"a b\"@example.com (tag, sam@example.com",
+                &["\"a b\"@example.com", "sam@example.com"],
+            ),
+            (
+                "\"a b\"@example.com [Ops, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No complete mailbox before the trailing
+            // material: the unterminated tail stays untrusted.
+            ("Maya [EXTERNAL] (tag, sam@example.com", &[]),
+            ("\"Maya Chen\" (tag, sam@example.com", &[]),
+            ("[EXTERNAL] (tag, sam@example.com", &[]),
+            // Closed comment data is never extracted, and a
+            // closed comment after trailing material is
+            // unchanged.
+            (
+                "maya@example.com [EXTERNAL] (see sam@example.com, lee@example.com), bob@example.com",
+                &["bob@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL] (tag), sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [EXTERNAL], sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No separator inside the unterminated tail:
+            // dropped whole.
+            ("maya@example.com [EXTERNAL] (tag", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: whichever closed trailing
+        // construct follows the mailbox, the entries after
+        // the separator inside the unterminated comment
+        // survive and the broken entry stays refused.
+        let trailing = ["[EXTERNAL]", "\"tag\"", "[EXTERNAL] \"tag\""];
+        let mut state: u64 = 0x9120_2026_1841;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let tag = trailing[(next() % trailing.len() as u64) as usize];
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str(&format!("maya@example.com {tag} (note"));
             for i in 0..after {
                 raw.push_str(&format!(", post{i}@example.com"));
                 expected.push(format!("post{i}@example.com"));
