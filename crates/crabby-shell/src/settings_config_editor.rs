@@ -136,15 +136,26 @@ impl ConfigValue {
             // parse/match below.
             "str" | "string" => Some(ConfigValue::Str(unesc(rest))),
             // A leading Unicode minus U+2212 (copied from
-            // rendered docs/web) is the sign: after the
-            // trim/comment-strip the payload must be an
-            // optionally signed digit run, so it is
-            // unambiguous. Doubled/non-leading forms, the
-            // en-dash, and fullwidth digits still fail.
+            // rendered docs/web) or a fullwidth sign
+            // U+FF0D/U+FF0B (typed/pasted with CJK input,
+            // like the other fullwidth framing) is the
+            // sign: after the trim/comment-strip the
+            // payload must be an optionally signed digit
+            // run, so it is unambiguous. Doubled/mixed/
+            // non-leading forms, a space after the sign,
+            // the en-dash, and fullwidth digits still fail.
             "num" | "number" => {
                 let payload = strip_scalar_comment(rest).trim();
-                match payload.strip_prefix('\u{2212}') {
-                    Some(digits) => format!("-{digits}").parse().ok(),
+                match payload
+                    .strip_prefix('\u{2212}')
+                    .or_else(|| payload.strip_prefix('\u{ff0d}'))
+                    .map(|digits| format!("-{digits}"))
+                    .or_else(|| {
+                        payload
+                            .strip_prefix('\u{ff0b}')
+                            .map(|digits| format!("+{digits}"))
+                    }) {
+                    Some(signed) => signed.parse().ok(),
                     None => payload.parse().ok(),
                 }
                 .map(ConfigValue::Number)
@@ -2180,6 +2191,83 @@ mod tests {
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(skipped, 7);
+    }
+
+    #[test]
+    fn chief0541_fullwidth_sign_number_round_trip() {
+        // The fullwidth forms of the `=`/`:`/`#`/`;` framing
+        // and of the kind token's letters are tolerated, and
+        // the Unicode minus U+2212 is tolerated as a number's
+        // sign, but the fullwidth sign forms U+FF0D/U+FF0B
+        // (typed/pasted with CJK input, like the other
+        // fullwidth framing) are not: `num:－5` counted
+        // corrupt and the setting was lost. After the
+        // trim/comment-strip the payload must be an
+        // optionally signed ASCII digit run, so a leading
+        // fullwidth sign is unambiguously the sign, exactly
+        // as with U+2212; str:/list: payloads stay byte-exact
+        // below.
+        let (settings, skipped) = ConfigEditorSettings::from_text_counted(
+            "config_editor.show_protected=false\n\
+             ui.offset=num:\u{ff0d}5\n\
+             ui.big=number: \u{ff0b}42\n\
+             ui.comment=num:\u{ff0d}7 # below\n\
+             ui.plus=num:\u{ff0b}3 ; above\n\
+             ui.note=str:\u{ff0d}5\n\
+             ui.recent=list:\u{ff0b}a|\u{ff0d}b",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "fullwidth-sign lines counted corrupt");
+        assert!(!settings.show_protected);
+        assert_eq!(
+            settings.tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-5))
+        );
+        assert_eq!(settings.tree.get("ui.big"), Some(&ConfigValue::Number(42)));
+        assert_eq!(
+            settings.tree.get("ui.comment"),
+            Some(&ConfigValue::Number(-7))
+        );
+        assert_eq!(settings.tree.get("ui.plus"), Some(&ConfigValue::Number(3)));
+        assert_eq!(
+            settings.tree.get("ui.note"),
+            Some(&ConfigValue::Str("\u{ff0d}5".into())),
+            "str: payload must stay exact"
+        );
+        assert_eq!(
+            settings.tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec![
+                "\u{ff0b}a".into(),
+                "\u{ff0d}b".into()
+            ])),
+            "list: payload must stay exact"
+        );
+        // Tolerance must not become a bypass: a
+        // fullwidth-sign duplicate still counts (first
+        // wins), protected/reserved lines still refuse, and
+        // doubled/mixed/non-leading signs, a space after the
+        // sign, and fullwidth digits after it stay corrupt
+        // as pinned for U+2212.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.offset=num:\u{ff0d}5\n\
+             ui.offset=num:\u{ff0d}9\n\
+             system.version=num:\u{ff0d}1\n\
+             config_editor.show_protected.x=num:\u{ff0b}1\n\
+             ui.a=num:\u{ff0d}\u{ff0d}5\n\
+             ui.b=num:\u{ff0b}+5\n\
+             ui.c=num:5\u{ff0d}\n\
+             ui.d=num:\u{ff0d} 5\n\
+             ui.e=num:\u{ff0d}\u{ff15}",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.offset"),
+            Some(&ConfigValue::Number(-5)),
+            "fullwidth-sign duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 8);
     }
 
     #[test]
