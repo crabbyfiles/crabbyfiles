@@ -374,15 +374,25 @@ pub fn discover_sources() -> Vec<Source> {
 /// Plain-text, readable files directly under `dir` (rotated/compressed
 /// and binary accounting files are skipped, not misparsed).
 pub fn discover_log_files(dir: &Path) -> Vec<Source> {
-    const SKIP_SUFFIX: [&str; 8] = [".gz", ".xz", ".zst", ".bz2", ".1", ".old", ".bak", ".swp"];
+    const SKIP_SUFFIX: [&str; 12] = [
+        ".gz", ".xz", ".zst", ".bz2", ".1", ".old", ".bak", ".swp", ".journal", ".db", ".sqlite",
+        ".bin",
+    ];
     const SKIP_NAME: [&str; 5] = ["btmp", "wtmp", "lastlog", "faillog", "tallylog"];
     let mut files: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
+        // Bounded scan: a directory with millions of entries must
+        // not cost unbounded time/memory at startup.
+        for e in rd.flatten().take(8192) {
             let path = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if SKIP_NAME.contains(&name.as_str())
-                || SKIP_SUFFIX.iter().any(|s| name.ends_with(s))
+            // Non-UTF8 names would lossy-collide into the same
+            // source id and load the wrong file; skip them.
+            let Some(name) = e.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if SKIP_NAME.contains(&lower.as_str())
+                || SKIP_SUFFIX.iter().any(|s| lower.ends_with(s))
                 || name.chars().last().is_some_and(|c| c.is_ascii_digit())
             {
                 continue;
@@ -407,7 +417,10 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
                 SourceKind::LogFile,
                 &path.display().to_string(),
             );
-            if std::fs::File::open(&path).is_err() {
+            // Availability from metadata, never File::open: a
+            // regular file swapped for a FIFO between the dirent
+            // check and open would block startup forever.
+            if std::fs::metadata(&path).is_err() {
                 s.available = false;
                 s.note = "not readable by this user".into();
             }
@@ -944,6 +957,43 @@ fn json_string(line: &str, key: &str) -> Option<String> {
     }
 }
 
+/// Per-event field caps (chars). A hostile log line must not mint
+/// a multi-MiB message/raw that every redraw/export re-copies.
+pub const MAX_EVENT_MESSAGE_CHARS: usize = 65_536;
+pub const MAX_EVENT_RAW_CHARS: usize = 65_536;
+
+/// Neutralise terminal/log injection in untrusted log text:
+/// control chars (ESC/CR/LF included; tab kept) and bidi/format
+/// spoofing chars become U+FFFD, length capped. Applied at every
+/// parse boundary so no sink (stdout, export, GUI, a11y) can be
+/// driven by log content. Journal fields already got this via
+/// `json_string`; plain syslog/dmesg did not.
+pub(crate) fn sanitize_log_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\n') {
+                c
+            } else if c.is_control()
+                || (c as u32 & 0xffff) >= 0xfffe
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+                    | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+            {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .take(max_chars)
+        .collect()
+}
+
 /// Parse `journalctl -o json` output (one JSON object per line).
 pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
     let mut out = Vec::new();
@@ -955,7 +1005,13 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
         if line.is_empty() || !line.starts_with('{') || !line.ends_with('}') {
             continue;
         }
-        let message = json_string(line, "MESSAGE").unwrap_or_default();
+        // An object with no MESSAGE mints no event: `{}` or a
+        // priority-only record is not a log line and must not
+        // inflate counts (even as Critical).
+        let Some(message) = json_string(line, "MESSAGE") else {
+            continue;
+        };
+        let message = sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS);
         let priority: u8 = json_string(line, "PRIORITY")
             .filter(|v| canonical_num(v, false))
             .and_then(|v| v.parse().ok())
@@ -987,10 +1043,10 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
             },
             level: Level::from_syslog_priority(priority),
             source: source_id.into(),
-            provider,
+            provider: sanitize_log_text(&provider, 256),
             pid,
             message,
-            raw: line.to_string(),
+            raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
         });
     }
     out
@@ -1001,7 +1057,7 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
 /// - ISO:     `2026-12-15T21:33:33.123+00:00 host unit: message`
 /// - anything else: kept whole as an Info/inferred event, never dropped.
 pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
-    let raw = line.to_string();
+    let raw = sanitize_log_text(line, MAX_EVENT_RAW_CHARS);
     let fallback = |message: &str| Event {
         id,
         time: String::new(),
@@ -1010,7 +1066,7 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
         source: source_id.into(),
         provider: String::new(),
         pid: None,
-        message: message.trim().to_string(),
+        message: sanitize_log_text(message.trim(), MAX_EVENT_MESSAGE_CHARS),
         raw: raw.clone(),
     };
 
@@ -1055,9 +1111,9 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                     sort_key: ymd * 86_400 + secs,
                     level: infer_level(&message),
                     source: source_id.into(),
-                    provider,
+                    provider: sanitize_log_text(&provider, 256),
                     pid,
-                    message,
+                    message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
                     raw,
                 };
             }
@@ -1108,9 +1164,9 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                     sort_key: ((month * 31 + day_n) * 86_400) + secs,
                     level: infer_level(&message),
                     source: source_id.into(),
-                    provider,
+                    provider: sanitize_log_text(&provider, 256),
                     pid,
-                    message,
+                    message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
                     raw,
                 };
             }
@@ -1187,7 +1243,11 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
                             msg.trim().to_string(),
                         )
                     } else {
-                        (stamp.to_string(), id as i64, msg.trim().to_string())
+                        (
+                            sanitize_log_text(stamp, 128),
+                            id as i64,
+                            msg.trim().to_string(),
+                        )
                     }
                 }
                 None => (String::new(), id as i64, line.trim().to_string()),
@@ -1203,8 +1263,8 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
             source: source_id.into(),
             provider: "kernel".into(),
             pid: None,
-            message,
-            raw: line.to_string(),
+            message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
+            raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
         });
     }
     out
@@ -1320,13 +1380,25 @@ impl ExportFormat {
     }
 }
 
-fn csv_escape(s: &str) -> String {
+fn csv_escape(s_in: &str) -> String {
+    // CR is preserved (quoted below, RFC-safe) via a placeholder;
+    // every other control/bidi char is neutralised.
+    let owned = sanitize_log_text(&s_in.replace('\r', "\u{e000}"), MAX_EVENT_MESSAGE_CHARS)
+        .replace('\u{e000}', "\r");
+    let s = &owned;
     // Formula-injection guard: log text is attacker-controlled.
     // Spreadsheet importers may trim leading whitespace (spaces,
     // tabs, CR) before deciding a cell is a formula, so the
     // guard looks past it — `" =cmd"`, `"\t=cmd"` and
     // `"\r=cmd"` are guarded exactly like `"=cmd"`.
-    let guarded = if s.trim_start().starts_with(['=', '+', '-', '@']) {
+    // Importers may also strip BOM/zero-width/control prefixes
+    // before formula detection; look past those too.
+    let probe = s_in.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}')
+    });
+    let guarded = if probe.starts_with(['=', '+', '-', '@']) {
         format!("'{s}")
     } else {
         s.to_string()
@@ -1353,7 +1425,13 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20
+                || c == '\u{7f}'
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}') =>
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -1368,18 +1446,22 @@ pub fn export_events(events: &[&Event], format: ExportFormat) -> String {
             events
                 .iter()
                 .map(|e| {
-                    format!(
-                        "{} [{}] {}{}: {}",
-                        if e.time.is_empty() { "-" } else { &e.time },
-                        e.level.label(),
-                        if e.provider.is_empty() {
-                            e.source.as_str()
-                        } else {
-                            e.provider.as_str()
-                        },
-                        e.pid.map(|p| format!("[{p}]")).unwrap_or_default(),
-                        e.message
+                    sanitize_log_text(
+                        &format!(
+                            "{} [{}] {}{}: {}",
+                            if e.time.is_empty() { "-" } else { &e.time },
+                            e.level.label(),
+                            if e.provider.is_empty() {
+                                e.source.as_str()
+                            } else {
+                                e.provider.as_str()
+                            },
+                            e.pid.map(|p| format!("[{p}]")).unwrap_or_default(),
+                            e.message
+                        ),
+                        MAX_EVENT_MESSAGE_CHARS + 512,
                     )
+                    .replace('\n', "\u{fffd}")
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -1586,11 +1668,12 @@ impl AgentApi {
             Ok(events) => {
                 let n = events.len();
                 self.events = events;
-                self.record("load", format!("{source_id}: {n} events"), true);
+                self.record("load", format!("loaded {n} events"), true);
                 Ok(n)
             }
             Err(e) => {
-                self.record("load", format!("{source_id}: {e}"), false);
+                // Raw errors can carry paths/stderr/secrets; audit shape only.
+                self.record("load", format!("load failed ({} chars)", e.len()), false);
                 Err(e)
             }
         }
@@ -1619,6 +1702,9 @@ impl AgentApi {
     }
 
     pub fn export(&mut self, format: ExportFormat, filter: &Filter) -> Result<String, String> {
+        // Export discloses log content: ExportLogs alone (without
+        // ReadLogs) must not exfiltrate loaded events.
+        self.require(Permission::ReadLogs, "export")?;
         self.require(Permission::ExportLogs, "export")?;
         let rows = query_events(&self.events, filter);
         let n = rows.len();
@@ -1654,13 +1740,13 @@ impl AgentApi {
             .iter()
             .find(|s| s.id == source_id)
             .cloned()
-            .ok_or_else(|| format!("unknown source {source_id:?}"))?;
+            .ok_or_else(|| {
+                let msg = format!("unknown source {source_id:?}");
+                self.record("clear_system_logs", "unknown source".into(), false);
+                msg
+            })?;
         let result = request_clear_system_logs(&source, confirmed);
-        self.record(
-            "clear_system_logs",
-            format!("{source_id}: gated refusal"),
-            false,
-        );
+        self.record("clear_system_logs", "gated refusal".into(), false);
         result
     }
 
@@ -1688,8 +1774,11 @@ impl AgentApi {
         lines.join("\n")
     }
 
-    pub fn events(&self) -> &[Event] {
-        &self.events
+    /// Loaded events. Permission-checked like every other call:
+    /// an unaudited ungated accessor bypassed the whole model.
+    pub fn events(&mut self) -> Result<&[Event], String> {
+        self.require(Permission::ReadLogs, "events")?;
+        Ok(&self.events)
     }
 
     /// Saved-view summaries (name + filter shape).
@@ -1704,30 +1793,48 @@ impl AgentApi {
     /// file when one is resolvable. Viewer state only.
     pub fn save_view(&mut self, view: SavedView) -> Result<(), String> {
         self.require(Permission::ClearView, "save_view")?;
-        let name = view.name.clone();
+        // View names can be query text (GUI names views after the
+        // search, which may contain the secret searched for):
+        // audit the shape, never the name.
+        let name_len = view.name.len();
+        let prior = self.views.clone();
         upsert_view(&mut self.views, view).map_err(|e| {
-            self.record("save_view", e.clone(), false);
+            self.record("save_view", "rejected".into(), false);
             e
         })?;
         if let Some(path) = default_views_path() {
-            save_views(&path, &self.views).map_err(|e| {
-                self.record("save_view", e.clone(), false);
-                e
-            })?;
+            if let Err(e) = save_views(&path, &self.views) {
+                // Roll back: a failed persist must not leave the
+                // view live in memory while reporting DENY.
+                self.views = prior;
+                self.record("save_view", "persist failed".into(), false);
+                return Err(e);
+            }
         }
-        self.record("save_view", format!("saved view {name:?}"), true);
+        self.record(
+            "save_view",
+            format!("saved view (name_len={name_len})"),
+            true,
+        );
         Ok(())
     }
 
     pub fn delete_view(&mut self, name: &str) -> Result<bool, String> {
         self.require(Permission::ClearView, "delete_view")?;
+        let prior = self.views.clone();
         let removed = delete_view(&mut self.views, name);
         if removed {
             if let Some(path) = default_views_path() {
-                let _ = save_views(&path, &self.views);
+                if let Err(e) = save_views(&path, &self.views) {
+                    // Honest failure + rollback, not Ok(true) with
+                    // the view resurrecting next launch.
+                    self.views = prior;
+                    self.record("delete_view", "persist failed".into(), false);
+                    return Err(e);
+                }
             }
         }
-        self.record("delete_view", format!("{name:?} removed={removed}"), true);
+        self.record("delete_view", format!("removed={removed}"), true);
         Ok(removed)
     }
 
@@ -1748,9 +1855,15 @@ impl AgentApi {
         if let Some(src) = &view.source {
             if self.sources.iter().any(|s| &s.id == src) {
                 self.load(src, limit)?;
+            } else {
+                // Never silently apply over the previous source's
+                // stale events and report success.
+                let msg = format!("saved view names unknown source {src:?}");
+                self.record("apply_view", "unknown source".into(), false);
+                return Err(msg);
             }
         }
-        self.record("apply_view", format!("applied {:?}", view.name), true);
+        self.record("apply_view", "applied".into(), true);
         Ok((view.filter, view.sort))
     }
 
@@ -2075,7 +2188,12 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Write a render PNG through the destination guard; errors, never panics.
+/// Open-once with O_NOFOLLOW on Unix, singly-linked regular-file
+/// check on the fd (a pre-planted hardlink must not truncate its
+/// victim inode), write through the handle, owner-only mode:
+/// screenshots contain log contents.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
     if let Some(parent) = dest.parent() {
@@ -2084,7 +2202,40 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true); // truncate only after fd checks
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW: Linux/Android 0o400000, macOS/BSD 0x0100.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nofollow = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nofollow = 0x0100;
+        opts.custom_flags(nofollow).mode(0o600);
+    }
+    let mut f = opts
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !meta.is_file() {
+        return Err("refusing non-regular render destination".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err("refusing hardlinked render destination".into());
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    f.set_len(0)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    f.write_all(png)
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -2474,6 +2625,11 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
         if v.is_empty() {
             return Err(format!("{name} needs a non-empty value"));
         }
+        // Separate-token values bypassed the 8192 flag-token cap:
+        // `--query <10MB>` was accepted, `--query=<10MB>` refused.
+        if v.len() > 8192 {
+            return Err(format!("{name} value is oversized"));
+        }
         Ok(v)
     }
     let mut a = Args {
@@ -2564,7 +2720,9 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
                 a.limit = v
                     .parse::<usize>()
                     .ok()
-                    .filter(|n| *n > 0 && *n <= 1_000_000)
+                    // Honest bound: load clamps to 20_000, so a
+                    // larger --limit must refuse, not silently shrink.
+                    .filter(|n| *n > 0 && *n <= 20_000)
                     .ok_or(format!("invalid --limit {v:?}"))?;
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -2655,8 +2813,20 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// PNG but dependency-free and readable by every decoder; this is
 /// for headless screenshots, not shipped assets.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    // Hostile dimensions must not overflow capacity arithmetic or
+    // OOM: refuse oversized frames with an empty encoding.
     let (w, h) = (width as usize, height as usize);
-    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    let Some(raw_len) = h.checked_mul(
+        1usize
+            .checked_add(w.checked_mul(3).unwrap_or(usize::MAX))
+            .unwrap_or(usize::MAX),
+    ) else {
+        return Vec::new();
+    };
+    if raw_len > 256 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     for y in 0..h {
         raw.push(0); // filter: none
         for x in 0..w {
@@ -2956,7 +3126,7 @@ mod tests {
             "confirmation still required"
         );
         assert!(api.clear_view(true).unwrap() > 0);
-        assert!(api.events().is_empty());
+        assert!(api.events().map(|e| e.is_empty()).unwrap_or(false));
         assert!(api.load("nope", 10).is_err());
     }
 
@@ -3312,5 +3482,97 @@ mod hardening_resume1_tests {
         assert!(err.contains("truncated"), "{err}");
         // Small output still succeeds.
         assert_eq!(run_capture("sh", &["-c", "printf hi"]).unwrap(), "hi");
+    }
+}
+
+#[cfg(test)]
+mod hardening_resume2_tests {
+    use super::*;
+
+    #[test]
+    fn plain_log_terminal_injection_neutralised() {
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 host unit: \u{1b}]52;c;evil\u{7}\u{1b}[2J\rforged \u{202e}line",
+            "file:/x",
+            0,
+        );
+        for field in [&e.message, &e.raw, &e.provider] {
+            assert!(!field.contains('\u{1b}'), "{field:?}");
+            assert!(!field.contains('\r'), "{field:?}");
+            assert!(!field.contains('\u{202e}'), "{field:?}");
+        }
+        let d = parse_dmesg("[ 1.0] \u{1b}[31mred\rforged", "dmesg");
+        assert!(!d[0].message.contains('\u{1b}') && !d[0].message.contains('\r'));
+        // Empty journal/mac objects mint no event.
+        assert!(parse_journal_json("{}\n{\"PRIORITY\":\"0\"}\n", "j").is_empty());
+        assert!(crate::winmac::parse_mac_log_ndjson("{}\n{}\n", "m").is_empty());
+        // Text export cannot forge lines; CSV BOM-formula guarded.
+        let mut ev = sample_events().remove(0);
+        ev.message = "one\ntwo\u{1b}[2J".into();
+        let text = export_events(&[&ev], ExportFormat::Text);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        ev.message = "\u{feff}=cmd".into();
+        let csv = export_events(&[&ev], ExportFormat::Csv);
+        assert!(csv.contains("'"), "{csv:?}");
+        assert!(!csv.contains('\u{feff}'), "{csv:?}");
+    }
+
+    #[test]
+    fn agent_export_and_events_require_read() {
+        let mut api = AgentApi::with_data(
+            vec![Permission::ExportLogs],
+            vec![sample_source()],
+            sample_events(),
+        );
+        assert!(api.export(ExportFormat::Text, &Filter::default()).is_err());
+        assert!(api.events().is_err());
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadLogs, Permission::ExportLogs],
+            vec![sample_source()],
+            sample_events(),
+        );
+        assert!(api.export(ExportFormat::Text, &Filter::default()).is_ok());
+        assert!(api.events().map(|e| !e.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn argv_value_cap_and_png_dims_and_limit() {
+        let big = "x".repeat(9000);
+        assert!(parse_args(["--query".to_string(), big].into_iter()).is_err());
+        assert!(parse_args(["--limit".to_string(), "100000".to_string()].into_iter()).is_err());
+        assert!(encode_png_argb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(!encode_png_argb(&[0xff000000], 1, 1).is_empty());
+    }
+
+    #[test]
+    fn fingerprint_redacts_sensitive_values() {
+        let fp =
+            crate::correlation::fingerprint("login password=hunter2 token=abc123 user=bob failed");
+        assert!(!fp.contains("hunter"), "{fp}");
+        assert!(!fp.contains("abc123"), "{fp}");
+    }
+
+    #[test]
+    fn csv_import_caps_during_parse_and_json_shape() {
+        let commas = ",".repeat(200_000);
+        assert!(crate::retention::import_events_csv(&commas).is_err());
+        assert!(crate::retention::import_events_json("").is_err());
+        assert!(crate::retention::import_events_json("[]\ntrailing").is_err());
+        assert!(crate::retention::import_events_json("[\n]\n").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_hardlink_refused_victim_intact() {
+        let dir = std::env::temp_dir().join(format!("ev-render2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.png");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("link.png");
+        std::fs::hard_link(&victim, &link).unwrap();
+        assert!(write_render_png(link.to_str().unwrap(), b"evil").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

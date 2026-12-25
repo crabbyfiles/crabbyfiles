@@ -313,11 +313,28 @@ pub fn default_views_path() -> Option<PathBuf> {
 
 pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
     use std::io::Read;
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    // Open once, nonblocking + no-follow on Unix, fstat the fd:
+    // metadata-then-open let a FIFO swap hang the load and a
+    // symlink swap read a different file than was checked.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000 | 0o400000; // O_NONBLOCK|O_NOFOLLOW
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004 | 0x0100;
+        opts.custom_flags(flags);
+    }
+    let f = match opts.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read saved views {}: {e}", path.display())),
     };
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot read saved views {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
             "saved views {} is not a regular file",
@@ -331,14 +348,30 @@ pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
         ));
     }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_VIEWS_BYTES).read_to_string(&mut text))
+    // Read MAX+1: growth past the cap refuses, never truncates.
+    f.take(MAX_VIEWS_BYTES + 1)
+        .read_to_string(&mut text)
         .map_err(|e| format!("cannot read saved views {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_VIEWS_BYTES {
+        return Err(format!(
+            "saved views {} exceeds {MAX_VIEWS_BYTES} bytes; refusing to load",
+            path.display()
+        ));
+    }
     Ok(parse_views(&text).0)
 }
 
 /// Atomic save: write sibling temp file, rename over target.
 pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
+    // Revalidate: public fields let hand-built views bypass
+    // SavedView::new; serialize must not silently truncate to
+    // MAX_VIEWS or mask level bits into a different view.
+    if views.len() > MAX_VIEWS {
+        return Err(format!("saved-view limit ({MAX_VIEWS}) exceeded"));
+    }
+    for v in views {
+        SavedView::new(&v.name, v.source.clone(), v.filter.clone(), v.sort)?;
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -370,11 +403,29 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
     let mut file =
         file.ok_or_else(|| format!("cannot create temp file beside {}", path.display()))?;
     use std::io::Write;
-    file.write_all(serialize_views(views).as_bytes())
+    if let Err(e) = file
+        .write_all(serialize_views(views).as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
     drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace {}: {e}", path.display()));
+    }
+    // Parent fsync so the rename survives a crash (Unix).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Insert or replace by name (case-insensitive); enforces MAX_VIEWS.

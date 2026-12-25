@@ -449,7 +449,13 @@ pub fn find_escalations(events: &[Event], window_secs: i64) -> EscalationReport 
             let Some(list) = warns.get_mut(&key) else {
                 continue;
             };
-            list.retain(|w| e.sort_key.saturating_sub(w.sort_key) <= window_secs);
+            // Warns are time-sorted: expire from the front
+            // (amortized O(n)). retain() rescanned the whole list
+            // per error: 100k warns x 100k errors in-window was
+            // ~5e9 checks.
+            let expired =
+                list.partition_point(|w| e.sort_key.saturating_sub(w.sort_key) > window_secs);
+            list.drain(..expired);
             if let Some(warn) = list.pop() {
                 report.escalations.push(Escalation {
                     provider: provider_display(&e.provider),
