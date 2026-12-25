@@ -1464,6 +1464,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// R98 states a DCF basic file, the sRGB rule,
 /// so beside it a stated ColorSpace states
 /// sRGB, never Adobe RGB or uncalibrated.
+/// ColorSpace 1 (sRGB) and 2 (Adobe RGB) each
+/// define their primaries and the D65 white
+/// point, so beside either a stated IFD0
+/// PrimaryChromaticities or WhitePoint more
+/// than 0.05 in a coordinate from the defined
+/// value states a colour space the other tag
+/// denies (uncalibrated states neither).
 /// ComponentsConfiguration states the primary
 /// image's component colour model (Y/Cb/Cr or
 /// R/G/B), so beside it a stated IFD0
@@ -1531,6 +1538,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // InteroperabilityIndex in its sub-IFD, so
     // their agreement is checked after every IFD.
     let (mut color_space, mut interop_r98) = (None::<u16>, false);
+    // WhitePoint/PrimaryChromaticities state in
+    // IFD0 and ColorSpace in the Exif IFD, so
+    // their agreement is checked after every IFD;
+    // a thumbnail IFD's chromaticities state its
+    // own image.
+    let (mut main_white_point, mut main_primaries) =
+        (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
     // PhotometricInterpretation states in IFD0 and
     // ComponentsConfiguration in the Exif IFD, so
     // their agreement is checked after every IFD.
@@ -2144,8 +2158,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     if ty == 5 && n == if tag == 0x013E { 2 } else { 6 } {
                         if tag == 0x013E {
                             white_point = Some(r.clone());
+                            if kind == Ifd::Main0 {
+                                main_white_point = Some(r.clone());
+                            }
                         } else {
                             primaries = Some(r.clone());
+                            if kind == Ifd::Main0 {
+                                main_primaries = Some(r.clone());
+                            }
                         }
                     }
                     ty == 5
@@ -4421,6 +4441,47 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // sRGB state as before.
     if interop_r98 && color_space.is_some_and(|space| space != 1) {
         return false;
+    }
+    // ColorSpace 1 states the sRGB colour space
+    // and 2 Adobe RGB, each defining its red,
+    // green, and blue primaries (sRGB green
+    // 0.30/0.60, Adobe green 0.21/0.71, the red
+    // 0.64/0.33 and blue 0.15/0.06 shared) and
+    // the D65 white point (0.3127/0.3290), and
+    // PrimaryChromaticities/WhitePoint state the
+    // image's primaries and white, so beside
+    // either colour space a stated coordinate
+    // more than 0.05 from the defined value
+    // states primaries or a white that colour
+    // space denies. Either alone, the agreeing
+    // values, either beside uncalibrated
+    // (0xFFFF), rounding near the defined
+    // values, and a coordinate exactly 0.05
+    // away state as before.
+    if let Some(space) = color_space.filter(|space| matches!(space, 1 | 2)) {
+        let green = if space == 1 {
+            [3000, 6000]
+        } else {
+            [2100, 7100]
+        };
+        let defined_primaries = [6400, 3300, green[0], green[1], 1500, 600];
+        let far = |stated: &[(u32, u32)], defined: &[i128]| {
+            stated.iter().zip(defined).any(|(&(num, den), &want)| {
+                // |num/den - want/10000| > 1/20,
+                // exactly, so 0.05 itself states.
+                let diff = (i128::from(num) * 10000 - want * i128::from(den)).abs();
+                20 * diff > i128::from(den) * 10000
+            })
+        };
+        if main_primaries
+            .as_deref()
+            .is_some_and(|stated| far(stated, &defined_primaries))
+            || main_white_point
+                .as_deref()
+                .is_some_and(|stated| far(stated, &[3127, 3290]))
+        {
+            return false;
+        }
     }
     // ComponentsConfiguration states the primary
     // image's component colour model (1/2/3
