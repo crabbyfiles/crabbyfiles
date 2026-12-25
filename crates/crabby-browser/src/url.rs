@@ -414,7 +414,11 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// domain-to-ASCII performs before IDNA/IP parsing:
 /// ideographic dots (U+3002, U+FF61; U+FF0E is covered by
 /// the fullwidth range) to `.`, fullwidth ASCII
-/// (U+FF01..=U+FF5E) to ASCII, and the enclosed/script
+/// (U+FF01..=U+FF5E) to ASCII, the small hyphen-minus
+/// U+FE63 to `-` (the one small-form punctuation whose
+/// ASCII form is a valid label character; neighbours
+/// such as U+FE62 small plus stay refused), and the
+/// enclosed/script
 /// forms that map to plain ASCII alphanumerics (circled
 /// digits U+2460..=U+2473 and U+24EA, circled numbers
 /// 21..=50 at U+3251..=U+325F and U+32B1..=U+32BF,
@@ -461,7 +465,7 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// so such a spelling is the same host as the plain form
 /// (enclosed/script
 /// loopback included),
-/// never a distinct origin. Forms UTS46 maps to
+/// never a distinct origin. Other forms UTS46 maps to
 /// non-alphanumeric ASCII (parenthesized letters to
 /// `(a)`, superscript plus to `+`) are not mapped here
 /// and stay refused by the label rules. `None` on a
@@ -499,6 +503,12 @@ fn decode_host_spelling(host: &str) -> Option<String> {
             '\u{ff01}'..='\u{ff5e}' => {
                 mapped.push(char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c))
             }
+            // Small hyphen-minus maps to `-`, a valid
+            // label character, so it canonicalizes like
+            // the fullwidth hyphen-minus above (its
+            // small-form neighbours map to punctuation
+            // the label rules refuse, and stay unmapped).
+            '\u{fe63}' => mapped.push('-'),
             // Circled digits 1..=20, then circled zero.
             '\u{2460}'..='\u{2473}' => {
                 mapped.push_str(&(c as u32 - 0x2460 + 1).to_string());
@@ -3295,6 +3305,58 @@ mod tests {
                 parse_absolute(&format!("https://a{c}b.example.com/a")).is_none(),
                 "U+{cp:04X}"
             );
+        }
+    }
+
+    #[test]
+    fn small_hyphen_minus_host_spelling_canonicalizes() {
+        // U+FE63 SMALL HYPHEN-MINUS maps to `-` under
+        // UTS46 domain-to-ASCII (disallowed_STD3_valid
+        // mapping), so it is the same host as the ASCII
+        // hyphen spelling, never a distinct origin.
+        // (Verified against Node v24's WHATWG URL
+        // parser: internal, doubled, in the TLD, as an
+        // `xn--` prefix, and percent-encoded UTF-8 all
+        // canonicalize as below. Neighbours U+FE62
+        // small plus and U+FE64 small less-than do not
+        // map to `-` and stay refused here, like other
+        // non-alphanumeric-ASCII forms.)
+        for (raw, host) in [
+            ("https://a\u{fe63}b.example.com/a", "a-b.example.com"),
+            (
+                "https://a\u{fe63}\u{fe63}b.example.com/a",
+                "a--b.example.com",
+            ),
+            (
+                "https://my\u{fe63}host.example.com/a",
+                "my-host.example.com",
+            ),
+            ("https://example.c\u{fe63}om/a", "example.c-om"),
+            (
+                "https://xn\u{fe63}\u{fe63}n3h.example.com/a",
+                "xn--n3h.example.com",
+            ),
+            // Percent-encoded UTF-8 decodes, then maps.
+            ("https://a%ef%b9%a3b.example.com/a", "a-b.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Mapping runs before the label rules, so a
+        // leading/trailing small hyphen is a
+        // leading/trailing hyphen label and is refused
+        // exactly like its ASCII spelling here (Node is
+        // laxer about hyphen-edge labels in general).
+        for bad in [
+            "https://\u{fe63}a.example.com/a",
+            "https://a\u{fe63}.example.com/a",
+            "https://\u{fe63}.example.com/a",
+            // Neighbours do not map to `-`.
+            "https://a\u{fe62}b.example.com/a",
+            "https://a\u{fe64}b.example.com/a",
+        ] {
+            assert!(parse_absolute(bad).is_none(), "{bad}");
         }
     }
 
