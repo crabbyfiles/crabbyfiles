@@ -276,6 +276,19 @@ impl SubscriptionsBook {
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: a refused record leaves the book
+        // exactly as it was (no mutate-then-validate residue).
+        let snapshot = self.clone();
+        match self.apply_record_inner(spec) {
+            Ok(lines) => Ok(lines),
+            Err(e) => {
+                *self = snapshot;
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_record_inner(&mut self, spec: &str) -> Result<Vec<String>, String> {
         for (prefix, target, allowed) in [
             ("pause:", "paused", &["active", "trial"][..]),
             ("resume:", "active", &["paused"][..]),
@@ -406,7 +419,10 @@ impl SubscriptionsBook {
                 ));
             }
         }
-        let monthly: u64 = self.entries.iter().map(|e| e.monthly_cents()).sum();
+        let monthly: u64 = self
+            .entries
+            .iter()
+            .fold(0u64, |a, e| a.saturating_add(e.monthly_cents()));
         if monthly > 0 {
             lines.push(format!(
                 "monthly-equivalent: recorded active/trial plans total {}.{:02} per month (mixed currencies are not converted)",
@@ -534,7 +550,8 @@ pub fn load_subscriptions(dir: &Path) -> Result<Option<SubscriptionsBook>, Strin
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

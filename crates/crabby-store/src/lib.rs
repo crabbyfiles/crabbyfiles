@@ -2338,7 +2338,18 @@ impl Manifest {
     }
 
     pub fn entry(&self, app_id: &str) -> Option<&ManifestEntry> {
-        self.entries.iter().find(|e| e.app_id == app_id)
+        // App ids are case-insensitive identities (validation
+        // refuses case-variant duplicates): a case-variant
+        // lookup must find the same signed entry, and an
+        // ambiguous hand-built manifest finds none.
+        let mut found = self
+            .entries
+            .iter()
+            .filter(|e| e.app_id.eq_ignore_ascii_case(app_id));
+        match (found.next(), found.next()) {
+            (Some(entry), None) => Some(entry),
+            _ => None,
+        }
     }
 }
 
@@ -2716,6 +2727,54 @@ impl SignedManifest {
             return invalid("missing signature");
         }
         Ok((manifest, signature))
+    }
+}
+
+/// Open a regular file without following a final symlink and
+/// without blocking on a FIFO/device swapped in at the path
+/// (single open + fstat: the inode checked is the inode read).
+/// Shared by every sidecar-book loader.
+pub fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular non-symlink file; refusing",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
+    }
+    let file = options.open(path)?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok(file),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file (FIFO/device/directory refused)",
+        )),
     }
 }
 

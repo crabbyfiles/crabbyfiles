@@ -1259,6 +1259,12 @@ pub fn plan_optional(
         }
         if let Some(version) = installed_map.get(app) {
             if explicit || range.matches(version) {
+                // A revoked installed build is never "satisfied".
+                if let Some(offer) = offered_map.get(app) {
+                    if offer.revoked && offer.version == **version {
+                        return Err(format!("{app} {} is revoked", offer.version.raw));
+                    }
+                }
                 return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
             }
         }
@@ -1627,7 +1633,9 @@ pub fn plan_optional(
     // the budget that is a blocker with the numbers.
     if let Some(budget) = policy.max_download_bytes {
         let total = |included: &BTreeMap<String, IncludedApp>| -> u64 {
-            included.values().map(|a| a.download_bytes).sum()
+            included
+                .values()
+                .fold(0u64, |a, x| a.saturating_add(x.download_bytes))
         };
         for kind in [RelationKind::Optional, RelationKind::Recommended] {
             while total(&included) > budget {
@@ -1662,7 +1670,10 @@ pub fn plan_optional(
     }
 
     plan.included = order.iter().filter_map(|id| included.remove(id)).collect();
-    plan.total_download_bytes = plan.included.iter().map(|a| a.download_bytes).sum();
+    plan.total_download_bytes = plan
+        .included
+        .iter()
+        .fold(0u64, |a, x| a.saturating_add(x.download_bytes));
     plan.blockers.sort();
     plan.blockers.dedup();
     plan

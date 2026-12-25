@@ -129,7 +129,7 @@ impl FamilyApproval {
     pub fn parse_spec(spec: &str) -> Result<FamilyApproval, String> {
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 8 {
-            return Err(format!("approval spec {spec:?} wants id|profile|app|role|state|requested-day|expiry-day|price-cents"));
+            return Err("approval spec wants id|profile|app|role|state|requested-day|expiry-day|price-cents".into());
         }
         let entry = FamilyApproval {
             id: parts[0].into(),
@@ -258,6 +258,19 @@ impl FamilyApprovalsBook {
     /// (role must match the recorded approver, request must
     /// be pending and unexpired), `expire:<id>`, `cancel:<id>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: a refused record leaves the book
+        // exactly as it was (no mutate-then-validate residue).
+        let snapshot = self.clone();
+        match self.apply_record_inner(spec) {
+            Ok(lines) => Ok(lines),
+            Err(e) => {
+                *self = snapshot;
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_record_inner(&mut self, spec: &str) -> Result<Vec<String>, String> {
         if let Some(rest) = spec.strip_prefix("decide:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 3 {
@@ -324,6 +337,17 @@ impl FamilyApprovalsBook {
                         .into(),
                 ]);
             }
+        }
+        // A new request is born pending: minting an already
+        // approved/denied/expired entry through the record verb
+        // would bypass decide:'s role/expiry checks. (Decode of
+        // a persisted book still accepts decided states.)
+        let parsed = FamilyApproval::parse_spec(spec)?;
+        if parsed.state != "pending" {
+            return Err(format!(
+                "new approval {:?} must start pending, not {}; use decide: to decide it",
+                parsed.id, parsed.state
+            ));
         }
         let line = self.record_entry(spec)?;
         self.validate()?;
@@ -475,9 +499,7 @@ impl FamilyApprovalsBook {
                     .ok_or("family_approvals entry before the book record")?;
                 book.record_entry(&unesc(rest)?)?;
             } else {
-                return Err(format!(
-                    "family_approvals file has an unknown record {line:?}"
-                ));
+                return Err(format!("family_approvals file has an unknown record"));
             }
         }
         let book = book.ok_or("family_approvals file has no book record")?;
@@ -503,7 +525,8 @@ pub fn load_family_approvals(dir: &Path) -> Result<Option<FamilyApprovalsBook>, 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

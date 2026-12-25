@@ -300,6 +300,10 @@ pub struct AgentApi {
     /// Newest manifest `generated_at` accepted so far
     /// (fixed-width UTC, lexical = chronological).
     last_manifest_at: Option<String>,
+    /// Anti-rollback epoch seeded from persisted state (and
+    /// advanced on acceptance + persisted back), so a fresh
+    /// facade cannot replay an older signed manifest.
+    last_manifest_epoch: Option<i64>,
     verified_manifest: Option<Manifest>,
     /// Host-supplied persisted local device id for staged-
     /// rollout bucketing. Empty = not configured (partial
@@ -331,6 +335,7 @@ impl AgentApi {
             pinned_key,
             expected_channel: expected_channel.into(),
             last_manifest_at: None,
+            last_manifest_epoch: None,
             verified_manifest: None,
             device_id: String::new(),
             journal: Vec::new(),
@@ -372,7 +377,18 @@ impl AgentApi {
     /// nothing here creates the directory implicitly beyond
     /// what the journaled executors themselves do.
     pub fn with_store_home(mut self, home: impl Into<PathBuf>) -> Self {
-        self.store_home = Some(home.into());
+        let home = home.into();
+        // Seed anti-rollback from disk: a fresh facade must not
+        // accept a manifest older than one a previous process
+        // accepted and persisted. Malformed state seeds nothing
+        // here; state verbs still refuse on it.
+        if let Ok(Some(state)) = load_state(&home) {
+            if let Some(epoch) = state.last_seen_manifest_epoch {
+                self.last_manifest_epoch =
+                    Some(self.last_manifest_epoch.map_or(epoch, |cur| cur.max(epoch)));
+            }
+        }
+        self.store_home = Some(home);
         self
     }
 
@@ -1951,6 +1967,11 @@ impl AgentApi {
         let mut book = crate::family_approvals::load_family_approvals(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
+        // Advance the book clock from the verb's now: without
+        // this pending requests never expire via the agent.
+        if now > 0 {
+            book.as_of_day = book.as_of_day.max((now / 86_400) as u64);
+        }
         let lines = book.apply_record(spec)?;
         crate::family_approvals::save_family_approvals(&home, &book)
             .map_err(|e| format!("could not save family_approvals book: {e}"))?;
@@ -3003,6 +3024,9 @@ impl AgentApi {
             ));
         }
         let mut input = input.clone();
+        // The verb's clock decides, not a caller-supplied
+        // now_unix that could revive an expired trial.
+        input.now_unix = now;
         if input.install_id.is_empty() {
             input.install_id = self.device_id.clone();
         }
@@ -4108,6 +4132,18 @@ impl AgentApi {
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        // Control without read is not a coherent grant: mutating
+        // verbs return data lines/reports, so they require both.
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
         if !self.permissions.can_control {
             self.log(
                 now,
@@ -4251,10 +4287,15 @@ impl AgentApi {
                 manifest.channel, self.expected_channel
             ));
         }
-        let last_seen = self
-            .last_manifest_at
-            .as_deref()
-            .and_then(generated_at_epoch);
+        let last_seen = [
+            self.last_manifest_at
+                .as_deref()
+                .and_then(generated_at_epoch),
+            self.last_manifest_epoch,
+        ]
+        .into_iter()
+        .flatten()
+        .max();
         match assess_manifest_freshness(manifest, now, last_seen, i64::MAX / 2) {
             ManifestFreshness::FromFuture { .. } => {
                 return Err(
@@ -4364,6 +4405,30 @@ impl AgentApi {
             "loading a newer manifest supersedes this one",
         );
         self.last_manifest_at = Some(manifest.generated_at.clone());
+        if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
+            self.last_manifest_epoch =
+                Some(self.last_manifest_epoch.map_or(epoch, |cur| cur.max(epoch)));
+            // Persist the anti-rollback clock so the next
+            // process seeds from it. Best-effort: acceptance
+            // already happened in memory; a save failure is
+            // audited, not hidden.
+            if let Some(home) = self.store_home.clone() {
+                let persisted = load_state(&home).and_then(|existing| {
+                    let mut state = existing.unwrap_or_default();
+                    state.note_accepted_manifest(epoch);
+                    crate::state::save_state(&home, &state)
+                });
+                if let Err(e) = persisted {
+                    self.log(
+                        now,
+                        "load_manifest",
+                        format!("anti-rollback clock not persisted: {e}"),
+                        false,
+                        "manifest accepted in memory only",
+                    );
+                }
+            }
+        }
         self.verified_manifest = Some(manifest);
         Ok(entries)
     }

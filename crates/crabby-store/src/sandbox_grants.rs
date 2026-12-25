@@ -317,6 +317,19 @@ impl SandboxGrantsBook {
     /// when the spec names the same app+permission with a
     /// legal next state. Illegal transitions refuse.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: a refused record leaves the book
+        // exactly as it was (no mutate-then-validate residue).
+        let snapshot = self.clone();
+        match self.apply_record_inner(spec) {
+            Ok(lines) => Ok(lines),
+            Err(e) => {
+                *self = snapshot;
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_record_inner(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let grant = SandboxGrant::parse_spec(spec)?;
         if let Some(existing) = self.grants.iter_mut().find(|g| {
             g.app_id.eq_ignore_ascii_case(&grant.app_id) && g.permission == grant.permission
@@ -545,7 +558,8 @@ pub fn load_sandbox_grants(dir: &Path) -> Result<Option<SandboxGrantsBook>, Stri
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_SANDBOX_GRANTS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
