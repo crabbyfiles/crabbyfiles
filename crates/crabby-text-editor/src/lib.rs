@@ -109,6 +109,8 @@ mod proof30;
 mod proof31;
 #[cfg(test)]
 mod proof32;
+#[cfg(test)]
+mod proof33;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
@@ -539,13 +541,15 @@ impl Language {
     /// Line-comment prefix for toggle-comment, if the language has one.
     pub fn line_comment(self) -> Option<&'static str> {
         match self {
+            // CSS has only block comments; `//` there is
+            // not a comment (proof33), so toggle-comment
+            // honestly does nothing for it.
             Language::Rust
             | Language::JavaScript
             | Language::TypeScript
             | Language::C
             | Language::Cpp
-            | Language::Go
-            | Language::Css => Some("//"),
+            | Language::Go => Some("//"),
             Language::Python | Language::Shell | Language::Toml | Language::Yaml => Some("#"),
             _ => None,
         }
@@ -1816,7 +1820,15 @@ impl Document {
     pub fn join_lines(&mut self) -> bool {
         let (first, last) = self.command_line_span();
         let last = if last == first {
-            if first + 1 >= self.line_count() {
+            // The phantom line after a trailing newline is
+            // not a join target: joining the only real line
+            // with it changed nothing but reported success
+            // (proof33).
+            if first + 1 >= self.line_count()
+                || (first + 2 == self.line_count()
+                    && self.line_text(first + 1).is_empty()
+                    && self.text.ends_with('\n'))
+            {
                 return false;
             }
             first + 1
@@ -1904,7 +1916,8 @@ impl Document {
             CaseTransform::Title => {
                 let mut out = String::with_capacity(original.len());
                 let mut word_start = true;
-                for c in original.chars() {
+                let mut chars = original.chars().peekable();
+                while let Some(c) = chars.next() {
                     if c.is_alphanumeric() {
                         if word_start {
                             out.extend(c.to_uppercase());
@@ -1914,7 +1927,13 @@ impl Document {
                         word_start = false;
                     } else {
                         out.push(c);
-                        word_start = true;
+                        // An apostrophe inside a word is not a
+                        // boundary: "don't" is not "Don'T"
+                        // (proof33).
+                        let inner_apostrophe = c == '\''
+                            && !word_start
+                            && chars.peek().is_some_and(|n| n.is_alphanumeric());
+                        word_start = !inner_apostrophe;
                     }
                 }
                 out

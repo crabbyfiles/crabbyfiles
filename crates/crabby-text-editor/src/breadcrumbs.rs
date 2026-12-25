@@ -179,15 +179,31 @@ pub fn siblings_of(items: &[OutlineItem], index: usize) -> Vec<Crumb> {
         .find(|&i| items[i].depth < item.depth)
         .map(|i| i + 1)
         .unwrap_or(0);
+    // Window the cap around `index`: truncating from the
+    // left dropped the symbol itself when it sat past the
+    // cap (proof33), despite the documented "including
+    // itself". Count preceding siblings first so the
+    // collected window stays bounded.
+    let mut before = 0usize;
+    for i in left_bound..index {
+        if items[i].depth == item.depth {
+            before += 1;
+        }
+    }
+    let skip = before.saturating_sub(MAX_RELATIVES - 1);
     let mut out = Vec::new();
+    let mut seen = 0usize;
     for i in left_bound..items.len() {
         if items[i].depth < item.depth {
             break;
         }
         if items[i].depth == item.depth {
-            out.push(crumb(items, i));
-            if out.len() >= MAX_RELATIVES {
-                break;
+            seen += 1;
+            if seen > skip {
+                out.push(crumb(items, i));
+                if out.len() >= MAX_RELATIVES {
+                    break;
+                }
             }
         }
     }

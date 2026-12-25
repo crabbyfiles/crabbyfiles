@@ -256,6 +256,11 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     let mut pending_space = false;
+    // Percent/currency are content, not punctuation
+    // (proof33): "100%" and "$5" keep their unit at every
+    // verbosity.
+    let mut last_was_number = false;
+    let mut pending_dollar = false;
     let push_word = |out: &mut String, word: &str, pending: &mut bool| {
         // A spoken token is its own word even when glued to
         // its neighbour in the source ("5kg" -> "five kg",
@@ -298,6 +303,16 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
             }
             let spoken = speak_number_token(&number);
             push_word(&mut out, &spoken, &mut pending_space);
+            if pending_dollar {
+                let one = number.replace(',', "").parse::<f64>() == Ok(1.0);
+                push_word(
+                    &mut out,
+                    if one { "dollar" } else { "dollars" },
+                    &mut pending_space,
+                );
+                pending_dollar = false;
+            }
+            last_was_number = true;
             continue;
         }
         if ch.is_alphabetic() {
@@ -329,6 +344,16 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
                 word
             };
             push_word(&mut out, &spoken, &mut pending_space);
+            last_was_number = false;
+            continue;
+        }
+        if ch == '$' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+            pending_dollar = true;
+            continue;
+        }
+        if ch == '%' && last_was_number {
+            push_word(&mut out, "percent", &mut pending_space);
+            last_was_number = false;
             continue;
         }
         // Sign / leading-dot fraction at a word boundary:

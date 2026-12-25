@@ -791,10 +791,25 @@ pub fn parse_authors(field: &str) -> AuthorList {
                     first: String::new(),
                     last: tokens.first().copied().unwrap_or("").into(),
                 },
-                n => Author {
-                    first: tokens[..n - 1].join(" "),
-                    last: tokens[n - 1].into(),
-                },
+                n => {
+                    // BibTeX von part: a run of lowercase
+                    // particles before the surname belongs
+                    // with it ("Jan van der Berg"), matching
+                    // the comma form (proof33).
+                    let mut surname_start = n - 1;
+                    while surname_start > 1 {
+                        let token = tokens[surname_start - 1];
+                        if token.chars().next().is_some_and(|c| c.is_lowercase()) {
+                            surname_start -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Author {
+                        first: tokens[..surname_start].join(" "),
+                        last: tokens[surname_start..].join(" "),
+                    }
+                }
             }
         };
         list.authors.push(author);
@@ -803,12 +818,20 @@ pub fn parse_authors(field: &str) -> AuthorList {
 }
 pub fn normalize_doi(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
-    let mut s = s
-        .strip_prefix("https://doi.org/")
-        .or_else(|| s.strip_prefix("doi:"))
-        .unwrap_or(&s)
-        .trim_start()
-        .to_string();
+    // Legacy dx.doi.org and plain-http resolver spellings
+    // are common in older bibliographies (proof33).
+    let mut s = [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+    ]
+    .iter()
+    .find_map(|prefix| s.strip_prefix(prefix))
+    .unwrap_or(&s)
+    .trim_start()
+    .to_string();
     while s.ends_with(['.', ',', ';']) {
         s.pop();
     }

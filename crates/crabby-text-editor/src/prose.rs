@@ -451,8 +451,18 @@ fn wrap_with_prefix(
 
 const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "fig", "no",
-    "vol", "pp", "approx", "dept", "est",
+    "vol", "pp", "approx", "dept", "est", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+    "sept", "oct", "nov", "dec", "u.s", "u.s.a", "u.k", "a.m", "p.m",
 ];
+
+/// Dotted initials/abbreviations (`U.S.A`, `J.R.R`) are not
+/// sentence stops (proof33).
+fn is_dotted_abbreviation(word: &str) -> bool {
+    word.contains('.')
+        && word
+            .split('.')
+            .all(|part| part.chars().count() == 1 && part.chars().all(|c| c.is_alphabetic()))
+}
 
 /// Split prose into sentences with byte offsets. Handles
 /// common abbreviations (`Dr.`, `e.g.`), decimals (`3.14`),
@@ -501,6 +511,7 @@ pub fn split_sentences(text: &str) -> Vec<(usize, String)> {
                     .collect();
                 let lower = word.to_lowercase();
                 if ABBREVIATIONS.contains(&lower.as_str())
+                    || is_dotted_abbreviation(&word)
                     || (word.chars().count() == 1
                         && word
                             .chars()

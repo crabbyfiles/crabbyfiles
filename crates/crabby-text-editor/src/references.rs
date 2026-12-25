@@ -111,15 +111,18 @@ pub fn is_identifier_char(ch: char) -> bool {
 /// keyword. (Keywords come from the highlighter's tables —
 /// the same list the editor already treats as reserved.)
 pub fn is_valid_identifier(name: &str, lang: Language) -> bool {
+    // `$` is an identifier character in JavaScript /
+    // TypeScript only (proof33).
+    let dollar_ok = matches!(lang, Language::JavaScript | Language::TypeScript);
     let mut chars = name.chars();
     match chars.next() {
-        Some(c) if is_identifier_start(c) => {}
+        Some(c) if is_identifier_start(c) || (dollar_ok && c == '$') => {}
         _ => return false,
     }
     if name.chars().count() > MAX_IDENTIFIER_CHARS {
         return false;
     }
-    if !chars.all(is_identifier_char) {
+    if !chars.all(|c| is_identifier_char(c) || (dollar_ok && c == '$')) {
         return false;
     }
     !lang.keywords().contains(&name)

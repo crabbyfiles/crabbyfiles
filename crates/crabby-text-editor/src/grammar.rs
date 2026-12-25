@@ -439,6 +439,8 @@ const PRONOUN_VERB: &[((&str, &str), &str)] = &[
     (("it", "have"), "has"),
     (("they", "has"), "have"),
     (("we", "has"), "have"),
+    (("i", "has"), "have"),
+    (("you", "has"), "have"),
 ];
 
 const WORDY_PHRASES: &[(&[&str], &str)] = &[

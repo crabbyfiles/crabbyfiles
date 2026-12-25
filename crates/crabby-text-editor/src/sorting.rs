@@ -85,6 +85,58 @@ pub fn compare_lines(a: &str, b: &str, mode: SortMode) -> Ordering {
 /// everything else compares case-insensitively char by char.
 /// Digit runs of any length are safe — value comparison is
 /// (trimmed length, then lexicographic), never integer parse.
+/// Decimal digit value across common Unicode digit blocks
+/// (proof33: Arabic-Indic and fullwidth numbers ordered by
+/// codepoint, so 2 sorted after 10).
+fn digit_value(c: char) -> Option<u8> {
+    if c.is_ascii_digit() {
+        return Some(c as u8 - b'0');
+    }
+    let cp = c as u32;
+    for zero in [
+        0x0030, // ASCII
+        0x0660, // Arabic-Indic
+        0x06F0, // Extended Arabic-Indic
+        0x07C0, // NKo
+        0x0966, // Devanagari
+        0x09E6, // Bengali
+        0x0A66, // Gurmukhi
+        0x0AE6, // Gujarati
+        0x0B66, // Oriya
+        0x0BE6, // Tamil
+        0x0C66, // Telugu
+        0x0CE6, // Kannada
+        0x0D66, // Malayalam
+        0x0E50, // Thai
+        0x0ED0, // Lao
+        0x0F20, // Tibetan
+        0x1040, // Myanmar
+        0x17E0, // Khmer
+        0x1810, // Mongolian
+        0x1946, // Limbu
+        0x19D0, // New Tai Lue
+        0x1A80, // Tai Tham
+        0x1A90, // Tai Tham (tham)
+        0x1B50, // Balinese
+        0x1BB0, // Sundanese
+        0x1C40, // Lepcha
+        0x1C50, // Ol Chiki
+        0xA620, // Vai
+        0xA8D0, // Saurashtra
+        0xA900, // Kayah Li
+        0xA9D0, // Javanese
+        0xA9F0, // Myanmar Tai Laing
+        0xAA50, // Cham
+        0xABF0, // Meetei Mayek
+        0xFF10, // Fullwidth
+    ] {
+        if (zero..zero + 10).contains(&cp) {
+            return Some((cp - zero) as u8);
+        }
+    }
+    None
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
@@ -94,32 +146,38 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(&(_, ca)), Some(&(_, cb))) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let run = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
-                               s: &str|
-                     -> (usize, usize) {
-                        // (start, end) byte range of the digit run.
-                        let start = it.peek().map(|&(i, _)| i).unwrap_or(s.len());
-                        let mut end = start;
-                        while let Some(&(i, c)) = it.peek() {
-                            if !c.is_ascii_digit() {
-                                break;
-                            }
-                            end = i + 1;
+                if digit_value(ca).is_some() && digit_value(cb).is_some() {
+                    let run = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>| -> Vec<u8> {
+                        let mut values = Vec::new();
+                        while let Some(&(_, c)) = it.peek() {
+                            let Some(v) = digit_value(c) else { break };
+                            values.push(v);
                             it.next();
                         }
-                        (start, end)
+                        values
                     };
-                    let (as_, ae) = run(&mut ai, a);
-                    let (bs, be) = run(&mut bi, b);
-                    let ad = a[as_..ae].trim_start_matches('0');
-                    let bd = b[bs..be].trim_start_matches('0');
+                    let arun = run(&mut ai);
+                    let brun = run(&mut bi);
+                    let ad: &[u8] = {
+                        let mut s = &arun[..];
+                        while s.first() == Some(&0) {
+                            s = &s[1..];
+                        }
+                        s
+                    };
+                    let bd: &[u8] = {
+                        let mut s = &brun[..];
+                        while s.first() == Some(&0) {
+                            s = &s[1..];
+                        }
+                        s
+                    };
                     let ord = ad
                         .len()
                         .cmp(&bd.len())
                         .then_with(|| ad.cmp(bd))
                         // Same value: fewer leading zeros first.
-                        .then_with(|| (ae - as_).cmp(&(be - bs)));
+                        .then_with(|| arun.len().cmp(&brun.len()));
                     if ord != Ordering::Equal {
                         return ord;
                     }

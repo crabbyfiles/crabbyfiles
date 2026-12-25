@@ -437,16 +437,25 @@ fn parse_function(s: &str) -> Option<Rgba> {
         )),
         "hsl" | "hsla" => {
             let hue_text = parts[0].trim();
-            let hue = if let Some(deg) = hue_text.strip_suffix("deg") {
+            // CSS units are ASCII case-insensitive (proof33:
+            // `120DEG` was refused); match the suffix folded,
+            // parse the number from the original text.
+            let lower = hue_text.to_ascii_lowercase();
+            let strip_unit = |unit: &str| -> Option<&str> {
+                lower
+                    .strip_suffix(unit)
+                    .map(|_| &hue_text[..hue_text.len() - unit.len()])
+            };
+            let hue = if let Some(deg) = strip_unit("deg") {
                 parse_number(deg)?
-            } else if let Some(grad) = hue_text.strip_suffix("grad") {
+            } else if let Some(grad) = strip_unit("grad") {
                 // CSS angle unit: 400grad = 360deg. Checked
                 // before "rad", which "grad" also ends with
                 // (proof27).
                 parse_number(grad)? * 360.0 / 400.0
-            } else if let Some(turn) = hue_text.strip_suffix("turn") {
+            } else if let Some(turn) = strip_unit("turn") {
                 parse_number(turn)? * 360.0
-            } else if let Some(rad) = hue_text.strip_suffix("rad") {
+            } else if let Some(rad) = strip_unit("rad") {
                 parse_number(rad)? * 180.0 / std::f64::consts::PI
             } else {
                 parse_number(hue_text)?
@@ -779,7 +788,14 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                 }
                 if let Some(close) = text[j..window_end].find(')') {
                     let end = j + close + 1;
-                    if end - i <= 128 {
+                    // A glued identifier suffix (`rgb(1,2,3)foo`)
+                    // is not a literal, same as hex/named
+                    // (proof33).
+                    let glued = text[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+                    if end - i <= 128 && !glued {
                         if let Some((color, notation)) = parse_color(&text[i..end]) {
                             matched = Some((end, color, notation));
                         }
