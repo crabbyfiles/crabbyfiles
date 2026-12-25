@@ -56,6 +56,13 @@ const MAX_XML_DEPTH: usize = 256;
 const MAX_XML_NODES: usize = 1_000_000;
 const MAX_BLOCKS: usize = 200_000;
 const MAX_CELLS: usize = 1_000_000;
+/// Total bytes of cell input text materialised for one workbook.
+/// The cell count alone does not bound memory: an ODS repeated
+/// cell (or an XLSX shared string) clones one long string into
+/// many cells, so a ~16 KiB part could otherwise expand to
+/// gigabytes of cloned text while staying under `MAX_CELLS`.
+/// Charged before the clones are made, never after.
+const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SHEETS: usize = 256;
 const MAX_SLIDES: usize = 2_000;
 const MAX_SHAPES_PER_SLIDE: usize = 4_000;
@@ -138,6 +145,23 @@ impl fmt::Display for ImportError {
 impl std::error::Error for ImportError {}
 
 pub type Result<T> = std::result::Result<T, ImportError>;
+
+/// Charge `bytes` of materialised cell text against the
+/// workbook budget; exceeding it is an honest refusal, not a
+/// truncation. Callers charge the projected total (repeat
+/// counts included) before cloning anything.
+fn charge_cell_text(total: &mut usize, bytes: usize) -> Result<()> {
+    match total.checked_add(bytes) {
+        Some(next) if next <= MAX_CELL_TEXT_BYTES => {
+            *total = next;
+            Ok(())
+        }
+        _ => Err(ImportError::TooLarge(format!(
+            "more than {} MiB of cell text in the workbook",
+            MAX_CELL_TEXT_BYTES / (1024 * 1024)
+        ))),
+    }
+}
 
 /// What was imported, and what was knowingly left behind.
 #[derive(Clone, Debug)]
@@ -2532,6 +2556,7 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         })?;
     let mut sheets = Vec::new();
     let mut total_cells = 0usize;
+    let mut total_cell_text = 0usize;
     let mut seen_sheet_names: HashSet<String> = HashSet::new();
     let mut seen_rids: HashSet<String> = HashSet::new();
     let mut seen_sheet_parts: HashSet<String> = HashSet::new();
@@ -2586,7 +2611,16 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
             });
         }
         let root = pkg.xml_required(&part)?;
-        let sheet = xlsx_sheet(&root, name, &shared, &styles, date1904, w, &mut total_cells)?;
+        let sheet = xlsx_sheet(
+            &root,
+            name,
+            &shared,
+            &styles,
+            date1904,
+            w,
+            &mut total_cells,
+            &mut total_cell_text,
+        )?;
         sheets.push(sheet);
     }
     if sheets.is_empty() {
@@ -2663,6 +2697,7 @@ fn xlsx_sheet(
     date1904: bool,
     w: &mut Warnings,
     total_cells: &mut usize,
+    total_cell_text: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
         ("hyperlinks", "cell hyperlinks not imported (values kept)"),
@@ -2866,6 +2901,9 @@ fn xlsx_sheet(
             match input {
                 Some(input) => {
                     if !input.is_empty() || format != CellFormat::default() {
+                        // A shared string cloned into many cells
+                        // must not expand past the text budget.
+                        charge_cell_text(total_cell_text, input.len())?;
                         sheet.cells.insert(addr, Cell { input, format });
                     }
                 }
@@ -6068,6 +6106,7 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
     let mut seen_table_names: HashSet<String> = HashSet::new();
     let mut all_marks: Vec<OdsSheetMarks> = Vec::new();
     let mut total_cells = 0usize;
+    let mut total_cell_text = 0usize;
     for table in body.children_named("table") {
         if sheets.len() >= MAX_SHEETS {
             return Err(ImportError::TooLarge(format!(
@@ -6187,6 +6226,17 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     ods_cell_input(cell_el, &styles, w)
                 };
                 if let Some((input, format)) = input {
+                    // Charge the full repeated expansion (columns
+                    // x rows) before cloning the input into the
+                    // row template, so a long string repeated
+                    // across the grid is refused by name instead
+                    // of materialising gigabytes first.
+                    let projected = input
+                        .len()
+                        .checked_mul(cols_repeated as usize)
+                        .and_then(|bytes| bytes.checked_mul(rows_repeated as usize))
+                        .unwrap_or(usize::MAX);
+                    charge_cell_text(&mut total_cell_text, projected)?;
                     for k in 0..cols_repeated {
                         cells.push((
                             col_idx + k,
@@ -7842,6 +7892,43 @@ mod tests {
             CellValue::Error("#REF!".into())
         );
         let _ = &report;
+    }
+
+    #[test]
+    fn ods_repeated_long_cell_text_is_charged_before_cloning() {
+        // One 16 KiB string cell repeated across 8192 columns is
+        // only 8192 cells (far under MAX_CELLS) but materialises
+        // 128 MiB of cloned cell text from a ~16 KiB part. The
+        // importer must refuse it by name instead of cloning
+        // first and counting cells afterwards.
+        let text = "x".repeat(16 * 1024);
+        let content = format!(
+            r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row>
+<table:table-cell office:value-type="string" table:number-columns-repeated="8192"><text:p>{text}</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#
+        );
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", &content)]);
+        assert!(matches!(
+            import_ods_bytes(&bytes),
+            Err(ImportError::TooLarge(_))
+        ));
+
+        // The same long text repeated a few times is well inside
+        // the budget and still imports.
+        let small = content.replace(
+            "number-columns-repeated=\"8192\"",
+            "number-columns-repeated=\"2\"",
+        );
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", &small)]);
+        let (sheets, _) = import_ods_bytes(&bytes).unwrap();
+        assert_eq!(sheets[0].cells.len(), 2);
     }
 
     #[test]
