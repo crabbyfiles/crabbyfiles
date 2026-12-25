@@ -12,13 +12,22 @@
 
 use crabby_tls_rustls::{client_config, connect, roots_from_pem_bundle, system_roots};
 use std::io::{Read, Write};
+use std::time::Duration;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: probe <host> <port> [ca-bundle.pem]");
-        std::process::exit(2);
-    }
+    // args_os + explicit UTF-8 refusal: env::args() panics on
+    // non-UTF-8 argv, and extra arguments are ambiguity, not
+    // something to silently ignore.
+    let args: Vec<String> = match std::env::args_os()
+        .map(|a| a.into_string())
+        .collect::<std::result::Result<Vec<String>, _>>()
+    {
+        Ok(args) if args.len() == 3 || args.len() == 4 => args,
+        _ => {
+            eprintln!("usage: probe <host> <port> [ca-bundle.pem]");
+            std::process::exit(2);
+        }
+    };
     let host = &args[1];
     // Host goes into an HTTP header: reject anything that could
     // inject headers or is not a plain DNS name.
@@ -39,7 +48,13 @@ fn main() {
         }
     };
     let roots = if let Some(path) = args.get(3) {
-        let pem = match std::fs::read(path) {
+        // Bounded read: checking the length after fs::read would
+        // already have loaded an arbitrarily large file.
+        let pem = match std::fs::File::open(path).and_then(|f| {
+            let mut buf = Vec::new();
+            f.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+            Ok(buf)
+        }) {
             Ok(pem) if pem.len() <= 4 * 1024 * 1024 => pem,
             Ok(_) => {
                 eprintln!("CA bundle oversized");
@@ -76,6 +91,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The handshake deadline does not cover the data phase; a
+    // trickling server must not hold the probe forever.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     println!(
         "connected: version={:?} suite={:?} alpn={:?}",
         stream.protocol_version(),
@@ -109,5 +128,19 @@ fn main() {
         }
     }
     println!("--- first {} response bytes ---", response.len());
-    println!("{}", String::from_utf8_lossy(&response));
+    // Server bytes are untrusted terminal input: escape control
+    // characters (ESC/OSC sequences could clear the screen or
+    // write the clipboard) instead of printing them raw.
+    let text = String::from_utf8_lossy(&response);
+    let sanitized: String = text
+        .chars()
+        .flat_map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' || !c.is_control() {
+                vec![c]
+            } else {
+                c.escape_debug().collect()
+            }
+        })
+        .collect();
+    println!("{sanitized}");
 }
