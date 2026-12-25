@@ -457,15 +457,47 @@ fn check_existing_prefs(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Every existing ancestor of `path` must be a real directory,
+/// not a symlink: save refused a symlinked parent chain, but
+/// load read through one, so `~/.config/crabby-services -> /else`
+/// supplied prefs from a directory the user never chose.
+fn prefs_parent_chain_ok(path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn load_prefs() -> Prefs {
     let Some(path) = prefs_path() else {
         return Prefs::default();
     };
-    // No-follow bounded read: a symlinked prefs path is not read
-    // through, and an oversized/non-regular file yields defaults
-    // rather than a partial parse.
-    match read_prefs_bounded(&path) {
-        Ok(buf) if buf.len() <= PREFS_MAX_BYTES => parse_prefs(&String::from_utf8_lossy(&buf)),
+    load_prefs_at(&path)
+}
+
+fn load_prefs_at(path: &std::path::Path) -> Prefs {
+    if !prefs_parent_chain_ok(path) {
+        return Prefs::default();
+    }
+    // No-follow bounded read, strict UTF-8, writer grammar:
+    // a foreign/binary file with embedded writer-shaped lines
+    // must not supply prefs through the tolerant parser.
+    match read_prefs_bounded(path) {
+        Ok(buf) if buf.len() <= PREFS_MAX_BYTES && looks_like_prefs(&buf) => {
+            match std::str::from_utf8(&buf) {
+                Ok(text) => parse_prefs(text),
+                Err(_) => Prefs::default(),
+            }
+        }
         _ => Prefs::default(),
     }
 }
@@ -477,24 +509,14 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     // the prefs file (and rename over a file) in a directory the
     // user never chose. Existing parents must be real dirs.
     if let Some(parent) = path.parent() {
-        let mut cur = std::path::PathBuf::new();
-        for comp in parent.components() {
-            cur.push(comp.as_os_str());
-            if let Ok(md) = std::fs::symlink_metadata(&cur) {
-                if md.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing to save preferences through symlinked directory {}",
-                        cur.display()
-                    ));
-                }
-            }
+        if !prefs_parent_chain_ok(&path) {
+            return Err("refusing to save preferences through a symlinked directory".into());
         }
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        // Re-check after creation (swap race in a shared parent).
-        if std::fs::symlink_metadata(parent)
-            .map(|md| md.file_type().is_symlink())
-            .unwrap_or(true)
-        {
+        // Re-check the whole chain after creation: an ancestor
+        // swapped between the first check and create_dir_all
+        // redirects where the directory (and rename) lands.
+        if !prefs_parent_chain_ok(&path) {
             return Err("preferences directory is not a real directory".into());
         }
     }
@@ -541,6 +563,10 @@ pub fn save_prefs(p: &Prefs) -> Result<(), String> {
                 if let Err(e) = check_existing_prefs(&path) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
+                }
+                if !prefs_parent_chain_ok(&path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("preferences directory is not a real directory".into());
                 }
                 let renamed = std::fs::rename(&tmp, &path).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
@@ -624,18 +650,22 @@ pub fn export_csv(services: &[Service]) -> String {
         "id,name,description,state,startup,load_state,active_state,sub_state,main_pid,backend,launchd_domain\n",
     );
     for s in services {
-        let row = [
-            s.id.clone(),
-            s.name.clone(),
-            s.description.clone(),
-            s.state.label().to_ascii_lowercase(),
-            s.startup.label().to_ascii_lowercase(),
-            s.load_state.clone(),
-            s.active_state.clone(),
-            s.sub_state.clone(),
-            s.main_pid.map(|p| p.to_string()).unwrap_or_default(),
-            s.backend.label().to_string(),
-            s.launchd_domain.map(|d| d.label()).unwrap_or_default(),
+        let state = s.state.label().to_ascii_lowercase();
+        let startup = s.startup.label().to_ascii_lowercase();
+        let pid = s.main_pid.map(|p| p.to_string()).unwrap_or_default();
+        let domain = s.launchd_domain.map(|d| d.label()).unwrap_or_default();
+        let row: [&str; 11] = [
+            &s.id,
+            &s.name,
+            &s.description,
+            &state,
+            &startup,
+            &s.load_state,
+            &s.active_state,
+            &s.sub_state,
+            &pid,
+            s.backend.label(),
+            &domain,
         ];
         out.push_str(
             &row.iter()
@@ -1078,5 +1108,50 @@ mod resume_guard_tests {
         svcs[0].description = "a; b".into();
         let csv = export_csv(&svcs);
         assert!(csv.contains("\"a; b\"") && !csv.contains("';"), "{csv:?}");
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn prefs_load_refuses_foreign_and_binary() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-services5-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("prefs.txt");
+        std::fs::write(&path, "theme=dark\nforeign=1\n").unwrap();
+        assert_eq!(load_prefs_at(&path), Prefs::default());
+        std::fs::write(&path, b"# crabby-services preferences\ntheme=dark\n\xff\n").unwrap();
+        assert_eq!(load_prefs_at(&path), Prefs::default());
+        std::fs::write(&path, "# crabby-services preferences\ntheme=dark\n").unwrap();
+        assert_eq!(load_prefs_at(&path).theme, Some(ThemeChoice::Dark));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefs_load_refuses_symlinked_parent() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-services5-prefs-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(
+            real.join("prefs.txt"),
+            "# crabby-services preferences\ntheme=dark\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        assert_eq!(
+            load_prefs_at(&base.join("link/prefs.txt")),
+            Prefs::default()
+        );
+        assert!(!prefs_parent_chain_ok(&base.join("link/prefs.txt")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

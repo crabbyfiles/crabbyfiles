@@ -274,7 +274,12 @@ pub fn instantiate_template(
             Some('n') => out.push_str(&id),
             Some('N') => out.push_str(&stem),
             Some(other) => {
-                unexpanded.insert(format!("%{other}"));
+                // Distinct specifiers are bounded by the char
+                // set, but a hostile text can name thousands:
+                // cap the report list.
+                if unexpanded.len() < 64 {
+                    unexpanded.insert(format!("%{other}"));
+                }
                 out.push('%');
                 out.push(other);
             }
@@ -284,9 +289,36 @@ pub fn instantiate_template(
             return Err("instantiated unit text exceeds the size cap".into());
         }
     }
+    // Preview text must not carry secrets verbatim: credential
+    // directives are replaced whole, ExecStart/Description go
+    // through the same redaction as every other display path.
+    let text = out
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            if let Some((key, _)) = trimmed.split_once('=') {
+                match key.trim_end_matches([' ', '\t']) {
+                    "Environment"
+                    | "LoadCredential"
+                    | "SetCredential"
+                    | "SetCredentialEncrypted"
+                    | "ImportCredential" => {
+                        return format!("{key}=<redacted>");
+                    }
+                    "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecStop" | "ExecReload"
+                    | "Description" => {
+                        return crate::unitfiles::redact_exec(line);
+                    }
+                    _ => {}
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     Ok(InstantiatedUnit {
         id,
-        text: out,
+        text,
         unexpanded: unexpanded.into_iter().collect(),
     })
 }
@@ -346,6 +378,9 @@ pub fn user_unit_dirs(
     if let Some(run) = abs(xdg_runtime_dir) {
         push(run.join("systemd/user"));
     }
+    // Runtime units shipped by the system (systemd user search
+    // path includes /run/systemd/user below the runtime dir).
+    push(PathBuf::from("/run/systemd/user"));
     if let Some(data) = abs(xdg_data_home) {
         push(data.join("systemd/user"));
     } else if let Some(h) = abs(home) {
@@ -423,6 +458,7 @@ const MAX_GRAPH_CYCLE_NODES: usize = 8192;
 /// but absent from the start order, or vice versa).
 struct GraphUnit<'a> {
     id: &'a str,
+    aliases: &'a [String],
     requires: &'a [String],
     wants: &'a [String],
     after: &'a [String],
@@ -455,15 +491,29 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             input_truncated = true;
             break;
         }
-        if u.id.len() > 255 {
+        if u.id.len() > 255
+            || crate::validate_service_id(&u.id).is_err()
+            || parse_unit_name(&u.id).is_err()
+        {
+            // An unvalidated id ("" from a refused parse, or a
+            // directly constructed "../../etc") is not a graph
+            // node; analysing it mints missing/edges for a unit
+            // that cannot exist.
             input_truncated = true;
             continue;
         }
         if !seen_ids.insert(u.id.as_str()) {
+            // Duplicate definitions: first wins, but the set was
+            // not analysed whole.
+            input_truncated = true;
             continue;
+        }
+        if u.incomplete {
+            input_truncated = true;
         }
         capped_units.push(GraphUnit {
             id: u.id.as_str(),
+            aliases: &u.aliases,
             requires: capped(&u.requires, &mut budget, &mut input_truncated),
             wants: capped(&u.wants, &mut budget, &mut input_truncated),
             after: capped(&u.after, &mut budget, &mut input_truncated),
@@ -473,6 +523,45 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     }
     let units: &[GraphUnit<'_>] = &capped_units;
     let present: HashSet<&str> = units.iter().map(|u| u.id).collect();
+    // Alias identity: [Install] Alias= / alias symlinks name
+    // their unit. A dependency on the alias is a dependency on
+    // the real unit, not a missing unit — unless the alias is
+    // ambiguous (claimed twice, or shadowing a real id), which
+    // fails closed as truncation.
+    let mut alias_map: HashMap<&str, &str> = HashMap::new();
+    let mut alias_ambiguous: HashSet<&str> = HashSet::new();
+    for u in units {
+        for alias in u.aliases {
+            let alias = alias.as_str();
+            if alias.len() > 255
+                || crate::validate_service_id(alias).is_err()
+                || present.contains(alias)
+            {
+                alias_ambiguous.insert(alias);
+                continue;
+            }
+            match alias_map.get(alias) {
+                Some(&real) if real != u.id => {
+                    alias_ambiguous.insert(alias);
+                }
+                _ => {
+                    alias_map.insert(alias, u.id);
+                }
+            }
+        }
+    }
+    for alias in &alias_ambiguous {
+        alias_map.remove(alias);
+    }
+    if !alias_ambiguous.is_empty() {
+        input_truncated = true;
+    }
+    let resolve = |dep: &str| -> Option<&str> {
+        present
+            .get(dep)
+            .copied()
+            .or_else(|| alias_map.get(dep).copied())
+    };
     let mut report = GraphReport {
         truncated: input_truncated,
         ..Default::default()
@@ -495,29 +584,25 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             // cloning them into the report is the blow-up the
             // input caps exist to prevent. Dropping one is
             // truncation, not absence.
-            if dep.len() > 255 {
+            if dep.len() > 255 || crate::validate_service_id(dep).is_err() {
                 report.truncated = true;
-            } else if !present.contains(dep.as_str()) {
+            } else if resolve(dep.as_str()).is_none() {
                 missing_pairs.insert((u.id, dep.as_str()));
             }
         }
         for dep in u.requires.iter().chain(u.wants.iter()) {
-            if present.contains(dep.as_str()) {
-                wanted_by.entry(dep.as_str()).or_default().insert(u.id);
+            if let Some(real) = resolve(dep.as_str()) {
+                wanted_by.entry(real).or_default().insert(u.id);
             }
         }
         for c in u.conflicts {
-            if c.len() > 255 {
+            if c.len() > 255 || crate::validate_service_id(c).is_err() {
                 report.truncated = true;
-            } else if present.contains(c.as_str()) {
+            } else if let Some(c) = resolve(c.as_str()) {
                 // Conflicts= is asymmetric in unit files; report
                 // the normalised pair whichever side declares it
                 // (the old u.id <= c guard dropped b->a pairs).
-                let pair = if u.id < c.as_str() {
-                    (u.id, c.as_str())
-                } else {
-                    (c.as_str(), u.id)
-                };
+                let pair = if u.id < c { (u.id, c) } else { (c, u.id) };
                 conflict_pairs.insert(pair);
             }
         }
@@ -564,8 +649,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             .after
             .iter()
             .chain(u.requires.iter())
-            .map(String::as_str)
-            .filter(|d| present.contains(d))
+            .filter_map(|d| resolve(d.as_str()))
             .collect();
         deps.sort();
         deps.dedup();
@@ -573,8 +657,8 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     }
     for u in units {
         for dep in u.before {
-            if present.contains(dep.as_str()) {
-                edges.entry(dep.as_str()).or_default().push(u.id);
+            if let Some(real) = resolve(dep.as_str()) {
+                edges.entry(real).or_default().push(u.id);
             }
         }
     }
@@ -663,13 +747,13 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         let mut kahn_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
         for u in units {
             for dep in u.after {
-                if present.contains(dep.as_str()) {
-                    kahn_edges.insert((dep.as_str(), u.id));
+                if let Some(real) = resolve(dep.as_str()) {
+                    kahn_edges.insert((real, u.id));
                 }
             }
             for dep in u.before {
-                if present.contains(dep.as_str()) {
-                    kahn_edges.insert((u.id, dep.as_str()));
+                if let Some(real) = resolve(dep.as_str()) {
+                    kahn_edges.insert((u.id, real));
                 }
             }
         }
@@ -1355,12 +1439,14 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
     }
     pos += 1;
     let mut fields: Vec<(String, JournalValue)> = Vec::new();
+    let mut first = true;
     loop {
         ws(&mut pos);
-        if bytes.get(pos) == Some(&b'}') {
+        if first && bytes.get(pos) == Some(&b'}') {
             pos += 1;
             break;
         }
+        first = false;
         let key = parse_string(line, &mut pos)?;
         if fields.iter().any(|(k, _)| *k == key) {
             return None; // duplicate top-level key: fail closed
@@ -1374,19 +1460,30 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
         let value = match bytes.get(pos) {
             Some(b'"') => JournalValue::Str(parse_string(line, &mut pos)?),
             Some(b'{') | Some(b'[') => {
-                // Skip the nested value, respecting strings.
-                let mut depth = 0i32;
+                // Skip the nested value, respecting strings and
+                // bracket types: `[}` is malformed JSON, not a
+                // closed array (depth-only counting accepted it
+                // and promoted later fields as top-level).
+                let mut stack: Vec<u8> = Vec::new();
                 while let Some(&b) = bytes.get(pos) {
                     match b {
                         b'"' => {
                             parse_string(line, &mut pos)?;
                             continue;
                         }
-                        b'{' | b'[' => depth += 1,
+                        b'{' | b'[' => {
+                            stack.push(b);
+                            if stack.len() > 128 {
+                                return None;
+                            }
+                        }
                         b'}' | b']' => {
-                            depth -= 1;
+                            let want = if b == b'}' { b'{' } else { b'[' };
+                            if stack.pop() != Some(want) {
+                                return None;
+                            }
                             pos += 1;
-                            if depth == 0 {
+                            if stack.is_empty() {
                                 break;
                             }
                             continue;
@@ -1395,7 +1492,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
                     }
                     pos += 1;
                 }
-                if depth != 0 {
+                if !stack.is_empty() {
                     return None;
                 }
                 JournalValue::Nested
@@ -1492,6 +1589,23 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
     parse_journal_json_report(text).entries
 }
 
+/// As [`parse_journal_json`], keeping only entries for
+/// `expected_unit`: a tail planned for one unit must not surface
+/// another unit's entries as its own.
+pub fn parse_journal_json_for_unit(text: &str, expected_unit: &str) -> Vec<JournalEntry> {
+    parse_journal_json_report_for_unit(text, expected_unit).entries
+}
+
+/// As [`parse_journal_json_report`], keeping only entries for
+/// `expected_unit`; other units' entries count as dropped.
+pub fn parse_journal_json_report_for_unit(text: &str, expected_unit: &str) -> JournalParseReport {
+    let mut report = parse_journal_json_report(text);
+    let before = report.entries.len();
+    report.entries.retain(|e| e.unit == expected_unit);
+    report.dropped += before - report.entries.len();
+    report
+}
+
 /// As [`parse_journal_json`], plus the dropped-line count and
 /// whether a cap truncated the input.
 pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
@@ -1526,7 +1640,10 @@ pub fn parse_journal_json_report(text: &str) -> JournalParseReport {
             },
             Some(_) => return None,
         };
-        let unit = match field("_SYSTEMD_UNIT").or_else(|| field("UNIT")) {
+        let unit = match field("_SYSTEMD_UNIT")
+            .or_else(|| field("_SYSTEMD_USER_UNIT"))
+            .or_else(|| field("UNIT"))
+        {
             // A unit identity that is not a valid unit id is
             // dropped, never carried as a free-form spoof string.
             Some(JournalValue::Str(u)) if crate::validate_service_id(u).is_ok() => u.clone(),
@@ -2320,5 +2437,91 @@ mod services4_resume1_tests {
         // Clean input: nothing dropped.
         let r = parse_journal_json_report("{\"MESSAGE\":\"x\"}\n");
         assert_eq!((r.entries.len(), r.dropped, r.truncated), (1, 0, false));
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+    use crate::unitfiles::UnitFile;
+
+    fn unit(id: &str) -> UnitFile {
+        UnitFile {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn user_dirs_include_run_systemd_user() {
+        let dirs = user_unit_dirs(Some("/home/u"), None, None, Some("/run/user/1000"));
+        let run = PathBuf::from("/run/systemd/user");
+        let runtime = PathBuf::from("/run/user/1000/systemd/user");
+        assert!(dirs.contains(&run), "{dirs:?}");
+        assert!(
+            dirs.iter().position(|d| d == &runtime) < dirs.iter().position(|d| d == &run),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn graph_invalid_duplicate_incomplete_and_alias() {
+        let mut real = unit("real.service");
+        real.aliases = vec!["alias.service".into()];
+        let mut app = unit("app.service");
+        app.requires = vec!["alias.service".into(), "../../etc".into()];
+        app.after = vec!["alias.service".into()];
+        let report = analyse_graph(&[real.clone(), app]);
+        assert!(report.truncated, "invalid dep is truncation");
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(
+            report
+                .wanted_by_units
+                .get("real.service")
+                .map(Vec::as_slice),
+            Some(["app.service".to_string()].as_slice())
+        );
+        assert!(report.start_order.is_empty());
+
+        let dup = analyse_graph(&[real.clone(), real.clone()]);
+        assert!(dup.truncated);
+        let mut incomplete = unit("inc.service");
+        incomplete.incomplete = true;
+        assert!(analyse_graph(&[incomplete]).truncated);
+        assert!(analyse_graph(&[unit("")]).truncated);
+        assert!(analyse_graph(&[unit("../../etc")]).truncated);
+    }
+
+    #[test]
+    fn journal_malformed_nested_trailing_and_expected_unit() {
+        for bad in [
+            "{\"x\":[}],\"MESSAGE\":\"real\",\"PRIORITY\":\"3\"}",
+            "{\"MESSAGE\":\"x\",}",
+        ] {
+            assert!(parse_journal_json(bad).is_empty(), "{bad}");
+        }
+        let text = concat!(
+            "{\"MESSAGE\":\"mine\",\"_SYSTEMD_USER_UNIT\":\"app.service\"}\n",
+            "{\"MESSAGE\":\"theirs\",\"_SYSTEMD_UNIT\":\"other.service\"}\n"
+        );
+        let entries = parse_journal_json_for_unit(text, "app.service");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "mine");
+        let report = parse_journal_json_report_for_unit(text, "app.service");
+        assert_eq!(report.dropped, 1);
+    }
+
+    #[test]
+    fn template_redacts_credentials_and_caps_unexpanded() {
+        let mut text = String::from(
+            "[Service]\nEnvironment=PASSWORD=hunter2\nLoadCredential=token:hunter2\nExecStart=/bin/app --password=hunter2 %i\n",
+        );
+        for i in 0..200 {
+            text.push_str(&format!("%{}", char::from_u32(0x100 + i).unwrap()));
+        }
+        let out = instantiate_template("app@.service", "one", &text).unwrap();
+        assert!(!out.text.contains("hunter2"), "{}", out.text);
+        assert!(out.text.contains("Environment=<redacted>"));
+        assert!(out.unexpanded.len() <= 64);
     }
 }

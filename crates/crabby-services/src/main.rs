@@ -80,6 +80,11 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     if width(&pending.undo_note, 13.0) > inner_w {
         return false;
     }
+    // The administrator note is drawn under the undo line;
+    // it must fit too (checked whether or not it will show).
+    if width("Administrator approval may be required.", 12.0) > inner_w {
+        return false;
+    }
     // Consequence: greedy word wrap (as drawn) must finish in
     // 3 lines with no single word wider than the panel.
     let space_w = width(" ", 14.0);
@@ -174,25 +179,74 @@ fn emit_stdout(text: &str) -> Option<i32> {
 
 /// launchd identity keys contain `/` (`system/<label>`,
 /// `gui/<uid>/<label>`), which the prefs grammar (a valid service
-/// id) rejects, so a macOS selection never persisted. Encode the
-/// slash form with a marker prefix using only id-legal
-/// characters; bare ids pass through unchanged, and only the
-/// marker form decodes back.
+/// id) rejects, so a macOS selection never persisted. Encode
+/// with a v2 marker and escapes (`:c` colon, `:s` slash) so the
+/// encoding is injective: the old replace-`/`-with-`:` form
+/// decoded a bare id `crabby-launchd:system:com.example` into a
+/// different service, and a label containing `:` was ambiguous.
+/// Bare ids without `/`/`:` or a marker prefix pass through.
 fn encode_selected_for_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
-    if selected.contains('/') {
-        Some(format!("crabby-launchd:{}", selected.replace('/', ":")))
-    } else {
-        Some(selected.to_string())
+    let needs = selected.contains('/')
+        || selected.contains(':')
+        || selected.starts_with("crabby-sel2:")
+        || selected.starts_with("crabby-launchd:");
+    if !needs {
+        return Some(selected.to_string());
     }
+    let mut out = String::from("crabby-sel2:");
+    for c in selected.chars() {
+        match c {
+            ':' => out.push_str(":c"),
+            '/' => out.push_str(":s"),
+            _ => out.push(c),
+        }
+    }
+    // Prefs grammar caps ids at 255 bytes; an over-long
+    // selection is not persisted rather than truncated into
+    // a different service.
+    (out.len() <= 255).then_some(out)
 }
 
 fn decode_selected_from_prefs(selected: Option<&str>) -> Option<String> {
     let selected = selected?;
-    match selected.strip_prefix("crabby-launchd:") {
-        Some(rest) => Some(rest.replace(':', "/")),
-        None => Some(selected.to_string()),
+    if let Some(rest) = selected.strip_prefix("crabby-sel2:") {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == ':' {
+                match chars.next() {
+                    Some('c') => out.push(':'),
+                    Some('s') => out.push('/'),
+                    _ => return None,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
     }
+    // Legacy marker: only the exact shapes the old encoder
+    // produced from a launchd key decode; anything else is a
+    // bare id that happens to carry the prefix.
+    if let Some(rest) = selected.strip_prefix("crabby-launchd:") {
+        let legacy = rest
+            .strip_prefix("system:")
+            .is_some_and(|label| !label.is_empty() && !label.contains(':'))
+            || rest
+                .strip_prefix("gui:")
+                .and_then(|r| r.split_once(':'))
+                .is_some_and(|(uid, label)| {
+                    !uid.is_empty()
+                        && uid.bytes().all(|b| b.is_ascii_digit())
+                        && !label.is_empty()
+                        && !label.contains(':')
+                });
+        if legacy {
+            return Some(rest.replace(':', "/"));
+        }
+    }
+    Some(selected.to_string())
 }
 
 /// Mode conflicts are refused, never silently prioritised: demo
@@ -301,6 +355,9 @@ impl Text {
             cache: RefCell::new(HashMap::new()),
         }
     }
+    fn available(&self) -> bool {
+        self.font.is_some()
+    }
     fn width(&self, s: &str, size: f32) -> f32 {
         let size = size * crabby_suite_ui::current_density().text();
         self.font
@@ -317,6 +374,9 @@ impl Text {
         for ch in s.chars() {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
+            if cache.len() > 4096 {
+                cache.clear();
+            }
             if !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
@@ -373,7 +433,7 @@ impl Text {
             w += cw;
             out.push(ch);
         }
-        if !truncated && s.chars().count() > 4096 {
+        if !truncated && s.chars().nth(4096).is_some() {
             truncated = true;
         }
         if truncated {
@@ -456,6 +516,10 @@ struct App {
     /// do not re-report it on every keystroke/selection.
     persist_error_shown: bool,
     no_persist: bool,
+    /// Confirmation expired while waiting for input: the next
+    /// click/key/text/wheel was aimed at the dialog and must
+    /// be swallowed, not fall through to the UI beneath.
+    swallow_next_input: bool,
 }
 
 impl App {
@@ -484,6 +548,7 @@ impl App {
             saved_locale: prefs.locale,
             persist_error_shown: false,
             no_persist: true,
+            swallow_next_input: false,
         };
         app.refresh();
         if app.selected.is_none() {
@@ -542,7 +607,7 @@ impl App {
     }
 
     fn sync_pending_tracking(&mut self) {
-        if self.gate.pending.is_none() {
+        if self.gate.pending().is_none() {
             self.pending_since = None;
             self.enter_suppressed = false;
         }
@@ -551,7 +616,7 @@ impl App {
     /// Expire an armed confirmation older than CONFIRM_EXPIRY.
     /// Returns true when one was dropped.
     fn expire_pending(&mut self, now: Instant) -> bool {
-        if self.gate.pending.is_some() && pending_expired(self.pending_since, now) {
+        if self.gate.pending().is_some() && pending_expired(self.pending_since, now) {
             self.gate.cancel();
             self.sync_pending_tracking();
             self.status = format!(
@@ -676,7 +741,15 @@ impl App {
     }
 
     fn confirm(&mut self, text: &Text, w: f32, h: f32) {
-        if self.expire_pending(Instant::now()) || self.gate.pending.is_none() {
+        if self.expire_pending(Instant::now()) || self.gate.pending().is_none() {
+            return;
+        }
+        if !text.available() {
+            // No font: the dialog renders without any text.
+            // Confirming blind is refused.
+            self.status = "Text rendering is unavailable, so the confirmation cannot be shown; \
+                 nothing was executed \u{2014} press Escape to cancel"
+                .into();
             return;
         }
         if !dialog_fits(w, h) {
@@ -689,8 +762,7 @@ impl App {
         }
         let exact = self
             .gate
-            .pending
-            .as_ref()
+            .pending()
             .is_some_and(|p| confirm_text_fits(p, w, &|s, size| text.width(s, size)));
         if !exact {
             self.status = "Confirmation text is too long to show exactly; \
@@ -698,7 +770,13 @@ impl App {
                 .into();
             return;
         }
-        let result = self.gate.confirm(self.backend);
+        // Bind to the current incarnation: if the selected
+        // service changed state/startup/pid since arming, the
+        // gate refuses instead of acting on the new one.
+        let result = match self.selected_service().cloned() {
+            Some(current) => self.gate.confirm_current(self.backend, &current),
+            None => Err("Selected service is no longer present; nothing was executed".into()),
+        };
         self.sync_pending_tracking();
         self.status = match result {
             Ok(msg) => msg,
@@ -792,7 +870,9 @@ fn layout(w: f32, h: f32) -> Layout {
 
 fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let dw = 540.0_f32.min(w - 48.0);
-    let dh = 288.0;
+    // Tall enough for a 3-line consequence plus undo and
+    // administrator lines above the button row.
+    let dh = 320.0;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     let confirm = Rect::new(
         panel.right() - 24.0 - 150.0,
@@ -1050,7 +1130,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         if is_error { t.danger } else { t.text_faint },
     );
 
-    if let Some(pending) = &app.gate.pending {
+    if let Some(pending) = app.gate.pending() {
         draw_confirm_dialog(app, text, &mut p, w, h, pending);
     }
 }
@@ -1649,7 +1729,7 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
     if app.expire_pending(Instant::now()) {
         return;
     }
-    if app.gate.pending.is_some() {
+    if app.gate.pending().is_some() {
         let (_, cancel, confirm) = dialog_layout(w, h);
         if confirm.contains(pt) {
             app.confirm(text, w, h);
@@ -1659,6 +1739,15 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     let l = layout(w, h);
+    // Action buttons are drawn last (topmost): in a small
+    // window they overlap the chips/search area, and the
+    // visible button must be the one that receives the click.
+    for (i, action) in Action::ALL.iter().enumerate() {
+        if l.action_btns[i].contains(pt) {
+            app.request(*action);
+            return;
+        }
+    }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
@@ -1690,12 +1779,6 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
             app.filter = *filter;
             app.scroll = 0;
             app.persist();
-            return;
-        }
-    }
-    for (i, action) in Action::ALL.iter().enumerate() {
-        if l.action_btns[i].contains(pt) {
-            app.request(*action);
             return;
         }
     }
@@ -1775,6 +1858,13 @@ fn print_once(json: bool) -> i32 {
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) -> i32 {
+    if confirm_dialog && !text.available() {
+        eprintln!(
+            "crabby-services: --confirm-dialog render needs text rendering, which is unavailable; \
+             not rendering a blank-text dialog"
+        );
+        return 1;
+    }
     if confirm_dialog {
         // Arm (never execute) a Stop on the first running service so
         // the opaque dialog is part of visual QA.
@@ -1782,7 +1872,7 @@ fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) -> i
             app.select(&svc.identity_key());
             app.request(Action::Stop);
         }
-        if app.gate.pending.is_none() {
+        if app.gate.pending().is_none() {
             // No dialog was armed (nothing running, or the arm was
             // refused): a render without it must not claim success.
             eprintln!(
@@ -1875,7 +1965,20 @@ fn main() {
     }
     if let Some(id) = &args.detail {
         let d = discover();
-        match service_detail(d.backend, id) {
+        // Resolve through the discovered row so launchd jobs
+        // keep their exact domain; a bare label present in
+        // both domains is ambiguous, never a guess.
+        let matches: Vec<&Service> = d.services.iter().filter(|s| &s.id == id).collect();
+        let detail_result = match matches.as_slice() {
+            [svc] => service_detail_for(svc),
+            [] => service_detail(d.backend, id),
+            _ => Err(format!(
+                "{id:?} matches {} discovered services (same label in multiple domains); \
+                 pick the exact job from the service list",
+                matches.len()
+            )),
+        };
+        match detail_result {
             Ok(det) => {
                 let out = format!(
                     "{} \u{2014} {}\nstate {}/{} startup {} exec {}\nrequires: {}\nwants: {}\nafter: {}\nbefore: {}\nconflicts: {}\n",
@@ -1965,7 +2068,9 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         let mut dirty = true;
-        app.expire_pending(Instant::now());
+        if app.expire_pending(Instant::now()) {
+            app.swallow_next_input = true;
+        }
         match window.next_event(Duration::from_millis(200)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -1978,9 +2083,17 @@ fn main() {
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut app, &text, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                if app.swallow_next_input {
+                    app.swallow_next_input = false;
+                } else {
+                    click(&mut app, &text, x as f32, y as f32, w as f32, h as f32);
+                }
+            }
             Some(Event::Wheel { delta_y, .. }) => {
-                if !app.expire_pending(Instant::now()) && app.gate.pending.is_none() {
+                if app.swallow_next_input {
+                    app.swallow_next_input = false;
+                } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
                     let page = page_size(&layout(w as f32, h as f32));
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
@@ -1989,9 +2102,13 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                if !app.expire_pending(Instant::now()) && app.gate.pending.is_none() {
-                    app.query.push_str(&s);
-                    app.query = app.query.chars().take(200).collect();
+                if app.swallow_next_input {
+                    app.swallow_next_input = false;
+                } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
+                    // Cap before appending: a huge text event
+                    // must not allocate into the query whole.
+                    let room = 200usize.saturating_sub(app.query.chars().count());
+                    app.query.extend(s.chars().take(room));
                     app.scroll = 0;
                     app.persist();
                 }
@@ -2012,12 +2129,16 @@ fn main() {
                 if key == Key::Enter {
                     app.enter_down = true;
                 }
+                if app.swallow_next_input {
+                    app.swallow_next_input = false;
+                    // consumed: aimed at the expired dialog
+                } else
                 // A keypress after expiry was aimed at the
                 // dialog: consume it, do not fall through to
                 // search/selection/action handling beneath.
                 if app.expire_pending(Instant::now()) {
                     // consumed
-                } else if app.gate.pending.is_some() {
+                } else if app.gate.pending().is_some() {
                     match key {
                         Key::Enter if app.enter_suppressed => {
                             app.status = "Release Enter, then press it again to confirm".into();
@@ -2180,6 +2301,9 @@ mod services4_resume1_tests {
             command: command.to_string(),
             consequence: consequence.to_string(),
             undo_note: undo.to_string(),
+            armed_state: ServiceState::Running,
+            armed_startup: Startup::Automatic,
+            armed_main_pid: Some(42),
         }
     }
 
@@ -2293,5 +2417,54 @@ mod services4_resume1_tests {
         );
         assert_eq!(encode_selected_for_prefs(None), None);
         assert_eq!(decode_selected_from_prefs(None), None);
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn selected_encoding_injective_and_legacy() {
+        for key in [
+            "system/com.example:daemon",
+            "gui/501/com.example.agent",
+            "crabby-launchd:system:com.example",
+            "crabby-sel2:system:com.example",
+            "plain:colon.service",
+        ] {
+            let encoded = encode_selected_for_prefs(Some(key)).unwrap();
+            assert!(!encoded.contains('/'), "{encoded}");
+            assert_eq!(
+                decode_selected_from_prefs(Some(&encoded)).as_deref(),
+                Some(key),
+                "{key}"
+            );
+        }
+        // Legacy shapes still decode; non-legacy prefix is bare.
+        assert_eq!(
+            decode_selected_from_prefs(Some("crabby-launchd:system:com.example")).as_deref(),
+            Some("system/com.example")
+        );
+        assert_eq!(
+            decode_selected_from_prefs(Some("crabby-launchd:gui:501:com.example")).as_deref(),
+            Some("gui/501/com.example")
+        );
+        assert_eq!(
+            decode_selected_from_prefs(Some("crabby-launchd:not-a-domain")).as_deref(),
+            Some("crabby-launchd:not-a-domain")
+        );
+    }
+
+    #[test]
+    fn dialog_geometry_admin_note_above_buttons() {
+        let (panel, _cancel, confirm) = dialog_layout(1180.0, 760.0);
+        // Worst case: 3 consequence lines, command, undo, admin.
+        let admin_baseline = panel.y() + 82.0 + 3.0 * 20.0 + 8.0 + 38.0 + 28.0 + 20.0;
+        assert!(
+            admin_baseline < confirm.y(),
+            "{admin_baseline} !< {}",
+            confirm.y()
+        );
     }
 }

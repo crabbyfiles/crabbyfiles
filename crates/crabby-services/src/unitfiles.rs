@@ -50,6 +50,18 @@ pub struct UnitFile {
     pub also: Vec<String>,
     /// [Install] Alias= names this unit can be enabled as.
     pub aliases: Vec<String>,
+    /// Parse/enumeration was incomplete: a cap dropped entries,
+    /// a drop-in was unreadable, the text was oversized, or a
+    /// directive value was refused. Consumers (graph, proc
+    /// evidence) must not present this unit as fully known.
+    pub incomplete: bool,
+    /// Custom argv[0] from `ExecStart=@/path/binary argv0 …`;
+    /// empty when argv[0] is the binary path itself.
+    pub exec_argv0: String,
+    /// Every ExecStart binary (oneshot units may have several);
+    /// proc-evidence ownership counts all of them, not just the
+    /// last one kept in `exec_start` for display.
+    pub exec_binaries: Vec<String>,
 }
 
 impl UnitFile {
@@ -161,18 +173,36 @@ impl UnitFile {
     }
 }
 
-fn split_list(v: &str) -> Vec<String> {
+/// `(names, incomplete)`: incomplete when the cap dropped a
+/// valid name or a token was not a plausible unit id at all —
+/// either way the parsed list is not the unit's whole list.
+fn split_list(v: &str) -> (Vec<String>, bool) {
     // Dependency names must be plausible unit ids: `..`, `.`, `@`,
     // `:` alone passed the old character filter and entered the
     // graph as phantom dependencies. De-duplicated as well.
     let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut incomplete = false;
     // ASCII space/tab are systemd's separators; an NBSP-joined
     // token is one invalid name and mints no dependencies.
-    v.split([' ', '\t'])
-        .filter(|s| s.contains('.') && crate::validate_service_id(s).is_ok() && seen.insert(s))
-        .take(MAX_DEPS)
-        .map(str::to_string)
-        .collect()
+    for s in v.split([' ', '\t']) {
+        if s.is_empty() {
+            continue;
+        }
+        if !s.contains('.') || crate::validate_service_id(s).is_err() {
+            incomplete = true;
+            continue;
+        }
+        if !seen.insert(s) {
+            continue;
+        }
+        if out.len() >= MAX_DEPS {
+            incomplete = true;
+            break;
+        }
+        out.push(s.to_string());
+    }
+    (out, incomplete)
 }
 
 /// Redact credential-looking ExecStart arguments before display:
@@ -216,6 +246,29 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                     '\u{ff1b}' => ';',
                     '\u{ff20}' => '@',
                     '\u{ff0f}' => '/',
+                    // Cyrillic/Greek homoglyphs: `pаssword=`
+                    // (Cyrillic а) folded to `ssword` and leaked.
+                    'а' | 'А' | 'α' | 'Α' => 'a',
+                    'В' | 'β' | 'Β' => 'b',
+                    'с' | 'С' => 'c',
+                    'ԁ' => 'd',
+                    'е' | 'Е' | 'ε' | 'Ε' => 'e',
+                    'һ' | 'Н' | 'Η' => 'h',
+                    'і' | 'ι' | 'Ι' => 'i',
+                    'ј' => 'j',
+                    'К' | 'κ' | 'Κ' => 'k',
+                    'М' | 'Μ' => 'm',
+                    'η' | 'Ν' => 'n',
+                    'о' | 'О' | 'ο' | 'Ο' => 'o',
+                    'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+                    'ѕ' => 's',
+                    'Т' | 'τ' | 'Τ' => 't',
+                    'μ' | 'υ' => 'u',
+                    'ν' => 'v',
+                    'ω' => 'w',
+                    'х' | 'Х' | 'χ' | 'Χ' => 'x',
+                    'у' => 'y',
+                    'Ζ' => 'z',
                     c if c.is_whitespace() => ' ',
                     c => c.to_ascii_lowercase(),
                 })
@@ -262,7 +315,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         {
             return true;
         }
-        const LONG: [&str; 15] = [
+        const LONG: [&str; 22] = [
             "password",
             "passwd",
             "passphrase",
@@ -278,6 +331,13 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             "authcode",
             "pincode",
             "otpcode",
+            "jwt",
+            "signature",
+            "oauth2bearer",
+            "oauthbearer",
+            "bearertoken",
+            "clientsecret",
+            "private",
         ];
         LONG.iter().any(|k| compact.contains(k))
             || compact.ends_with("pass")
@@ -328,6 +388,19 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         if out_len > 600 {
             break;
         }
+        // One hostile argument (256 KiB of `pin=a;` repeats)
+        // must not make folding/span-scanning quadratic or even
+        // linear-in-256KiB for a 512-char display: process a
+        // bounded prefix. A credential starting inside the
+        // prefix is still redacted to its end; anything past
+        // the prefix is past the display cap anyway.
+        let truncated_arg: String;
+        let arg = if arg.len() > 8192 {
+            truncated_arg = arg.chars().take(4096).collect::<String>() + "\u{2026}";
+            truncated_arg.as_str()
+        } else {
+            arg
+        };
         let (folded, map) = fold(arg);
         let orig = |fi: usize| map[fi.min(folded.len())];
 
@@ -481,8 +554,50 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
         }
 
+        // Bare userinfo (`user:pass@host` with no scheme): the
+        // URL block above requires `://`, and `user` is not a
+        // credential key, so this leaked verbatim.
+        {
+            let bytes = folded.as_bytes();
+            let mut search = 0usize;
+            while let Some(rel) = folded[search..].find('@') {
+                let at = search + rel;
+                // Segment start: last delimiter before the @.
+                let seg = folded[..at]
+                    .rfind(['&', ';', '#', ',', '{', '[', '"', '\'', '=', '/'])
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                if let Some(colon_rel) = folded[seg..at].find(':') {
+                    let colon = seg + colon_rel;
+                    let user = &folded[seg..colon];
+                    let pass = &folded[colon + 1..at];
+                    if !user.is_empty()
+                        && user.chars().any(|c| c.is_ascii_alphabetic())
+                        && user.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')
+                        })
+                        && !pass.is_empty()
+                        && !pass.chars().any(|c| {
+                            matches!(
+                                c,
+                                '&' | ';' | '#' | ',' | '{' | '}' | '[' | ']' | '"' | '\''
+                            )
+                        })
+                        && bytes.get(at + 1).is_some_and(|b| !matches!(b, b'/' | b' '))
+                    {
+                        spans.push((seg, at));
+                    }
+                }
+                search = at + 1;
+            }
+        }
+
         // Credential assignments at any nesting level. The key
         // candidate is the [alnum-_ .] run before each `=`/`:`.
+        // Only pre-seeded spans can contain the scan position
+        // (appended spans jump the cursor past their end), so
+        // checking all spans per separator was quadratic.
+        let preseeded = spans.len();
         let bytes = folded.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -490,7 +605,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 i += 1;
                 continue;
             }
-            if spans.iter().any(|(a, b)| i >= *a && i < *b) {
+            if spans[..preseeded].iter().any(|(a, b)| i >= *a && i < *b) {
                 i += 1;
                 continue;
             }
@@ -719,8 +834,8 @@ fn normalize_triggered_unit(value: &str) -> Option<String> {
 /// (systemd semantics); an empty assignment resets the list;
 /// `ExecStart=` empty resets, otherwise the last wins for display.
 /// Continuation lines (`\` at EOL) and comments are handled.
-pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
-    let mut u = UnitFile {
+fn new_unit_file(id: &str, path: &str) -> UnitFile {
+    UnitFile {
         // Identity judged whole: an over-long or format-spoofed
         // id/path refuses (empty) instead of truncating or
         // sanitizing into a different unit/file.
@@ -739,20 +854,69 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             String::new()
         },
         ..Default::default()
-    };
+    }
+}
+
+pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
+    let mut u = new_unit_file(id, path);
     // Oversized unit text is refused whole: parsing a truncated
     // prefix could keep an ExecStart whose later directives (or
     // reset) were cut off, and mark a refused unit Running.
     if text.len() as u64 > MAX_UNIT_FILE_BYTES {
+        u.incomplete = true;
         return u;
+    }
+    let mut exec = ExecParseState::default();
+    parse_unit_text_into(&mut u, text, &mut exec);
+    finalize_unit_file(&mut u, &exec);
+    u
+}
+
+/// ExecStart counting across a base unit and its drop-ins:
+/// resets and the multiple-ExecStart rule carry over file
+/// boundaries exactly as systemd merges them.
+#[derive(Default)]
+struct ExecParseState {
+    count: usize,
+    invalid: bool,
+}
+
+fn finalize_unit_file(u: &mut UnitFile, exec: &ExecParseState) {
+    // Multiple ExecStart= is invalid unless Type=oneshot; systemd
+    // refuses such a unit. Keeping the last one would let proc
+    // evidence mark a refused unit Running off the wrong binary.
+    if exec.invalid || (exec.count > 1 && u.service_type != "oneshot") {
+        u.exec_start.clear();
+        u.exec_argv0.clear();
+        u.exec_binaries.clear();
+        if exec.invalid {
+            u.incomplete = true;
+        }
+    }
+    if u.triggered_unit.is_empty() {
+        if let Ok(name) = crate::units::parse_unit_name(&u.id.clone()) {
+            if matches!(
+                name.kind,
+                crate::units::UnitKind::Socket
+                    | crate::units::UnitKind::Timer
+                    | crate::units::UnitKind::Path
+            ) {
+                u.triggered_unit = format!("{}.service", name.stem);
+            }
+        }
+    }
+}
+
+fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState) {
+    if text.len() as u64 > MAX_UNIT_FILE_BYTES {
+        u.incomplete = true;
+        return;
     }
     // CRLF files: `\\\r\n` is a continuation too. Joining only
     // `\\\n` left the next line to be parsed as its own directive
     // (a continuation line naming ExecStart= would inject one).
     let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut section = String::new();
-    let mut exec_start_count = 0usize;
-    let mut exec_start_invalid = false;
     for raw in joined.lines() {
         // ASCII trim only: Unicode trim would strip an NBSP
         // glued to a key/section and mint a directive systemd
@@ -792,12 +956,18 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             } else {
                 let room = MAX_DEPS.saturating_sub(slot.len());
                 let existing: HashSet<String> = slot.iter().cloned().collect();
-                slot.extend(
-                    split_list(value)
-                        .into_iter()
-                        .filter(|d| !existing.contains(d))
-                        .take(room),
-                );
+                let (names, incomplete) = split_list(value);
+                if incomplete {
+                    u.incomplete = true;
+                }
+                let fresh: Vec<String> = names
+                    .into_iter()
+                    .filter(|d| !existing.contains(d))
+                    .collect();
+                if fresh.len() > room {
+                    u.incomplete = true;
+                }
+                slot.extend(fresh.into_iter().take(room));
             }
             continue;
         }
@@ -807,18 +977,20 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Unit", "Description") => u.description = sanitize_text(&redact_exec(value), 300),
             ("Service", "ExecStart") => {
                 if value.is_empty() {
-                    exec_start_count = 0;
-                    exec_start_invalid = false;
+                    exec.count = 0;
+                    exec.invalid = false;
                     u.exec_start.clear();
+                    u.exec_argv0.clear();
+                    u.exec_binaries.clear();
                 } else {
-                    exec_start_count += 1;
+                    exec.count += 1;
                     // systemd prefix grammar: each of - : + @ once,
                     // ! or !! once, + and ! mutually exclusive.
                     // Stripping every prefix char minted a runnable
                     // binary for units systemd refuses (--, @@, !+).
                     match strip_exec_prefixes(value) {
                         Some(rest)
-                            if !exec_start_invalid
+                            if !exec.invalid
                                 && !value.chars().any(|c| {
                                     (c.is_control() && c != '\t')
                                         || crate::bundle::is_format_char(c)
@@ -826,20 +998,85 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                                 }) =>
                         {
                             u.exec_start = redact_exec(rest);
+                            let mut tokens = rest.split([' ', '\t']).filter(|t| !t.is_empty());
+                            if let Some(bin) = tokens.next() {
+                                if !u.exec_binaries.iter().any(|b| b == bin) {
+                                    u.exec_binaries.push(bin.to_string());
+                                }
+                            }
+                            // `@` prefix: argv[0] is the first
+                            // argument, not the binary path.
+                            let prefix = &value[..value.len() - rest.len()];
+                            u.exec_argv0 = if prefix.contains('@') {
+                                tokens.next().unwrap_or_default().to_string()
+                            } else {
+                                String::new()
+                            };
+                            if exec.count > 1 {
+                                // Several commands: no single
+                                // argv[0] identity to match.
+                                u.exec_argv0.clear();
+                            }
                         }
                         _ => {
-                            exec_start_invalid = true;
+                            exec.invalid = true;
                             u.exec_start.clear();
+                            u.exec_argv0.clear();
+                            u.exec_binaries.clear();
                         }
                     }
                 }
             }
-            ("Service", "User") => u.user = clean_user(value).unwrap_or_default(),
+            ("Service", "User") => {
+                if value.is_empty() {
+                    u.user.clear();
+                } else if let Some(user) = clean_user(value).filter(|v| !v.is_empty()) {
+                    u.user = user;
+                } else {
+                    // Invalid assignment is ignored by systemd;
+                    // it must not erase the previous value.
+                    u.incomplete = true;
+                }
+            }
             ("Service", "Type") => {
-                u.service_type = clean_identity(value, 64, false).unwrap_or_default()
+                // Unknown Type= is refused by systemd; a
+                // `Type=banana` unit must not stay
+                // proc-evidence-eligible as if it were simple.
+                const TYPES: [&str; 8] = [
+                    "simple",
+                    "exec",
+                    "forking",
+                    "oneshot",
+                    "dbus",
+                    "notify",
+                    "notify-reload",
+                    "idle",
+                ];
+                if value.is_empty() {
+                    u.service_type.clear();
+                } else if TYPES.contains(&value) {
+                    u.service_type = value.to_string();
+                } else {
+                    u.incomplete = true;
+                }
             }
             ("Service", "Restart") => {
-                u.restart = clean_identity(value, 64, false).unwrap_or_default()
+                const RESTARTS: [&str; 7] = [
+                    "no",
+                    "on-success",
+                    "on-failure",
+                    "on-abnormal",
+                    "on-watchdog",
+                    "on-abort",
+                    "always",
+                ];
+                if value.is_empty() {
+                    u.restart.clear();
+                } else if RESTARTS.contains(&value) {
+                    u.restart = value.to_string();
+                } else {
+                    u.incomplete = true;
+                }
             }
             ("Socket", "ListenStream")
             | ("Socket", "ListenDatagram")
@@ -854,7 +1091,11 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                     if let Some(v) = clean_identity(value, 256, false) {
                         let kind = key.trim_start_matches("Listen").to_ascii_lowercase();
                         u.socket_listen.push(format!("{kind}:{v}"));
+                    } else {
+                        u.incomplete = true;
                     }
+                } else {
+                    u.incomplete = true;
                 }
             }
             ("Socket", "Accept") => {
@@ -878,7 +1119,11 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 } else if u.timer_on_calendar.len() < 64 {
                     if let Some(v) = clean_identity(value, 256, true) {
                         u.timer_on_calendar.push(v);
+                    } else {
+                        u.incomplete = true;
                     }
+                } else {
+                    u.incomplete = true;
                 }
             }
             ("Timer", "OnActiveSec")
@@ -891,7 +1136,11 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 } else if u.timer_monotonic.len() < 64 {
                     if let Some(v) = clean_identity(value, 128, true) {
                         u.timer_monotonic.push((key.to_string(), v));
+                    } else {
+                        u.incomplete = true;
                     }
+                } else {
+                    u.incomplete = true;
                 }
             }
             ("Timer", "Persistent") => {
@@ -910,34 +1159,16 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 } else if u.path_triggers.len() < 64 {
                     if let Some(v) = clean_identity(value, 512, true) {
                         u.path_triggers.push((key.to_string(), v));
+                    } else {
+                        u.incomplete = true;
                     }
+                } else {
+                    u.incomplete = true;
                 }
             }
             _ => {}
         }
     }
-    // Multiple ExecStart= is invalid unless Type=oneshot; systemd
-    // refuses such a unit. Keeping the last one would let proc
-    // evidence mark a refused unit Running off the wrong binary.
-    if exec_start_invalid || (exec_start_count > 1 && u.service_type != "oneshot") {
-        u.exec_start.clear();
-    }
-    if u.triggered_unit.is_empty() {
-        if let Ok(name) = crate::units::parse_unit_name(id) {
-            if matches!(
-                name.kind,
-                crate::units::UnitKind::Socket
-                    | crate::units::UnitKind::Timer
-                    | crate::units::UnitKind::Path
-            ) {
-                // systemd default: same stem, .service suffix. For a
-                // template socket foo@.socket the service is the
-                // per-connection instance foo@<n>.service.
-                u.triggered_unit = format!("{}.service", name.stem);
-            }
-        }
-    }
-    u
 }
 
 pub const UNIT_DIRS: [&str; 5] = [
@@ -970,77 +1201,92 @@ fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
-/// Lexically normalise a path (`.` dropped, `..` pops, `..` at
-/// the root stays at the root) without touching the filesystem.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(part) => out.push(part),
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Masked iff the symlink target resolves lexically to exactly
-/// `/dev/null`: a relative target resolves against the link's
-/// parent directory, so `../../dev/null` from a deep unit dir
-/// (which lands somewhere else entirely) and `/x/dev/null` are
-/// not masks, while `../dev/null` from `/etc/systemd` is.
-fn is_masked_link(path: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(path) else {
-        return false;
-    };
-    let resolved = if target.is_absolute() {
-        lexical_normalize(&target)
-    } else {
-        let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        let parent_abs = if parent.is_absolute() {
-            parent.to_path_buf()
-        } else {
-            match std::env::current_dir() {
-                Ok(cwd) => cwd.join(parent),
-                Err(_) => return false,
-            }
-        };
-        lexical_normalize(&parent_abs.join(&target))
-    };
-    resolved == Path::new("/dev/null")
+enum UnitRead {
+    Masked,
+    Bytes(Vec<u8>),
+    Unreadable,
 }
 
 /// Open + fstat + take(cap+1) bounded read of a unit file.
-/// Symlinks to regular files are followed (unit dirs use them);
-/// the opened file itself must be regular and within the cap.
-fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
+/// Masking is decided from the opened fd, not a lexical
+/// read_link: a two-hop chain `foo.service -> bar.service ->
+/// /dev/null` is masked, a symlinked parent cannot break `..`
+/// resolution either way, and there is no check/read pair to
+/// swap between. A torn read (size/mtime/inode changed under
+/// us, or fewer bytes than fstat promised) is unreadable, not
+/// a prefix parsed as the complete unit.
+fn read_unit_file_bounded(path: &Path) -> UnitRead {
     use std::io::Read as _;
-    let mut f = open_nonblocking(path).ok()?;
-    let m = f.metadata().ok()?;
-    if !m.is_file() || m.len() > MAX_UNIT_FILE_BYTES {
-        return None;
+    let Ok(mut f) = open_nonblocking(path) else {
+        return UnitRead::Unreadable;
+    };
+    let Ok(m) = f.metadata() else {
+        return UnitRead::Unreadable;
+    };
+    if !m.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+            // /dev/null is character device 1:3 (Linux makedev
+            // spelling); canonical path covers other Unixes.
+            if m.file_type().is_char_device()
+                && (m.rdev() == 259
+                    || std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/dev/null")))
+            {
+                return UnitRead::Masked;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/dev/null")) {
+                return UnitRead::Masked;
+            }
+        }
+        return UnitRead::Unreadable;
+    }
+    if m.len() > MAX_UNIT_FILE_BYTES {
+        return UnitRead::Unreadable;
     }
     let mut buf = Vec::new();
-    f.by_ref()
+    if f.by_ref()
         .take(MAX_UNIT_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_UNIT_FILE_BYTES {
-        return None;
+        .is_err()
+        || buf.len() as u64 != m.len()
+    {
+        return UnitRead::Unreadable;
     }
-    Some(buf)
+    match f.metadata() {
+        Ok(m2) if m2.len() == m.len() && m2.modified().ok() == m.modified().ok() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if m2.ino() != m.ino() || m2.dev() != m.dev() {
+                    return UnitRead::Unreadable;
+                }
+            }
+            UnitRead::Bytes(buf)
+        }
+        _ => UnitRead::Unreadable,
+    }
+}
+
+/// Result of unit enumeration plus whether a cap cut it: a
+/// truncated enumeration must never present as the whole set
+/// (a cut high-precedence dir once let the vendor copy below
+/// resurrect as the definition).
+#[derive(Clone, Debug, Default)]
+pub struct UnitEnumeration {
+    pub units: Vec<UnitFile>,
+    pub truncated: bool,
 }
 
 /// Enumerate `.service` files in `dirs` (earlier = higher precedence,
 /// first definition wins, matching systemd). Masked units (symlink
-/// to /dev/null) and enablement links (`*.wants/` symlinks) are
-/// recognised. Template units (`foo@.service`) are skipped: they are
-/// not runnable instances.
+/// to /dev/null), enablement links (`<target>.wants/` symlinks),
+/// drop-ins (`<unit>.d/*.conf`, merged in systemd precedence) and
+/// alias symlinks are recognised. Template units (`foo@.service`)
+/// are skipped: they are not runnable instances.
 pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
     enumerate_unit_files_in_kinds(dirs, false)
 }
@@ -1050,103 +1296,352 @@ pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
 /// (`foo@bar.service`). Bare templates (`foo@.service`) are included
 /// only when `include_templates` is set; they are not runnable.
 pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) -> Vec<UnitFile> {
-    // Total scan budget across all dirs (incl. .wants inners): a
-    // tree of thousands of .wants dirs must not multiply the work.
+    enumerate_unit_files_report_in_kinds(dirs, include_templates).units
+}
+
+/// [`enumerate_unit_files_in_kinds`] plus the truncation flag.
+pub fn enumerate_unit_files_report_in_kinds(
+    dirs: &[PathBuf],
+    include_templates: bool,
+) -> UnitEnumeration {
+    const MAX_SCANNED: usize = 262_144;
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_DROPINS: usize = 64;
+    let mut truncated = dirs.len() > 64;
+    let dirs = &dirs[..dirs.len().min(64)];
     let mut scanned = 0usize;
+    let mut total_bytes: u64 = 0;
+
+    // Candidate unit names per dir, filtered before any cap:
+    // taking MAX_UNITS raw readdir entries first let junk files
+    // crowd a real unit out of its own precedence dir.
+    struct Candidate {
+        name: String,
+        path: PathBuf,
+        is_symlink: bool,
+    }
+    let mut per_dir: Vec<Vec<Candidate>> = Vec::new();
+    let mut candidate_names: HashSet<String> = HashSet::new();
+    // Enablement: only `<target>.wants|requires/<unit>` symlinks
+    // count. Any-owner wants dirs (`random.service.wants/…`)
+    // marked units Enabled that no target wants at boot, and a
+    // symlinked wants dir was followed wherever it pointed.
     let mut enabled: HashSet<String> = HashSet::new();
-    for dir in dirs.iter().take(64) {
+    for dir in dirs {
+        let mut candidates: Vec<Candidate> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten().take(MAX_UNITS) {
+            for e in rd {
                 scanned += 1;
-                if scanned > MAX_UNITS * 4 {
+                if scanned > MAX_SCANNED {
+                    truncated = true;
                     break;
                 }
+                let Ok(e) = e else {
+                    truncated = true;
+                    continue;
+                };
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".wants") || name.ends_with(".requires") {
+                let is_symlink = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+                if let Some(owner) = name
+                    .strip_suffix(".wants")
+                    .or_else(|| name.strip_suffix(".requires"))
+                {
+                    let owner_is_target = crate::units::parse_unit_name(owner)
+                        .is_ok_and(|n| n.kind == crate::units::UnitKind::Target);
+                    if !owner_is_target || is_symlink {
+                        continue;
+                    }
                     if let Ok(inner) = std::fs::read_dir(e.path()) {
-                        for link in inner.flatten().take(MAX_UNITS) {
+                        for link in inner {
                             scanned += 1;
-                            if scanned > MAX_UNITS * 4 {
+                            if scanned > MAX_SCANNED {
+                                truncated = true;
                                 break;
                             }
-                            // Only a symlink counts as enablement: a
-                            // regular file/dir/broken entry in a
-                            // .wants dir enables nothing.
-                            if enabled.len() < MAX_UNITS
-                                && link.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+                            let Ok(link) = link else {
+                                truncated = true;
+                                continue;
+                            };
+                            let link_name = link.file_name().to_string_lossy().into_owned();
+                            if !link.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+                                || crate::validate_service_id(&link_name).is_err()
+                                || !crate::units::parse_unit_name(&link_name)
+                                    .is_ok_and(|n| n.kind.is_parsed_file_kind())
                             {
-                                enabled.insert(link.file_name().to_string_lossy().into_owned());
+                                continue;
                             }
+                            if enabled.len() >= MAX_UNITS * 2 {
+                                truncated = true;
+                                continue;
+                            }
+                            enabled.insert(link_name);
                         }
+                    }
+                    continue;
+                }
+                let parsed = crate::units::parse_unit_name(&name).ok();
+                if !parsed
+                    .as_ref()
+                    .is_some_and(|n| n.kind.is_parsed_file_kind())
+                    || (parsed.as_ref().is_some_and(|n| n.is_template) && !include_templates)
+                    || crate::validate_service_id(&name).is_err()
+                {
+                    continue;
+                }
+                candidate_names.insert(name.clone());
+                candidates.push(Candidate {
+                    name,
+                    path: e.path(),
+                    is_symlink,
+                });
+            }
+        }
+        candidates.sort_by(|a, b| a.name.cmp(&b.name));
+        per_dir.push(candidates);
+    }
+
+    let canonical_dirs: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .collect();
+    let mut seen: HashMap<String, UnitFile> = HashMap::new();
+    // Alias symlinks (`alias.service -> real.service` in the
+    // search path) are not second units: they name the target.
+    let mut alias_links: Vec<(String, String, PathBuf)> = Vec::new();
+    for candidates in &per_dir {
+        for cand in candidates {
+            let name = &cand.name;
+            if seen.contains_key(name) || alias_links.iter().any(|(a, _, _)| a == name) {
+                continue;
+            }
+            if cand.is_symlink {
+                if let Ok(target) = std::fs::read_link(&cand.path) {
+                    let target_name = target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let target_in_path = std::fs::canonicalize(&cand.path).is_ok_and(|p| {
+                        p.parent()
+                            .is_some_and(|parent| canonical_dirs.iter().any(|d| d == parent))
+                    });
+                    if target_name != *name
+                        && candidate_names.contains(&target_name)
+                        && target_in_path
+                        && crate::validate_service_id(&target_name).is_ok()
+                    {
+                        alias_links.push((name.clone(), target_name, cand.path.clone()));
+                        continue;
                     }
                 }
             }
-        }
-    }
-    let mut seen: HashMap<String, UnitFile> = HashMap::new();
-    for dir in dirs.iter().take(64) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = rd.flatten().take(MAX_UNITS).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let parsed_kind = crate::units::parse_unit_name(&name).ok();
-            if !parsed_kind
-                .as_ref()
-                .is_some_and(|n| n.kind.is_parsed_file_kind())
-                || (parsed_kind.as_ref().is_some_and(|n| n.is_template) && !include_templates)
-                || seen.contains_key(&name)
-                || seen.len() >= MAX_UNITS
-                || crate::validate_service_id(&name).is_err()
-            {
+            if seen.len() >= MAX_UNITS {
+                truncated = true;
                 continue;
             }
-            let path = e.path();
-            // Masked by lexically resolved target: exactly
-            // /dev/null, relative targets resolved against the
-            // link's parent directory.
-            let masked = is_masked_link(&path);
-            let mut u = if masked {
-                UnitFile {
+            let path = &cand.path;
+            let mut u = match read_unit_file_bounded(path) {
+                UnitRead::Masked => UnitFile {
                     id: name.clone(),
                     path: path.display().to_string(),
                     masked: true,
                     ..Default::default()
+                },
+                UnitRead::Bytes(bytes) => {
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    if total_bytes > MAX_TOTAL_BYTES {
+                        truncated = true;
+                        UnitFile {
+                            id: name.clone(),
+                            path: path.display().to_string(),
+                            description:
+                                "unit file past the enumeration byte budget (shadows lower-precedence copies)"
+                                    .into(),
+                            incomplete: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        match std::str::from_utf8(&bytes) {
+                            Ok(text) => {
+                                let mut u = new_unit_file(name, &path.display().to_string());
+                                let mut exec = ExecParseState::default();
+                                parse_unit_text_into(&mut u, text, &mut exec);
+                                // Drop-ins: `<unit>.d/*.conf` in
+                                // every dir (plus the template's
+                                // dir for instances), same filename
+                                // higher dir wins, then lexical
+                                // order. Ignoring them presented
+                                // the base unit systemd would not
+                                // run (overridden ExecStart/deps).
+                                let mut dropin_names = vec![format!("{name}.d")];
+                                if let Ok(parsed) = crate::units::parse_unit_name(name) {
+                                    if let (Some(tpl), Some(_)) =
+                                        (&parsed.template, &parsed.instance)
+                                    {
+                                        dropin_names
+                                            .push(format!("{tpl}@.{}.d", parsed.kind.suffix()));
+                                    }
+                                }
+                                let mut dropins: HashMap<String, PathBuf> = HashMap::new();
+                                for dropin_name in &dropin_names {
+                                    for dir in dirs {
+                                        let dropin_dir = dir.join(dropin_name);
+                                        if std::fs::symlink_metadata(&dropin_dir)
+                                            .map(|m| m.file_type().is_symlink())
+                                            .unwrap_or(false)
+                                        {
+                                            u.incomplete = true;
+                                            continue;
+                                        }
+                                        let Ok(rd) = std::fs::read_dir(&dropin_dir) else {
+                                            continue;
+                                        };
+                                        for e in rd {
+                                            scanned += 1;
+                                            if scanned > MAX_SCANNED {
+                                                truncated = true;
+                                                u.incomplete = true;
+                                                break;
+                                            }
+                                            let Ok(e) = e else {
+                                                u.incomplete = true;
+                                                continue;
+                                            };
+                                            let fname =
+                                                e.file_name().to_string_lossy().into_owned();
+                                            if !fname.ends_with(".conf")
+                                                || fname.len() > 255
+                                                || crate::validate_service_id(
+                                                    fname.trim_end_matches(".conf"),
+                                                )
+                                                .is_err()
+                                            {
+                                                continue;
+                                            }
+                                            dropins.entry(fname).or_insert_with(|| e.path());
+                                        }
+                                    }
+                                }
+                                let mut dropin_files: Vec<(String, PathBuf)> =
+                                    dropins.into_iter().collect();
+                                dropin_files.sort();
+                                if dropin_files.len() > MAX_DROPINS {
+                                    truncated = true;
+                                    u.incomplete = true;
+                                    dropin_files.truncate(MAX_DROPINS);
+                                }
+                                for (_, dropin_path) in &dropin_files {
+                                    match read_unit_file_bounded(dropin_path) {
+                                        UnitRead::Masked => {}
+                                        UnitRead::Bytes(dropin_bytes) => {
+                                            total_bytes = total_bytes
+                                                .saturating_add(dropin_bytes.len() as u64);
+                                            if total_bytes > MAX_TOTAL_BYTES {
+                                                truncated = true;
+                                                u.incomplete = true;
+                                                continue;
+                                            }
+                                            match std::str::from_utf8(&dropin_bytes) {
+                                                Ok(dropin_text) => parse_unit_text_into(
+                                                    &mut u,
+                                                    dropin_text,
+                                                    &mut exec,
+                                                ),
+                                                Err(_) => u.incomplete = true,
+                                            }
+                                        }
+                                        UnitRead::Unreadable => {
+                                            // An unreadable drop-in
+                                            // may override anything:
+                                            // the merged definition
+                                            // is not fully known.
+                                            u.incomplete = true;
+                                        }
+                                    }
+                                }
+                                finalize_unit_file(&mut u, &exec);
+                                u
+                            }
+                            Err(_) => UnitFile {
+                                id: name.clone(),
+                                path: path.display().to_string(),
+                                description:
+                                    "unit file is not valid UTF-8 (shadows lower-precedence copies)"
+                                        .into(),
+                                incomplete: true,
+                                ..Default::default()
+                            },
+                        }
+                    }
                 }
-            } else {
-                // Bounded regular-file read only: open nonblocking,
-                // fstat the opened file, then take(cap+1) so a
-                // FIFO/device/huge or swapped file cannot block or
-                // exhaust memory (no stat-then-read race).
-                match read_unit_file_bounded(&path) {
-                    Some(bytes) => parse_unit_file(
-                        &name,
-                        &path.display().to_string(),
-                        &String::from_utf8_lossy(&bytes),
-                    ),
-                    // Tombstone: a higher-precedence unit that
-                    // cannot be read (unreadable/FIFO/oversized/
-                    // dangling) shadows lower-precedence copies;
-                    // resurrecting the vendor unit would list a
-                    // definition systemd would not use.
-                    None => UnitFile {
-                        id: name.clone(),
-                        path: path.display().to_string(),
-                        description: "unreadable unit file (shadows lower-precedence copies)"
-                            .into(),
-                        ..Default::default()
-                    },
-                }
+                // Tombstone: a higher-precedence unit that
+                // cannot be read (unreadable/FIFO/oversized/
+                // dangling) shadows lower-precedence copies;
+                // resurrecting the vendor unit would list a
+                // definition systemd would not use.
+                UnitRead::Unreadable => UnitFile {
+                    id: name.clone(),
+                    path: path.display().to_string(),
+                    description: "unreadable unit file (shadows lower-precedence copies)".into(),
+                    incomplete: true,
+                    ..Default::default()
+                },
             };
-            u.enabled_link = enabled.contains(&name);
-            seen.insert(name, u);
+            u.enabled_link =
+                enabled.contains(name) || u.aliases.iter().any(|a| enabled.contains(a));
+            seen.insert(name.clone(), u);
+        }
+    }
+    // Resolve alias links onto their target unit; an alias whose
+    // target never enumerated (excluded template, cap) falls
+    // back to parsing the link content as its own unit.
+    for (alias, target, path) in alias_links {
+        if let Some(u) = seen.get_mut(&target) {
+            if !u.aliases.contains(&alias) {
+                u.aliases.push(alias.clone());
+            }
+            if enabled.contains(&alias) {
+                u.enabled_link = true;
+            }
+        } else if seen.len() < MAX_UNITS {
+            if let UnitRead::Bytes(bytes) = read_unit_file_bounded(&path) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let mut u = parse_unit_file(&alias, &path.display().to_string(), text);
+                    u.enabled_link = enabled.contains(&alias);
+                    seen.insert(alias, u);
+                }
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    // Alias collisions: an alias naming a real unit, or claimed
+    // by two units, is ambiguous identity — flag every claimant
+    // incomplete (graph resolution refuses ambiguous aliases).
+    let mut alias_claims: HashMap<String, Vec<String>> = HashMap::new();
+    for u in seen.values() {
+        for alias in &u.aliases {
+            alias_claims
+                .entry(alias.clone())
+                .or_default()
+                .push(u.id.clone());
+        }
+    }
+    let ambiguous: HashSet<String> = alias_claims
+        .iter()
+        .filter(|(alias, claimants)| claimants.len() > 1 || seen.contains_key(*alias))
+        .flat_map(|(_, claimants)| claimants.iter().cloned())
+        .collect();
+    for id in ambiguous {
+        if let Some(u) = seen.get_mut(&id) {
+            u.incomplete = true;
         }
     }
     let mut out: Vec<UnitFile> = seen.into_values().collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+    UnitEnumeration {
+        units: out,
+        truncated,
+    }
 }
 
 pub fn enumerate_unit_files() -> Vec<UnitFile> {
@@ -1213,138 +1708,222 @@ fn clean_binary_path(bin: &str) -> bool {
             .any(|c| c.is_control() || crate::bundle::is_format_char(c))
 }
 
-/// Apply /proc evidence: a service is marked Running with a main PID
-/// only when exactly one process's argv[0] basename equals the
-/// ExecStart binary basename and no other unit claims the same
-/// binary. Ambiguity leaves state Unknown — never a guess.
-/// An over-cap process list is not truncated into a uniqueness
-/// proof: past the cap, a duplicate may be hiding, so nothing
-/// is marked.
+/// One process's identity evidence: argv, the executable the
+/// kernel reports (`/proc/<pid>/exe`, `None` when unreadable —
+/// e.g. another user's process), and start time (field 22 of
+/// `/proc/<pid>/stat`) so a caller can recheck PID reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcEvidence {
+    pub pid: u32,
+    pub argv: Vec<String>,
+    pub exe: Option<String>,
+    pub starttime: Option<u64>,
+}
+
+/// Merged-usr equivalence: `/bin/x` and `/usr/bin/x` (likewise
+/// sbin/lib) are the same file on merged-usr systems.
+fn exe_equivalent(exe: &str, bin: &str) -> bool {
+    if exe == bin {
+        return true;
+    }
+    for (a, b) in [
+        ("/bin/", "/usr/bin/"),
+        ("/sbin/", "/usr/sbin/"),
+        ("/lib/", "/usr/lib/"),
+        ("/lib64/", "/usr/lib64/"),
+    ] {
+        if let Some(rest) = bin.strip_prefix(a) {
+            if exe == format!("{b}{rest}") {
+                return true;
+            }
+        }
+        if let Some(rest) = bin.strip_prefix(b) {
+            if exe == format!("{a}{rest}") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Apply /proc evidence: a service is marked Running with a main
+/// PID only when exactly one process is proven to be its
+/// ExecStart binary and no other unit claims that binary.
+///
+/// argv[0] alone is attacker-controlled (`exec -a /usr/sbin/sshd
+/// sleep`): a hit counts as strong only when `/proc/<pid>/exe`
+/// verifies the binary, or weak when argv[0] is the exact
+/// ExecStart path (or the `@`-custom argv[0]) and exe is
+/// unreadable (another user's daemon). A same-basename process
+/// that is neither compatible nor proven to be a different
+/// executable blocks the verdict (uniqueness unproven) instead
+/// of being filtered away. Ambiguity leaves state Unknown.
 pub fn apply_proc_evidence(
     services: &mut [Service],
     units: &[UnitFile],
-    procs: &[(u32, Vec<String>)],
+    procs: &[ProcEvidence],
 ) -> usize {
     if procs.len() > 8192 {
         return 0;
     }
-    // Linear maps, not per-service scans of units/procs (quadratic
-    // on a full unit set). Duplicate service ids: only the first
-    // is marked, so one PID is never claimed by two rows.
+    fn unit_binaries(u: &UnitFile) -> Vec<String> {
+        if !u.exec_binaries.is_empty() {
+            return u
+                .exec_binaries
+                .iter()
+                .filter(|b| clean_binary_path(b))
+                .cloned()
+                .collect();
+        }
+        // Hand-built UnitFile without exec_binaries: fall back
+        // to the display ExecStart's first token.
+        match u.exec_start.split_whitespace().next() {
+            Some(bin) if clean_binary_path(bin) => vec![bin.to_string()],
+            _ => Vec::new(),
+        }
+    }
     let mut binary_owners: HashMap<String, usize> = HashMap::new();
     let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
     for u in units {
-        // Duplicate unit definitions: first wins, and the copy
-        // must not make the binary look claimed by two units.
         if unit_by_id.contains_key(u.id.as_str()) {
             continue;
         }
         unit_by_id.insert(u.id.as_str(), u);
-        if u.masked || !proc_evidence_eligible(u) {
+        if u.masked || u.incomplete || !proc_evidence_eligible(u) {
             continue;
         }
-        if let Some(bin) = u.exec_start.split_whitespace().next() {
-            // systemd ExecStart binaries are absolute paths; a
-            // relative name is not runnable evidence.
-            if clean_binary_path(bin) {
-                *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
+        let mut bases: HashSet<String> = HashSet::new();
+        for bin in unit_binaries(u) {
+            bases.insert(basename(&bin).to_string());
+        }
+        for base in bases {
+            *binary_owners.entry(base).or_default() += 1;
+        }
+    }
+    // Duplicate pid evidence with different argv/exe is
+    // contradictory: poison those pids entirely.
+    let mut by_pid: HashMap<u32, &ProcEvidence> = HashMap::new();
+    let mut poisoned_pids: HashSet<u32> = HashSet::new();
+    for p in procs {
+        if p.pid == 0 {
+            continue;
+        }
+        match by_pid.get(&p.pid) {
+            Some(prev) if prev.argv == p.argv && prev.exe == p.exe => {}
+            Some(_) => {
+                poisoned_pids.insert(p.pid);
+            }
+            None => {
+                by_pid.insert(p.pid, p);
             }
         }
     }
-    // basename -> distinct (pid, argv0) evidence. No per-basename
-    // cap: capping the hit list could hide the second compatible
-    // process and mint Running on a truncated uniqueness proof
-    // (the whole list is already capped above).
-    let mut proc_hits: HashMap<String, Vec<(u32, String)>> = HashMap::new();
-    // Basenames whose uniqueness is unproven: a spoofed argv0
-    // that would sanitize-repair into the basename, or one pid
-    // reported with two different argv0s.
-    let mut ambiguous: HashSet<String> = HashSet::new();
-    let mut argv0_by_pid: HashMap<u32, &str> = HashMap::new();
-    for (pid, argv) in procs {
-        // PID 0 is the kernel/idle, never a service main pid.
-        if *pid == 0 {
-            continue;
-        }
-        if let Some(a) = argv.first() {
-            if basename(a).is_empty() {
-                continue;
-            }
-            if a.chars()
-                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
-            {
-                // Never sanitize-repair argv0 into a match; and
-                // if the repaired form claims a unit's binary,
-                // that binary's uniqueness is unproven.
-                let repaired = sanitize_text(a, 512);
-                if binary_owners.contains_key(basename(&repaired)) {
-                    ambiguous.insert(basename(&repaired).to_string());
-                }
-                continue;
-            }
-            match argv0_by_pid.get(pid) {
-                // Duplicate evidence for the same pid is one process.
-                Some(prev) if *prev == a.as_str() => continue,
-                Some(prev) => {
-                    ambiguous.insert(basename(prev).to_string());
-                    ambiguous.insert(basename(a).to_string());
-                    continue;
-                }
-                None => {
-                    argv0_by_pid.insert(*pid, a.as_str());
-                }
-            }
-            proc_hits
-                .entry(basename(a).to_string())
-                .or_default()
-                .push((*pid, a.clone()));
-        }
-    }
+    let procs: Vec<&ProcEvidence> = by_pid
+        .into_values()
+        .filter(|p| !poisoned_pids.contains(&p.pid))
+        .collect();
+
     let mut matched = 0;
     let mut seen_ids: HashSet<String> = HashSet::new();
     for svc in services.iter_mut() {
         if !seen_ids.insert(svc.id.clone()) {
             continue;
         }
-        // A masked unit/service cannot be running, whatever a
-        // same-named process is doing.
         if svc.startup == Startup::Masked {
             continue;
         }
         let Some(u) = unit_by_id.get(svc.id.as_str()) else {
             continue;
         };
-        if u.masked || !proc_evidence_eligible(u) {
+        if u.masked || u.incomplete || !proc_evidence_eligible(u) {
             continue;
         }
-        let Some(bin) = u.exec_start.split_whitespace().next() else {
-            continue;
-        };
-        let base = basename(bin);
-        if !clean_binary_path(bin)
-            || ambiguous.contains(base)
-            || binary_owners.get(base).copied().unwrap_or(0) != 1
+        let binaries = unit_binaries(u);
+        if binaries.is_empty()
+            || binaries
+                .iter()
+                .any(|b| binary_owners.get(basename(b)).copied().unwrap_or(0) != 1)
         {
             continue;
         }
-        if let Some(hits) = proc_hits.get(base) {
-            // Path-compatible evidence only: argv0 is either the
-            // exact ExecStart path or a bare name (the common
-            // daemon spelling). A same-basename binary at a
-            // different absolute path is evidence against, not
-            // for, this unit running.
-            let compatible: Vec<u32> = hits
-                .iter()
-                .filter(|(_, argv0)| argv0 == bin || !argv0.contains('/'))
-                .map(|(pid, _)| *pid)
-                .collect();
-            if compatible.len() == 1 {
-                svc.state = ServiceState::Running;
-                svc.main_pid = Some(compatible[0]);
-                svc.active_state = "active".into();
-                svc.sub_state = "proc-match".into();
-                matched += 1;
+        let mut candidates: Vec<u32> = Vec::new();
+        let mut blocked = false;
+        for bin in &binaries {
+            let base = basename(bin);
+            for p in &procs {
+                let argv0 = p.argv.first().map(String::as_str).unwrap_or("");
+                if argv0
+                    .chars()
+                    .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+                {
+                    // Never sanitize-repair argv0 into a match;
+                    // if the repaired form claims this binary,
+                    // uniqueness is unproven.
+                    let repaired = sanitize_text(argv0, 512);
+                    if basename(&repaired) == base {
+                        blocked = true;
+                    }
+                    continue;
+                }
+                let exe = p.exe.as_deref().filter(|e| !e.ends_with(" (deleted)"));
+                let exe_verified = exe.is_some_and(|e| exe_equivalent(e, bin));
+                let argv0_exact = argv0 == bin.as_str();
+                let argv0_custom = !u.exec_argv0.is_empty() && argv0 == u.exec_argv0.as_str();
+                let same_basename = basename(argv0) == base
+                    || exe.is_some_and(|e| basename(e) == base)
+                    || (!u.exec_argv0.is_empty() && basename(argv0) == basename(&u.exec_argv0));
+                if !same_basename && !exe_verified {
+                    continue;
+                }
+                if exe_verified {
+                    candidates.push(p.pid);
+                } else if argv0_exact || argv0_custom {
+                    // Exact-path argv0 with unreadable exe
+                    // (another user's daemon) is a weak
+                    // candidate. Exact argv0 with a proven
+                    // different exe is a spoof (`exec -a
+                    // /usr/sbin/sshd sleep`) unless the exe is
+                    // a script interpreter (shebang daemon:
+                    // exe is /bin/sh, argv0 the script path).
+                    let interpreter = exe.is_some_and(|e| {
+                        let b = basename(e);
+                        matches!(
+                            b,
+                            "sh" | "bash"
+                                | "dash"
+                                | "zsh"
+                                | "perl"
+                                | "ruby"
+                                | "node"
+                                | "php"
+                                | "python"
+                                | "python3"
+                        ) || b.starts_with("python3.")
+                    });
+                    if exe.is_none() || interpreter {
+                        candidates.push(p.pid);
+                    }
+                } else if exe.is_some() {
+                    // Proven different executable (spoofed
+                    // argv0): not this unit, and not ambiguity.
+                    continue;
+                } else {
+                    // Same basename, exe unreadable, argv0 not
+                    // exact (`./daemon`, `/sbin/daemon`, bare
+                    // name): may be this daemon; uniqueness is
+                    // unproven.
+                    blocked = true;
+                }
             }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        if !blocked && candidates.len() == 1 {
+            svc.state = ServiceState::Running;
+            svc.main_pid = Some(candidates[0]);
+            svc.active_state = "active".into();
+            svc.sub_state = "proc-match".into();
+            matched += 1;
         }
     }
     matched
@@ -1359,7 +1938,7 @@ fn proc_pid_from_name(name: &str) -> Option<u32> {
         .filter(|p| *p != 0 && *p <= i32::MAX as u32)
 }
 
-pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
+pub fn read_proc_cmdlines() -> Vec<ProcEvidence> {
     read_proc_cmdlines_in(Path::new("/proc"))
 }
 
@@ -1374,7 +1953,9 @@ pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
 /// is `NotFound`: the process exited between listing and
 /// opening, so it is not a running duplicate. An empty cmdline
 /// is a kernel thread / zombie — proven non-evidence, skipped.
-fn read_proc_cmdlines_in(dir: &Path) -> Vec<(u32, Vec<String>)> {
+/// `exe` unreadable for permission reasons is `None` (weak
+/// evidence), not scan failure.
+fn read_proc_cmdlines_in(dir: &Path) -> Vec<ProcEvidence> {
     const MAX_ENTRIES: usize = 32_768;
     const MAX_PIDS: usize = 8192;
     const MAX_CMDLINE_BYTES: usize = 64 * 1024;
@@ -1452,35 +2033,103 @@ fn read_proc_cmdlines_in(dir: &Path) -> Vec<(u32, Vec<String>)> {
             return Vec::new();
         }
         let argv = parse_proc_cmdline(&bytes);
-        if !argv.is_empty() && !argv[0].is_empty() {
-            out.push((pid, argv));
+        if argv.is_empty() || argv[0].is_empty() {
+            continue;
         }
+        // Executable identity from the kernel, not argv[0].
+        let exe = match std::fs::read_link(e.path().join("exe")) {
+            Ok(target) => {
+                let text = target.to_string_lossy().into_owned();
+                if text.len() <= 512
+                    && !text
+                        .chars()
+                        .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+                {
+                    Some(text)
+                } else {
+                    None
+                }
+            }
+            // Exited between cmdline and exe: not evidence.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => None,
+        };
+        // Start time (stat field 22) for PID-reuse rechecks.
+        let starttime = read_bounded_small(&e.path().join("stat"), 4096).and_then(|text| {
+            // comm is parenthesised and may contain spaces/parens:
+            // fields after the last ')' start at field 3.
+            let rest = text.rsplit_once(')')?.1;
+            rest.split_whitespace()
+                .nth(19)
+                .and_then(|f| f.parse::<u64>().ok())
+        });
+        out.push(ProcEvidence {
+            pid,
+            argv,
+            exe,
+            starttime,
+        });
     }
     out
+}
+
+fn read_bounded_small(path: &Path, cap: usize) -> Option<String> {
+    use std::io::Read as _;
+    let mut f = open_nonblocking(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
 }
 
 /// Offline discovery: unit files + /proc evidence. Returns services
 /// and a source note; empty when no unit files exist.
 pub fn discover_offline() -> (Vec<Service>, String) {
-    let units = enumerate_unit_files();
+    let report = enumerate_unit_files_report_in_kinds(
+        &UNIT_DIRS.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        false,
+    );
+    let units = report.units;
     if units.is_empty() {
         return (Vec::new(), String::new());
     }
     let mut services: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
     let matched = apply_proc_evidence(&mut services, &units, &read_proc_cmdlines());
     crate::sort_services(&mut services);
-    let note = format!(
+    let mut note = format!(
         "systemctl unavailable; {} unit files on disk, state unknown except {matched} unique /proc process matches",
         units.len()
     );
+    if report.truncated {
+        note.push_str("; partial listing: unit enumeration was cut by a cap");
+    }
     (services, note)
 }
 
 pub fn unit_file_detail(id: &str) -> Option<ServiceDetail> {
-    enumerate_unit_files()
-        .iter()
-        .find(|u| u.id == id)
-        .map(UnitFile::to_detail)
+    let units = enumerate_unit_files();
+    if let Some(u) = units.iter().find(|u| u.id == id) {
+        return Some(u.to_detail());
+    }
+    // Declared/alias-link names resolve to their unit, but only
+    // when exactly one unit claims the alias.
+    let mut claimants = units.iter().filter(|u| u.aliases.iter().any(|a| a == id));
+    match (claimants.next(), claimants.next()) {
+        (Some(u), None) => Some(u.to_detail()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn proc(pid: u32, argv: Vec<String>) -> ProcEvidence {
+    ProcEvidence {
+        pid,
+        argv,
+        exe: None,
+        starttime: None,
+    }
 }
 
 #[cfg(test)]
@@ -1575,9 +2224,9 @@ mod tests {
         ];
         let mut svcs: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
         let procs = vec![
-            (100, vec!["/usr/sbin/sshd".into(), "-D".into()]),
-            (200, vec!["crond".into()]),
-            (201, vec!["crond".into()]),
+            proc(100, vec!["/usr/sbin/sshd".into(), "-D".into()]),
+            proc(200, vec!["crond".into()]),
+            proc(201, vec!["crond".into()]),
         ];
         // sshd binary claimed by two units; crond has two processes.
         assert_eq!(apply_proc_evidence(&mut svcs, &units, &procs), 0);
@@ -1744,7 +2393,11 @@ mod tests {
         );
         let mut svcs = vec![unit.to_service()];
         assert_eq!(
-            apply_proc_evidence(&mut svcs, &[unit.clone()], &[(0, vec!["daemon".into()])]),
+            apply_proc_evidence(
+                &mut svcs,
+                &[unit.clone()],
+                &[proc(0, vec!["daemon".into()])]
+            ),
             0
         );
         assert_ne!(svcs[0].state, ServiceState::Running);
@@ -1753,7 +2406,11 @@ mod tests {
         masked_unit.masked = true;
         let mut svcs = vec![masked_unit.to_service()];
         assert_eq!(
-            apply_proc_evidence(&mut svcs, &[masked_unit], &[(42, vec!["daemon".into()])]),
+            apply_proc_evidence(
+                &mut svcs,
+                &[masked_unit],
+                &[proc(42, vec!["daemon".into()])]
+            ),
             0
         );
         assert_ne!(svcs[0].state, ServiceState::Running);
@@ -1761,7 +2418,7 @@ mod tests {
         let slash = parse_unit_file("b.service", "/x/b.service", "[Service]\nExecStart=/\n");
         let mut svcs = vec![slash.to_service()];
         assert_eq!(
-            apply_proc_evidence(&mut svcs, &[slash], &[(42, vec!["/".into()])]),
+            apply_proc_evidence(&mut svcs, &[slash], &[proc(42, vec!["/".into()])]),
             0
         );
         // Oversized argv0 is not truncated into evidence; oversized
@@ -1827,30 +2484,40 @@ mod proof49_tests {
     #[test]
     fn proof49_proc_evidence_path_and_cmdline_truncation() {
         let unit = parse_unit_file("a.service", "/x", "[Service]\nExecStart=/usr/sbin/daemon\n");
-        let run = |units: &[UnitFile], procs: &[(u32, Vec<String>)]| {
+        let run = |units: &[UnitFile], procs: &[ProcEvidence]| {
             let mut svcs: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
             // Duplicate service rows would confuse the count; keep one.
             svcs.truncate(1);
             apply_proc_evidence(&mut svcs, units, procs)
         };
         // Same basename, different absolute path: not evidence.
-        assert_eq!(run(&[unit.clone()], &[(42, vec!["/tmp/daemon".into()])]), 0);
-        assert_eq!(run(&[unit.clone()], &[(42, vec!["daemon".into()])]), 1);
         assert_eq!(
-            run(&[unit.clone()], &[(42, vec!["/usr/sbin/daemon".into()])]),
+            run(&[unit.clone()], &[proc(42, vec!["/tmp/daemon".into()])]),
+            0
+        );
+        // Bare argv0 with unreadable exe is spoofable: no match.
+        assert_eq!(run(&[unit.clone()], &[proc(42, vec!["daemon".into()])]), 0);
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[proc(42, vec!["/usr/sbin/daemon".into()])]
+            ),
             1
         );
         // Duplicate identical evidence is still one process/unit.
         assert_eq!(
             run(
                 &[unit.clone(), unit.clone()],
-                &[(42, vec!["daemon".into()]), (42, vec!["daemon".into()])],
+                &[
+                    proc(42, vec!["/usr/sbin/daemon".into()]),
+                    proc(42, vec!["/usr/sbin/daemon".into()]),
+                ],
             ),
             1
         );
         // Relative ExecStart is not a systemd-runnable binary path.
         let rel = parse_unit_file("b.service", "/x", "[Service]\nExecStart=daemon\n");
-        assert_eq!(run(&[rel], &[(42, vec!["/tmp/daemon".into()])]), 0);
+        assert_eq!(run(&[rel], &[proc(42, vec!["/tmp/daemon".into()])]), 0);
         // Empty argv0 is evidence of no argv0, not a shift to argv1.
         assert_eq!(parse_proc_cmdline(b"\0/bin/evil\0"), vec!["", "/bin/evil"]);
         // A >512-byte arg is blanked, never truncated into a match.
@@ -2131,7 +2798,7 @@ mod resume_services3_tests {
 
     #[test]
     fn proc_evidence_only_service_units() {
-        let procs = vec![(42, vec!["/usr/sbin/daemon".to_string()])];
+        let procs = vec![proc(42, vec!["/usr/sbin/daemon".to_string()])];
         for id in ["a.timer", "a.socket", "a.path", "a.target", "a@.service"] {
             let unit = daemon_unit(id);
             let mut svcs = vec![unit.to_service()];
@@ -2162,14 +2829,14 @@ mod resume_services3_tests {
             vec![String::new()]
         );
         for procs in [
-            vec![(42, vec!["/usr/sbin/da\u{200b}emon".to_string()])],
+            vec![proc(42, vec!["/usr/sbin/da\u{200b}emon".to_string()])],
             vec![
-                (42, vec!["/usr/sbin/daemon".to_string()]),
-                (43, vec!["da\u{200b}emon".to_string()]),
+                proc(42, vec!["/usr/sbin/daemon".to_string()]),
+                proc(43, vec!["da\u{200b}emon".to_string()]),
             ],
             vec![
-                (42, vec!["/usr/sbin/daemon".to_string()]),
-                (43, vec!["daemon\u{1}".to_string()]),
+                proc(42, vec!["/usr/sbin/daemon".to_string()]),
+                proc(43, vec!["daemon\u{1}".to_string()]),
             ],
         ] {
             let mut svcs = vec![unit.to_service()];
@@ -2182,18 +2849,18 @@ mod resume_services3_tests {
         // A second compatible process hiding past a per-basename
         // hit cap: 1 compatible, 64 same-basename other-path,
         // then another compatible — not unique.
-        let mut procs: Vec<(u32, Vec<String>)> = vec![(1, vec!["daemon".into()])];
+        let mut procs: Vec<ProcEvidence> = vec![proc(1, vec!["daemon".into()])];
         for i in 0..64 {
-            procs.push((100 + i, vec!["/tmp/daemon".into()]));
+            procs.push(proc(100 + i, vec!["/tmp/daemon".into()]));
         }
-        procs.push((999, vec!["daemon".into()]));
+        procs.push(proc(999, vec!["daemon".into()]));
         let mut svcs = vec![unit.to_service()];
         assert_eq!(apply_proc_evidence(&mut svcs, &[unit.clone()], &procs), 0);
         // Over-cap process list: truncated uniqueness proves
         // nothing, even though the visible match looks unique.
-        let mut procs: Vec<(u32, Vec<String>)> = vec![(1, vec!["daemon".into()])];
+        let mut procs: Vec<ProcEvidence> = vec![proc(1, vec!["daemon".into()])];
         for i in 0..8192 {
-            procs.push((1000 + i, vec![format!("other{i}")]));
+            procs.push(proc(1000 + i, vec![format!("other{i}")]));
         }
         let mut svcs = vec![unit.to_service()];
         assert_eq!(apply_proc_evidence(&mut svcs, &[unit.clone()], &procs), 0);
@@ -2208,12 +2875,14 @@ mod resume_services3_tests {
             let d = base.join(pid);
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("cmdline"), cmdline).unwrap();
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink("/usr/sbin/daemon", d.join("exe"));
         };
         mk("100", b"/usr/sbin/daemon\0-n\0");
         mk("101", b""); // kernel-thread style: proven non-evidence
         let scan = read_proc_cmdlines_in(&base);
         assert_eq!(scan.len(), 1, "{scan:?}");
-        assert_eq!(scan[0].0, 100);
+        assert_eq!(scan[0].pid, 100);
         // Unreadable cmdline (a directory where the file belongs):
         // the whole scan is unproven, no evidence at all.
         std::fs::create_dir_all(base.join("102/cmdline")).unwrap();
@@ -2397,6 +3066,7 @@ mod services4_resume1_tests {
         let _ = std::fs::remove_dir_all(&base);
         let deep = base.join("a/b/c");
         std::fs::create_dir_all(&deep).unwrap();
+        let is_masked_link = |p: &Path| matches!(read_unit_file_bounded(p), UnitRead::Masked);
         let link = |dir: &Path, name: &str, target: &str| {
             let p = dir.join(name);
             std::os::unix::fs::symlink(target, &p).unwrap();
@@ -2437,5 +3107,196 @@ mod services4_resume1_tests {
             assert!(read_proc_cmdlines_in(&base).is_empty());
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-services5-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn proc_exe(pid: u32, argv0: &str, exe: Option<&str>) -> ProcEvidence {
+        ProcEvidence {
+            pid,
+            argv: vec![argv0.to_string()],
+            exe: exe.map(str::to_string),
+            starttime: Some(1),
+        }
+    }
+
+    #[test]
+    fn redaction_bare_userinfo_new_keys_homoglyph_and_huge() {
+        for exec in [
+            "/bin/app user:hunter2@db.example",
+            "/bin/app --oauth2-bearer hunter2",
+            "/bin/app jwt=hunter2",
+            "/bin/app private=hunter2",
+            "/bin/app signature=hunter2",
+            "/bin/app p\u{0430}ssword=hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        let huge = format!("/bin/app {}", "pin=a;".repeat(43_000));
+        let out = redact_exec(&huge);
+        assert!(out.chars().count() <= 512, "{}", out.chars().count());
+    }
+
+    #[test]
+    fn parser_incomplete_type_user_and_exec_tracking() {
+        let u = parse_unit_file(
+            "app.service",
+            "/x",
+            "[Service]\nType=banana\nUser=bad user!\nExecStart=@/usr/sbin/daemon custom-name -n\n",
+        );
+        assert!(u.incomplete);
+        assert_eq!(u.service_type, "");
+        assert_eq!(u.exec_argv0, "custom-name");
+        assert_eq!(u.exec_binaries, ["/usr/sbin/daemon"]);
+
+        let one = parse_unit_file(
+            "one.service",
+            "/x",
+            "[Service]\nType=oneshot\nExecStart=/usr/bin/first\nExecStart=/usr/bin/second\n",
+        );
+        assert_eq!(one.exec_binaries, ["/usr/bin/first", "/usr/bin/second"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumeration_dropins_wants_alias_and_mask_chain() {
+        let base = temp_dir("enum");
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(high.join("app.service.d")).unwrap();
+        std::fs::create_dir_all(low.join("app.service.d")).unwrap();
+        std::fs::create_dir_all(high.join("multi-user.target.wants")).unwrap();
+        std::fs::create_dir_all(high.join("random.service.wants")).unwrap();
+        std::fs::write(
+            low.join("app.service"),
+            "[Service]\nExecStart=/usr/bin/vendor\n[Install]\nWantedBy=multi-user.target\nAlias=app-alias.service\n",
+        )
+        .unwrap();
+        std::fs::write(
+            low.join("app.service.d/10-override.conf"),
+            "[Service]\nExecStart=\nExecStart=/usr/bin/low-override\n",
+        )
+        .unwrap();
+        std::fs::write(
+            high.join("app.service.d/10-override.conf"),
+            "[Service]\nExecStart=\nExecStart=/usr/bin/high-override\n",
+        )
+        .unwrap();
+        std::fs::write(
+            low.join("masked.service"),
+            "[Service]\nExecStart=/usr/bin/masked\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("masked.service", high.join("chain.service")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", high.join("masked.service")).unwrap();
+        std::os::unix::fs::symlink(
+            "../app.service",
+            high.join("multi-user.target.wants/app-alias.service"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../app.service",
+            high.join("random.service.wants/app.service"),
+        )
+        .unwrap();
+
+        let report = enumerate_unit_files_report_in_kinds(&[high, low], false);
+        assert!(!report.truncated);
+        let app = report.units.iter().find(|u| u.id == "app.service").unwrap();
+        assert_eq!(app.exec_binaries, ["/usr/bin/high-override"]);
+        assert!(
+            app.enabled_link,
+            "alias enablement link enables the real unit"
+        );
+        assert!(app.aliases.iter().any(|a| a == "app-alias.service"));
+        let masked = report
+            .units
+            .iter()
+            .find(|u| u.id == "masked.service")
+            .unwrap();
+        assert!(masked.masked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proc_exe_spoof_ambiguity_custom_and_oneshot() {
+        let unit = parse_unit_file(
+            "daemon.service",
+            "/x",
+            "[Service]\nExecStart=/usr/sbin/daemon -n\n",
+        );
+        let run = |units: &[UnitFile], procs: &[ProcEvidence]| {
+            let mut svcs: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
+            apply_proc_evidence(&mut svcs, units, procs)
+        };
+        // Spoofed argv0, proven different exe: no match, no block
+        // for a genuine exact-path process beside it.
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[
+                    proc_exe(10, "/usr/sbin/daemon", Some("/bin/sleep")),
+                    proc_exe(11, "/usr/sbin/daemon", None),
+                ],
+            ),
+            1
+        );
+        // Same basename, exe unreadable, argv0 not exact: blocks.
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[
+                    proc_exe(11, "/usr/sbin/daemon", None),
+                    proc_exe(12, "./daemon", None),
+                ],
+            ),
+            0
+        );
+        // Exe-verified merged-usr path counts.
+        assert_eq!(
+            run(
+                &[unit.clone()],
+                &[proc_exe(13, "daemon", Some("/sbin/daemon"))],
+            ),
+            1
+        );
+
+        let custom = parse_unit_file(
+            "custom.service",
+            "/x",
+            "[Service]\nExecStart=@/usr/sbin/daemon custom-name\n",
+        );
+        assert_eq!(run(&[custom], &[proc_exe(14, "custom-name", None)]), 1);
+
+        let one = parse_unit_file(
+            "one.service",
+            "/x",
+            "[Service]\nType=oneshot\nExecStart=/usr/bin/first\nExecStart=/usr/bin/second\n",
+        );
+        let other = parse_unit_file(
+            "other.service",
+            "/x",
+            "[Service]\nExecStart=/usr/bin/first\n",
+        );
+        // First oneshot binary is claimed by another unit too.
+        assert_eq!(
+            run(
+                &[one, other],
+                &[proc_exe(15, "/usr/bin/second", Some("/usr/bin/second"))],
+            ),
+            0
+        );
     }
 }
