@@ -1417,8 +1417,15 @@ impl Document {
         let mut changed = 0usize;
         let mut net: i64 = 0;
         for (range, m) in &matches {
+            // Charge the replacement scan itself, not just
+            // expanded output (proof30): tokens expanding
+            // to nothing rescanned per match at zero charge.
+            total = total.saturating_add(replacement.len());
+            if total > 16 * 1_048_576 {
+                return Err("replacement expansion over 16 MiB in total".into());
+            }
             let expanded = self.expand_replacement(replacement, *range, m, &re, &chars)?;
-            total += expanded.len();
+            total = total.saturating_add(expanded.len());
             if total > 16 * 1_048_576 {
                 return Err("replacement expansion over 16 MiB in total".into());
             }

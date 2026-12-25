@@ -260,6 +260,12 @@ pub fn expand(body: &str, ctx: &SnippetContext) -> Expanded {
     // expansion (restored after, for re-entrant callers).
     let saved_work = TRANSFORM_WORK.with(|w| w.replace(0));
     collect_placeholder_values(body, ctx, &mut values, 0);
+    // Collection gets its own transform budget (proof30:
+    // internal re-expansion charged the same budget as
+    // the visible expansion, so one transform was kept
+    // literal after being charged three times). Total
+    // work stays bounded by two budgets.
+    TRANSFORM_WORK.with(|w| w.set(0));
     let mut expanded = expand_inner(body, ctx, &values, 0);
     TRANSFORM_WORK.with(|w| w.set(saved_work));
     extend_warnings(&mut warnings, expanded.warnings);
@@ -650,29 +656,41 @@ fn collect_placeholder_values(
         for (index, _, _) in &raw {
             values.push((*index, String::new()));
         }
-        // Bounded passes: total re-expansion work stays
-        // proportional to the tabstop cap, and the collected
-        // values keep the old total-bytes room rule.
-        let max_passes = (8192 / raw.len().max(1)).clamp(1, 64);
-        for _ in 0..max_passes {
-            if values.iter().map(|(_, v)| v.len()).sum::<usize>() >= MAX_EXPANDED_BYTES {
-                break;
-            }
+        // Iterate to a fixpoint under a total re-expansion
+        // work budget (proof30: a fixed 64-pass cap left
+        // longer forward-reference chains silently half
+        // expanded; charging each expansion's input+output
+        // bounds hostile chains instead). Retained values
+        // are truncated to the aggregate room as they are
+        // stored, not just checked between passes.
+        let mut work = 0usize;
+        loop {
             let mut changed = false;
+            let mut retained: usize = values.iter().map(|(_, v)| v.len()).sum();
             for (index, default, is_choice) in &raw {
                 let value = if *is_choice {
                     default.clone()
                 } else {
                     expand_inner(default, ctx, values, 1).text
                 };
+                work = work
+                    .saturating_add(default.len())
+                    .saturating_add(value.len());
                 if let Some(slot) = values.iter_mut().find(|(n, _)| n == index) {
+                    let room =
+                        MAX_EXPANDED_BYTES.saturating_sub(retained.saturating_sub(slot.1.len()));
+                    let value = truncate_bytes(&value, room).to_string();
                     if slot.1 != value {
+                        retained = retained - slot.1.len() + value.len();
                         slot.1 = value;
                         changed = true;
                     }
                 }
+                if work > 16 * 1_048_576 {
+                    break;
+                }
             }
-            if !changed {
+            if !changed || work > 16 * 1_048_576 {
                 break;
             }
         }

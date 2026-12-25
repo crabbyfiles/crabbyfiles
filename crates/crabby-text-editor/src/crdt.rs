@@ -876,6 +876,49 @@ impl Crdt {
     /// Elements whose anchor we still lack after the pass stay
     /// buffered via the pending path.
     pub fn merge_state(&mut self, other: &Crdt) -> usize {
+        // Restore GC'd tombstone anchors the source still
+        // holds (proof30): locally the insert reads as
+        // Duplicate (frontier) and live children anchored
+        // on it were refused as seen-but-absent, losing
+        // their text on every re-merge. Only tombstones
+        // whose deleter we have also seen are restored —
+        // a source that has not seen the delete holds the
+        // element live, and restoring that would resurrect
+        // deleted text; its children stay refused until
+        // the source learns the delete and re-merges.
+        let mut restored_any = false;
+        for el in other.elements.values() {
+            let Some(deleter) = el.deleted_by else {
+                continue;
+            };
+            if self.elements.contains_key(&el.id)
+                || !self.is_seen(el.id)
+                || !self.is_seen(deleter)
+                || self.elements.len() >= MAX_ELEMENTS
+            {
+                continue;
+            }
+            if el.id.actor != self.actor
+                && !self.vector.contains_key(&el.id.actor)
+                && self.vector.len() + usize::from(!self.vector.contains_key(&self.actor))
+                    >= MAX_ACTORS
+            {
+                continue;
+            }
+            self.vector.entry(el.id.actor).or_insert(0);
+            self.elements.insert(el.id, el.clone());
+            self.children
+                .entry(el.after)
+                .or_default()
+                .insert(Reverse((el.ts, el.id.actor, el.id.seq)), el.id);
+            self.delete_targets.insert(deleter, el.id);
+            restored_any = true;
+        }
+        if restored_any {
+            // Local pending ops anchored on a restored
+            // tombstone can land now.
+            self.drain_pending(None);
+        }
         let mut ops: Vec<Op> = Vec::new();
         for el in other.elements.values() {
             ops.push(Op::Insert {

@@ -460,11 +460,24 @@ impl PieceTable {
                 .sum();
             self.add.len().saturating_sub(live_add) > 2 * 1024 * 1024
         };
-        if self.pieces.len() <= MAX_PIECES && !add_bloat {
+        // Original-buffer reclaim (proof30): the bloat
+        // guard covered only the add buffer, so deleting
+        // nearly all of a large original pinned it whole
+        // behind a tiny document indefinitely.
+        let original_bloat = self.original.len() > 2 * 1024 * 1024 && {
+            let live_original: usize = self
+                .pieces
+                .iter()
+                .filter(|p| p.source == Source::Original)
+                .map(|p| p.len)
+                .sum();
+            self.original.len().saturating_sub(live_original) > 2 * 1024 * 1024
+        };
+        if self.pieces.len() <= MAX_PIECES && !add_bloat && !original_bloat {
             return;
         }
         self.compact();
-        if self.pieces.len() > MAX_PIECES || add_bloat {
+        if self.pieces.len() > MAX_PIECES || add_bloat || original_bloat {
             self.original = self.to_text();
             self.add.clear();
             self.add.shrink_to_fit();

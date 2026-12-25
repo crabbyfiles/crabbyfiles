@@ -990,6 +990,14 @@ impl Regex {
                 }
             }
         }
+        // Charge replacement *scan* work, not just output
+        // (proof30): tokens expanding to nothing ($9 with
+        // no groups) rescanned the replacement per match
+        // uncharged — matches x replacement length was
+        // unbounded. Refuse whole, like the caps above.
+        if matches.len().saturating_mul(replacement.len()) > 16 * 1_048_576 {
+            return text.to_string();
+        }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         for m in &matches {
@@ -1039,16 +1047,25 @@ impl Regex {
                 }
                 Some('{') => {
                     chars.next();
+                    // Cap the collected name (proof30): an
+                    // unbounded ${...} allocated per match.
                     let mut name = String::new();
+                    let mut overlong = false;
                     for nc in chars.by_ref() {
                         if nc == '}' {
                             break;
                         }
-                        name.push(nc);
+                        if name.len() < 128 {
+                            name.push(nc);
+                        } else {
+                            overlong = true;
+                        }
                     }
-                    if let Some(idx) = self.group_index(&name) {
-                        if let Some(s) = m.group(text, idx) {
-                            out.push_str(s);
+                    if !overlong {
+                        if let Some(idx) = self.group_index(&name) {
+                            if let Some(s) = m.group(text, idx) {
+                                out.push_str(s);
+                            }
                         }
                     }
                 }

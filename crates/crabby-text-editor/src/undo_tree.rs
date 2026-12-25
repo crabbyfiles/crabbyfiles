@@ -636,6 +636,24 @@ impl UndoTree {
                 }
             }
         }
+        // Carry preferred_child across the rebuild
+        // (proof30: first-child rebuild silently changed
+        // redo's fork off the current branch). Follow the
+        // old preferred chain through squashed nodes to
+        // the kept descendant it led to.
+        for &old_id in &kept {
+            let mut cursor = self.nodes[old_id].preferred_child;
+            while let Some(id) = cursor {
+                if keep[id] {
+                    let new_parent = remap[old_id];
+                    if new_nodes[new_parent].children.contains(&remap[id]) {
+                        new_nodes[new_parent].preferred_child = Some(remap[id]);
+                    }
+                    break;
+                }
+                cursor = self.nodes[id].preferred_child;
+            }
+        }
         // Depths via BFS from root (parents always precede children
         // because kept ids are in original creation order).
         for i in 1..new_nodes.len() {
@@ -729,9 +747,14 @@ impl UndoTree {
                     .filter(|c| !removed[**c])
                     .map(|c| remap[*c])
                     .collect(),
+                // Fall back to the last surviving child
+                // (proof30: pruning the preferred child left
+                // preferred=None and redo falsely reported
+                // nothing despite a surviving sibling).
                 preferred_child: old
                     .preferred_child
                     .filter(|c| !removed[*c])
+                    .or_else(|| old.children.iter().rev().find(|c| !removed[**c]).copied())
                     .map(|c| remap[c]),
                 label: old.label.clone(),
                 timestamp: old.timestamp,
