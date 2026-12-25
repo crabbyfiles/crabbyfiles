@@ -1464,6 +1464,34 @@ impl NetworkSettings {
         if saw_vpn {
             cfg.vpn_profiles = vpns.into_values().collect();
         }
+        // Duplicate identities are ambiguous (proof31):
+        // normalize() would silently drop one definition
+        // (possibly the stronger security/endpoint), so
+        // record an issue before it dedupes.
+        {
+            let mut ssids: Vec<&str> = Vec::new();
+            for w in &cfg.saved_wifi {
+                if ssids.contains(&w.ssid.as_str()) {
+                    issues.push(ValidationError::new(
+                        "wifi.saved",
+                        &format!("duplicate saved network {:?}", w.ssid),
+                    ));
+                } else {
+                    ssids.push(w.ssid.as_str());
+                }
+            }
+            let mut ids: Vec<&str> = Vec::new();
+            for v in &cfg.vpn_profiles {
+                if ids.contains(&v.id.as_str()) {
+                    issues.push(ValidationError::new(
+                        "vpn.profile",
+                        &format!("duplicate VPN profile {:?}", v.id),
+                    ));
+                } else {
+                    ids.push(v.id.as_str());
+                }
+            }
+        }
         cfg.normalize();
         issues.extend(cfg.validate());
         (cfg, issues)
@@ -3882,17 +3910,25 @@ pub fn parse_iw_scan(stdout: &str) -> Vec<WifiNetwork> {
         if let Some(v) = t.strip_prefix("SSID:") {
             n.ssid = v.trim().to_string();
         } else if let Some(v) = t.strip_prefix("signal:") {
+            // Non-finite/implausible dBm is unknown (proof31):
+            // NaN cast to 0 and inf to i32::MAX, both sorting
+            // as the strongest network.
             n.signal_dbm = v
                 .split_whitespace()
                 .next()
                 .and_then(|x| x.parse::<f32>().ok())
+                .filter(|x| x.is_finite() && (-127.0..=0.0).contains(x))
                 .map(|x| x.round() as i32);
         } else if let Some(v) = t.strip_prefix("freq:") {
             if let Ok(freq) = v.trim().parse::<u32>() {
                 n.band = band_from_freq_mhz(freq);
             }
         } else if t.starts_with("DS Parameter set: channel") {
-            n.channel = t.rsplit(' ').next().and_then(|x| x.parse().ok());
+            n.channel = t
+                .rsplit(' ')
+                .next()
+                .and_then(|x| x.parse::<u16>().ok())
+                .filter(|c| (1..=233).contains(c));
         } else if t.starts_with("capability:") {
             privacy = t.contains("Privacy");
         } else if t.starts_with("RSN:") {
@@ -5988,5 +6024,40 @@ mod proof24_tests {
                 out.message
             );
         }
+    }
+
+    #[test]
+    fn proof31_iw_scan_nonfinite_signal_and_bad_channel_not_strongest() {
+        let out = "BSS aa:bb:cc:dd:ee:ff(on wlan0)\n\tsignal: NaN dBm\n\tDS Parameter set: channel 99999\n\tSSID: Evil\n\
+                   BSS 11:22:33:44:55:66(on wlan0)\n\tsignal: inf dBm\n\tDS Parameter set: channel 0\n\tSSID: Evil2\n\
+                   BSS 22:33:44:55:66:77(on wlan0)\n\tsignal: -60.00 dBm\n\tDS Parameter set: channel 6\n\tSSID: Real\n";
+        let nets = parse_iw_scan(out);
+        let evil = nets.iter().find(|n| n.ssid == "Evil").expect("evil listed");
+        assert_eq!(evil.signal_dbm, None, "NaN signal became 0 dBm (strongest)");
+        assert_eq!(evil.channel, None, "channel 99999 retained");
+        let evil2 = nets
+            .iter()
+            .find(|n| n.ssid == "Evil2")
+            .expect("evil2 listed");
+        assert_eq!(evil2.signal_dbm, None, "inf signal became i32::MAX");
+        assert_eq!(evil2.channel, None, "channel 0 retained");
+        assert_eq!(
+            nets[0].ssid, "Real",
+            "hostile entries sorted ahead of a real network"
+        );
+    }
+
+    #[test]
+    fn proof31_network_duplicate_wifi_and_vpn_identities_refused() {
+        let wifi = "[network]\nsaved_wifi.0.ssid = \"Home\"\nsaved_wifi.0.security = \"open\"\nsaved_wifi.1.ssid = \"Home\"\nsaved_wifi.1.security = \"wpa3\"\n";
+        assert!(
+            NetworkSettings::parse(wifi).is_err(),
+            "duplicate SSID silently dropped the wpa3 definition"
+        );
+        let vpn = "[vpn]\nprofile.0.id = \"work\"\nprofile.0.name = \"Work\"\nprofile.0.kind = \"wireguard\"\nprofile.0.endpoint = \"a.example.com\"\nprofile.1.id = \"work\"\nprofile.1.name = \"Work2\"\nprofile.1.kind = \"wireguard\"\nprofile.1.endpoint = \"evil.example.com\"\n";
+        assert!(
+            NetworkSettings::parse(vpn).is_err(),
+            "duplicate VPN id silently dropped an endpoint"
+        );
     }
 }

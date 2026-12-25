@@ -182,10 +182,15 @@ pub fn parse_cpu_model(text: &str) -> Option<String> {
 }
 
 pub fn parse_cpu_cores(text: &str) -> usize {
+    // Only canonical `processor : <index>` lines count
+    // (proof31): a garbage value is not a core.
     text.lines()
         .filter(|l| {
-            l.split_once(':')
-                .is_some_and(|(k, _)| k.trim() == "processor")
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim() == "processor"
+                    && !v.trim().is_empty()
+                    && v.trim().bytes().all(|b| b.is_ascii_digit())
+            })
         })
         .count()
 }
@@ -199,16 +204,38 @@ pub fn parse_meminfo(text: &str) -> (u64, u64) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     };
-    (get("MemTotal:"), get("MemAvailable:"))
+    let (total, avail) = (get("MemTotal:"), get("MemAvailable:"));
+    // Available > total is contradictory (proof31): the
+    // pair is unknown, not a ready reading.
+    if avail > total {
+        (0, 0)
+    } else {
+        (total, avail)
+    }
 }
 
 /// First field of `/proc/uptime`, whole seconds.
 pub fn parse_uptime_secs(text: &str) -> u64 {
-    text.split_whitespace()
-        .next()
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|v| if v > 0.0 { v as u64 } else { 0 })
-        .unwrap_or(0)
+    // Canonical /proc decimal only (proof31): inf/huge
+    // saturated to u64::MAX instead of reading unknown.
+    let Some(first) = text.split_whitespace().next() else {
+        return 0;
+    };
+    let (whole, frac) = match first.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (first, None),
+    };
+    let plain = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && !(whole.len() > 1 && whole.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !plain {
+        return 0;
+    }
+    match first.parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=100.0 * 365.25 * 86_400.0).contains(&v) => v as u64,
+        _ => 0,
+    }
 }
 
 pub fn human_kib(kb: u64) -> String {
@@ -4290,5 +4317,25 @@ mod proof28_tests {
         assert_eq!(os["ID"], "debian", "duplicate spoofed distro id");
         assert_eq!(os["PRETTY_NAME"], "Debian", "duplicate spoofed distro name");
         assert_eq!(os["VERSION_ID"], "13", "duplicate spoofed distro version");
+    }
+
+    #[test]
+    fn proof31_system_update_uptime_and_meminfo_hostile_not_ready() {
+        assert_eq!(
+            parse_uptime_secs("inf 1.0"),
+            0,
+            "inf uptime saturated to MAX"
+        );
+        assert_eq!(parse_uptime_secs("1e30 1.0"), 0, "absurd uptime saturated");
+        let (total, avail) = parse_meminfo("MemTotal:       1000 kB\nMemAvailable:   999999 kB\n");
+        assert!(
+            avail <= total,
+            "available > total accepted: total={total} avail={avail}"
+        );
+        assert_eq!(
+            parse_cpu_cores("processor\t: banana\nprocessor\t: 0\n"),
+            1,
+            "garbage processor line counted as a core"
+        );
     }
 }

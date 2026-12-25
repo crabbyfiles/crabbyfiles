@@ -697,15 +697,18 @@ pub fn shift_month(year: i64, month: u32, delta: i32) -> (i64, u32) {
 /// Parse the aggregate `cpu` line of /proc/stat -> (total, idle).
 pub fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
-    let vals: Vec<u64> = line[4..]
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
+    // Every field must parse (proof31): dropping a garbage
+    // field shifts the idle index, and counter sums are
+    // checked so hostile values cannot wrap/panic.
+    let mut vals: Vec<u64> = Vec::new();
+    for v in line[4..].split_whitespace() {
+        vals.push(v.parse().ok()?);
+    }
     if vals.len() < 5 {
         return None;
     }
-    let total: u64 = vals.iter().sum();
-    let idle = vals[3] + vals[4]; // idle + iowait
+    let total: u64 = vals.iter().try_fold(0u64, |acc, v| acc.checked_add(*v))?;
+    let idle = vals[3].checked_add(vals[4])?; // idle + iowait
     Some((total, idle))
 }
 
@@ -719,11 +722,25 @@ pub fn cpu_pct(prev: (u64, u64), cur: (u64, u64)) -> f32 {
 }
 
 pub fn parse_uptime_secs(text: &str) -> Option<u64> {
-    text.split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()
-        .map(|v| v as u64)
+    // Canonical /proc decimal only (proof31, mirroring
+    // settings::parse_uptime): inf saturated to u64::MAX,
+    // NaN/negative read as 0, huge values saturated.
+    let first = text.split_whitespace().next()?;
+    let (whole, frac) = match first.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (first, None),
+    };
+    let plain = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && !(whole.len() > 1 && whole.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !plain {
+        return None;
+    }
+    match first.parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=100.0 * 365.25 * 86_400.0).contains(&v) => Some(v as u64),
+        _ => None,
+    }
 }
 
 pub fn format_uptime(secs: u64) -> String {
@@ -740,7 +757,8 @@ pub fn format_uptime(secs: u64) -> String {
 /// Battery from /sys/class/power_supply contents already read:
 /// (capacity %, charging). `None` capacity = no battery.
 pub fn battery_label(capacity: Option<u8>, status: &str) -> Option<String> {
-    let pct = capacity?;
+    // Over-100% is corrupt, not a reading (proof31).
+    let pct = capacity.filter(|p| *p <= 100)?;
     Some(match status.trim() {
         "Charging" => format!("{pct}% charging"),
         "Full" => format!("{pct}% full"),
@@ -1014,5 +1032,55 @@ mod proof12_tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proof31_desktop_uptime_nonfinite_negative_huge_not_ready() {
+        assert_eq!(
+            parse_uptime_secs("inf 1.0"),
+            None,
+            "inf uptime saturated to MAX"
+        );
+        assert_eq!(parse_uptime_secs("NaN 1.0"), None, "NaN uptime read as 0");
+        assert_eq!(
+            parse_uptime_secs("-5 1.0"),
+            None,
+            "negative uptime read as 0"
+        );
+        assert_eq!(
+            parse_uptime_secs("1e30 1.0"),
+            None,
+            "absurd uptime saturated"
+        );
+        assert_eq!(parse_uptime_secs("90061.5 123.4"), Some(90061));
+    }
+
+    #[test]
+    fn proof31_proc_stat_garbage_field_and_overflow_not_ready() {
+        assert_eq!(
+            parse_proc_stat_cpu("cpu  100 garbage 100 800 100 0 0 0\n"),
+            None,
+            "garbage field dropped, shifting idle index"
+        );
+        assert_eq!(
+            parse_proc_stat_cpu(&format!("cpu  {} {} 0 0 0\n", u64::MAX, u64::MAX)),
+            None,
+            "overflowing counters wrapped/panicked"
+        );
+        assert!(parse_proc_stat_cpu("cpu  100 0 100 800 100 0 0 0\n").is_some());
+    }
+
+    #[test]
+    fn proof31_battery_label_over_100_not_ready() {
+        assert_eq!(
+            battery_label(Some(255), "Charging"),
+            None,
+            "255% battery shown"
+        );
+        assert_eq!(battery_label(Some(101), "Full"), None, "101% battery shown");
+        assert_eq!(
+            battery_label(Some(100), "Full").as_deref(),
+            Some("100% full")
+        );
     }
 }

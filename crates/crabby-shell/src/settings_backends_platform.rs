@@ -888,12 +888,12 @@ pub fn read_radio_state_for(
 /// `pmset -g batt`:
 /// `Now drawing from 'AC Power'\n -InternalBattery-0 (id=...) 87%; charging; 1:23 remaining present: true`
 pub fn parse_pmset_batt(text: &str) -> Option<BatteryDetail> {
-    let ac_online = if text.contains("AC Power") {
-        Some(true)
-    } else if text.contains("Battery Power") {
-        Some(false)
-    } else {
-        None
+    // Contradictory source phrases are unknown (proof31),
+    // never resolved in favour of AC.
+    let ac_online = match (text.contains("AC Power"), text.contains("Battery Power")) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
     };
     for line in text.lines() {
         let l = line.trim().trim_start_matches('-');
@@ -912,6 +912,10 @@ pub fn parse_pmset_batt(text: &str) -> Option<BatteryDetail> {
         }
         let pct: i64 = token.parse().ok()?;
         if !(0..=100).contains(&pct) {
+            return None;
+        }
+        // An absent battery is not a reading (proof31).
+        if l.contains("present: false") {
             return None;
         }
         let name = l
@@ -942,16 +946,25 @@ pub fn parse_pmset_batt(text: &str) -> Option<BatteryDetail> {
 /// 7 charging+high, 8 charging+low, 9 charging+critical.
 pub fn parse_win_battery(text: &str) -> Option<BatteryDetail> {
     let line = text.lines().find(|l| l.contains('|'))?;
-    let mut f = line.split('|');
-    let name = f.next()?.trim().to_string();
-    let pct: i64 = f.next()?.trim().parse().ok()?;
-    let code: i64 = f.next()?.trim().parse().unwrap_or(0);
+    // Exactly Name|pct|code, canonical pct, known code
+    // (proof31): out-of-range is refused, never clamped
+    // into a plausible reading.
+    let f: Vec<&str> = line.split('|').collect();
+    if f.len() != 3 {
+        return None;
+    }
+    let name = f[0].trim().to_string();
+    let pct: i64 = f[1].trim().parse().ok()?;
+    if !(0..=100).contains(&pct) {
+        return None;
+    }
+    let code: i64 = f[2].trim().parse().ok()?;
     let (status, ac) = match code {
         1 => ("Discharging", Some(false)),
         2 => ("AC power", Some(true)),
         3 => ("Fully charged", Some(true)),
         6..=9 => ("Charging", Some(true)),
-        _ => ("Unknown", None),
+        _ => return None,
     };
     Some(BatteryDetail {
         name: if name.is_empty() {
@@ -959,7 +972,7 @@ pub fn parse_win_battery(text: &str) -> Option<BatteryDetail> {
         } else {
             name
         },
-        pct: Some(pct.clamp(0, 100) as u8),
+        pct: Some(pct as u8),
         status: status.into(),
         health_pct: None,
         cycle_count: None,
@@ -2728,5 +2741,41 @@ mod proof24_tests {
             batt.is_none() || batt.as_ref().unwrap().pct != Some(5),
             "87.5% read as 5%: {batt:?}"
         );
+    }
+
+    #[test]
+    fn proof31_pmset_absent_or_contradictory_battery_not_ready() {
+        let absent = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t87%; charging; 1:23 remaining present: false\n";
+        assert!(
+            parse_pmset_batt(absent).is_none(),
+            "present: false battery reported ready"
+        );
+        let contra = "Now drawing from 'AC Power' / 'Battery Power'\n -InternalBattery-0 (id=1)\t87%; discharging; 1:23 remaining present: true\n";
+        let batt = parse_pmset_batt(contra).expect("battery line parses");
+        assert_eq!(
+            batt.ac_online, None,
+            "contradictory power source resolved to AC"
+        );
+    }
+
+    #[test]
+    fn proof31_win_battery_out_of_range_or_malformed_not_clamped_ready() {
+        assert!(
+            parse_win_battery("DELL|250|garbage|extra").is_none(),
+            "250% clamped to ready"
+        );
+        assert!(
+            parse_win_battery("DELL|-5|6").is_none(),
+            "-5% clamped to ready"
+        );
+        assert!(
+            parse_win_battery("DELL|64|6|extra").is_none(),
+            "extra field ignored"
+        );
+        assert!(
+            parse_win_battery("DELL|64|99").is_none(),
+            "unknown status code still ready"
+        );
+        assert_eq!(parse_win_battery("DELL|64|6").unwrap().pct, Some(64));
     }
 }

@@ -2853,17 +2853,32 @@ pub fn parse_wpctl_status(text: &str) -> Vec<VolumeReading> {
         let rest = trimmed[dot + 2..].trim();
         let (name, volume, muted) = match rest.split_once("[vol:") {
             Some((name, vol_part)) => {
-                let vol_text = vol_part.trim().trim_end_matches(']');
-                let muted = vol_text.contains("MUTED");
-                let number: String = vol_text
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
+                // Exact shape only (proof31): UNMUTED is not
+                // muted, and an over-range/malformed volume
+                // is unknown, never clamped to plausible.
+                let vol_text = vol_part.trim().trim_end_matches(']').trim();
+                let (number, muted) = match vol_text.split_once(char::is_whitespace) {
+                    Some((n, rest)) => (n, Some(rest.trim() == "MUTED")),
+                    None => (vol_text, Some(false)),
+                };
+                let muted = match muted {
+                    Some(true) => Some(true),
+                    Some(false)
+                        if vol_text == number
+                            || vol_text
+                                .split_once(char::is_whitespace)
+                                .is_some_and(|(_, r)| r.trim() == "UNMUTED") =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                };
                 let volume = number
                     .parse::<f64>()
                     .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.5).contains(v))
                     .map(|v| Volume::new((v * 100.0).round() as u16));
-                (name.trim().to_string(), volume, Some(muted))
+                (name.trim().to_string(), volume, muted)
             }
             None => (rest.to_string(), None, None),
         };
@@ -7336,5 +7351,24 @@ mod proof26_tests {
             SoundSettings::from_config_text(dup_app).is_err(),
             "duplicate mic app across indices flipped deny to allow"
         );
+    }
+
+    #[test]
+    fn proof31_wpctl_status_unmuted_and_huge_volume_not_ready() {
+        let readings = parse_wpctl_status(
+            "Audio\n \u{251c}\u{2500} Sinks:\n \u{2502}  *   51. Evil [vol: 999.99 UNMUTED]\n \u{2502}      52. Real [vol: 0.60]\n",
+        );
+        let evil = readings
+            .iter()
+            .find(|r| r.name == "Evil")
+            .expect("evil listed");
+        assert_ne!(evil.muted, Some(true), "UNMUTED read as muted");
+        assert_eq!(evil.volume, None, "999.99 clamped to a plausible 150%");
+        let real = readings
+            .iter()
+            .find(|r| r.name == "Real")
+            .expect("real listed");
+        assert_eq!(real.volume, Some(Volume::new(60)));
+        assert_eq!(real.muted, Some(false));
     }
 }

@@ -1930,7 +1930,13 @@ pub fn valid_username_strict(s: &str) -> bool {
 /// Parse `passwd -S <user>`: `user P 01/01/2026 0 99999 7 -1`
 /// (P = password set, L = locked, NP = no password).
 pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
-    match stdout.split_whitespace().nth(1)? {
+    // Complete shape only (proof31): a truncated line or a
+    // garbage username is not a definite status.
+    let f: Vec<&str> = stdout.split_whitespace().collect();
+    if f.len() != 7 || !valid_username_strict(f[0]) {
+        return None;
+    }
+    match f[1] {
         "P" => Some("password set (PAM)"),
         "L" => Some("password locked"),
         "NP" => Some("no password set"),
@@ -1940,13 +1946,27 @@ pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
 
 /// Parse `fprintd-list <user>` enrolled finger lines.
 pub fn parse_fprintd_list(stdout: &str) -> Vec<String> {
+    // Canonical finger identifiers only (proof31): the
+    // "has no fingers enrolled" sentence is not a finger.
+    const FINGERS: [&str; 10] = [
+        "left-thumb",
+        "left-index-finger",
+        "left-middle-finger",
+        "left-ring-finger",
+        "left-little-finger",
+        "right-thumb",
+        "right-index-finger",
+        "right-middle-finger",
+        "right-ring-finger",
+        "right-little-finger",
+    ];
     stdout
         .lines()
         .filter_map(|l| {
             let t = l.trim().trim_start_matches('-').trim();
             // "- #0: right-index-finger" or a bare finger name.
             let finger = t.rsplit(':').next()?.trim();
-            (finger.contains("finger") || finger.contains("thumb")).then(|| finger.to_string())
+            FINGERS.contains(&finger).then(|| finger.to_string())
         })
         .take(10)
         .collect()
@@ -2932,5 +2952,37 @@ mod proof26_tests {
         let reloaded = AccountsSettings::parse(&s.to_text());
         assert_eq!(reloaded.email_accounts.len(), 1);
         assert_eq!(reloaded.email_accounts[0].address, "a@example.com");
+    }
+
+    #[test]
+    fn proof31_passwd_status_truncated_or_garbage_user_not_set() {
+        assert_eq!(
+            parse_passwd_status("ros P"),
+            None,
+            "truncated passwd -S read as set"
+        );
+        assert_eq!(
+            parse_passwd_status("../../etc P 01/01/2026 0 99999 7 -1"),
+            None,
+            "garbage username read as set"
+        );
+        assert_eq!(
+            parse_passwd_status("ros P 01/01/2026 0 99999 7 -1 extra"),
+            None,
+            "extra field ignored"
+        );
+        assert!(parse_passwd_status("ros P 01/01/2026 0 99999 7 -1").is_some());
+    }
+
+    #[test]
+    fn proof31_fprintd_no_fingers_sentence_not_enrolled() {
+        assert!(
+            parse_fprintd_list("User ros has no fingers enrolled.\n").is_empty(),
+            "no-fingers sentence reported as an enrolled finger"
+        );
+        assert!(
+            parse_fprintd_list("found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nFingerprints for user ros on Synaptics:\n - #0: right-index-finger\n")
+                == vec!["right-index-finger".to_string()]
+        );
     }
 }
