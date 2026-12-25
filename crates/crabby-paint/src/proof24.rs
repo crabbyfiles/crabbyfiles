@@ -560,6 +560,13 @@ mod tests {
         b[16..20].copy_from_slice(b"RGB ");
         b[20..24].copy_from_slice(b"XYZ ");
         b[36..40].copy_from_slice(b"acsp");
+        // D50 PCS illuminant + tag element header (proof29).
+        for (i, v) in [0x0000_f6d6u32, 0x0001_0000, 0x0000_d32d]
+            .iter()
+            .enumerate()
+        {
+            b[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
         b[64..68].copy_from_slice(&intent.to_be_bytes());
         b[80..84].copy_from_slice(b"CRAB");
         b[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
@@ -568,6 +575,11 @@ mod tests {
             b[at..at + 4].copy_from_slice(*sig);
             b[at + 4..at + 8].copy_from_slice(&off.to_be_bytes());
             b[at + 8..at + 12].copy_from_slice(&sz.to_be_bytes());
+            // Tag element type signature (proof29).
+            let off = *off as usize;
+            if off + 4 <= b.len() {
+                b[off..off + 4].copy_from_slice(b"desc");
+            }
         }
         b
     }
@@ -697,8 +709,9 @@ mod tests {
         // SOI+EOI stays the pinned minimal Ok (proof2).
         assert!(list_jpeg_segments(&[0xff, 0xd8, 0xff, 0xd9]).is_ok());
         // A scan terminated by EOI lists fine.
+        // SOS header: 1 component, length 6 + 2 (proof29).
         let scan = [
-            0xff, 0xd8, 0xff, 0xda, 0x00, 0x06, 1, 2, 3, 4, 0x11, 0x22, 0xff, 0xd9,
+            0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 63, 0, 0x11, 0x22, 0xff, 0xd9,
         ];
         assert!(list_jpeg_segments(&scan).is_ok());
     }

@@ -93,10 +93,15 @@ impl Palette {
     /// Nearest palette colour to `color` by redmean distance
     /// (alpha ignored), or `None` for an empty palette.
     pub fn nearest(&self, color: u32) -> Option<u32> {
+        // A forged oversize palette refuses instead of
+        // nearest-matching a truncated prefix (proof29,
+        // cf. to_gpl proof27).
+        if self.colors.len() > MAX_PALETTE_COLORS {
+            return None;
+        }
         let probe = opaque_swatch(color);
         self.colors
             .iter()
-            .take(MAX_PALETTE_COLORS)
             .map(|&c| opaque_swatch(c))
             .min_by_key(|&c| color_distance(probe, c))
     }
@@ -176,7 +181,21 @@ impl Palette {
                         return Err(format!("line {line_no}: duplicate Name header"));
                     }
                     seen_name = true;
-                    name = sanitize_palette_name(rest.trim());
+                    // An overlong or invisible-character name
+                    // refuses instead of truncating/stripping
+                    // into a different palette identity
+                    // (proof29).
+                    let raw_name = rest.trim();
+                    if raw_name.chars().count() > MAX_PALETTE_NAME_CHARS
+                        || raw_name
+                            .chars()
+                            .any(|c| c.is_control() || is_invisible_name_char(c))
+                    {
+                        return Err(format!(
+                            "line {line_no}: Name is overlong or contains invisible characters"
+                        ));
+                    }
+                    name = sanitize_palette_name(raw_name);
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("Columns:") {
@@ -536,7 +555,14 @@ impl Canvas {
     /// flat stripes. Returns pixels whose RGB changed. An
     /// empty palette changes nothing.
     pub fn quantize_to_palette(&mut self, palette: &Palette, dither: bool) -> usize {
-        if palette.colors.is_empty() || self.width == 0 || self.height == 0 {
+        // Forged oversize palette: refuse whole and
+        // unmutated instead of quantizing against a
+        // truncated prefix (proof29).
+        if palette.colors.is_empty()
+            || palette.colors.len() > MAX_PALETTE_COLORS
+            || self.width == 0
+            || self.height == 0
+        {
             return 0;
         }
         if self.width > MAX_CANVAS_DIM || self.height > MAX_CANVAS_DIM {

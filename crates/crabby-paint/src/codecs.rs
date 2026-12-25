@@ -1028,6 +1028,16 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// A zlib stream header: CM=8, check bits divide by 31,
+/// no preset dictionary (proof24 IDAT rule, proof29 for
+/// compressed iCCP/zTXt/iTXt payloads).
+fn zlib_header_ok(data: &[u8]) -> bool {
+    data.len() >= 2
+        && data[0] & 0x0f == 8
+        && (data[0] as u16 * 256 + data[1] as u16) % 31 == 0
+        && data[1] & 0x20 == 0
+}
+
 fn sanitize_utf8_text(raw: &str) -> String {
     // iTXt text is UTF-8 by spec (proof24): decode it as
     // such instead of mapping each byte through Latin-1.
@@ -1304,7 +1314,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if data[8] > 1 {
                     return Err("PNG pHYs unit is not 0 or 1".into());
                 }
-                if data[8] == 1 && (ppux == 0 || ppuy == 0) {
+                // Unit 0 values are an aspect ratio; zero is
+                // not a ratio either (proof29).
+                if ppux == 0 || ppuy == 0 {
                     return Err("PNG pHYs pixels-per-unit is zero".into());
                 }
                 if data[8] == 1 {
@@ -1316,6 +1328,11 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if raw == 0 {
                     return Err("PNG gAMA gamma is zero".into());
                 }
+                // sRGB pins gAMA to 45455; a different gamma
+                // describes a different colour space (proof29).
+                if meta.srgb_intent.is_some() && raw != 45_455 {
+                    return Err("PNG gAMA contradicts the sRGB chunk".into());
+                }
                 meta.gamma = Some(raw as f32 / 100_000.0);
             }
             b"sRGB" if len == 1 => {
@@ -1324,6 +1341,24 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 }
                 if data[0] > 3 {
                     return Err("PNG sRGB rendering intent is outside 0..=3".into());
+                }
+                if meta.gamma.is_some_and(|g| (g - 0.45455).abs() > 1e-6) {
+                    return Err("PNG gAMA contradicts the sRGB chunk".into());
+                }
+                // sRGB likewise pins cHRM to the sRGB
+                // primaries (proof29).
+                const SRGB_CHRM: [(f32, f32); 4] = [
+                    (0.3127, 0.3290),
+                    (0.6400, 0.3300),
+                    (0.3000, 0.6000),
+                    (0.1500, 0.0600),
+                ];
+                if meta.chromaticities.is_some_and(|pts| {
+                    pts.iter()
+                        .zip(SRGB_CHRM)
+                        .any(|(p, s)| (p.0 - s.0).abs() > 1e-6 || (p.1 - s.1).abs() > 1e-6)
+                }) {
+                    return Err("PNG cHRM contradicts the sRGB chunk".into());
                 }
                 meta.srgb_intent = Some(data[0]);
             }
@@ -1348,6 +1383,20 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                         return Err("PNG cHRM chromaticity is impossible".into());
                     }
                     *pt = (x as f32 / 100_000.0, y as f32 / 100_000.0);
+                }
+                const SRGB_CHRM: [(f32, f32); 4] = [
+                    (0.3127, 0.3290),
+                    (0.6400, 0.3300),
+                    (0.3000, 0.6000),
+                    (0.1500, 0.0600),
+                ];
+                if meta.srgb_intent.is_some()
+                    && pts
+                        .iter()
+                        .zip(SRGB_CHRM)
+                        .any(|(p, s)| (p.0 - s.0).abs() > 1e-6 || (p.1 - s.1).abs() > 1e-6)
+                {
+                    return Err("PNG cHRM contradicts the sRGB chunk".into());
                 }
                 meta.chromaticities = Some(pts);
             }
@@ -1400,15 +1449,25 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if data.len() < nul + 3 || data[nul + 1] != 0 {
                     return Err("PNG iCCP compression method/payload is invalid".into());
                 }
+                // The payload is a zlib stream; a header no
+                // inflater could start on is not a profile
+                // (proof29, cf. IDAT proof24).
+                if !zlib_header_ok(&data[nul + 2..]) {
+                    return Err("PNG iCCP payload is not a zlib stream".into());
+                }
                 meta.icc_profile_name = Some(sanitize_text(&data[..nul]));
                 meta.icc_compressed_bytes = Some(data.len() - (nul + 2));
             }
             b"eXIf" => {
                 // An empty eXIf certifies EXIF presence with
-                // no EXIF in it (proof26).
+                // no EXIF in it (proof26); the payload is a
+                // TIFF block (no "Exif\0\0" prefix) and must
+                // parse as one (proof29).
                 if len == 0 {
                     return Err("PNG eXIf chunk is empty".into());
                 }
+                crate::color_mgmt::parse_exif_tiff(data)
+                    .map_err(|e| format!("PNG eXIf chunk is invalid: {e}"))?;
                 meta.exif_bytes = Some(len);
             }
             b"tEXt" | b"zTXt" => {
@@ -1424,6 +1483,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 } else {
                     if data.len() < nul + 3 || data[nul + 1] != 0 {
                         return Err("PNG zTXt compression method/payload is invalid".into());
+                    }
+                    if !zlib_header_ok(&data[nul + 2..]) {
+                        return Err("PNG zTXt payload is not a zlib stream".into());
                     }
                     String::new() // compressed; key only
                 };
@@ -1454,6 +1516,26 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     .position(|&b| b == 0)
                     .map(|p| lang_end + 1 + p)
                     .ok_or("PNG iTXt translated keyword is not NUL-terminated")?;
+                // The language field is a BCP-47 tag or empty
+                // (proof29): primary 2-3 alpha, then 2-8
+                // alnum subtags, hyphen-separated.
+                {
+                    let lang = &rest[2..lang_end];
+                    let lang_ok = lang.is_empty()
+                        || (lang.len() <= 35
+                            && lang.split(|&b| b == b'-').enumerate().all(|(i, sub)| {
+                                if i == 0 {
+                                    (2..=3).contains(&sub.len())
+                                        && sub.iter().all(|b| b.is_ascii_alphabetic())
+                                } else {
+                                    (2..=8).contains(&sub.len())
+                                        && sub.iter().all(|b| b.is_ascii_alphanumeric())
+                                }
+                            }));
+                    if !lang_ok {
+                        return Err("PNG iTXt language tag is invalid".into());
+                    }
+                }
                 // The translated keyword is UTF-8 whether or
                 // not the text is compressed, and compressed
                 // text needs a payload, like zTXt/iCCP
@@ -1467,6 +1549,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 } else {
                     if translated_end + 1 >= rest.len() {
                         return Err("PNG iTXt compressed payload is empty".into());
+                    }
+                    if !zlib_header_ok(&rest[translated_end + 1..]) {
+                        return Err("PNG iTXt payload is not a zlib stream".into());
                     }
                     String::new()
                 };
@@ -1714,7 +1799,14 @@ mod tests {
         png.extend(png_chunk(b"gAMA", &45455u32.to_be_bytes()));
         png.extend(png_chunk(b"tEXt", b"Title\x00Hello\x07World"));
         png.extend(png_chunk(b"iCCP", b"sRGB IEC\x00\x00\x78\x9c\x00"));
-        png.extend(png_chunk(b"eXIf", &[0u8; 20]));
+        // eXIf carries a parseable TIFF block (proof29).
+        let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&[6, 0, 0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        png.extend(png_chunk(b"eXIf", &tiff));
         // Proof round 11 (chief-call): the inspector now
         // requires a structurally renderable file, so the
         // fixture carries an IDAT like a real PNG.
@@ -1728,7 +1820,7 @@ mod tests {
         assert_eq!(meta.text[0].key, "Title");
         assert_eq!(meta.text[0].value, "Hello World"); // control stripped
         assert_eq!(meta.icc_profile_name.as_deref(), Some("sRGB IEC"));
-        assert_eq!(meta.exif_bytes, Some(20));
+        assert_eq!(meta.exif_bytes, Some(26));
         assert_eq!(meta.crc_errors, 0);
         assert_eq!(sniff_format(&png), ImageFormat::Png);
         // Corrupt a CRC: reported, not fatal.
