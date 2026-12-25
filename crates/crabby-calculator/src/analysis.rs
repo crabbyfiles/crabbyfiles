@@ -2700,10 +2700,50 @@ pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
     // overflowed to inf (x read 0) for small d1 and tiny f,
     // although x itself is a representable subnormal and
     // the CDF is moderate.
+    // x = d1 f / (d1 f + d2) in double-double when the
+    // products are representable, with x and y = 1 - x
+    // made mutually consistent on the accurate side:
+    // at d1 = d2 = 2e6 the beta density at x is ~1820,
+    // so the f64 rounding of x (and the separately
+    // rounded y the front factor reads) shifted the CDF
+    // 3.6e-14 relative (proof30). The kernel evaluates
+    // I at the consistent represented point; a
+    // first-order density correction covers the
+    // remaining x_true - x_point gap.
+    use crate::numeric::Dd;
+    let d1f = Dd::from(d1).mul(Dd::from(f));
+    let den = d1f.add(Dd::from(d2));
+    if den.is_finite() && den.hi > 0.0 {
+        let x_dd = d1f.div(den);
+        let y_dd = Dd::from(d2).div(den);
+        if x_dd.hi > 0.0 && y_dd.hi > 0.0 {
+            let (x, y, dx) = if y_dd.hi < 0.5 {
+                let y = y_dd.value();
+                (1.0 - y, y, x_dd.sub(Dd::from(1.0).sub(Dd::from(y))))
+            } else {
+                let x = x_dd.value();
+                (x, 1.0 - x, x_dd.sub(Dd::from(x)))
+            };
+            let value = regularized_beta_xy(x, y, d1 / 2.0, d2 / 2.0)?;
+            if dx.hi != 0.0 || dx.lo != 0.0 {
+                if let Some(pdf) = crate::applied::beta_pdf(x, d1 / 2.0, d2 / 2.0) {
+                    let corrected = Dd::from(value).add(Dd::from(pdf).mul(dx));
+                    if corrected.is_finite() {
+                        return Some(corrected.value().clamp(0.0, 1.0));
+                    }
+                }
+            }
+            return Some(value);
+        }
+    }
+    // x via the log ratio: (d2/d1)/f overflowed to inf
+    // (x read 0) for small d1 and tiny f, although x
+    // itself is a representable subnormal and the CDF
+    // is moderate. x and y = 1 - x both accurate: x
+    // alone rounds to 1 when d2 << d1 f, although with
+    // d2/2 tiny the CDF is ~1e-7, not 1
+    // (f_cdf(1, 1e8, 1e-8)).
     let e = d2.ln() - d1.ln() - f.ln();
-    // x and y = 1 - x both accurate: x alone rounds to 1
-    // when d2 << d1 f, although with d2/2 tiny the CDF is
-    // ~1e-7, not 1 (f_cdf(1, 1e8, 1e-8)).
     let (x, y) = if e > 0.0 {
         let t = (-e).exp();
         (t / (1.0 + t), 1.0 / (1.0 + t))

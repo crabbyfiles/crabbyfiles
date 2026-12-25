@@ -1961,26 +1961,65 @@ pub fn black76(
     // huge forward swamps the price). The CDF difference
     // over the narrow interval [d2, d1] is integrated from
     // the pdf directly when s is small.
+    // Direct CDF difference when it is a substantial
+    // fraction of the tail it is differenced from: the
+    // Simpson form's panel curvature put a deep-OTM put
+    // (s = 0.2, d ~ 3.7) 4.2e-10 relative off, while the
+    // differenced tails are each accurate to ~1 ulp
+    // (proof30, the same fix proof29 made in
+    // Black-Scholes). When the difference is a tiny
+    // fraction (at-the-money, small s) Simpson remains
+    // accurate because the pdf is then nearly flat over
+    // [d2, d1].
+    let direct_diff = if d2 >= 0.0 {
+        let diff = normal_cdf(-d2) - normal_cdf(-d1);
+        (diff > 0.01 * normal_cdf(-d2)).then_some(diff)
+    } else {
+        let diff = normal_cdf(d1) - normal_cdf(d2);
+        (diff > 0.01 * normal_cdf(d1).max(normal_cdf(-d2))).then_some(diff)
+    };
     let cdf_diff = if s < 0.25 {
-        // Composite Simpson, 64 panels over width s.
-        let panels = 64usize;
-        let h = (d1 - d2) / panels as f64;
-        let mut sum = norm_pdf(d2) + norm_pdf(d1);
-        for i in 1..panels {
-            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
-            sum += weight * norm_pdf(d2 + i as f64 * h);
+        if let Some(diff) = direct_diff {
+            diff
+        } else {
+            // Composite Simpson, 64 panels over width s.
+            let panels = 64usize;
+            let h = (d1 - d2) / panels as f64;
+            let mut sum = norm_pdf(d2) + norm_pdf(d1);
+            for i in 1..panels {
+                let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+                sum += weight * norm_pdf(d2 + i as f64 * h);
+            }
+            sum * h / 3.0
         }
-        sum * h / 3.0
     } else {
         normal_cdf(d1) - normal_cdf(d2)
     };
+    // Assemble in double-double: the two difference-form
+    // terms cancel by an order of magnitude for the
+    // deep-OTM put above.
+    use crate::numeric::Dd;
     let (price, delta) = match kind {
         ExoticKind::Call => (
-            discount * ((forward - strike) * normal_cdf(d2) + forward * cdf_diff),
+            Dd::from(discount)
+                .mul(
+                    Dd::from(forward)
+                        .sub(Dd::from(strike))
+                        .mul_f64(normal_cdf(d2))
+                        .add(Dd::from(forward).mul_f64(cdf_diff)),
+                )
+                .value(),
             discount * normal_cdf(d1),
         ),
         ExoticKind::Put => (
-            discount * ((strike - forward) * normal_cdf(-d1) + strike * cdf_diff),
+            Dd::from(discount)
+                .mul(
+                    Dd::from(strike)
+                        .sub(Dd::from(forward))
+                        .mul_f64(normal_cdf(-d1))
+                        .add(Dd::from(strike).mul_f64(cdf_diff)),
+                )
+                .value(),
             -discount * normal_cdf(-d1),
         ),
     };

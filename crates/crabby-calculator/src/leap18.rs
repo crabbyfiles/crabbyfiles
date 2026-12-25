@@ -3317,6 +3317,50 @@ fn adaptive_simpson<F: Fn(f64) -> f64>(
     rec(f, a, b, eps, simpson(f, a, b), depth)
 }
 
+/// Adaptive Simpson with double-double sums, for
+/// integrands whose f64 values are accurate but whose
+/// integral needs a tolerance below f64 summation
+/// rounding at the result's magnitude.
+fn adaptive_simpson_dd<F: Fn(f64) -> f64>(
+    f: &F,
+    a: f64,
+    b: f64,
+    eps: f64,
+    depth: usize,
+) -> Option<f64> {
+    use crate::numeric::Dd;
+    fn simpson<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> Dd {
+        Dd::from(f(a))
+            .add(Dd::from(f(0.5 * (a + b))).mul_f64(4.0))
+            .add(Dd::from(f(b)))
+            .mul_f64((b - a) / 6.0)
+    }
+    fn rec<F: Fn(f64) -> f64>(
+        f: &F,
+        a: f64,
+        b: f64,
+        eps: f64,
+        whole: Dd,
+        depth: usize,
+    ) -> Option<Dd> {
+        let mid = 0.5 * (a + b);
+        let left = simpson(f, a, mid);
+        let right = simpson(f, mid, b);
+        if !left.is_finite() || !right.is_finite() {
+            return None;
+        }
+        let diff = left.add(right).sub(whole);
+        if depth == 0 || diff.hi.abs() <= 15.0 * eps {
+            return Some(left.add(right).add(diff.div_f64(15.0)));
+        }
+        let l = rec(f, a, mid, eps / 2.0, left, depth - 1)?;
+        let r = rec(f, mid, b, eps / 2.0, right, depth - 1)?;
+        Some(l.add(r))
+    }
+    let whole = simpson(f, a, b);
+    fin(rec(f, a, b, eps, whole, depth)?.value())
+}
+
 /// Bivariate standard normal CDF `P(X <= h, Y <= k)` with
 /// correlation `rho`, by conditioning:
 /// `int phi(x) Phi((k - rho x)/sqrt(1-rho^2)) dx`, with
@@ -3344,7 +3388,20 @@ pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Option<f64> {
         phi * normal_cdf(z)
     };
     let hi = h.min(10.0);
-    let val = adaptive_simpson(&integrand, -10.0, hi, 1e-13, 24)?;
+    // Tolerance scaled to the result's magnitude (the
+    // CDF is at most min(Phi(h), Phi(k))): the flat
+    // 1e-13 absolute tolerance put (0, 0, 1/2) 5.2e-14
+    // relative off the exact 1/3 and the (-3, -3) tail
+    // 2.8e-12 off (proof30). The Simpson sums run in
+    // double-double so the tighter tolerance is not
+    // floored by f64 summation rounding.
+    let bound = normal_cdf(h).min(normal_cdf(k));
+    // (A much tighter eps never satisfies the stopping
+    // criterion: the f64 integrand's own rounding floors
+    // the panel difference at ~20x a 1e-17-relative eps,
+    // recursing to the depth cap everywhere.)
+    let eps = (bound * 5e-16).max(1e-25);
+    let val = adaptive_simpson_dd(&integrand, -10.0, hi, eps, 24)?;
     if !val.is_finite() || val < -1e-9 || val > 1.0 + 1e-9 {
         return None;
     }
