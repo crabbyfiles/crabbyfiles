@@ -304,6 +304,14 @@ impl PlaybackPlan {
                         audit.osc52_payloads = audit
                             .osc52_payloads
                             .saturating_add(count_osc52(&event.data[..end]));
+                        if event.data.len() > scan_len {
+                            // The tail past the per-event cap
+                            // was never scanned (proof29):
+                            // the payload count is a lower
+                            // bound, exactly as past the
+                            // aggregate budget.
+                            audit.osc52_unaudited_events += 1;
+                        }
                     }
                 }
                 EventKind::Resize => {

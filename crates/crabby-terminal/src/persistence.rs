@@ -1045,6 +1045,12 @@ fn unescape_bytes(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 >= bytes.len() {
+            // Trailing lone backslash (proof29): the writer
+            // emits \\ for a literal backslash, so this
+            // spelling is malformed, as in title unescape.
+            return None;
+        }
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             match bytes[i + 1] {
                 b't' => {

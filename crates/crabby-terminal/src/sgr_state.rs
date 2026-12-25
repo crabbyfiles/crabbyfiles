@@ -739,8 +739,22 @@ pub struct Transition {
 /// reset-and-rebuild. Both candidates are exact; the shorter
 /// wins, ties prefer incremental (less flicker on some terms).
 pub fn transition(from: Attrs, to: Attrs, depth: ColorDepth) -> Transition {
-    let from = downgrade(from, depth);
-    let to = downgrade(to, depth);
+    // Canonicalise forged mutually-exclusive states
+    // (proof29): encode_full renders rapid/encircled when
+    // both flags are set, so diffing the raw structs
+    // emitted a non-exact incremental for states that
+    // render identically.
+    let canonical = |mut a: Attrs| {
+        if a.rapid_blink {
+            a.blink = false;
+        }
+        if a.encircled {
+            a.framed = false;
+        }
+        a
+    };
+    let from = canonical(downgrade(from, depth));
+    let to = canonical(downgrade(to, depth));
     if from == to {
         return Transition {
             params: String::new(),

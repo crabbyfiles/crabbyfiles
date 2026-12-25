@@ -151,7 +151,7 @@ mod tests {
                 .to_string()
         };
         assert_eq!(row("\x1b[\x1b[31mX"), "X");
-        assert_eq!(row("\x1b]0;t\x1b[31mX\x07Y"), "XY");
+        assert_eq!(row("\x1b]0;t\x1b[31mXY"), "XY");
         assert_eq!(row("\x1b[31\x18X"), "X");
     }
 

@@ -985,8 +985,10 @@ impl ShellIntegration {
     }
 
     /// Most recent finished command's exit code, for the status bar.
+    /// `None` when that command's exit is unknown — never an
+    /// earlier command's stale code (proof29).
     pub fn last_exit_code(&self) -> Option<i32> {
-        self.blocks.iter().rev().find_map(|b| b.exit_code)
+        self.last_finished().and_then(|b| b.exit_code)
     }
 
     /// Shift all recorded lines after scrollback trimming removed

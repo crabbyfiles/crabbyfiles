@@ -119,8 +119,14 @@ impl Grid {
             // honestly (pinned contract). Chief-call.
             let mut x = 0usize;
             let mut chars = line.chars().peekable();
+            // An ESC aborting a sequence starts the real one
+            // (proof29): push it back instead of consuming it
+            // as a CSI final / string payload.
+            let mut pending: Option<char> = None;
             'row: while x < cols {
-                let Some(ch) = chars.next() else { break };
+                let Some(ch) = pending.take().or_else(|| chars.next()) else {
+                    break;
+                };
                 if ch == '\x1b' {
                     match chars.peek() {
                         Some('[') => {
@@ -137,6 +143,15 @@ impl Grid {
                             let mut terminated = false;
                             for c in chars.by_ref().take(8192) {
                                 examined += 1;
+                                if c == '\x1b' {
+                                    pending = Some(c);
+                                    terminated = true;
+                                    break;
+                                }
+                                if c == '\x18' || c == '\x1a' {
+                                    terminated = true;
+                                    break;
+                                }
                                 if ('\x40'..='\x7e').contains(&c) {
                                     terminated = true;
                                     break;
@@ -148,7 +163,6 @@ impl Grid {
                         }
                         Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
                             chars.next();
-                            let mut prev = '\0';
                             // Bounded examined input (proof23):
                             // an unterminated mega-OSC must not
                             // be scanned whole to fill one row.
@@ -159,11 +173,23 @@ impl Grid {
                             let mut terminated = false;
                             for c in chars.by_ref().take(8192) {
                                 examined += 1;
-                                if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                                if c == '\x07' {
                                     terminated = true;
                                     break;
                                 }
-                                prev = c;
+                                if c == '\x18' || c == '\x1a' {
+                                    terminated = true;
+                                    break;
+                                }
+                                if c == '\x1b' {
+                                    if chars.peek() == Some(&'\\') {
+                                        chars.next();
+                                    } else {
+                                        pending = Some(c);
+                                    }
+                                    terminated = true;
+                                    break;
+                                }
                             }
                             if !terminated && examined >= 8192 {
                                 break 'row;
@@ -187,6 +213,9 @@ impl Grid {
                             }
                             if examined >= 8192 && ('\x20'..='\x2f').contains(&c) {
                                 break 'row;
+                            }
+                            if c == '\x1b' {
+                                pending = Some(c);
                             }
                         }
                         None => {}

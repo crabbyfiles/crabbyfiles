@@ -361,7 +361,13 @@ impl NotificationAssembler {
                 return None;
             }
             "title" | "body" => {}
-            // icon/buttons/alive/query payloads are not text
+            // An unknown payload kind is malformed metadata,
+            // not a non-text chunk (proof29): refuse it
+            // without touching pending state, like a bad
+            // d=/u= value, instead of completing the pending
+            // notification as if it were final.
+            _ if !matches!(kind, "icon" | "buttons" | "alive") => return None,
+            // icon/buttons/alive payloads are not text
             // notifications; consuming them silently is the
             // honest behaviour (we claim no icon support).
             // But a final (d=1) such chunk still ends its

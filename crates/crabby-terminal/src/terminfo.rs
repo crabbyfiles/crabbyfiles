@@ -828,9 +828,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     _ => {
                         let byte = u8::try_from(value).map_err(|_| "char out of range")?;
                         // %c must not mint raw controls
-                        // (NUL/ESC/DEL) into the sequence
-                        // (proof27).
-                        if byte < 0x20 || byte == 0x7f {
+                        // (NUL/ESC/DEL, proof27; C1 CSI/OSC/ST
+                        // 0x80..=0x9f, proof29) into the
+                        // sequence.
+                        if byte < 0x20 || (0x7f..=0x9f).contains(&byte) {
                             return Err("control character via %c".into());
                         }
                         push_out(&mut out, &[byte])?;

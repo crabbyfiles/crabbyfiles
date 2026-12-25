@@ -616,8 +616,18 @@ fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
             if current.is_none() || seen_when {
                 report.malformed = report.malformed.saturating_add(1);
             } else if let Some((_, slot, _)) = current.as_mut() {
-                *slot = when.trim().parse::<i64>().ok().and_then(valid_timestamp);
-                seen_when = true;
+                // A garbage value is the malformed line and
+                // does not claim the slot (proof29): a later
+                // valid `when:` still applies.
+                match when.trim().parse::<i64>().ok().and_then(valid_timestamp) {
+                    Some(ts) => {
+                        *slot = Some(ts);
+                        seen_when = true;
+                    }
+                    None => {
+                        report.malformed = report.malformed.saturating_add(1);
+                    }
+                }
             }
             in_paths = false;
         } else if text.trim_start() == "paths:" {
@@ -667,14 +677,24 @@ pub fn merge(reports: &[HistoryReport]) -> Vec<HistoryEntry> {
     let mut pos = 0usize;
     for report in reports {
         for entry in &report.entries {
-            let replace = match newest.get(entry.command.as_str()) {
+            // Dedupe on the post-truncation text (proof29):
+            // commands differing only past MAX_COMMAND_CHARS
+            // merged as identical truncated duplicates.
+            let key_end = entry
+                .command
+                .char_indices()
+                .nth(MAX_COMMAND_CHARS)
+                .map(|(idx, _)| idx)
+                .unwrap_or(entry.command.len());
+            let key = &entry.command[..key_end];
+            let replace = match newest.get(key) {
                 Some(&(_, existing)) => {
                     valid_ts(entry).unwrap_or(i64::MIN) >= valid_ts(existing).unwrap_or(i64::MIN)
                 }
                 None => true,
             };
             if replace {
-                newest.insert(entry.command.as_str(), (pos, entry));
+                newest.insert(key, (pos, entry));
             }
             pos += 1;
         }

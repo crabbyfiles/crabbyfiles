@@ -323,6 +323,12 @@ const COMMAND_WRAPPERS: &[&str] = &[
     "runuser",
     "capsh",
     "setpriv",
+    // Namespace/root exec wrappers the agent already
+    // refuses (proof29): `curl … | chroot / sh` read the
+    // shell as an argument.
+    "nsenter",
+    "chroot",
+    "bwrap",
 ];
 
 fn is_assignment(word: &str) -> bool {
@@ -357,14 +363,14 @@ fn command_words(line: &str) -> Vec<String> {
     let mut wrapper_name = String::new();
     // A wrapper flag that takes a separate argument
     // (`sudo -u root sh`): the argument is not the command.
-    let mut skip_wrapper_arg = false;
+    let mut skip_wrapper_arg = 0usize;
     let mut quote: Option<char> = None;
     let mut chars = line.chars().peekable();
     let flush = |cur: &mut String,
                  at_command: &mut bool,
                  after_wrapper: &mut bool,
                  wrapper_name: &mut String,
-                 skip_wrapper_arg: &mut bool,
+                 skip_wrapper_arg: &mut usize,
                  words: &mut Vec<String>| {
         if cur.is_empty() {
             return;
@@ -373,8 +379,8 @@ fn command_words(line: &str) -> Vec<String> {
             cur.clear();
             return;
         }
-        if *skip_wrapper_arg {
-            *skip_wrapper_arg = false;
+        if *skip_wrapper_arg > 0 {
+            *skip_wrapper_arg -= 1;
             cur.clear();
             return;
         }
@@ -489,18 +495,78 @@ fn command_words(line: &str) -> Vec<String> {
                 "flock" | "flock:lockfile" => {
                     matches!(cur.as_str(), "-w" | "--wait" | "--timeout")
                 }
+                "nsenter" => matches!(
+                    cur.as_str(),
+                    "-t" | "--target" | "-S" | "--setuid" | "-G" | "--setgid"
+                ),
+                "chroot" | "chroot:root" => {
+                    matches!(cur.as_str(), "--userspec" | "--groups")
+                }
+                "bwrap" => matches!(
+                    cur.as_str(),
+                    "--tmpfs"
+                        | "--proc"
+                        | "--dev"
+                        | "--chdir"
+                        | "--uid"
+                        | "--gid"
+                        | "--hostname"
+                        | "--argv0"
+                        | "--perms"
+                        | "--size"
+                        | "--ro-bind"
+                        | "--bind"
+                        | "--dev-bind"
+                        | "--setenv"
+                        | "--unsetenv"
+                        | "--symlink"
+                        | "--file"
+                        | "--bind-data"
+                        | "--ro-bind-data"
+                        | "--seccomp"
+                        | "--cap-add"
+                        | "--cap-drop"
+                        | "--dir"
+                        | "--remount-ro"
+                        | "--overlay"
+                        | "--tmp-overlay"
+                        | "--ro-overlay"
+                        | "--overlay-src"
+                ),
                 _ => false,
             };
             if flag_takes_arg {
-                *skip_wrapper_arg = true;
+                // bwrap bind/setenv/symlink/overlay flags
+                // take two arguments (proof29).
+                *skip_wrapper_arg = if wrapper_name.as_str() == "bwrap"
+                    && matches!(
+                        cur.as_str(),
+                        "--ro-bind"
+                            | "--bind"
+                            | "--dev-bind"
+                            | "--setenv"
+                            | "--symlink"
+                            | "--overlay"
+                            | "--tmp-overlay"
+                            | "--ro-overlay"
+                    ) {
+                    2
+                } else {
+                    1
+                };
             }
             cur.clear();
             return;
         }
         // flock's first positional is the lockfile, not
-        // the command (`flock /tmp/lock sh`, proof25).
-        if *after_wrapper && wrapper_name.as_str() == "flock:lockfile" {
-            *wrapper_name = "flock".to_string();
+        // the command (`flock /tmp/lock sh`, proof25);
+        // chroot's is the new root (proof29).
+        if *after_wrapper && matches!(wrapper_name.as_str(), "flock:lockfile" | "chroot:root") {
+            *wrapper_name = wrapper_name
+                .split(':')
+                .next()
+                .unwrap_or("flock")
+                .to_string();
             cur.clear();
             return;
         }
@@ -518,10 +584,10 @@ fn command_words(line: &str) -> Vec<String> {
         let base = basename(&word).to_ascii_lowercase();
         *after_wrapper = COMMAND_WRAPPERS.contains(&base.as_str());
         if *after_wrapper {
-            *wrapper_name = if base == "flock" {
-                "flock:lockfile".to_string()
-            } else {
-                base
+            *wrapper_name = match base.as_str() {
+                "flock" => "flock:lockfile".to_string(),
+                "chroot" => "chroot:root".to_string(),
+                _ => base,
             };
         }
         *at_command = *after_wrapper;
@@ -561,7 +627,7 @@ fn command_words(line: &str) -> Vec<String> {
                 }
                 at_command = true;
                 after_wrapper = false;
-                skip_wrapper_arg = false;
+                skip_wrapper_arg = 0;
             }
             '(' => {
                 // Subshell / command substitution / grouping:
@@ -570,7 +636,7 @@ fn command_words(line: &str) -> Vec<String> {
                 cur.clear();
                 at_command = true;
                 after_wrapper = false;
-                skip_wrapper_arg = false;
+                skip_wrapper_arg = 0;
             }
             ')' | '{' | '}' => {
                 flush(
@@ -583,7 +649,7 @@ fn command_words(line: &str) -> Vec<String> {
                 );
                 at_command = true;
                 after_wrapper = false;
-                skip_wrapper_arg = false;
+                skip_wrapper_arg = 0;
             }
             c if c.is_whitespace() => flush(
                 &mut cur,

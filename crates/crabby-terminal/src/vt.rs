@@ -711,11 +711,29 @@ impl Sequence {
         } else {
             return &[];
         };
-        // Strip terminator: BEL, ST (ESC \), or 0x9C.
-        if body.last() == Some(&BEL) || body.last() == Some(&0x9C) {
+        // Strip terminator: BEL, ST (ESC \), or 0x9C. A
+        // terminator is required and the interior must be
+        // free of string-aborting bytes (proof29): a forged
+        // record with truncated=false spanning an embedded
+        // OSC 52, or an unterminated string, has no payload.
+        // BEL terminates OSC only; DCS/APC payloads may carry
+        // it, as the scanner allows.
+        let osc_family = !matches!(
+            self.kind,
+            SequenceKind::Dcs | SequenceKind::Apc | SequenceKind::StringOther
+        );
+        if body.last() == Some(&0x9C) || (osc_family && body.last() == Some(&BEL)) {
             body = &body[..body.len() - 1];
         } else if body.len() >= 2 && body[body.len() - 2] == ESC && body[body.len() - 1] == b'\\' {
             body = &body[..body.len() - 2];
+        } else {
+            return &[];
+        }
+        if body
+            .iter()
+            .any(|b| matches!(b, &ESC | &CAN | &SUB | &0x9C) || (osc_family && *b == BEL))
+        {
+            return &[];
         }
         if let Some(cmd) = self.osc_command {
             if crate::proof3::split_osc_bytes(body).map(|(v, _)| v) != Some(cmd) {
@@ -1438,6 +1456,9 @@ pub enum SgrAttribute {
     /// `4:0`–`4:5`: none, straight, double, curly, dotted, dashed.
     UnderlineStyle(u32),
     Blink,
+    /// Rapid blink (`6`), distinct from slow blink (`5`)
+    /// as in sgr_state (proof28/29).
+    RapidBlink,
     Reverse,
     Hidden,
     Strikethrough,
@@ -1574,12 +1595,13 @@ pub fn parse_sgr(input: &[u8], sequence: &Sequence) -> Vec<SgrAttribute> {
             2 => SgrAttribute::Dim,
             3 => SgrAttribute::Italic,
             4 => SgrAttribute::Underline,
-            5 | 6 => SgrAttribute::Blink,
+            5 => SgrAttribute::Blink,
+            6 => SgrAttribute::RapidBlink,
             7 => SgrAttribute::Reverse,
             8 => SgrAttribute::Hidden,
             9 => SgrAttribute::Strikethrough,
             21 => SgrAttribute::UnderlineStyle(2),
-            22 | 23 | 24 | 25 | 27 | 28 | 29 | 55 | 75 => SgrAttribute::Clear(code),
+            22 | 23 | 24 | 25 | 27 | 28 | 29 | 54 | 55 | 75 => SgrAttribute::Clear(code),
             30..=37 => SgrAttribute::Foreground(ColorSpec::Ansi((code - 30) as u8)),
             39 => SgrAttribute::DefaultForeground,
             40..=47 => SgrAttribute::Background(ColorSpec::Ansi((code - 40) as u8)),

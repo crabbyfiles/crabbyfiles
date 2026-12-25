@@ -486,7 +486,10 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
             requested_contrast,
             shown_contrast: ratio,
             repaired: true,
-            below_minimum: false,
+            // Judged against the demand as asked, like every
+            // other branch (proof29 hygiene; currently
+            // unreachable-false given the palette ceiling).
+            below_minimum: below(ratio),
         },
         None => PairPlan {
             fg: qfg,

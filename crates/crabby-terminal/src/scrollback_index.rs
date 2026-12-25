@@ -492,6 +492,12 @@ impl ScrollbackIndex {
         if self.live_degraded() {
             return Vec::new();
         }
+        // Fold-expanding chars (İ -> i + combining dot)
+        // cannot be looked up whole (proof29, as plan_query
+        // proof21): folding them to plain i false-matches.
+        if token.chars().any(|c| c.to_lowercase().count() > 1) {
+            return Vec::new();
+        }
         if token.chars().count() > MAX_TOKEN_CHARS {
             // Never indexed whole (see tokens_of); a truncated
             // lookup would match a different token's prefix.
@@ -527,13 +533,20 @@ impl ScrollbackIndex {
         if prefix.chars().count() > MAX_TOKEN_CHARS {
             return 0;
         }
+        if prefix.chars().any(|c| c.to_lowercase().count() > 1) {
+            return 0;
+        }
         let key: String = prefix.chars().map(fold_char).collect();
         if key.is_empty() {
             return 0;
         }
+        // Live tokens only (proof29): evicted tokens with
+        // no live postings were counted until compact().
         self.tokens
-            .keys()
-            .filter(|tok| tok.starts_with(&key))
+            .iter()
+            .filter(|(tok, ids)| {
+                tok.starts_with(&key) && ids.iter().any(|id| *id >= self.oldest_live)
+            })
             .count()
     }
 
@@ -664,6 +677,11 @@ pub fn verify_candidates<F: Fn(u64) -> Option<String>>(
     // does not contain. No candidates verify; the caller
     // scans with the exact matcher instead.
     if query.chars().count() > MAX_QUERY_CHARS {
+        return Vec::new();
+    }
+    // Fold-expanding query chars (proof29): İ folded to
+    // plain i verified lines that do not contain it.
+    if query.chars().any(|c| c.to_lowercase().count() > 1) {
         return Vec::new();
     }
     let needle: Vec<char> = query.chars().map(fold_char).collect();
