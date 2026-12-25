@@ -904,7 +904,10 @@ fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
 /// markup after its close: a markup declaration belongs only
 /// in a DOCTYPE internal subset, so one spelled in content
 /// declares and contains nothing a conforming reader acts
-/// on. `Some(None)` when `rest` opens no such declaration;
+/// on — including anything spelled after a comment, PI, or
+/// bracket section inside the declaration, whose `>` does
+/// not end the step-over. `Some(None)` when `rest` opens no
+/// such declaration;
 /// `None` on an unterminated declaration (truncated damage —
 /// nothing after it can be trusted to be outside its quoted
 /// literal).
@@ -1132,26 +1135,54 @@ fn plist_doctype_end(rest: &str) -> Option<usize> {
     None
 }
 
-/// Index of the `>` ending the tag `rest` opens, ignoring `>`
-/// inside quoted attribute values (`<string data="a>b">`): the
-/// first raw `>` there is attribute data, and treating it as
-/// the tag end desyncs every following entry. `None` when the
-/// tag never closes (truncated damage).
+/// Index of the `>` ending the tag or markup declaration
+/// `rest` opens, ignoring `>` inside quoted literals
+/// (`<string data="a>b">`): the first raw `>` there is data,
+/// and treating it as the tag end desyncs every following
+/// entry. A comment, processing instruction, or
+/// `<![ ... ]]>` section spelled inside the tag or
+/// declaration (where none can legally appear) is likewise
+/// stepped over whole, so a `>` inside one does not end the
+/// step-over early and expose the markup spelled after it —
+/// an entity declaration inside another declaration, a fake
+/// `<array>`/`<string>`, a `</string>` — as if it stood on
+/// its own. A `<!--` spelled inside a quoted literal is
+/// data, not a comment opener. `None` when the tag or the
+/// section inside it never closes (truncated damage).
 fn plist_tag_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
     let mut quote: Option<u8> = None;
-    for (i, &b) in rest.as_bytes().iter().enumerate() {
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                quote = None;
             }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'>' => return Some(i),
-                _ => {}
-            },
+            i += 1;
+            continue;
         }
+        // Only slice at a `<`: byte-stepping through multibyte
+        // text must not slice inside a character.
+        if bytes[i] == b'<' {
+            if let Some(after) = rest[i..].strip_prefix("<!--") {
+                i += "<!--".len() + after.find("-->")? + "-->".len();
+                continue;
+            }
+            if let Some(after) = rest[i..].strip_prefix("<?") {
+                i += "<?".len() + after.find("?>")? + "?>".len();
+                continue;
+            }
+            if rest[i..].starts_with("<![") {
+                i += plist_bracket_section_len(&rest[i..])?;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'"' | b'\'' => quote = Some(bytes[i]),
+            b'>' => return Some(i),
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
@@ -2873,6 +2904,63 @@ mod tests {
         assert_eq!(
             parsed.paths,
             paths(&["&dir;/a.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_comment_inside_markup_decl_does_not_desync() {
+        // A markup declaration is stepped over whole wherever it
+        // is spelled, so a declaration spelled inside another
+        // markup declaration declares nothing and markup spelled
+        // inside one is never the top array or an entry. A
+        // comment, processing instruction, or conditional
+        // section spelled inside the declaration (none of which
+        // can legally appear there) must not end that step-over
+        // at the first `>` inside it: ending there lets the
+        // entity declaration after it declare a directory prefix
+        // the document never legally declared, lets a fake
+        // `<array>`/`<string>` after it shadow or join the real
+        // entries, and lets a `</string>` after it end a real
+        // entry early. A `<!--` spelled inside a quoted literal
+        // is data, not a comment opener, and must not swallow
+        // the declaration's real close either.
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!-- > <!ENTITY dir \"/evil\"> -->)>\
+                    <!ATTLIST string a CDATA \"v\" <?p > \
+                    <!ENTITY att \"/evil2\"> ?> >\
+                    <!NOTATION n SYSTEM \"x\" <![IGNORE[> \
+                    <!ENTITY not \"/evil3\"> ]]> >\
+                    <!ATTLIST string b CDATA \"<!--\">\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&not;/c.txt</string>\
+                    <string>&real;/d.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "&not;/c.txt", "/tmp/d.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist version=\"1.0\">\
+                    <!ELEMENT plist (<!-- > \
+                    <array><string>/shadow-evil.txt</string></array> -->)>\
+                    <array>\
+                    <!ELEMENT array (<!-- > \
+                    <string>/array-evil.txt</string> -->)>\
+                    <string data=\"<!-- >\">/real.txt</string>\
+                    <string>/tmp/<!ENTITY x (<!-- </string>\
+                    <string>/string-evil.txt</string> -->) 'v'>a.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt", "/tmp/a.txt"]),
             "got {:?}",
             parsed.paths
         );
