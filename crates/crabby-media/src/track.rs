@@ -42750,4 +42750,165 @@ mod proof223b_tests {
             "PNG eXIf Flash no-function agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof307_png_exif_flash_fired_agreement() {
+        // Flash bit 0 states whether the flash
+        // fired. Bits 1-2 state the strobe return
+        // light (2 not detected, 3 detected), which
+        // only a fired strobe returns, and mode 2
+        // states compulsory flash suppression, which
+        // a fired flash contradicts; a positive
+        // FlashEnergy, the strobe energy at capture
+        // (proof306), likewise states a fired
+        // strobe. Compulsory firing mode (1) states
+        // the setting, not the outcome, and bit 6
+        // states red-eye support, so either beside a
+        // flash that did not fire states as before,
+        // as do a zero energy and either tag alone.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        // IFD0 states only the Exif pointer (at 26);
+        // the Exif entries state in tag order
+        // (Flash, then FlashEnergy), external values
+        // past the Exif IFD.
+        let exif = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, bytes) in entries {
+                let unit = if *ty == 3 { 2 } else { 8 };
+                let count = (bytes.len() / unit) as u32;
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(bytes);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, (at as u32).to_le_bytes()));
+                    extra.extend_from_slice(bytes);
+                    at += bytes.len();
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&entry(0x8769, 4, 1, 26u32.to_le_bytes()));
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        let flash = |v: u16| (0x9209u16, 3u16, v.to_le_bytes().to_vec());
+        let energy = |num: u32| {
+            let mut bytes = num.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            (0xA20Bu16, 5u16, bytes)
+        };
+        for (png, label) in [
+            (exif(&[flash(0x00)]), "pin: Flash not fired"),
+            (exif(&[flash(0x01)]), "pin: Flash fired"),
+            (
+                exif(&[flash(0x05)]),
+                "pin: Flash fired return not detected",
+            ),
+            (exif(&[flash(0x07)]), "pin: Flash fired return detected"),
+            (
+                exif(&[flash(0x08)]),
+                "pin: Flash compulsory firing not fired",
+            ),
+            (exif(&[flash(0x09)]), "pin: Flash compulsory firing fired"),
+            (exif(&[flash(0x10)]), "pin: Flash suppression not fired"),
+            (
+                exif(&[flash(0x40)]),
+                "pin: Flash red-eye supported not fired",
+            ),
+            (
+                exif(&[flash(0x50)]),
+                "pin: Flash suppression red-eye not fired",
+            ),
+            (exif(&[energy(5)]), "pin: FlashEnergy positive alone"),
+            (
+                exif(&[flash(0x01), energy(5)]),
+                "pin: Flash fired with energy",
+            ),
+            (
+                exif(&[flash(0x00), energy(0)]),
+                "pin: Flash not fired zero energy",
+            ),
+            (
+                exif(&[flash(0x10), energy(0)]),
+                "pin: Flash suppression zero energy",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(&[flash(0x04)]), "Flash return not detected not fired"),
+            (exif(&[flash(0x06)]), "Flash return detected not fired"),
+            (
+                exif(&[flash(0x44)]),
+                "Flash red-eye return not detected not fired",
+            ),
+            (exif(&[flash(0x11)]), "Flash suppression fired"),
+            (exif(&[flash(0x51)]), "Flash suppression fired red-eye"),
+            (
+                exif(&[flash(0x00), energy(5)]),
+                "Flash not fired positive energy",
+            ),
+            (
+                exif(&[flash(0x10), energy(5)]),
+                "Flash suppression positive energy",
+            ),
+            (
+                exif(&[flash(0x40), energy(5)]),
+                "Flash red-eye not fired positive energy",
+            ),
+            (
+                exif(&[flash(0x08), energy(5)]),
+                "Flash compulsory firing not fired positive energy",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Flash fired agreement cases wrong: {bad:?}"
+        );
+    }
 }
