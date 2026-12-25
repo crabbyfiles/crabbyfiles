@@ -768,7 +768,10 @@ pub fn is_valid_email(email: &str) -> bool {
 /// quoted material following a bare mailbox) resyncs the same
 /// way, but only once it is known never to close: a separator
 /// inside a closed
-/// comment/quote is data, never a resync point.
+/// comment/quote is data, never a resync point. A separator
+/// inside a display tag after a complete entry is likewise
+/// tag data if the tag closes; only a tag that never closes
+/// resyncs at that separator.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     parse_address_list_inner(raw, 0)
 }
@@ -792,30 +795,48 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // never came and resyncs like an unterminated '<'.
     let mut bracket_stack: Vec<bool> = Vec::new();
     // A complete angle-addr has closed in the current entry.
-    // A ','/';' inside a display tag is tag data only until
-    // then: after `>` the next separator ends the entry even
-    // if an earlier '[' never closed, so an unterminated tag
-    // cannot swallow the rest of the field. Reset at every
-    // separator/group label so the next entry's tag commas
-    // are data again.
+    // A ','/';' inside a display tag after `>` is a deferred
+    // resync point (see `tag_resync`): tag data if the tag
+    // closes, a list separator if an earlier '[' never
+    // closes, so an unterminated tag cannot swallow the
+    // rest of the field. Reset at every separator/group
+    // label so the next entry's tag commas are data again.
     let mut angle_closed = false;
     // A display tag opened after a complete bare mailbox
     // token (`maya@example.com [EXTERNAL, ...`). Same rule
-    // as `angle_closed`: a ','/';' inside that tag ends the
-    // entry instead of being tag data, so a missing ']'
-    // cannot swallow the rest of the field. The entry
-    // itself keeps its existing reading either way (a
+    // as `angle_closed`: a ','/';' inside that tag is a
+    // resync point if the ']' never comes, so a missing ']'
+    // cannot swallow the rest of the field, but it is tag
+    // data if the tag closes (`[Ops, Team]`), so the entry
+    // stays whole for whatever follows the closed tag. The
+    // entry itself keeps its existing reading either way (a
     // trailing tag after a bare mailbox is refused, closed
     // or not); only its neighbours are recovered. A tag
     // before any mailbox (`[Ops, Team] Maya <...>`) never
     // sets this, so its separators stay tag data. Reset at
     // every separator/group label, like `angle_closed`.
     let mut tag_after_mailbox = false;
+    // Entry text and tail at the first ','/';' inside a
+    // display tag that follows a complete entry (closed
+    // angle-addr or bare mailbox). Like the comment/quote
+    // resync below, it cannot fire at the separator itself:
+    // the tag may still close, making the separator tag
+    // data. The recording is only used at end of field if a
+    // bracket is still open, and cleared as soon as the
+    // bracket stack empties or a real separator/group label
+    // ends the entry, so it can never go stale or duplicate
+    // entries a later split already recovered. The entry
+    // keeps the reading it had at the separator: refused
+    // after a bare mailbox or trailing tag, but an
+    // unterminated tag before a closed angle-addr
+    // (`[EXTERNAL Maya <maya@example.com>, ...`) still
+    // parses as that angle-addr.
+    let mut tag_resync: Option<(String, String)> = None;
     // Resync point for a comment/quote opened after a
     // complete entry (closed angle-addr, or a complete bare
     // mailbox token): `(keep_entry, is_comment, entry, tail)`.
     // A ','/';' inside a comment/quote can be legitimate
-    // data, so unlike '<'/tag resync this cannot fire at
+    // data, so unlike '<' resync this cannot fire at
     // the separator itself; the tail is recorded and only
     // used at end of field if the comment/quote never
     // closed, so closed comment/quote data is never
@@ -1007,6 +1028,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         if let Some((_, _, _, tail)) = &mut resync {
             tail.push(ch);
         }
+        if let Some((_, tail)) = &mut tag_resync {
+            tail.push(ch);
+        }
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
             // drop them (nested, backslash-escaped) so a comment
@@ -1083,6 +1107,11 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             }
             ']' if !in_quotes => {
                 bracket_stack.pop();
+                if bracket_stack.is_empty() {
+                    // The tag closed: its separators were
+                    // data, and the entry stayed whole.
+                    tag_resync = None;
+                }
                 cur.push(ch);
             }
             '(' if !in_quotes && bracket_stack.is_empty() => {
@@ -1127,10 +1156,33 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     angle_closed = false;
                     tag_after_mailbox = false;
                     resync = None;
+                    tag_resync = None;
                     group_depth += 1;
                 } else {
                     cur.push(ch);
                 }
+            }
+            // Separator inside a display tag after a complete
+            // entry: record the first one as a deferred
+            // resync point and keep reading the tag whole.
+            // If the tag closes, the separator was tag data
+            // (cleared in the ']' arm); if it never closes,
+            // the recorded tail is parsed at end of field.
+            // Later separators inside the tag are already in
+            // the recorded tail. A separator inside a domain
+            // literal, or inside a reopened '<', still resyncs
+            // immediately in the arms below.
+            ',' | ';'
+                if !in_quotes
+                    && depth <= 0
+                    && !bracket_stack.is_empty()
+                    && !bracket_stack.contains(&true)
+                    && (angle_closed || tag_after_mailbox) =>
+            {
+                if tag_resync.is_none() {
+                    tag_resync = Some((cur.clone(), String::new()));
+                }
+                cur.push(ch);
             }
             ';' if !in_quotes
                 && (bracket_stack.is_empty()
@@ -1148,11 +1200,6 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     depth = 0;
                     bracket_stack.clear();
                 } else if !cur.trim().is_empty() {
-                    // Also the unterminated-tag resync: a
-                    // complete angle-addr closed, or a tag
-                    // followed a bare mailbox, so this ';'
-                    // ends the entry and any tag bracket left
-                    // open is dropped with it.
                     parts.push(std::mem::take(&mut cur));
                     bracket_stack.clear();
                 } else {
@@ -1162,6 +1209,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 angle_closed = false;
                 tag_after_mailbox = false;
                 resync = None;
+                tag_resync = None;
                 group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
@@ -1186,14 +1234,13 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     depth = 0;
                     bracket_stack.clear();
                 } else {
-                    // Also the unterminated-tag resync, as
-                    // for ';' above.
                     parts.push(std::mem::take(&mut cur));
                     bracket_stack.clear();
                 }
                 angle_closed = false;
                 tag_after_mailbox = false;
                 resync = None;
+                tag_resync = None;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
@@ -1255,6 +1302,29 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     }
                     addresses.push(address);
                 }
+            }
+        }
+    }
+    // Display tag after a complete entry that never closed:
+    // the first separator inside it was a list separator
+    // after all, not tag data. Keep the entry's reading at
+    // that separator and resync from the recorded tail
+    // instead of losing every neighbour after it. A tag
+    // that closed cleared the recording, so closed tag data
+    // is never extracted. Depth-bounded like the resync
+    // above.
+    if !in_quotes && comment_depth == 0 && !bracket_stack.is_empty() && resync_depth < 8 {
+        if let Some((entry, tail)) = tag_resync {
+            if addresses.len() < MAX_ADDRESSES_PER_FIELD {
+                if let Some(address) = Address::parse(&entry) {
+                    addresses.push(address);
+                }
+            }
+            for address in parse_address_list_inner(&tail, resync_depth + 1) {
+                if addresses.len() >= MAX_ADDRESSES_PER_FIELD {
+                    break;
+                }
+                addresses.push(address);
             }
         }
     }
@@ -12388,6 +12458,125 @@ mod address_list_corpus_912_tests {
         // and the broken entry stays refused.
         let trailing = ["[Ops \"x]y\"]", "[Ops (x]y)]", r"[Ops \] Team]"];
         let mut state: u64 = 0x9120_2026_1911;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let tag = trailing[(next() % trailing.len() as u64) as usize];
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str(&format!("maya@example.com {tag} (note"));
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: a separator inside a *closed*
+    /// trailing display tag after a bare mailbox is tag data,
+    /// not a list separator. Splitting there discards the
+    /// entry's completeness, so an unterminated comment,
+    /// quote, or tag opened after the closed tag then
+    /// swallows its neighbours. The broken entry keeps its
+    /// closed reading (trailing tag after a bare mailbox, or
+    /// after an angle-addr, is refused); neighbours survive.
+    /// A tag that never closes still resyncs at its first
+    /// separator, and with no complete entry before the tag
+    /// the unterminated tail stays untrusted.
+    #[test]
+    fn issue912_closed_trailing_tag_with_separator_resyncs() {
+        let cases: &[(&str, &[&str])] = &[
+            // Closed tag containing a separator, then an
+            // unterminated comment or quote.
+            (
+                "maya@example.com [Ops, Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops; Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops, Team] \"tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "x@w.com, maya@example.com [Ops, Team] (tag, sam@example.com, lee@example.com",
+                &["x@w.com", "sam@example.com", "lee@example.com"],
+            ),
+            // Nested closed tag, and a closed tag after an
+            // angle-addr.
+            (
+                "maya@example.com [Ops, [Team, Core]] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya@example.com> [Ops, Team] (tag, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Closed separator tag, then an unterminated tag.
+            (
+                "maya@example.com [Ops, Team] [note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // The tag never closes: resync at its first
+            // separator, exactly as before.
+            (
+                "maya@example.com [Ops, sam@example.com, lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            (
+                "maya@example.com [Ops; sam@example.com; lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            (
+                "maya@example.com [tag, [Ops, Team] Bob <bob@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // An unterminated tag before a closed angle-addr
+            // keeps that entry's reading at the separator.
+            (
+                "[EXTERNAL Maya <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Closed tag with a separator and a plain
+            // neighbour is unchanged; closed comment data
+            // after it is never extracted.
+            (
+                "maya@example.com [Ops, Team], sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@example.com [Ops, Team] (see sam@example.com, lee@example.com), bob@example.com",
+                &["bob@example.com"],
+            ),
+            // No complete entry before the tag: untrusted.
+            ("Maya [Ops, Team] (tag, sam@example.com", &[]),
+            ("[Ops, Team] (tag, sam@example.com", &[]),
+            // No separator inside the unterminated tail:
+            // dropped whole.
+            ("maya@example.com [Ops, Team] (tag", &[]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded placement: whichever separator the closed
+        // trailing tag contains, the entries after the
+        // separator inside the unterminated comment survive
+        // and the broken entry stays refused.
+        let trailing = ["[Ops, Team]", "[Ops; Team]", "[Ops, [Team, Core]]"];
+        let mut state: u64 = 0x9120_2026_2041;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;
