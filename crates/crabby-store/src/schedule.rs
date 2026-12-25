@@ -274,6 +274,10 @@ pub struct QueuePlan {
     pub planned_download_bytes: u64,
     /// Seconds at the caller's throughput estimate, when given.
     pub estimated_seconds: Option<u64>,
+    /// Distinct apps dropped by the pending cap (security
+    /// updates are considered first, so these are never
+    /// security updates while non-security ones were kept).
+    pub truncated_count: usize,
 }
 
 /// Deterministic retry delay after `attempts` failures:
@@ -343,18 +347,42 @@ impl AutoUpdatePolicy {
         utc_offset_minutes: i32,
         throughput_bytes_per_sec: Option<u64>,
     ) -> QueuePlan {
-        // Dedupe by app, newest target wins.
-        let mut by_app: std::collections::BTreeMap<&str, &PendingUpdate> =
+        // Dedupe by app (case-insensitive), newest target
+        // wins; a duplicate marked security upgrades the kept
+        // entry. Security entries are considered before the
+        // cap so truncation never silently drops one behind
+        // a thousand non-security entries; dropped distinct
+        // apps are counted, not hidden.
+        let mut by_app: std::collections::BTreeMap<String, PendingUpdate> =
             std::collections::BTreeMap::new();
-        for u in pending.iter().take(MAX_PENDING_UPDATES) {
-            match by_app.get(u.app_id.as_str()) {
-                Some(existing) if existing.to_version >= u.to_version => {}
-                _ => {
-                    by_app.insert(u.app_id.as_str(), u);
+        let mut truncated_count = 0usize;
+        for u in pending
+            .iter()
+            .filter(|u| u.security)
+            .chain(pending.iter().filter(|u| !u.security))
+        {
+            let key = u.app_id.to_ascii_lowercase();
+            match by_app.get_mut(&key) {
+                Some(existing) => {
+                    if u.to_version > existing.to_version {
+                        let security = existing.security || u.security;
+                        *existing = u.clone();
+                        existing.security = security;
+                    } else if u.to_version == existing.to_version {
+                        existing.security = existing.security || u.security;
+                    }
+                }
+                None => {
+                    if by_app.len() >= MAX_PENDING_UPDATES {
+                        truncated_count += 1;
+                    } else {
+                        by_app.insert(key, u.clone());
+                    }
                 }
             }
         }
-        let mut queue: Vec<&PendingUpdate> = by_app.into_values().collect();
+        let queue_owned: Vec<PendingUpdate> = by_app.into_values().collect();
+        let mut queue: Vec<&PendingUpdate> = queue_owned.iter().collect();
         queue.sort_by(|a, b| {
             b.security
                 .cmp(&a.security)
@@ -369,6 +397,7 @@ impl AutoUpdatePolicy {
             deferred_count: 0,
             planned_download_bytes: 0,
             estimated_seconds: None,
+            truncated_count,
         };
         let mut session_bytes: u64 = 0;
         let mut security_taken = false;
@@ -423,8 +452,11 @@ impl AutoUpdatePolicy {
         // Disk space gates everything, deadline or not: an
         // install that cannot fit must not start.
         if let Some(free) = c.free_disk_bytes {
-            // Download + unpack headroom, saturating.
-            let needed = u.download_bytes.saturating_mul(2);
+            // Download + unpack headroom for this update plus
+            // everything already planned this session.
+            let needed = session_bytes
+                .saturating_add(u.download_bytes)
+                .saturating_mul(2);
             if free < needed {
                 return (UpdateAction::Defer(DeferReason::InsufficientDisk), None);
             }

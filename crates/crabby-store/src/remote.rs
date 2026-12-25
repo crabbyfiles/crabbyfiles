@@ -725,6 +725,16 @@ fn marker_text(
 ) -> String {
     // Source is informational only; strip newlines so the marker
     // stays one-field-per-line parseable.
+    // Never persist URL query/fragment (signed-URL tokens)
+    // or userinfo in the world-readable-by-umask marker.
+    let source = source.split(['?', '#']).next().unwrap_or("");
+    let source = match source.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('@') {
+            Some((_, host)) => format!("{scheme}://{host}"),
+            None => source.to_string(),
+        },
+        None => source.to_string(),
+    };
     let source: String = source
         .chars()
         .filter(|c| !c.is_control() && !crate::is_format_char(*c))

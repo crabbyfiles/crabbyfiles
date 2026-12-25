@@ -372,7 +372,11 @@ pub fn evaluate_entitlement(
         EntitlementState::Trial => {
             let days_left = entitlement
                 .ends_unix
-                .map(|ends| ends.saturating_sub(now).div_euclid(DAY) + 1)
+                .map(|ends| {
+                    ends.saturating_sub(now)
+                        .div_euclid(DAY)
+                        .saturating_add(i64::from(ends.saturating_sub(now).rem_euclid(DAY) > 0))
+                })
                 .unwrap_or(0)
                 .max(0);
             AccessDecision::Trial { days_left }
@@ -828,9 +832,9 @@ pub fn plan_update_access_batch(inputs: &[UpdateAccessInput]) -> Result<UpdateAc
             inputs.len()
         ));
     }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for input in inputs {
-        if !seen.insert(input.app_id.as_str()) {
+        if !seen.insert(input.app_id.to_ascii_lowercase()) {
             return Err(format!("duplicate app id {:?} in batch", input.app_id));
         }
     }

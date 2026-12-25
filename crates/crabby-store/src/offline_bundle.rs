@@ -613,28 +613,46 @@ pub fn verify_bundle_contents(
     let mut report = BundleContentsReport::default();
     // Duplicate planned records are inconsistent facts, not
     // last-wins: report them and never call the bundle exact.
-    let mut planned: BTreeMap<&str, &BundleItem> = BTreeMap::new();
+    // Case-insensitive identity (app ids are directory names);
+    // a case-variant duplicate is still a duplicate.
+    let mut planned: BTreeMap<String, &BundleItem> = BTreeMap::new();
     for item in &plan.items {
-        if planned.insert(item.app_id.as_str(), item).is_some()
+        if planned
+            .insert(item.app_id.to_ascii_lowercase(), item)
+            .is_some()
             && !report.duplicates.contains(&item.app_id)
         {
             report.duplicates.push(item.app_id.clone());
         }
+        // Hand-built malformed plan items never verify exact.
+        if item.size_bytes == 0
+            || item.sha256_hex.len() != 64
+            || !item.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || !item.version.is_canonical()
+        {
+            report
+                .mismatched
+                .push(format!("{}: malformed planned artifact pin", item.app_id));
+        }
     }
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for artifact in present {
-        if !seen.insert(artifact.app_id.as_str()) {
+        if !seen.insert(artifact.app_id.to_ascii_lowercase()) {
             report.duplicates.push(artifact.app_id.clone());
             continue;
         }
-        match planned.get(artifact.app_id.as_str()) {
+        match planned.get(&artifact.app_id.to_ascii_lowercase()) {
             None => report.extra.push(artifact.app_id.clone()),
             Some(item) => {
                 // An over-cap planned or present size is a
                 // mismatch even when both agree: a hand-built
                 // plan must not verify complete with an
                 // artifact the planner would have refused.
-                if artifact.version != item.version.raw
+                if artifact.app_id != item.app_id
+                    || artifact.version != item.version.raw
+                    || artifact.size_bytes == 0
+                    || artifact.sha256_hex.len() != 64
+                    || !artifact.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
                     || artifact.size_bytes != item.size_bytes
                     || artifact.size_bytes > MAX_ARTIFACT_BYTES
                     || item.size_bytes > MAX_ARTIFACT_BYTES
@@ -655,7 +673,7 @@ pub fn verify_bundle_contents(
         }
     }
     for item in &plan.items {
-        if !seen.contains(item.app_id.as_str()) {
+        if !seen.contains(&item.app_id.to_ascii_lowercase()) {
             report.missing.push(item.app_id.clone());
         }
     }
@@ -1051,5 +1069,48 @@ mod tests {
             ..BundlePolicy::default()
         };
         assert!(policy.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod store3_tests {
+    use super::*;
+    #[test]
+    fn malformed_hand_built_plan_never_complete() {
+        let item = |app: &str| BundleItem {
+            app_id: app.into(),
+            version: Version::parse("1.0.0").unwrap(),
+            size_bytes: 0,
+            sha256_hex: "x".into(),
+            volume: 1,
+            install_order: 0,
+            action: ResolveAction::Install,
+        };
+        let plan = OfflineBundlePlan {
+            items: vec![item("com.app"), item("Com.App")],
+            volumes: Vec::new(),
+            total_bytes: 0,
+            target_peak_bytes: 0,
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            fingerprint: String::new(),
+        };
+        let present = vec![
+            PresentArtifact {
+                app_id: "com.app".into(),
+                version: "1.0.0".into(),
+                size_bytes: 0,
+                sha256_hex: "x".into(),
+            },
+            PresentArtifact {
+                app_id: "Com.App".into(),
+                version: "1.0.0".into(),
+                size_bytes: 0,
+                sha256_hex: "x".into(),
+            },
+        ];
+        let report = verify_bundle_contents(&plan, &present).unwrap();
+        assert!(!report.complete);
+        assert!(!report.duplicates.is_empty() || !report.mismatched.is_empty());
     }
 }

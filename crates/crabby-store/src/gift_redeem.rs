@@ -177,6 +177,15 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     {
         return Err(format!("gift plan {what} holds control characters"));
     }
+    let lower = text.to_ascii_lowercase();
+    if ["password=", "token=", "secret=", "api_key=", "private key"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        return Err(format!(
+            "gift plan {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
