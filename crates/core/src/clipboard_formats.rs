@@ -1086,10 +1086,12 @@ fn expand_char_refs(value: &str) -> String {
 /// never stored or fetched, parameter entities (`<!ENTITY %`)
 /// are a separate namespace and ignored, and a declaration
 /// spelled inside a subset comment, processing instruction, or
-/// quoted literal declares nothing. A replacement text holding
-/// a raw `<` would be markup when included, not filename text,
-/// so such an entity is not stored either; `&lt;` in a value
-/// still expands to a literal `<` at reference time.
+/// quoted literal declares nothing. A raw `<` in a value would
+/// be markup when included, not filename text, so such an
+/// entity is not stored either; a `<` spelled `&lt;` or as a
+/// character reference (`&#60;`, how XML itself declares
+/// `&lt;`) is character data and expands to a literal `<` at
+/// reference time.
 fn parse_plist_entities(
     decl: &str,
     entities: &mut PlistEntities,
@@ -1177,11 +1179,16 @@ fn parse_plist_entity_declaration(
     if !tail.starts_with('>') {
         return;
     }
+    // The markup check is on the raw value, before char-ref
+    // expansion: a raw `<` is markup when the entity is
+    // included, but `&#60;` in a value is character data (it
+    // is how XML declares `&lt;` itself) and must expand to a
+    // literal `<`, exactly like the `&lt;` spelling.
+    if value.contains('<') {
+        return;
+    }
     let replacement = expand_char_refs(value);
-    if replacement.contains('<')
-        || replacement.len() > MAX_CLIPBOARD_PATH_LEN
-        || entities.len() >= MAX_PLIST_ENTITIES
-    {
+    if replacement.len() > MAX_CLIPBOARD_PATH_LEN || entities.len() >= MAX_PLIST_ENTITIES {
         return;
     }
     entities.insert(name.to_string(), replacement);
@@ -2097,6 +2104,42 @@ mod tests {
                 .iter()
                 .any(|p| p.to_string_lossy().contains("evil")
                     || p.to_string_lossy().contains("passwd")),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_char_ref_angle_bracket_entity_expands() {
+        // A `<` spelled as a character reference in an entity
+        // value is character data when the entity is referenced,
+        // not markup — that is exactly how XML itself declares
+        // `&lt;` (`<!ENTITY lt "&#60;">`). Refusing every entity
+        // whose char-ref-expanded replacement contains `<` drops
+        // that spelling while the equivalent `&lt;` spelling in a
+        // value expands fine, leaving the reference literal in
+        // the pasted path. A raw `<` in a value is markup when
+        // included, so that entity stays unexpanded.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!ENTITY tag \"&#60;tag&#62;\">\n\
+                    <!ENTITY markup \"<b>\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/tmp/&tag;.txt</string>\n\
+                    <string>/tmp/a&lt;b.txt</string>\n\
+                    <string>&markup;/x.txt</string>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/<tag>.txt",
+                "/tmp/a<b.txt",
+                "&markup;/x.txt",
+                "/after.txt"
+            ]),
             "got {:?}",
             parsed.paths
         );
