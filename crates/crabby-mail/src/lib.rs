@@ -877,9 +877,22 @@ fn normalize_addr_spec_cfws(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_quotes = false;
     let mut escaped = false;
-    for (i, &ch) in chars.iter().enumerate() {
+    // Last non-whitespace char consumed. A whitespace run
+    // outside quotes is CFWS exactly when that char or the
+    // first non-whitespace char after the run is `@`
+    // (`maya  @  example.com` joins, a space between two
+    // atoms does not). Deciding per run keeps this linear:
+    // rescanning both sides per whitespace char made a
+    // hostile whitespace run quadratic.
+    let mut prev_non_ws: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         if in_quotes {
             out.push(ch);
+            if ch != ' ' && ch != '\t' {
+                prev_non_ws = Some(ch);
+            }
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
@@ -887,33 +900,30 @@ fn normalize_addr_spec_cfws(raw: &str) -> String {
             } else if ch == '"' {
                 in_quotes = false;
             }
+            i += 1;
             continue;
         }
         match ch {
             '"' => {
                 in_quotes = true;
                 out.push(ch);
+                prev_non_ws = Some(ch);
+                i += 1;
             }
             ' ' | '\t' => {
-                // CFWS only when it touches an `@`: look
-                // past the whole whitespace run on both
-                // sides, so `maya  @  example.com` joins
-                // but a space between two atoms does not.
-                let before_at = out.ends_with('@')
-                    || chars[..i]
-                        .iter()
-                        .rev()
-                        .find(|c| **c != ' ' && **c != '\t')
-                        .is_some_and(|c| *c == '@');
-                let after_at = chars[i..]
-                    .iter()
-                    .find(|c| **c != ' ' && **c != '\t')
-                    .is_some_and(|c| *c == '@');
-                if !before_at && !after_at {
-                    out.push(ch);
+                let start = i;
+                while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                    i += 1;
+                }
+                if prev_non_ws != Some('@') && chars.get(i) != Some(&'@') {
+                    out.extend(&chars[start..i]);
                 }
             }
-            _ => out.push(ch),
+            _ => {
+                out.push(ch);
+                prev_non_ws = Some(ch);
+                i += 1;
+            }
         }
     }
     out
@@ -1356,6 +1366,28 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // judged. So the rest of a bracket run needs no
     // recheck. Cleared by any other consumed char.
     let mut bracket_run_incomplete = false;
+    // A ':' already judged not a group label in this entry
+    // was pushed as data, so every later label in the entry
+    // contains that colon inside an atom word and is
+    // implausible too. Remembering it keeps a hostile
+    // `label::::...` from rescanning the label per colon.
+    // Reset with the entry, like the flags above.
+    let mut group_label_dead = false;
+    // Bare-mailbox evidence sealed at a token boundary
+    // (space/tab, '[', '"', a closed comment's space): a
+    // complete mailbox token, a CFWS `local @ domain`
+    // triple, or a quoted-local mailbox ending there.
+    // Sealed evidence is a fixed token/triple inside the
+    // entry, so later appends cannot unmake it; it stands
+    // in for the whole-entry bare-token scan once the
+    // entry outgrows the exact-check limit below.
+    let mut bare_mailbox_sealed = false;
+    // Byte ranges of the last two completed whitespace
+    // tokens in `cur` (`None` for a token too long to be a
+    // CFWS local part), for the CFWS check above, and how
+    // many tokens have completed in this entry.
+    let mut recent_tokens: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut completed_tokens = 0usize;
     // Strip closed trailing display tags / quoted strings
     // (`maya@example.com [EXTERNAL] "tag"` -> the mailbox),
     // so completeness below is judged on the entry before
@@ -1697,6 +1729,456 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         }
         depth > 0
     }
+    // Bounded completeness / bare-mailbox evidence.
+    //
+    // `entry_is_complete` and `entry_has_bare_mailbox_token`
+    // rescan the whole entry and try a parse per quote or
+    // bracket cut, so calling them at every construct
+    // opener is quadratic-to-cubic on interleaved hostile
+    // patterns (`@[a[a[a...`, `@ \"a \"a...`, a tag after
+    // trailing words), even though a plain run of '[' is
+    // already bounded above. They therefore run exactly
+    // only on entries up to this limit; past it, the
+    // checks below use evidence that is bounded by the
+    // mailbox byte cap: a closed angle-addr, the last
+    // token, sealed bare-mailbox evidence (see
+    // `bare_mailbox_sealed`), the current partial token,
+    // a CFWS triple ending at it, and a quoted-local
+    // mailbox ending at the entry's end. Each is a subset
+    // of the exact reading, so a long entry can lose a
+    // resync the exact scan would have found (a mailbox
+    // buried under a long closed tag, say) but can never
+    // gain one the exact scan would refuse: neighbours
+    // are recovered exactly as before for ordinary
+    // entries, and for long ones whenever the mailbox
+    // evidence is sealed or near the separator, which is
+    // where a broken entry's neighbours are decided.
+    const EXACT_ENTRY_CHECK_LIMIT: usize = 64;
+    // The whitespace token at the end of `cur`: its byte
+    // start, the token (truncated to its last 320 bytes
+    // when longer, flagged), so no check rescans a huge
+    // token. A mailbox is at most 254 bytes, so a longer
+    // token can only carry evidence after a '<' inside
+    // the retained suffix or sealed at an earlier
+    // boundary inside it.
+    fn partial_token(cur: &str) -> (usize, &str, bool) {
+        let bytes = cur.as_bytes();
+        let mut start = bytes.len();
+        while start > 0
+            && bytes.len() - start < 320
+            && bytes[start - 1] != b' '
+            && bytes[start - 1] != b'\t'
+        {
+            start -= 1;
+        }
+        let truncated = start > 0 && bytes[start - 1] != b' ' && bytes[start - 1] != b'\t';
+        while start < bytes.len() && !cur.is_char_boundary(start) {
+            start += 1;
+        }
+        (start, &cur[start..], truncated)
+    }
+    // Whether a token candidate (the part after its last
+    // '<') is a mailbox, or a mailbox with comment,
+    // quoted, or bracket material attached: the prefix
+    // before the first such special, or before the first
+    // special after a domain literal. Later prefixes
+    // contain that first special and cannot be mailboxes
+    // (a quoted local part's own quotes are stepped
+    // over), so at most three bounded validations run
+    // however many specials the candidate carries.
+    fn candidate_mailbox(candidate: &str) -> bool {
+        if candidate.len() <= mailbox::MAX_MAILBOX_BYTES
+            && candidate.contains('@')
+            && is_valid_email(candidate)
+        {
+            return true;
+        }
+        let bytes = candidate.as_bytes();
+        let mut from = 0usize;
+        if bytes.first() == Some(&b'"') {
+            // Quoted local part: specials inside it are
+            // data; only a special after its closing quote
+            // can cut attached material off.
+            let mut i = 1usize;
+            let mut closing = None;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        closing = Some(i);
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match closing {
+                Some(close) => from = close + 1,
+                None => return false,
+            }
+        }
+        let Some(first) = bytes[from..]
+            .iter()
+            .position(|b| matches!(b, b'(' | b'"' | b'['))
+            .map(|pos| pos + from)
+        else {
+            return false;
+        };
+        if first > 0
+            && first <= mailbox::MAX_MAILBOX_BYTES
+            && candidate[..first].contains('@')
+            && is_valid_email(&candidate[..first])
+        {
+            return true;
+        }
+        // Domain literal (`maya@[127.0.0.1][note]`): the
+        // first special is the literal's '[', so also try
+        // the cut at the first special after its ']'.
+        if bytes[first] == b'[' && first > 0 && bytes[first - 1] == b'@' {
+            if let Some(close) = bytes[first..].iter().position(|b| *b == b']') {
+                let after = first + close + 1;
+                if let Some(next) = bytes[after..]
+                    .iter()
+                    .position(|b| matches!(b, b'(' | b'"' | b'['))
+                {
+                    let cut = after + next;
+                    if cut <= mailbox::MAX_MAILBOX_BYTES && is_valid_email(&candidate[..cut]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    // A CFWS triple ending at the partial token:
+    // `maya @ example.com`, also with attached material
+    // cut off the domain token. The two completed tokens
+    // before it come from `recent_tokens`.
+    fn cfws_bare_evidence(
+        cur: &str,
+        recent_tokens: &[Option<(usize, usize)>],
+        domain: &str,
+        domain_truncated: bool,
+    ) -> bool {
+        if domain_truncated || recent_tokens.len() < 2 {
+            return false;
+        }
+        let (Some((local_start, local_end)), Some((at_start, at_end))) = (
+            recent_tokens[recent_tokens.len() - 2],
+            recent_tokens[recent_tokens.len() - 1],
+        ) else {
+            return false;
+        };
+        if &cur[at_start..at_end] != "@" {
+            return false;
+        }
+        let local_token = &cur[local_start..local_end];
+        let local = local_token
+            .rsplit_once('<')
+            .map_or(local_token, |(_, suffix)| suffix);
+        if local.is_empty() || local.len() > mailbox::MAX_MAILBOX_BYTES {
+            return false;
+        }
+        let try_domain = |domain: &str| {
+            local.len() + 1 + domain.len() <= mailbox::MAX_MAILBOX_BYTES
+                && is_valid_email(&format!("{local}@{domain}"))
+        };
+        if try_domain(domain) {
+            return true;
+        }
+        let bytes = domain.as_bytes();
+        if bytes.first() == Some(&b'[') {
+            // Domain literal with attached material after
+            // its ']': cut there.
+            if let Some(close) = bytes.iter().position(|b| *b == b']') {
+                let after = close + 1;
+                if after < bytes.len()
+                    && matches!(bytes[after], b'(' | b'"' | b'[')
+                    && try_domain(&domain[..after])
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match bytes.iter().position(|b| matches!(b, b'(' | b'"' | b'[')) {
+            Some(cut) => cut > 0 && try_domain(&domain[..cut]),
+            None => false,
+        }
+    }
+    // A quoted-local mailbox ending at the end of `cur`
+    // (`"a b"@example.com`, CFWS beside the '@' and
+    // attached material after the domain included),
+    // found by scanning back from the last '@' within a
+    // bounded window instead of trying every quote.
+    fn quoted_mailbox_at_end(cur: &str) -> bool {
+        let s = cur.trim_end_matches([' ', '\t']);
+        let mut window_start = s.len().saturating_sub(320);
+        while window_start < s.len() && !s.is_char_boundary(window_start) {
+            window_start += 1;
+        }
+        let Some(at) = s[window_start..].rfind('@').map(|pos| window_start + pos) else {
+            return false;
+        };
+        let domain = s[at + 1..].trim_start_matches([' ', '\t']);
+        if domain.is_empty() || domain.contains([' ', '\t']) {
+            return false;
+        }
+        let before = s[..at].trim_end_matches([' ', '\t']);
+        if !before.ends_with('"') {
+            return false;
+        }
+        // Opening quote: the first unescaped '"' scanning
+        // back from the closing one, within the window.
+        let bytes = before.as_bytes();
+        let closing = bytes.len() - 1;
+        let mut opening = None;
+        let mut i = closing;
+        while i > 0 && closing - i <= 320 {
+            i -= 1;
+            if bytes[i] == b'"' {
+                let mut backslashes = 0usize;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    opening = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(opening) = opening else {
+            return false;
+        };
+        let quoted = &before[opening..];
+        // Cut attached material off the domain, as in
+        // `candidate_mailbox`.
+        let domain_bytes = domain.as_bytes();
+        let domain = if domain_bytes.first() == Some(&b'[') {
+            match domain_bytes.iter().position(|b| *b == b']') {
+                Some(close)
+                    if close + 1 < domain_bytes.len()
+                        && matches!(domain_bytes[close + 1], b'(' | b'"' | b'[') =>
+                {
+                    &domain[..close + 1]
+                }
+                _ => domain,
+            }
+        } else {
+            match domain_bytes
+                .iter()
+                .position(|b| matches!(b, b'(' | b'"' | b'['))
+            {
+                Some(cut) => &domain[..cut],
+                None => domain,
+            }
+        };
+        quoted.len() + 1 + domain.len() <= mailbox::MAX_MAILBOX_BYTES
+            && is_valid_email(&format!("{quoted}@{domain}"))
+    }
+    // Bounded bare-mailbox evidence at the end of `cur`:
+    // the last token, the partial token's candidate, a
+    // CFWS triple ending there, or a quoted-local mailbox
+    // ending there. Also the sealing test at a token
+    // boundary: evidence found there is fixed inside the
+    // entry from then on.
+    fn bare_evidence_at_boundary(cur: &str, recent_tokens: &[Option<(usize, usize)>]) -> bool {
+        let (_, token, truncated) = partial_token(cur);
+        if token.is_empty() {
+            // `cur` ends in whitespace: the last completed
+            // token is the evidence candidate, unless the
+            // whitespace run is already two long, in which
+            // case that token was sealed (or not) at the
+            // run's first whitespace and rescanning the
+            // run per whitespace char would be quadratic.
+            let bytes = cur.as_bytes();
+            if bytes.len() >= 2 && matches!(bytes[bytes.len() - 2], b' ' | b'\t') {
+                return false;
+            }
+            if last_token_is_valid_email(cur) {
+                return true;
+            }
+        } else {
+            let candidate = if truncated {
+                // Only a candidate after a '<' inside the
+                // retained suffix is whole; a truncated
+                // token's own prefix evidence was sealed at
+                // the boundary where it formed.
+                token.rsplit_once('<').map(|(_, suffix)| suffix)
+            } else {
+                Some(token.rsplit_once('<').map_or(token, |(_, suffix)| suffix))
+            };
+            if candidate.is_some_and(candidate_mailbox) {
+                return true;
+            }
+            if cfws_bare_evidence(cur, recent_tokens, token, truncated) {
+                return true;
+            }
+        }
+        quoted_mailbox_at_end(cur)
+    }
+    // Record the token ending at the end of `cur` as
+    // completed (a space/tab or a closed comment's space
+    // is about to be pushed after it).
+    fn record_completed_token(
+        cur: &str,
+        recent_tokens: &mut Vec<Option<(usize, usize)>>,
+        completed_tokens: &mut usize,
+    ) {
+        let (start, token, truncated) = partial_token(cur);
+        if token.is_empty() {
+            return;
+        }
+        *completed_tokens += 1;
+        recent_tokens.push(if truncated {
+            None
+        } else {
+            Some((start, cur.len()))
+        });
+        if recent_tokens.len() > 2 {
+            recent_tokens.remove(0);
+        }
+    }
+    // Whether the entry is complete enough that a tag
+    // opening now is trailing material: exact on short
+    // entries, bounded evidence on long ones (a closed
+    // angle-addr, the last token, a quoted-local mailbox
+    // at the end, a CFWS mailbox that is the whole entry,
+    // or a mailbox before a short closed trailing tag or
+    // quoted string).
+    fn entry_complete_bounded(
+        cur: &str,
+        angle_closed: bool,
+        cur_may_have_at: bool,
+        recent_tokens: &[Option<(usize, usize)>],
+        completed_tokens: usize,
+    ) -> bool {
+        if angle_closed {
+            return true;
+        }
+        if !cur_may_have_at {
+            return false;
+        }
+        if cur.len() <= EXACT_ENTRY_CHECK_LIMIT {
+            return entry_is_complete(cur, false);
+        }
+        if last_token_is_valid_email(cur) || quoted_mailbox_at_end(cur) {
+            return true;
+        }
+        // A CFWS mailbox that is the whole entry
+        // (`maya @ example.com`, however long the
+        // whitespace runs): exactly the local and '@'
+        // tokens completed, the domain token partial.
+        if completed_tokens == 2 {
+            let (_, token, truncated) = partial_token(cur);
+            if !truncated
+                && !token.is_empty()
+                && cfws_bare_evidence(cur, recent_tokens, token, false)
+            {
+                // The domain must end the entry whole, not
+                // carry attached material.
+                let bytes = token.as_bytes();
+                let attached = if bytes.first() == Some(&b'[') {
+                    bytes
+                        .iter()
+                        .position(|b| *b == b']')
+                        .is_some_and(|close| close + 1 < bytes.len())
+                } else {
+                    bytes.iter().any(|b| matches!(b, b'(' | b'"' | b'['))
+                };
+                if !attached {
+                    return true;
+                }
+            }
+        }
+        // A mailbox before a short closed trailing tag or
+        // quoted string (`maya@example.com [EXTERNAL]`):
+        // scan back over the construct within a bounded
+        // window; a backslash in it makes the simple
+        // matching untrustworthy, so it earns nothing.
+        let s = cur.trim_end_matches([' ', '\t']);
+        let bytes = s.as_bytes();
+        let scan_from = s.len().saturating_sub(320);
+        if s.ends_with(']') {
+            let mut depth = 0i32;
+            let mut i = s.len();
+            while i > scan_from {
+                i -= 1;
+                match bytes[i] {
+                    b'\\' => return false,
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let prefix = &s[..i];
+                            return !prefix.trim_end_matches([' ', '\t']).ends_with('@')
+                                && (last_token_is_valid_email(prefix)
+                                    || quoted_mailbox_at_end(prefix));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if s.ends_with('"') && s.len() >= 2 {
+            let mut i = s.len() - 1;
+            while i > scan_from {
+                i -= 1;
+                match bytes[i] {
+                    b'\\' => return false,
+                    b'"' => {
+                        let prefix = &s[..i];
+                        return last_token_is_valid_email(prefix) || quoted_mailbox_at_end(prefix);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+    // Whether a construct opening now, or a separator
+    // inside a tag, earns a deferred resync: the entry is
+    // complete or carries a bare mailbox token. Exact on
+    // short entries; on long ones, sealed or bounded
+    // evidence (see the limit's comment).
+    fn entry_resync_worthy(
+        cur: &str,
+        angle_closed: bool,
+        cur_may_have_at: bool,
+        bare_mailbox_sealed: bool,
+        recent_tokens: &[Option<(usize, usize)>],
+    ) -> bool {
+        if angle_closed {
+            return true;
+        }
+        if !cur_may_have_at {
+            return false;
+        }
+        if cur.len() <= EXACT_ENTRY_CHECK_LIMIT {
+            entry_is_complete(cur, false) || entry_has_bare_mailbox_token(cur)
+        } else {
+            bare_mailbox_sealed || bare_evidence_at_boundary(cur, recent_tokens)
+        }
+    }
+    // Bare-mailbox-token evidence alone, for the one
+    // separator case that distinguishes it from
+    // completeness (a reopened '<' after a tag that
+    // followed a complete entry).
+    fn entry_bare_bounded(
+        cur: &str,
+        cur_may_have_at: bool,
+        bare_mailbox_sealed: bool,
+        recent_tokens: &[Option<(usize, usize)>],
+    ) -> bool {
+        if !cur_may_have_at {
+            return false;
+        }
+        if cur.len() <= EXACT_ENTRY_CHECK_LIMIT {
+            entry_has_bare_mailbox_token(cur)
+        } else {
+            bare_mailbox_sealed || bare_evidence_at_boundary(cur, recent_tokens)
+        }
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut idx = 0usize;
     while idx < chars.len() {
@@ -1771,6 +2253,18 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                         if comment_after_at || chars.get(idx) == Some(&'@') {
                             cur.push(':');
                         } else {
+                            // The space seals the token before
+                            // the comment (see
+                            // `bare_mailbox_sealed`); the ':'
+                            // marker above glues to it instead,
+                            // so it seals nothing.
+                            if !bare_mailbox_sealed
+                                && cur_may_have_at
+                                && bare_evidence_at_boundary(&cur, &recent_tokens)
+                            {
+                                bare_mailbox_sealed = true;
+                            }
+                            record_completed_token(&cur, &mut recent_tokens, &mut completed_tokens);
                             cur.push(' ');
                         }
                         comment_after_at = false;
@@ -1810,8 +2304,13 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         if ch == '\\' && !in_quotes {
             if let Some(&next) = chars.get(idx) {
                 if matches!(next, '\\' | '"' | '(' | ',' | ';')
-                    && !((angle_closed || cur_may_have_at) && entry_is_complete(&cur, angle_closed))
-                    && !(cur_may_have_at && entry_has_bare_mailbox_token(&cur))
+                    && !entry_resync_worthy(
+                        &cur,
+                        angle_closed,
+                        cur_may_have_at,
+                        bare_mailbox_sealed,
+                        &recent_tokens,
+                    )
                 {
                     // The backslash already reached any
                     // recorded tail above; the escaped char
@@ -1852,13 +2351,25 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             // ('[' only pushes outside quotes), so the
             // closing quote is never bracket-guarded away.
             '"' if bracket_stack.is_empty() => {
+                // The quote cuts attached material off the
+                // token before it, sealing any mailbox
+                // evidence there.
+                if !bare_mailbox_sealed
+                    && cur_may_have_at
+                    && bare_evidence_at_boundary(&cur, &recent_tokens)
+                {
+                    bare_mailbox_sealed = true;
+                }
                 if in_quotes {
                     // Closed: its separators were data.
                     resync = None;
-                } else if ((angle_closed || cur_may_have_at)
-                    && entry_is_complete(&cur, angle_closed))
-                    || (cur_may_have_at && entry_has_bare_mailbox_token(&cur))
-                {
+                } else if entry_resync_worthy(
+                    &cur,
+                    angle_closed,
+                    cur_may_have_at,
+                    bare_mailbox_sealed,
+                    &recent_tokens,
+                ) {
                     // Trailing quote after a complete entry
                     // (or after words following a complete
                     // mailbox token, which refuse the entry
@@ -1879,14 +2390,39 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 // at its first '[' needs none either (see
                 // `bracket_run_incomplete`).
                 if !domain_literal && !tag_after_mailbox && !bracket_run_incomplete {
-                    if (angle_closed || cur_may_have_at) && entry_is_complete(&cur, angle_closed) {
+                    if entry_complete_bounded(
+                        &cur,
+                        angle_closed,
+                        cur_may_have_at,
+                        &recent_tokens,
+                        completed_tokens,
+                    ) {
                         tag_after_mailbox = true;
                     } else if !cur_may_have_at {
                         bracket_run_incomplete = true;
                     } else {
-                        bracket_run_incomplete =
-                            Address::parse(&cur).is_none() && !last_token_is_valid_email(&cur);
+                        // Past the exact-check limit the
+                        // bounded completeness judgement above
+                        // stands in for the whole-entry parse:
+                        // a consecutive bracket run needs no
+                        // recheck either way, and an interleaved
+                        // char clears the flag for a fresh
+                        // bounded check.
+                        bracket_run_incomplete = cur.len() > EXACT_ENTRY_CHECK_LIMIT
+                            || (Address::parse(&cur).is_none() && !last_token_is_valid_email(&cur));
                     }
+                }
+                // The bracket cuts attached material off
+                // the token before it, sealing any mailbox
+                // evidence there (a domain literal's '['
+                // seals nothing: the mailbox is not whole
+                // until its ']', and the candidate before
+                // it ends in '@').
+                if !bare_mailbox_sealed
+                    && cur_may_have_at
+                    && bare_evidence_at_boundary(&cur, &recent_tokens)
+                {
+                    bare_mailbox_sealed = true;
                 }
                 if bracket_stack.len() < 8 {
                     bracket_stack.push(domain_literal);
@@ -1903,9 +2439,13 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 cur.push(ch);
             }
             '(' if !in_quotes && bracket_stack.is_empty() => {
-                if ((angle_closed || cur_may_have_at) && entry_is_complete(&cur, angle_closed))
-                    || (cur_may_have_at && entry_has_bare_mailbox_token(&cur))
-                {
+                if entry_resync_worthy(
+                    &cur,
+                    angle_closed,
+                    cur_may_have_at,
+                    bare_mailbox_sealed,
+                    &recent_tokens,
+                ) {
                     // Trailing comment after a complete entry
                     // (or after words following a complete
                     // mailbox token, as for a trailing quote
@@ -1952,23 +2492,31 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 // control/header-shaped text is data, so that
                 // entry fails parsing instead of being silently
                 // reinterpreted as a group.
-                let label = cur.trim();
                 // A group label is the same phrase as a
                 // display name, stricter: a bracket tag or a
                 // quoted word beside atom words still labels
                 // the group (`[EXTERNAL] "Team, Ops":`), but
                 // a label carrying a real address, an
                 // angle-addr, or unbalanced brackets is data.
-                let plausible = parse_display_phrase(label, true).is_some();
+                // Once one colon in this entry was data, the
+                // rest are too (see `group_label_dead`), so
+                // the phrase scan runs at most once per entry.
+                let plausible =
+                    !group_label_dead && parse_display_phrase(cur.trim(), true).is_some();
                 if plausible {
                     cur.clear();
                     angle_closed = false;
                     tag_after_mailbox = false;
                     cur_may_have_at = false;
+                    group_label_dead = false;
+                    bare_mailbox_sealed = false;
+                    recent_tokens.clear();
+                    completed_tokens = 0;
                     resync = None;
                     tag_resync = None;
                     group_depth += 1;
                 } else {
+                    group_label_dead = true;
                     cur.push(ch);
                 }
             }
@@ -2001,21 +2549,31 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                         && (angle_closed
                             || tag_after_mailbox
                             || (tag_resync.is_none()
-                                && (((angle_closed || cur_may_have_at)
-                                    && entry_is_complete(&cur, angle_closed))
-                                    || (cur_may_have_at
-                                        && entry_has_bare_mailbox_token(&cur))))))
+                                && entry_resync_worthy(
+                                    &cur,
+                                    angle_closed,
+                                    cur_may_have_at,
+                                    bare_mailbox_sealed,
+                                    &recent_tokens,
+                                ))))
                         || (depth > 0
                             && !angle_closed
                             && tag_resync.is_none()
                             && ((!tag_after_mailbox
-                                && (((angle_closed || cur_may_have_at)
-                                    && entry_is_complete(&cur, angle_closed))
-                                    || (cur_may_have_at
-                                        && entry_has_bare_mailbox_token(&cur))))
+                                && entry_resync_worthy(
+                                    &cur,
+                                    angle_closed,
+                                    cur_may_have_at,
+                                    bare_mailbox_sealed,
+                                    &recent_tokens,
+                                ))
                                 || (tag_after_mailbox
-                                    && cur_may_have_at
-                                    && entry_has_bare_mailbox_token(&cur))))) =>
+                                    && entry_bare_bounded(
+                                        &cur,
+                                        cur_may_have_at,
+                                        bare_mailbox_sealed,
+                                        &recent_tokens,
+                                    ))))) =>
             {
                 if tag_resync.is_none() {
                     tag_resync = Some((cur.clone(), String::new()));
@@ -2047,6 +2605,10 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 angle_closed = false;
                 tag_after_mailbox = false;
                 cur_may_have_at = false;
+                group_label_dead = false;
+                bare_mailbox_sealed = false;
+                recent_tokens.clear();
+                completed_tokens = 0;
                 resync = None;
                 tag_resync = None;
                 group_depth = (group_depth - 1).max(0);
@@ -2079,13 +2641,31 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 angle_closed = false;
                 tag_after_mailbox = false;
                 cur_may_have_at = false;
+                group_label_dead = false;
+                bare_mailbox_sealed = false;
+                recent_tokens.clear();
+                completed_tokens = 0;
                 resync = None;
                 tag_resync = None;
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
             }
-            _ => cur.push(ch),
+            _ => {
+                if ch == ' ' || ch == '\t' {
+                    // Whitespace seals the token before it
+                    // (see `bare_mailbox_sealed`) and records
+                    // it for the CFWS check.
+                    if !bare_mailbox_sealed
+                        && cur_may_have_at
+                        && bare_evidence_at_boundary(&cur, &recent_tokens)
+                    {
+                        bare_mailbox_sealed = true;
+                    }
+                    record_completed_token(&cur, &mut recent_tokens, &mut completed_tokens);
+                }
+                cur.push(ch);
+            }
         }
     }
     // An unterminated quote/comment/angle tail is not trusted:
@@ -12372,6 +12952,160 @@ mod address_list_corpus_912_tests {
                 )),
                 ["sam@example.com"],
                 "run {run}"
+            );
+        }
+    }
+
+    /// Issue #912 follow-up: interleaved hostile patterns
+    /// (brackets mixed with letters, separators, quotes,
+    /// backslashes, comments, colons, or whitespace runs)
+    /// must stay bounded too, not only a plain '[' run.
+    /// Each pattern re-ran the whole-entry completeness /
+    /// bare-token scans at every construct opener on the
+    /// unfixed scanner, which is quadratic-to-cubic: at
+    /// a tenth of these sizes several already took
+    /// seconds in a debug build, and the backslash pattern
+    /// did not finish at all. The batch therefore runs on
+    /// a thread with a generous bound, so a regression
+    /// fails in bounded time instead of hanging the suite,
+    /// and every row keeps the reading of its small
+    /// analogue, neighbours of broken entries included.
+    #[test]
+    fn issue912_interleaved_hostile_patterns_complete() {
+        let n = 2_000usize;
+        let cases: Vec<(String, Vec<&str>)> = vec![
+            // Interleaved brackets / separators / quotes /
+            // backslashes with no complete mailbox: refused
+            // whole, nothing fabricated.
+            (format!("@{}", "[a".repeat(n)), vec![]),
+            (format!("[a@x{}", ",[a".repeat(n)), vec![]),
+            (format!("@{}", " \"[a".repeat(n)), vec![]),
+            (format!("@{}", " \\\"a".repeat(n)), vec![]),
+            (format!("maya@example.com note{}", " [a".repeat(n)), vec![]),
+            (format!("{}{}", "[a".repeat(n), ":".repeat(n)), vec![]),
+            (format!("maya@example.com{}", " \"tag\"".repeat(n)), vec![]),
+            // Trailing comments after a bare mailbox stay
+            // that mailbox, however many there are.
+            (
+                format!("maya@example.com{}", " (note)".repeat(n)),
+                vec!["maya@example.com"],
+            ),
+            // Neighbours of broken entries survive: after an
+            // unterminated tag carrying a bare mailbox (with
+            // tag words, note words, or a quoted local part
+            // buried under them), after long junk before the
+            // mailbox, and after unterminated quote, comment,
+            // and backslash-escaped material.
+            (
+                format!(
+                    "[EXTERNAL maya@example.com note{}, sam@example.com",
+                    " [a".repeat(n)
+                ),
+                vec!["sam@example.com"],
+            ),
+            (
+                format!(
+                    "[EXTERNAL maya@example.com{}, sam@example.com",
+                    " note".repeat(n)
+                ),
+                vec!["sam@example.com"],
+            ),
+            (
+                format!(
+                    "[EXTERNAL \"a b\"@example.com{}, sam@example.com",
+                    " note".repeat(n)
+                ),
+                vec!["sam@example.com"],
+            ),
+            (
+                format!("[{} maya@example.com, sam@example.com", "[a".repeat(n)),
+                vec!["sam@example.com"],
+            ),
+            (
+                format!(
+                    "maya@example.com \"unterminated{}, sam@example.com",
+                    " [a".repeat(n)
+                ),
+                vec!["sam@example.com"],
+            ),
+            (
+                format!(
+                    "maya@example.com (unterminated{}, sam@example.com",
+                    " [a".repeat(n)
+                ),
+                vec!["maya@example.com", "sam@example.com"],
+            ),
+            (
+                format!("@{}, sam@example.com", " \\\"a".repeat(n)),
+                vec!["sam@example.com"],
+            ),
+            (
+                format!("maya@[127.0.0.1]{} , sam@example.com", "[a".repeat(n)),
+                vec!["sam@example.com"],
+            ),
+            // Long whitespace runs are CFWS beside '@', not
+            // a quadratic rescan, and a tag after such a
+            // mailbox still cannot swallow its neighbour.
+            (
+                format!("maya{}@example.com, sam@example.com", " ".repeat(n * 8)),
+                vec!["maya@example.com", "sam@example.com"],
+            ),
+            (
+                format!(
+                    "maya{}@{}example.com [tag, sam@example.com",
+                    " ".repeat(n * 2),
+                    " ".repeat(n * 2)
+                ),
+                vec!["sam@example.com"],
+            ),
+            // Long group labels and display names still
+            // parse whole.
+            (
+                format!(
+                    "{}: maya@example.com, sam@example.com;",
+                    "Team ".repeat(n / 4)
+                ),
+                vec!["maya@example.com", "sam@example.com"],
+            ),
+            (
+                format!(
+                    "{} <maya@example.com>, sam@example.com",
+                    "Maya ".repeat(n / 2)
+                ),
+                vec!["maya@example.com", "sam@example.com"],
+            ),
+            // Sealed evidence never extracts data from a
+            // tag that does close, and an escaped separator
+            // in a long entry fabricates no fragment entry.
+            (
+                format!(
+                    "[EXTERNAL maya@example.com note{}, sam@example.com] , lee@example.com",
+                    " note".repeat(n / 4)
+                ),
+                vec!["lee@example.com"],
+            ),
+            (
+                format!(
+                    "Maya \\, Chen{} <maya@example.com>, sam@example.com",
+                    " note".repeat(n / 4)
+                ),
+                vec!["sam@example.com"],
+            ),
+        ];
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let results: Vec<Vec<String>> = cases.iter().map(|(raw, _)| emails(raw)).collect();
+            let _ = sender.send((cases, results));
+        });
+        let (cases, results) = receiver
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("interleaved hostile patterns did not complete in 15s");
+        for ((raw, expected), got) in cases.iter().zip(results.iter()) {
+            assert_eq!(
+                got,
+                expected,
+                "input prefix {:?}",
+                &raw[..raw.len().min(60)]
             );
         }
     }
