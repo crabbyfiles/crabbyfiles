@@ -165,6 +165,32 @@ pub struct AutocorrectBook {
 }
 
 impl AutocorrectBook {
+    /// Whole-book validation: a book assembled by direct
+    /// field writes (or decoded) must satisfy every entry
+    /// rule, carry no duplicate trigger and hold no
+    /// credential-bearing text before it may mutate or save.
+    pub fn validate(&self) -> Result<(), String> {
+        valid_text(&self.profile, "profile", 120)?;
+        if self.entries.len() > MAX_ENTRIES {
+            return Err(format!(
+                "already {MAX_ENTRIES} autocorrect entries; refusing"
+            ));
+        }
+        for (i, entry) in self.entries.iter().enumerate() {
+            entry.validate()?;
+            if self.entries[..i]
+                .iter()
+                .any(|e| e.trigger.eq_ignore_ascii_case(&entry.trigger))
+            {
+                return Err(format!(
+                    "autocorrect trigger {:?} repeats; refusing a duplicate/conflict",
+                    entry.trigger
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(profile: &str) -> Result<AutocorrectBook, String> {
         valid_text(profile, "profile", 120)?;
         Ok(AutocorrectBook {
@@ -215,6 +241,14 @@ impl AutocorrectBook {
     }
 
     pub fn add(&mut self, entry: AutocorrectEntry) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.add_candidate(entry)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn add_candidate(&mut self, entry: AutocorrectEntry) -> Result<String, String> {
         entry.validate()?;
         if let Some(existing) = self
             .entries
@@ -520,7 +554,9 @@ impl AutocorrectBook {
                 return Err(format!("autocorrect file has an unknown record {line:?}"));
             }
         }
-        book.ok_or_else(|| "autocorrect file records no profile".to_string())
+        let book = book.ok_or_else(|| "autocorrect file records no profile".to_string())?;
+        book.validate()?;
+        Ok(book)
     }
 }
 
@@ -586,6 +622,7 @@ pub fn load_autocorrect(dir: &Path) -> Result<Option<AutocorrectBook>, String> {
 }
 
 pub fn save_autocorrect(dir: &Path, book: &AutocorrectBook) -> Result<PathBuf, String> {
+    book.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = autocorrect_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -698,6 +735,39 @@ mod tests {
             assert!(load_autocorrect(&dir).is_err());
             assert!(save_autocorrect(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut book = AutocorrectBook::demo();
+        book.profile = " writer-default ".into();
+        book.entries.push(AutocorrectEntry {
+            trigger: "TEH".into(),
+            replacement: "password=<redacted>".into(),
+            kind: EntryKind::Correction,
+            enabled: true,
+            uses: 0,
+        });
+        let snapshot = book.clone();
+        let fresh = || AutocorrectEntry {
+            trigger: "fresh".into(),
+            replacement: "new".into(),
+            kind: EntryKind::Correction,
+            enabled: true,
+            uses: 0,
+        };
+        assert!(book.add(fresh()).is_err());
+        assert_eq!(book, snapshot);
+        assert!(book.apply_add(fresh()).is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-autocorrect-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_autocorrect(&dir, &book).is_err());
+        assert!(!autocorrect_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

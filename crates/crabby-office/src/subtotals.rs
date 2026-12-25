@@ -260,6 +260,14 @@ impl SubtotalsBook {
     }
 
     pub fn add_row(&mut self, row: DataRow) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.add_row_candidate(row)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn add_row_candidate(&mut self, row: DataRow) -> Result<String, String> {
         row.validate()?;
         if self.rows.len() >= MAX_ROWS {
             return Err(format!("already {MAX_ROWS} rows; refusing"));
@@ -270,6 +278,14 @@ impl SubtotalsBook {
     }
 
     pub fn add_outline(&mut self, group: OutlineGroup) -> Result<String, String> {
+        let mut candidate = self.clone();
+        let out = candidate.add_outline_candidate(group)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn add_outline_candidate(&mut self, group: OutlineGroup) -> Result<String, String> {
         group.validate()?;
         if self
             .outline
@@ -734,6 +750,44 @@ mod tests {
             assert!(load_subtotals(&dir).is_err());
             assert!(save_subtotals(&dir, &book).is_err());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_invalid_book_refuses_mutation_and_save_unchanged() {
+        let mut book = SubtotalsBook::demo();
+        book.sheet = " Sales ".into();
+        book.outline.push(OutlineGroup {
+            group: "north".into(),
+            level: 2,
+            collapsed: false,
+        });
+        let snapshot = book.clone();
+        assert!(book
+            .add_row(DataRow {
+                label: "Feb West".into(),
+                group: "West".into(),
+                value: 700.0,
+            })
+            .is_err());
+        assert_eq!(book, snapshot);
+        assert!(book
+            .add_outline(OutlineGroup {
+                group: "West".into(),
+                level: 1,
+                collapsed: false,
+            })
+            .is_err());
+        assert_eq!(book, snapshot);
+        assert!(book.apply_add_outline("West:1:no").is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-subtotals-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_subtotals(&dir, &book).is_err());
+        assert!(!subtotals_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
