@@ -6,6 +6,26 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 07:11 EST: parser/transaction hardening
+
+- Core: bogus plist declaration spellings (unknown/lowercase/
+  keyword-glued/non-letter `<!…`) are stepped over whole everywhere,
+  including inside `<string>` entries and subset declarations; fake
+  entities/strings inside them declare/harvest nothing.
+- Browser: superscript/subscript plus/equals host spellings
+  (U+207A/U+208A/U+207C/U+208C) canonicalize like their ASCII forms;
+  minus/paren neighbours stay refused.
+- Mail: RFC 2047 encoded-word display names decode after address
+  parsing, so decoded specials are name data, never list syntax
+  (#912 corpus, stays open).
+- Office: direct `record`/`record_entry` (and defined-names
+  `apply_delete`) on the 19 templated manager books now
+  clone-and-commit with whole-book validation; invalid or
+  credential-bearing books refuse unchanged.
+- Settings editor: small-form framing characters (U+FE66/U+FE55/
+  U+FE5F/U+FE54/U+FE63/U+FE62) import like their ASCII/fullwidth
+  forms; string/list payloads stay byte-exact.
+
 ### Chief cycle 2026-12-25 06:41 EST: parser/transaction hardening
 
 - Core: nested markup (declarations, DOCTYPEs, elements, bracket
