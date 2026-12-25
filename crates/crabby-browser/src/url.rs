@@ -3346,4 +3346,52 @@ mod tests {
             ""
         );
     }
+
+    #[test]
+    fn letterlike_ascii_expansion_host_spellings_canonicalize() {
+        // Next UTS46 class after the ignored characters:
+        // the letterlike symbols (U+2100 block) that
+        // domain-to-ASCII maps to plain ASCII letters --
+        // the multi-letter forms numero/trademark/service
+        // mark/telephone/facsimile sign expanding to two
+        // or three letters, plus Kelvin sign and
+        // information source mapping to single letters
+        // the mathematical hole-filler table missed.
+        // They are the same host as the plain spelling,
+        // never a distinct origin. (Verified against
+        // Node's WHATWG URL parser: a<cp>b.com for every
+        // codepoint U+2100..=U+214F.)
+        for (raw, host) in [
+            ("https://\u{2116}.example.com/a", "no.example.com"),
+            ("https://exam\u{2116}ple.com/a", "examnople.com"),
+            ("https://\u{2120}.example.com/a", "sm.example.com"),
+            ("https://\u{2121}.example.com/a", "tel.example.com"),
+            ("https://\u{2122}.example.com/a", "tm.example.com"),
+            ("https://exam\u{212a}ple.com/a", "examkple.com"),
+            ("https://exam\u{2139}ple.com/a", "examiple.com"),
+            ("https://\u{213b}.example.com/a", "fax.example.com"),
+            // Percent-encoded UTF-8 decodes, then expands.
+            ("https://exam%e2%84%a2ple.com/a", "examtmple.com"),
+            // Expansions compose with the earlier maps.
+            ("https://\u{2122}\u{ff45}xample.com/a", "tmexample.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+            assert!(!u.is_local(), "{raw}");
+        }
+        // Neighbours UTS46 does not map to ASCII stay
+        // distinct (Node punycodes them), never expanded
+        // to their compatibility letters: pound sign,
+        // prescription take, and ounce sign keep their
+        // own label character here.
+        for raw in ['\u{2114}', '\u{211e}', '\u{2125}'] {
+            let u = parse_absolute(&format!("https://a{raw}b.com/a")).unwrap();
+            assert_eq!(u.host, format!("a{raw}b.com"), "U+{:04X}", raw as u32);
+        }
+        // Forms whose expansion would conjure authority
+        // structure (account of / care of, mapping to
+        // a/c and c/o) stay refused, as in Node.
+        assert!(parse_absolute("https://a\u{2100}b.com/a").is_none());
+        assert!(parse_absolute("https://a\u{2105}b.com/a").is_none());
+    }
 }
