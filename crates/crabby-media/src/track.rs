@@ -1414,7 +1414,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// a smaller value), so a stated ApertureValue
 /// never lies below a stated MaxApertureValue,
 /// the smallest F-number of the lens (a zero
-/// value is unknown). MakerNote is
+/// value is unknown). InteroperabilityIndex
+/// R98 states a DCF basic file, the sRGB rule,
+/// so beside it a stated ColorSpace states
+/// sRGB, never Adobe RGB or uncalibrated.
+/// MakerNote is
 /// manufacturer-opaque
 /// UNDEFINED;
 /// no vendor internal form is stated here.
@@ -1458,6 +1462,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
     let mut ifd_ranges: Vec<(usize, usize)> = Vec::new();
     let mut value_ranges: Vec<(usize, usize)> = Vec::new();
     let mut free_ranges: Vec<(usize, usize)> = Vec::new();
+    // ColorSpace states in the Exif IFD and the
+    // InteroperabilityIndex in its sub-IFD, so
+    // their agreement is checked after every IFD.
+    let (mut color_space, mut interop_r98) = (None::<u16>, false);
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -2816,7 +2824,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x9290 | 0x9291 | 0x9292 => {
                     ty == 2 && n >= 2 && value[..value.len() - 1].iter().all(|b| b.is_ascii_digit())
                 }
-                0xA001 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF),
+                0xA001 => {
+                    // ColorSpace: 1 sRGB, 2 Adobe RGB,
+                    // 0xFFFF uncalibrated, checked below
+                    // against a stated R98 index.
+                    color_space = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF)
+                }
                 0xA002 | 0xA003 => dim(ty, n, value),
                 // FocalPlane resolutions and
                 // ExposureIndex are positive, as
@@ -3003,7 +3017,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     lat_ref = true;
                     ty == 2 && n == 2 && matches!(value[0], b'N' | b'S')
                 }
-                0x0001 => ty == 2 && n == 4 && matches!(&value[..3], b"R98" | b"THM"),
+                0x0001 => {
+                    // InteroperabilityIndex: R98 states
+                    // a DCF basic file (the sRGB rule),
+                    // checked below against a stated
+                    // ColorSpace; THM states a DCF
+                    // thumbnail file.
+                    interop_r98 = ty == 2 && n == 4 && &value[..3] == b"R98";
+                    ty == 2 && n == 4 && matches!(&value[..3], b"R98" | b"THM")
+                }
                 0x0002 if kind == Ifd::Gps => {
                     lat = true;
                     ty == 5 && coord(value, 90)
@@ -3959,6 +3981,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
             }
             _ => return false,
         }
+    }
+    // InteroperabilityIndex R98 states a DCF basic
+    // file, the sRGB interoperability rule, so
+    // beside it a stated ColorSpace of 2 (Adobe
+    // RGB) or 0xFFFF (uncalibrated) states a
+    // colour space the R98 rule denies. Either
+    // alone, R98 beside sRGB (1), and THM beside
+    // sRGB state as before.
+    if interop_r98 && color_space.is_some_and(|space| space != 1) {
+        return false;
     }
     // IFDs overlap neither each other nor external
     // values; values overlap only as exact aliases.
@@ -43784,33 +43816,33 @@ mod proof223b_tests {
         };
         for (png, label) in [
             (exif(Some(1), None, false), "pin: ColorSpace sRGB alone"),
-            (exif(Some(2), None, false), "pin: ColorSpace Adobe RGB alone"),
+            (
+                exif(Some(2), None, false),
+                "pin: ColorSpace Adobe RGB alone",
+            ),
             (
                 exif(Some(0xFFFF), None, false),
                 "pin: ColorSpace uncalibrated alone",
             ),
-            (exif(None, Some(b"R98\0"), false), "pin: InteropIndex R98 alone"),
-            (exif(None, Some(b"THM\0"), false), "pin: InteropIndex THM alone"),
             (
-                exif(Some(1), Some(b"R98\0"), false),
-                "pin: R98 beside sRGB",
+                exif(None, Some(b"R98\0"), false),
+                "pin: InteropIndex R98 alone",
             ),
+            (
+                exif(None, Some(b"THM\0"), false),
+                "pin: InteropIndex THM alone",
+            ),
+            (exif(Some(1), Some(b"R98\0"), false), "pin: R98 beside sRGB"),
             (
                 exif(Some(1), Some(b"R98\0"), true),
                 "pin: R98 beside sRGB with version",
             ),
-            (
-                exif(Some(1), Some(b"THM\0"), false),
-                "pin: THM beside sRGB",
-            ),
+            (exif(Some(1), Some(b"THM\0"), false), "pin: THM beside sRGB"),
         ] {
             add(&png, true, label);
         }
         for (png, label) in [
-            (
-                exif(Some(2), Some(b"R98\0"), false),
-                "R98 beside Adobe RGB",
-            ),
+            (exif(Some(2), Some(b"R98\0"), false), "R98 beside Adobe RGB"),
             (
                 exif(Some(0xFFFF), Some(b"R98\0"), false),
                 "R98 beside uncalibrated",
