@@ -881,7 +881,13 @@ pub fn radar_two_way_secs22(range_m: f64) -> Option<f64> {
 /// Lidar time of flight in nanoseconds for a range
 /// (about 6.67 ns per metre of range, round trip).
 pub fn lidar_tof_ns22(range_m: f64) -> Option<f64> {
-    ok22b(radar_two_way_secs22(range_m)? * 1.0e9)
+    radar_two_way_secs22(range_m)?;
+    // Scaled: two-way seconds underflowed to 0 for a
+    // subnormal range before the *1e9 (proof 28).
+    ok22b(scaled_prod_div22b(
+        &[2.0, range_m, 1.0e9],
+        &[SPEED_OF_LIGHT22],
+    ))
 }
 
 /// Range resolution from signal bandwidth: `c / (2 B)`.
@@ -1133,7 +1139,12 @@ pub fn fmcw_beat_hz22(range_m: f64, bandwidth_hz: f64, chirp_secs: f64) -> Optio
     {
         return None;
     }
-    ok22b(2.0 * range_m * bandwidth_hz / (SPEED_OF_LIGHT22 * chirp_secs))
+    // Scaled: 2 R B landed subnormal although the
+    // c T denominator restores range (proof 28).
+    ok22b(scaled_prod_div22b(
+        &[2.0, range_m, bandwidth_hz],
+        &[SPEED_OF_LIGHT22, chirp_secs],
+    ))
 }
 
 /// Range from an FMCW beat frequency (inverse of
@@ -1326,7 +1337,9 @@ pub fn damped_freq_rad_s22(zeta: f64, wn_rad_s: f64) -> Option<f64> {
     if !finite_in22b(zeta, 0.0, 1.0 - f64::EPSILON) || !positive22b(wn_rad_s, 1.0e12) {
         return None;
     }
-    ok22b(wn_rad_s * (1.0 - zeta * zeta).sqrt())
+    // fma: 1 - zeta^2 cancels for zeta near 1; the
+    // fused form rounds once (proof 28).
+    ok22b(wn_rad_s * (-zeta).mul_add(zeta, 1.0).sqrt())
 }
 
 /// Undamped natural frequency from the damped frequency.
@@ -1334,7 +1347,7 @@ pub fn natural_freq_from_damped22(zeta: f64, wd_rad_s: f64) -> Option<f64> {
     if !finite_in22b(zeta, 0.0, 1.0 - f64::EPSILON) || !positive22b(wd_rad_s, 1.0e12) {
         return None;
     }
-    ok22b(wd_rad_s / (1.0 - zeta * zeta).sqrt())
+    ok22b(wd_rad_s / (-zeta).mul_add(zeta, 1.0).sqrt())
 }
 
 /// Fractional overshoot of an under-damped second-order
@@ -1347,7 +1360,7 @@ pub fn overshoot_fraction22(zeta: f64) -> Option<f64> {
     if zeta >= 1.0 {
         return Some(0.0);
     }
-    ok22b((-std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp())
+    ok22b((-std::f64::consts::PI * zeta / (-zeta).mul_add(zeta, 1.0).sqrt()).exp())
 }
 
 /// Damping ratio that yields a given fractional overshoot
@@ -1423,7 +1436,7 @@ pub fn log_decrement22(zeta: f64) -> Option<f64> {
     if !finite_in22b(zeta, 0.0, 1.0 - f64::EPSILON) {
         return None;
     }
-    ok22b(2.0 * std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt())
+    ok22b(2.0 * std::f64::consts::PI * zeta / (-zeta).mul_add(zeta, 1.0).sqrt())
 }
 
 /// Damping ratio from a measured log decrement:
@@ -1481,9 +1494,9 @@ pub fn second_order_step22(zeta: f64, wn_rad_s: f64, t_secs: f64) -> Option<f64>
         return ok22b(sum);
     }
     if zeta < 1.0 {
-        let wd = wn_rad_s * (1.0 - zeta * zeta).sqrt();
+        let wd = wn_rad_s * (-zeta).mul_add(zeta, 1.0).sqrt();
         let phi = zeta.acos();
-        let envelope = (-zeta * wn_rad_s * t_secs).exp() / (1.0 - zeta * zeta).sqrt();
+        let envelope = (-zeta * wn_rad_s * t_secs).exp() / (-zeta).mul_add(zeta, 1.0).sqrt();
         return ok22b(1.0 - envelope * (wd * t_secs + phi).sin());
     }
     if (zeta - 1.0).abs() <= 1.0e-12 {
@@ -1493,7 +1506,7 @@ pub fn second_order_step22(zeta: f64, wn_rad_s: f64, t_secs: f64) -> Option<f64>
     // Over-damped: two real poles s1 (slow) and s2 (fast).
     // zeta - root cancels at large zeta; use the product
     // form (zeta - root)(zeta + root) = 1.
-    let root = (zeta * zeta - 1.0).sqrt();
+    let root = zeta.mul_add(zeta, -1.0).sqrt();
     let slow = wn_rad_s / (zeta + root);
     let fast = wn_rad_s * (zeta + root);
     // exp_m1 form of 1 - (fast e^{-slow t} - slow
@@ -1513,10 +1526,10 @@ pub fn second_order_poles22(zeta: f64, wn_rad_s: f64) -> Option<[(f64, f64); 2]>
     }
     if zeta < 1.0 {
         let real = -zeta * wn_rad_s;
-        let imag = wn_rad_s * (1.0 - zeta * zeta).sqrt();
+        let imag = wn_rad_s * (-zeta).mul_add(zeta, 1.0).sqrt();
         return Some([(real, imag), (real, -imag)]);
     }
-    let root = (zeta * zeta - 1.0).sqrt();
+    let root = zeta.mul_add(zeta, -1.0).sqrt();
     Some([
         (-wn_rad_s / (zeta + root), 0.0),
         (-wn_rad_s * (zeta + root), 0.0),
@@ -1576,7 +1589,7 @@ pub fn resonant_peak22(zeta: f64) -> Option<f64> {
     if zeta >= std::f64::consts::FRAC_1_SQRT_2 {
         return None;
     }
-    ok22b(1.0 / (2.0 * zeta * (1.0 - zeta * zeta).sqrt()))
+    ok22b(1.0 / (2.0 * zeta * (-zeta).mul_add(zeta, 1.0).sqrt()))
 }
 
 /// Resonant frequency `wn sqrt(1 - 2 zeta^2)`, defined for
@@ -1588,7 +1601,9 @@ pub fn resonant_freq_rad_s22(zeta: f64, wn_rad_s: f64) -> Option<f64> {
     {
         return None;
     }
-    ok22b(wn_rad_s * (1.0 - 2.0 * zeta * zeta).sqrt())
+    // fma: 1 - 2 zeta^2 cancels near zeta = 1/sqrt(2)
+    // (proof 28).
+    ok22b(wn_rad_s * (-2.0 * zeta).mul_add(zeta, 1.0).sqrt())
 }
 
 /// Approximate closed-loop bandwidth `2 zeta wn` is not
@@ -1970,7 +1985,8 @@ pub fn gain_crossover_first_order22(gain_k: f64, tau_secs: f64) -> Option<f64> {
     if !finite_in22b(gain_k, 1.0 + f64::EPSILON, 1.0e15) || !positive22b(tau_secs, 1.0e12) {
         return None;
     }
-    ok22b((gain_k * gain_k - 1.0).sqrt() / tau_secs)
+    // Factored: K^2 - 1 cancels for K near 1 (proof 28).
+    ok22b(((gain_k - 1.0) * (gain_k + 1.0)).sqrt() / tau_secs)
 }
 
 #[cfg(test)]
