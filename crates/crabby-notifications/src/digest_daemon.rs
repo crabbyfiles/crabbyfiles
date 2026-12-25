@@ -346,17 +346,129 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
     }
 }
 
+/// Bounded, escaped log text: an error/path carrying
+/// newlines or megabytes must not forge or flood log lines.
+fn bounded_log_text(v: &str) -> String {
+    let capped: String = v.chars().take(256).collect();
+    if v.chars().count() > 256 {
+        format!("{capped:?}...")
+    } else {
+        format!("{capped:?}")
+    }
+}
+
+/// Distinct-error log gate: the same error (or an alternating
+/// pair) logs once until a success clears the gate, and a
+/// stream of ever-changing errors is capped instead of
+/// flooding the log every poll.
+#[derive(Default)]
+struct ErrorLogGate {
+    seen: Vec<String>,
+}
+
+impl ErrorLogGate {
+    fn should_log(&mut self, error: &str) -> bool {
+        if self.seen.iter().any(|e| e == error) || self.seen.len() >= 8 {
+            return false;
+        }
+        self.seen.push(error.to_string());
+        true
+    }
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// Daemon loop state, split from the sleeping loop so one
+/// step is testable without a process.
+#[derive(Default)]
+struct DigestDaemonState {
+    /// Last successfully resolved clock. `None` until the
+    /// first resolution succeeds: with no last good clock
+    /// there is nothing honest to tick with, so a first
+    /// failure skips the tick (never a guessed UTC tick that
+    /// could deliver/prune under wrong quiet hours).
+    clock: Option<LocalClock>,
+    clock_errors: ErrorLogGate,
+    tick_errors: ErrorLogGate,
+    consecutive_errors: u32,
+    store_was_missing: bool,
+}
+
+impl DigestDaemonState {
+    /// One daemon step: resolve the clock, tick if a clock is
+    /// available, log transitions/errors (bounded, deduped),
+    /// and return how long to sleep before the next step.
+    fn step(
+        &mut self,
+        store: &Path,
+        poll: u64,
+        now: i64,
+        resolve_clock: &mut impl FnMut() -> Result<LocalClock, String>,
+        log: &mut impl FnMut(&str),
+    ) -> u64 {
+        match resolve_clock() {
+            Ok(fresh) => {
+                self.clock = Some(fresh);
+                self.clock_errors.clear();
+            }
+            Err(e) => {
+                if self.clock_errors.should_log(&e) {
+                    log(&format!(
+                        "digest daemon clock resolution failed ({}); {}",
+                        bounded_log_text(&e),
+                        if self.clock.is_some() {
+                            "keeping last good clock"
+                        } else {
+                            "no clock resolved yet, tick skipped"
+                        }
+                    ));
+                }
+            }
+        }
+        let Some(clock) = &self.clock else {
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+            return digest_backoff_secs(self.consecutive_errors, poll);
+        };
+        match digest_tick_in_store(store, now, clock, false) {
+            Ok(tick) => {
+                self.consecutive_errors = 0;
+                self.tick_errors.clear();
+                // Log state changes and deliveries, not every
+                // idle poll; a missing store logs on the
+                // transition into missing, not every poll
+                // until it appears.
+                if tick.changed() || (tick.store_missing && !self.store_was_missing) {
+                    log(&tick.line());
+                }
+                self.store_was_missing = tick.store_missing;
+                digest_next_sleep_secs(&tick, now, poll)
+            }
+            Err(e) => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                if self.tick_errors.should_log(&e) {
+                    log(&format!(
+                        "digest daemon tick failed ({}); retrying with backoff, store untouched",
+                        bounded_log_text(&e)
+                    ));
+                }
+                digest_backoff_secs(self.consecutive_errors, poll)
+            }
+        }
+    }
+}
+
 /// Run the digest daemon loop until the process is stopped
 /// (Ctrl-C / SIGTERM; the kernel releases the lock). The
 /// clock is re-resolved every tick so a DST transition or a
 /// zone change applies without a restart; a resolution
-/// failure keeps the last good clock and is logged once per
-/// distinct error. Tick failures (corrupt store, lock
-/// contention) are logged once per distinct error and
-/// retried with capped backoff — the daemon never overwrites
-/// an unreadable store and never exits on a transient
-/// failure. Only a failure to take the single-instance lock
-/// returns `Err`.
+/// failure keeps the last good clock (and before the first
+/// success, skips the tick rather than guessing). Tick
+/// failures (corrupt store, lock contention) are logged once
+/// per distinct error and retried with capped backoff — the
+/// daemon never overwrites an unreadable store and never
+/// exits on a transient failure. Only a failure to take the
+/// single-instance lock returns `Err`.
 pub fn run_digest_daemon(
     store: &Path,
     poll_secs: u64,
@@ -366,55 +478,12 @@ pub fn run_digest_daemon(
     let _guard = acquire_digest_daemon_lock(store)?;
     let poll = poll_secs.clamp(MIN_DIGEST_POLL_SECS, MAX_DIGEST_POLL_SECS);
     log(&format!(
-        "digest daemon started store={:?} poll_secs={poll} (Ctrl-C stops)",
-        store.display().to_string()
+        "digest daemon started store={} poll_secs={poll} (Ctrl-C stops)",
+        bounded_log_text(&store.display().to_string())
     ));
-    // Seed inside the loop's error handling: a first
-    // resolution failure retries with backoff instead of
-    // exiting, per the documented behavior. Until a clock
-    // resolves, ticks use UTC fixed offset.
-    let mut clock = LocalClock::FixedOffsetMin(0);
-    let mut last_clock_error: Option<String> = None;
-    let mut last_tick_error: Option<String> = None;
-    let mut consecutive_errors: u32 = 0;
+    let mut state = DigestDaemonState::default();
     loop {
-        match resolve_clock() {
-            Ok(fresh) => {
-                clock = fresh;
-                last_clock_error = None;
-            }
-            Err(e) => {
-                if last_clock_error.as_deref() != Some(e.as_str()) {
-                    log(&format!(
-                        "digest daemon clock resolution failed ({e}); keeping last good clock"
-                    ));
-                    last_clock_error = Some(e);
-                }
-            }
-        }
-        let now = crate::now_unix();
-        let sleep = match digest_tick_in_store(store, now, &clock, false) {
-            Ok(tick) => {
-                consecutive_errors = 0;
-                last_tick_error = None;
-                // Log state changes and deliveries, not every
-                // idle poll.
-                if tick.changed() || tick.store_missing {
-                    log(&tick.line());
-                }
-                digest_next_sleep_secs(&tick, now, poll)
-            }
-            Err(e) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                if last_tick_error.as_deref() != Some(e.as_str()) {
-                    log(&format!(
-                        "digest daemon tick failed ({e}); retrying with backoff, store untouched"
-                    ));
-                    last_tick_error = Some(e);
-                }
-                digest_backoff_secs(consecutive_errors, poll)
-            }
-        };
+        let sleep = state.step(store, poll, crate::now_unix(), &mut resolve_clock, &mut log);
         std::thread::sleep(Duration::from_secs(sleep.max(1)));
     }
 }
@@ -680,6 +749,99 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("SecretTitleXYZ") && !line.contains("SecretBodyXYZ"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod resume_daemon_tests {
+    use super::*;
+    use crate::model::{FocusMode, NewNotification};
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn first_clock_failure_skips_tick_and_logs_are_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-notifications-digest-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        // Due digest queued: a guessed-UTC tick would deliver it.
+        let mut center = Center::default();
+        center.focus = FocusMode::DoNotDisturb;
+        center
+            .post(
+                NewNotification::new("mail", "Mail", "Missed", "body"),
+                NOW - 7200,
+            )
+            .unwrap();
+        center.focus = FocusMode::Off;
+        persist::save(&center, &store).unwrap();
+        let bytes = std::fs::read(&store).unwrap();
+
+        let mut state = DigestDaemonState::default();
+        let mut logs: Vec<String> = Vec::new();
+        // Alternating clock errors before any success: no
+        // tick, each distinct error logged once, store
+        // byte-identical.
+        for error in ["zone a\nforged", "zone b", "zone a\nforged", "zone b"] {
+            let sleep = state.step(
+                &store,
+                60,
+                NOW,
+                &mut || Err(error.to_string()),
+                &mut |line| logs.push(line.to_string()),
+            );
+            assert!(sleep >= 60);
+        }
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert!(logs.iter().all(|l| !l.contains('\n')), "{logs:?}");
+        assert!(logs.iter().all(|l| l.contains("tick skipped")), "{logs:?}");
+        assert_eq!(std::fs::read(&store).unwrap(), bytes);
+        assert_eq!(persist::load(&store).unwrap().digest.len(), 1);
+
+        // First success ticks and delivers; a later failure
+        // keeps the last good clock and still ticks.
+        let mut logs: Vec<String> = Vec::new();
+        state.step(
+            &store,
+            60,
+            NOW,
+            &mut || Ok(LocalClock::FixedOffsetMin(0)),
+            &mut |line| logs.push(line.to_string()),
+        );
+        assert!(persist::load(&store).unwrap().digest.is_empty());
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        let mut logs: Vec<String> = Vec::new();
+        state.step(
+            &store,
+            60,
+            NOW + 60,
+            &mut || Err("zone gone".to_string()),
+            &mut |line| logs.push(line.to_string()),
+        );
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("keeping last good clock"), "{logs:?}");
+
+        // Missing store logs once on transition, not per poll.
+        let missing = dir.join("missing.crabby");
+        let mut state = DigestDaemonState::default();
+        let mut logs: Vec<String> = Vec::new();
+        for _ in 0..5 {
+            state.step(
+                &missing,
+                5,
+                NOW,
+                &mut || Ok(LocalClock::FixedOffsetMin(0)),
+                &mut |line| logs.push(line.to_string()),
+            );
+        }
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("store_missing=1"), "{logs:?}");
+        assert!(!missing.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

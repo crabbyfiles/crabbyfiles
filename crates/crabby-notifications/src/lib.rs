@@ -82,7 +82,8 @@ pub use persist::{
 pub use platform_bridge::{all_bridges, BridgeInfo, BridgeStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use post::{
-    default_store_path, default_store_path_from, digest_status_in_store, flush_digest_in_store,
+    default_store_path, default_store_path_checked, default_store_path_from,
+    default_store_path_from_checked, digest_status_in_store, flush_digest_in_store,
     post_coalescing, post_to_store, post_to_store_with_clock, post_to_store_with_offset,
     set_app_digest_in_store, set_app_sound_in_store, set_digest_policy_in_store,
     store_summary_line, store_summary_line_with_clock, store_summary_line_with_offset, Poster,

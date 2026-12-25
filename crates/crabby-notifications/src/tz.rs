@@ -154,7 +154,7 @@ impl PosixTz {
         }
         let year = civil_from_days(unix_secs.div_euclid(86_400)).0;
         let mut best: Option<(i64, &TzType)> = None;
-        for y in year - 1..=year + 1 {
+        for y in year.saturating_sub(1)..=year.saturating_add(1) {
             for (instant, ty) in self.transitions_for_year(y) {
                 if instant <= unix_secs && best.is_none_or(|(b, _)| instant >= b) {
                     best = Some((instant, ty));
@@ -170,7 +170,7 @@ impl PosixTz {
         }
         let year = civil_from_days(unix_secs.div_euclid(86_400)).0;
         let mut next: Option<i64> = None;
-        for y in year - 1..=year + 2 {
+        for y in year.saturating_sub(1)..=year.saturating_add(2) {
             for (instant, _) in self.transitions_for_year(y) {
                 if instant > unix_secs && next.is_none_or(|n| instant < n) {
                     next = Some(instant);
@@ -185,9 +185,11 @@ fn rule_instant(year: i64, rule: &DstRule, std_off: i32, dst_off: i32, is_start:
     let days = match rule.day {
         RuleDay::JulianNoLeap(n) => {
             let leap_extra = i64::from(is_leap_year(year) && n > 59);
-            days_from_civil(year, 1, 1) + i64::from(n - 1) + leap_extra
+            days_from_civil(year, 1, 1)
+                .saturating_add(i64::from(n.saturating_sub(1)))
+                .saturating_add(leap_extra)
         }
-        RuleDay::DayOfYear(n) => days_from_civil(year, 1, 1) + i64::from(n),
+        RuleDay::DayOfYear(n) => days_from_civil(year, 1, 1).saturating_add(i64::from(n)),
         RuleDay::MonthWeekDay {
             month,
             week,
@@ -196,15 +198,17 @@ fn rule_instant(year: i64, rule: &DstRule, std_off: i32, dst_off: i32, is_start:
             // Weekday of the 1st, Sunday = 0. 1970-01-01 was
             // Thursday (4 with Sunday = 0).
             let first = days_from_civil(year, u32::from(month), 1);
-            let first_wd = (first + 4).rem_euclid(7);
+            let first_wd = first.saturating_add(4).rem_euclid(7);
             let delta = (i64::from(weekday) - first_wd).rem_euclid(7);
-            let mut day = first + delta + i64::from(week - 1) * 7;
+            let mut day = first
+                .saturating_add(delta)
+                .saturating_add(i64::from(week.saturating_sub(1)) * 7);
             if week == 5 {
                 // "Last" weekday: step back if we overshot
                 // into the next month.
                 let (_, m, _) = civil_from_days(day);
                 if m != u32::from(month) {
-                    day -= 7;
+                    day = day.saturating_sub(7);
                 }
             }
             day
@@ -221,7 +225,9 @@ fn rule_instant(year: i64, rule: &DstRule, std_off: i32, dst_off: i32, is_start:
         RuleBasis::Standard => std_off,
         RuleBasis::Utc => 0,
     };
-    days * 86_400 + i64::from(rule.time_secs) - i64::from(basis_off)
+    days.saturating_mul(86_400)
+        .saturating_add(i64::from(rule.time_secs))
+        .saturating_sub(i64::from(basis_off))
 }
 
 pub fn is_leap_year(year: i64) -> bool {
@@ -231,27 +237,41 @@ pub fn is_leap_year(year: i64) -> bool {
 /// Days since 1970-01-01 for a proleptic Gregorian date
 /// (Howard Hinnant's algorithm).
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
+    // Saturating throughout: extreme years/months/days clamp
+    // to the representable range instead of overflow-panicking
+    // (debug) or wrapping to a wrong era (release).
+    let y = if month <= 2 {
+        year.saturating_sub(1)
+    } else {
+        year
+    };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = i64::from((month + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let yoe = y.saturating_sub(era.saturating_mul(400));
+    let mp = i64::from(((u64::from(month) + 9) % 12) as u32);
+    let doy = (153 * mp + 2) / 5 + i64::from(day).saturating_sub(1);
+    let doe = yoe
+        .saturating_mul(365)
+        .saturating_add(yoe / 4)
+        .saturating_sub(yoe / 100)
+        .saturating_add(doy);
+    era.saturating_mul(146_097)
+        .saturating_add(doe)
+        .saturating_sub(719_468)
 }
 
 /// Inverse of [`days_from_civil`]: (year, month, day).
+/// Extreme day counts saturate instead of overflowing.
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
+    let z = days.saturating_add(719_468);
     let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
+    let doe = z.saturating_sub(era.saturating_mul(146_097));
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
+    let y = yoe.saturating_add(era.saturating_mul(400));
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day)
+    (if month <= 2 { y.saturating_add(1) } else { y }, month, day)
 }
 
 /// A timezone: recorded transitions plus an optional POSIX
@@ -289,8 +309,12 @@ impl TimeZone {
         self.footer.is_some()
     }
 
-    /// A fixed-offset zone (no transitions, no DST).
+    /// A fixed-offset zone (no transitions, no DST). The
+    /// offset clamps to the RFC 8536 gmtoff range and the
+    /// abbreviation is capped, so a hand-built zone cannot
+    /// park an unbounded string in labels.
     pub fn fixed(offset_secs: i32, abbrev: impl Into<String>) -> Self {
+        let abbrev: String = abbrev.into().chars().take(64).collect();
         Self {
             name: None,
             version: 0,
@@ -298,7 +322,7 @@ impl TimeZone {
             types: vec![TzType {
                 offset_secs: offset_secs.clamp(MIN_GMTOFF_SECS, MAX_GMTOFF_SECS),
                 is_dst: false,
-                abbrev: abbrev.into(),
+                abbrev,
             }],
             footer: None,
             leap_records: 0,
@@ -1070,7 +1094,9 @@ pub fn discover_local_clock(
             .ok_or_else(|| format!("timezone {name:?} not found in zoneinfo"));
     }
     if let Some(min) = explicit_offset_min {
-        return Ok(LocalClock::FixedOffsetMin(min));
+        // Clamp extreme caller values to the same range the
+        // fixed-offset paths apply, at construction.
+        return Ok(LocalClock::FixedOffsetMin(min.clamp(-14 * 60, 14 * 60)));
     }
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
         if let Some(min) = crate::schedule::parse_env_offset_secs(&v) {
@@ -1514,5 +1540,54 @@ mod third_pass_tests {
             LocalClock::FixedOffsetMin(i32::MAX).label_at(0),
             "UTC+14:00 (fixed offset)"
         );
+    }
+}
+
+#[cfg(test)]
+mod resume_extreme_tests {
+    use super::*;
+
+    #[test]
+    fn extreme_instants_and_civil_math_saturate() {
+        // POSIX-rule zone at the representable edges: rule
+        // instants for neighbouring years saturate instead of
+        // overflowing.
+        let zone = TimeZone::from_posix_rule("EST5EDT,M3.2.0/2,M11.1.0/2").unwrap();
+        for t in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
+            let at = zone.offset_at(t);
+            assert!((-89_999..=93_599).contains(&at.offset_secs), "{t}");
+            let (wd, minute) = zone.weekday_minute_at(t);
+            assert!(wd < 7 && minute < 1440, "{t}");
+            let civil = zone.civil_at(t);
+            assert!((1..=12).contains(&civil.month), "{t} {civil:?}");
+            assert!((1..=31).contains(&civil.day), "{t} {civil:?}");
+            assert!(civil.hour < 24 && civil.minute < 60 && civil.second < 60);
+            let _ = zone.next_transition_after(t);
+        }
+        assert_eq!(zone.next_transition_after(i64::MAX), None);
+        // Civil conversions clamp extremes, never panic/wrap.
+        assert_eq!(days_from_civil(i64::MAX, 12, 31), i64::MAX - 719_468);
+        assert!(days_from_civil(i64::MIN, 1, 1) < 0);
+        assert!(days_from_civil(2026, u32::MAX, u32::MAX) > 0);
+        let (year, month, day) = civil_from_days(i64::MAX);
+        assert!(year > 0 && (1..=12).contains(&month) && (1..=31).contains(&day));
+        let (year, month, day) = civil_from_days(i64::MIN);
+        assert!(year < 0 && (1..=12).contains(&month) && (1..=31).contains(&day));
+        // Hand-built fixed zone clamps offset and abbrev.
+        let fixed = TimeZone::fixed(i32::MAX, "X".repeat(10_000));
+        assert_eq!(fixed.offset_at(0).offset_secs, MAX_GMTOFF_SECS);
+        assert!(fixed.offset_at(0).abbrev.chars().count() <= 64);
+        let fixed = TimeZone::fixed(i32::MIN, "UTC");
+        assert_eq!(fixed.offset_at(0).offset_secs, MIN_GMTOFF_SECS);
+        // Explicit offset clamps at construction.
+        assert_eq!(
+            discover_local_clock(Some(i32::MAX), None).unwrap(),
+            LocalClock::FixedOffsetMin(840)
+        );
+        assert_eq!(
+            discover_local_clock(Some(i32::MIN), None).unwrap(),
+            LocalClock::FixedOffsetMin(-840)
+        );
+        assert_eq!(format_utc_offset(i32::MIN), "UTC-596523:14:08");
     }
 }

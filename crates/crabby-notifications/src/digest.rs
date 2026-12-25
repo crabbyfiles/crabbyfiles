@@ -18,7 +18,9 @@
 //! hostile restored state cannot overflow or pin the queue
 //! forever. Critical notifications normally banner even under
 //! DND; one silenced by a banners-off permission still lands
-//! here and is flagged in the summary.
+//! here and is flagged in the summary. The summary itself is
+//! capped at Normal urgency, so it never banners through
+//! the DND/focus that silenced the originals.
 //!
 //! Wiring: `Center::deliver_due_digest` is the delivery path
 //! (GUI tick, `--digest` CLI, agent `flush_digest`);
@@ -1118,5 +1120,84 @@ mod third_pass_tests {
         };
         let body = summary.body();
         assert!(!body.contains("\n  forged"), "{body:?}");
+    }
+
+    #[test]
+    fn keep_history_off_never_queues_and_summary_caps_at_normal() {
+        use crate::model::{Center, DigestOutcome, FocusMode, NewNotification, DIGEST_APP_ID};
+        // keep_history=false: silenced item stays in the inbox
+        // but its title never enters the digest.
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.permission_mut("mail", "Mail").keep_history = false;
+        c.post(NewNotification::new("mail", "Mail", "Invoice", ""), 1_000)
+            .unwrap();
+        assert_eq!(c.items().len(), 1);
+        assert!(c.digest.is_empty(), "keep_history=false must not queue");
+        // Queued first, opted out after: delivery prunes it.
+        c.post(NewNotification::new("chat", "Chat", "Hello", ""), 1_000)
+            .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        c.permission_mut("chat", "Chat").keep_history = false;
+        assert!(matches!(
+            c.deliver_due_digest(1_100, true),
+            DigestOutcome::Empty
+        ));
+        assert!(c.digest.is_empty());
+
+        // A queued critical (silenced by banners-off) is
+        // counted honestly, but the summary itself is Normal:
+        // it must not banner through DND.
+        let mut c = Center::default();
+        c.permission_mut("sec", "Security").banners = false;
+        c.post(
+            NewNotification::new("sec", "Security", "Alert", "").urgency(Urgency::Critical),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        c.focus = FocusMode::DoNotDisturb;
+        let out = c.deliver_due_digest(1_100, true);
+        let (summary, outcome) = out.delivered().expect("delivered");
+        assert_eq!(summary.critical, 1, "critical count stays honest");
+        assert!(!outcome.delivery.is_banner(), "summary must not pierce DND");
+        let item = c.get(outcome.id.unwrap()).unwrap();
+        assert_eq!(item.app_id, DIGEST_APP_ID);
+        assert_eq!(item.urgency, Urgency::Normal);
+    }
+
+    #[test]
+    fn suppressed_preflight_reports_honest_critical_and_keeps_queue() {
+        use crate::model::{Center, DigestOutcome, NewNotification};
+        let mut c = Center::default();
+        c.permission_mut("sec", "Security").banners = false;
+        c.post(
+            NewNotification::new("sec", "Security", "Alert", "").urgency(Urgency::Critical),
+            1_000,
+        )
+        .unwrap();
+        c.post(
+            NewNotification::new("sys", "System", "One", "").urgency(Urgency::Critical),
+            1_001,
+        )
+        .unwrap();
+        c.post(
+            NewNotification::new("sys", "System", "Two", "").urgency(Urgency::Critical),
+            1_002,
+        )
+        .unwrap();
+        // Cap lowered under an all-critical inbox: the Normal
+        // summary cannot displace critical items, so the
+        // preflight suppresses with the real counts and the
+        // queue (titles) is kept, not drained.
+        c.max_items = 1;
+        match c.deliver_due_digest(1_100, true) {
+            DigestOutcome::Suppressed { summary, .. } => {
+                assert_eq!(summary.total, 1);
+                assert_eq!(summary.critical, 1, "not a dishonest zero");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(c.digest.len(), 1, "queue kept queued");
     }
 }

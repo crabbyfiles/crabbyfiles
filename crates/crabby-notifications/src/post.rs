@@ -8,8 +8,9 @@
 //!   flag is a thin wrapper for scripts/other lanes.
 //!
 //! Coalescing: a repost with the same app + group key + title
-//! within [`COALESCE_WINDOW_SECS`] replaces the live item in
-//! place instead of stacking duplicates (progress updates).
+//! (and urgency/actions/source/category/sound) within
+//! [`COALESCE_WINDOW_SECS`] replaces the live item in place
+//! instead of stacking duplicates (progress updates).
 //! Cross-process posters serialize on the store lock file
 //! (see `persist::acquire_store_lock`) held across
 //! load-post-save, so concurrent posters cannot lose each
@@ -21,7 +22,8 @@ use std::path::{Path, PathBuf};
 
 use crate::digest::{DigestPolicy, DigestStatus};
 use crate::model::{
-    sanitize_text, Center, DigestOutcome, NewNotification, PostOutcome, MAX_TITLE_CHARS,
+    sanitize_actions, sanitize_text, Center, DigestOutcome, NewNotification, PostOutcome,
+    SoundDecision, MAX_TITLE_CHARS,
 };
 use crate::persist;
 
@@ -37,20 +39,48 @@ pub const STORE_ENV: &str = "CRABBY_NOTIFICATIONS_STORE";
 /// freedesktop); there is deliberately no cwd fallback, so
 /// `None` means no usable base is known and callers must
 /// ask for `--store` instead of writing into the cwd.
+///
+/// An explicitly set but invalid `$CRABBY_NOTIFICATIONS_STORE`
+/// is an error, never a silent fall-through to a base the user
+/// did not name (writing notifications to a different store
+/// than the one configured is worse than not writing). This
+/// legacy `Option` form reports that as `None`; callers that
+/// can surface the reason should use
+/// [`default_store_path_checked`].
 pub fn default_store_path() -> Option<PathBuf> {
-    default_store_path_from(
+    default_store_path_checked().ok().flatten()
+}
+
+/// [`default_store_path`] with the invalid-explicit-override
+/// case as an explicit error naming the variable (never its
+/// value, which may carry control characters).
+pub fn default_store_path_checked() -> Result<Option<PathBuf>, String> {
+    default_store_path_from_checked(
         std::env::var_os(STORE_ENV).map(PathBuf::from),
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),
     )
 }
 
-/// Pure core of [`default_store_path`].
+/// Pure core of [`default_store_path`]. An invalid explicit
+/// override yields `None`, not a fallback base; see
+/// [`default_store_path_from_checked`] for the error form.
 pub fn default_store_path_from(
     store_env: Option<PathBuf>,
     xdg_data_home: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
+    default_store_path_from_checked(store_env, xdg_data_home, home)
+        .ok()
+        .flatten()
+}
+
+/// Pure core of [`default_store_path_checked`].
+pub fn default_store_path_from_checked(
+    store_env: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
     // A base must be a clean absolute directory spelling:
     // root alone, `.`/`..` components, doubled/trailing
     // separators, or control/format/Unicode-whitespace chars
@@ -80,18 +110,40 @@ pub fn default_store_path_from(
     // The env override is not exempt: a relative value would
     // write into the cwd (contradicting the no-cwd-fallback
     // rule) and control characters would forge log lines.
-    // An invalid override falls through to the bases.
-    if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty() && absolute(p)) {
-        return Some(p);
+    // Set-but-invalid is an explicit error: silently using
+    // XDG/HOME instead would post into a store the operator
+    // explicitly configured away from. Empty is the one
+    // exception -- the conventional "unset" spelling in
+    // service environments -- and falls through to the bases.
+    if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
+        if !absolute(&p) {
+            return Err(format!(
+                "{STORE_ENV} is set but is not a clean absolute path; \
+                 refusing to fall back to a default store"
+            ));
+        }
+        return Ok(Some(p));
     }
     if let Some(x) = xdg_data_home.filter(absolute) {
-        return Some(x.join("crabby/notifications.crabby"));
+        return Ok(Some(x.join("crabby/notifications.crabby")));
     }
-    home.filter(absolute)
-        .map(|h| h.join(".local/share/crabby/notifications.crabby"))
+    Ok(home
+        .filter(absolute)
+        .map(|h| h.join(".local/share/crabby/notifications.crabby")))
 }
 
 /// Apply coalescing, then post. Shared by both routes.
+///
+/// Coalescing is a progress-update fold, not a merge of
+/// different notifications that happen to share a title: the
+/// live item and the repost must agree on app, group, title,
+/// app name, urgency, actions, source, category, sound
+/// (requested name and suppress flag) and transient-ness.
+/// Body (and expiry) may differ -- that is the update. A
+/// repost that escalates urgency, swaps actions, changes
+/// category/source, or flips the sound request stacks as its
+/// own item instead of silently rewriting the live one (or
+/// inheriting its banner/sound treatment).
 pub fn post_coalescing(
     center: &mut Center,
     mut new: NewNotification,
@@ -100,12 +152,45 @@ pub fn post_coalescing(
     if new.replaces_id.is_none() {
         if let Some(group) = &new.group_key {
             let app_id = sanitize_text(&new.app_id, 128, false);
+            let app_name = sanitize_text(&new.app_name, 60, false);
             let group = sanitize_text(group, 128, false);
             let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
+            let category = new
+                .category
+                .as_deref()
+                .map(|c| sanitize_text(c, 128, false))
+                .filter(|c| !c.is_empty());
+            // `sanitize_actions` only ever scans the first 64
+            // candidates, so clone no more than that.
+            let actions = sanitize_actions(new.actions.iter().take(64).cloned().collect());
+            let sound_name = new
+                .sound_name
+                .as_deref()
+                .map(|n| sanitize_text(n, 128, false))
+                .filter(|n| !n.is_empty());
             let hit = center.items().iter().find(|n| {
                 n.app_id == app_id
+                    && n.app_name == app_name
                     && n.group_key.as_deref() == Some(group.as_str())
                     && n.title == title
+                    && n.urgency == new.urgency
+                    && n.actions == actions
+                    && n.source == new.source
+                    && n.category == category
+                    && n.sound_name == sound_name
+                    // The stored decision is the only record of
+                    // the original suppress flag: a sender who
+                    // asked for silence must not be folded into
+                    // (or out of) a sounding item. When the
+                    // first post was silenced for another reason
+                    // the flag is unrecoverable, so a suppress
+                    // repost still stacks rather than guessing.
+                    && new.suppress_sound
+                        == matches!(
+                            &n.sound,
+                            SoundDecision::Silent(why)
+                                if why == "sender asked for no sound"
+                        )
                     && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(n.created_unix))
                     // Coalescing replaces in place and resets
                     // read/snooze: folding into a snoozed item
@@ -666,6 +751,139 @@ mod third_pass_tests {
         assert_eq!(
             default_store_path_from(Some(PathBuf::from("/home/u/store.crabby")), None, None),
             Some(PathBuf::from("/home/u/store.crabby"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_env_and_coalescing_hardening_tests {
+    use super::*;
+    use crate::model::{Source, Urgency};
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn invalid_store_env_is_explicit_error_not_fallback() {
+        // Set-but-invalid override + perfectly good bases: an
+        // error naming the variable, never the fallback store.
+        for bad in [
+            "relative/path.crabby",
+            "/tmp/../etc/x.crabby",
+            "/tmp/a\nb.crabby",
+        ] {
+            let err = default_store_path_from_checked(
+                Some(PathBuf::from(bad)),
+                Some(PathBuf::from("/xdg-data")),
+                Some(PathBuf::from("/home/u")),
+            )
+            .unwrap_err();
+            assert!(err.contains(STORE_ENV), "{err}");
+            assert!(!err.contains(bad) || bad.is_empty(), "value leaked: {err}");
+            // Legacy Option form: None, still no fallback.
+            assert_eq!(
+                default_store_path_from(
+                    Some(PathBuf::from(bad)),
+                    Some(PathBuf::from("/xdg-data")),
+                    Some(PathBuf::from("/home/u")),
+                ),
+                None,
+                "{bad:?}"
+            );
+        }
+        // Empty override is the conventional unset spelling.
+        assert_eq!(
+            default_store_path_from_checked(
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("/xdg-data")),
+                None,
+            )
+            .unwrap(),
+            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+        );
+        // Unset override still uses the bases; valid override wins.
+        assert_eq!(
+            default_store_path_from_checked(None, Some(PathBuf::from("/xdg-data")), None).unwrap(),
+            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+        );
+        assert_eq!(
+            default_store_path_from_checked(
+                Some(PathBuf::from("/home/u/store.crabby")),
+                Some(PathBuf::from("/xdg-data")),
+                None,
+            )
+            .unwrap(),
+            Some(PathBuf::from("/home/u/store.crabby"))
+        );
+    }
+
+    fn base() -> NewNotification {
+        let mut n = NewNotification::new("mail", "Mail", "Syncing", "10%")
+            .group("job")
+            .category("transfer")
+            .action("open", "Open")
+            .sound_name("message-new-instant");
+        n.source = Source::Local;
+        n
+    }
+
+    #[test]
+    fn coalescing_requires_same_identity_fields() {
+        // Identical identity, new body: folds.
+        let mut center = Center::default();
+        let first = post_coalescing(&mut center, base(), NOW).unwrap();
+        let mut update = base();
+        update.body = "90%".into();
+        let second = post_coalescing(&mut center, update, NOW + 10).unwrap();
+        assert!(second.replaced);
+        assert_eq!(first.id, second.id);
+
+        // Any identity-field difference stacks instead.
+        let variants: Vec<(&str, NewNotification)> = {
+            let mut v: Vec<(&str, NewNotification)> = Vec::new();
+            let mut n = base();
+            n.urgency = Urgency::Critical;
+            v.push(("urgency", n));
+            let mut n = base();
+            n.actions.clear();
+            v.push(("actions removed", n));
+            let mut n = base();
+            n.actions[0].label = "View".into();
+            v.push(("action label", n));
+            let mut n = base();
+            n.source = Source::DBus;
+            v.push(("source", n));
+            let mut n = base();
+            n.category = Some("chat".into());
+            v.push(("category", n));
+            let mut n = base();
+            n.sound_name = Some("bell".into());
+            v.push(("sound name", n));
+            let mut n = base();
+            n.suppress_sound = true;
+            v.push(("suppress sound", n));
+            let mut n = base();
+            n.app_name = "Other Mail".into();
+            v.push(("app name", n));
+            v
+        };
+        for (label, variant) in variants {
+            let mut center = Center::default();
+            let first = post_coalescing(&mut center, base(), NOW).unwrap();
+            let second = post_coalescing(&mut center, variant, NOW + 10).unwrap();
+            assert!(!second.replaced, "{label} coalesced");
+            assert_ne!(first.id, second.id, "{label}");
+            assert_eq!(center.items().len(), 2, "{label}");
+        }
+
+        // Suppress-first then sounding repost also stacks.
+        let mut center = Center::default();
+        let mut quiet = base();
+        quiet.suppress_sound = true;
+        post_coalescing(&mut center, quiet, NOW).unwrap();
+        let second = post_coalescing(&mut center, base(), NOW + 10).unwrap();
+        assert!(
+            !second.replaced,
+            "sounding repost folded into suppressed item"
         );
     }
 }

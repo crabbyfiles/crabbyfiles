@@ -497,13 +497,20 @@ pub fn plan_playback_with(
     temp_wav: &Path,
 ) -> Option<PlayPlan> {
     // Fields are public; re-validate hand-built values so
-    // volume/device cannot exceed the documented grammar.
+    // volume/device cannot exceed the documented grammar. An
+    // invalid device is silence, never a fallback to the
+    // default output: the user named a specific (possibly
+    // private) device, and playing on speakers instead is
+    // exactly what naming one was meant to prevent. This
+    // mirrors `from_env_values` failing closed to 0%.
+    if let Some(device) = &settings.output_device {
+        if !valid_output_device(device) {
+            return None;
+        }
+    }
     let normalized = SoundSettings {
         volume_percent: settings.volume_percent.min(100),
-        output_device: settings
-            .output_device
-            .clone()
-            .filter(|d| valid_output_device(d)),
+        output_device: settings.output_device.clone(),
     };
     let settings = &normalized;
     let volume = settings.volume_percent;
@@ -798,30 +805,116 @@ fn write_temp_wav(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
-    // Resolve bare names through the trusted PATH probe
-    // (absolute entries only): spawning the bare name would
-    // re-search PATH with execvp semantics, where an empty
-    // or "." entry trusts the current directory.
-    let program_path;
-    let program: &std::ffi::OsStr = if plan.program.contains('/') || plan.program.contains('\\') {
-        std::ffi::OsStr::new(&plan.program)
-    } else {
-        match find_in_path(&plan.program) {
-            Some(resolved) => {
-                program_path = resolved;
-                program_path.as_os_str()
-            }
-            None => return Err(format!("player {} not found in trusted PATH", plan.program)),
+/// Programs the OS runner will ever spawn: the allowlisted
+/// players [`plan_playback_with`] can name, as bare names.
+/// A path (`/tmp/paplay`, `./paplay`) is refused even when its
+/// basename matches -- plans carry bare names and resolution
+/// goes through the trusted PATH probe, so a path in a plan
+/// is data trying to choose the binary.
+pub const ALLOWED_PLAYERS: [&str; 6] = [
+    "paplay",
+    "pw-play",
+    "pw-cat",
+    "aplay",
+    "afplay",
+    "powershell.exe",
+];
+
+/// Environment variables passed through to a player after
+/// `env_clear`: only what the audio stack needs to find its
+/// server/socket and the user's config. Everything else --
+/// `LD_PRELOAD`/`DYLD_*`, `PATH`, `PULSE_SINK` (would override
+/// the chosen device), `ALSA_CONFIG_PATH`, `PSModulePath`,
+/// proxy/credential variables a notification daemon happens
+/// to inherit -- is dropped, so a player cannot be steered
+/// by ambient environment the plan did not name.
+const SPAWN_ENV_PASSTHROUGH: [&str; 13] = [
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "XDG_RUNTIME_DIR",
+    "PULSE_SERVER",
+    "PULSE_COOKIE",
+    "PIPEWIRE_REMOTE",
+    "SystemRoot",
+    "windir",
+    "USERPROFILE",
+];
+
+/// The one plan-supplied environment variable, carrying the
+/// Windows theme/temp file path into the fixed script.
+const SOUND_FILE_ENV: &str = "CRABBY_NOTIFICATION_SOUND_FILE";
+
+/// Validate a plan's program/environment and build the exact
+/// environment the child gets: allowlisted passthrough from
+/// `parent` plus the plan's own entries. Plan entries are
+/// refused unless they are the single sound-file variable on
+/// the PowerShell plan (which must carry exactly one, with a
+/// bounded control-free value); every other player must carry
+/// none. Pure over `parent` so it is testable without
+/// mutating the process environment.
+fn spawn_env_for(
+    plan: &PlayPlan,
+    parent: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
+    if !ALLOWED_PLAYERS.contains(&plan.program.as_str()) {
+        return Err(format!(
+            "player {:?} is not on the allowlist",
+            crate::model::sanitize_text(&plan.program, 64, false)
+        ));
+    }
+    let mut file_env: Option<&str> = None;
+    for (key, value) in &plan.env {
+        if key != SOUND_FILE_ENV || plan.program != "powershell.exe" || file_env.is_some() {
+            return Err(format!(
+                "environment variable {:?} is not allowed for {}",
+                crate::model::sanitize_text(key, 64, false),
+                plan.program
+            ));
         }
-    };
+        if value.is_empty() || value.len() > 4096 || value.chars().any(|c| c.is_control()) {
+            return Err("sound file path in environment is not usable".into());
+        }
+        file_env = Some(value);
+    }
+    if plan.program == "powershell.exe" && file_env.is_none() {
+        return Err("powershell plan carries no sound file".into());
+    }
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = parent
+        .into_iter()
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|k| SPAWN_ENV_PASSTHROUGH.contains(&k))
+        })
+        .collect();
+    if let Some(value) = file_env {
+        env.push((SOUND_FILE_ENV.into(), value.into()));
+    }
+    Ok(env)
+}
+
+fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
+    // Allowlist first, before any temp file exists: a refused
+    // plan must not leave artifacts behind.
+    let child_env = spawn_env_for(plan, std::env::vars_os())?;
+    // Resolve the bare allowlisted name through the trusted
+    // PATH probe (absolute entries only): spawning the bare
+    // name would re-search PATH with execvp semantics, where
+    // an empty or "." entry trusts the current directory.
+    let program_path = find_in_path(&plan.program)
+        .ok_or_else(|| format!("player {} not found in trusted PATH", plan.program))?;
     // Player resolved before the temp file exists, so a
     // missing player cannot leak it.
     if let Some((path, bytes)) = &plan.temp_file {
         write_temp_wav(path, bytes)?;
     }
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = std::process::Command::new(&program_path);
     cmd.args(&plan.args)
+        .env_clear()
+        .envs(child_env)
         .stdin(if plan.stdin_pcm.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -829,9 +922,6 @@ fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
         })
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    for (key, value) in &plan.env {
-        cmd.env(key, value);
-    }
     match cmd.spawn() {
         Ok(child) => Ok(child),
         Err(e) => {
@@ -1005,7 +1095,7 @@ impl SoundEngine {
 
     /// Replace the volume/device settings (builder style).
     pub fn with_settings(mut self, settings: SoundSettings) -> Self {
-        self.settings = settings;
+        self.set_settings(settings);
         self
     }
 
@@ -1015,6 +1105,10 @@ impl SoundEngine {
 
     pub fn set_settings(&mut self, settings: SoundSettings) {
         self.settings = settings;
+        // Volume/device feed the capability claim (0% or an
+        // invalid device cannot claim `sound`): a cached
+        // verdict from the old settings must not outlive them.
+        self.capability_cache.set(None);
     }
 
     pub fn enabled(&self) -> bool {
@@ -1059,6 +1153,16 @@ impl SoundEngine {
         }
         if self.settings.volume_percent == 0 {
             return SoundOutcome::Silent("notification sound volume is 0%".into());
+        }
+        if let Some(device) = &self.settings.output_device {
+            if !valid_output_device(device) {
+                // Hand-built settings bypass the validated
+                // constructors; fail closed to silence rather
+                // than playing on the default output.
+                return SoundOutcome::Silent(
+                    "configured output device is invalid; not playing on the default output".into(),
+                );
+            }
         }
         if coalesce {
             if let Some(last) = self.last_attempt_ms {
@@ -1852,5 +1956,186 @@ mod tests {
         assert_eq!(plans.len(), 1);
         assert!(plans[0].args.contains(&"--device=hw:2".to_string()));
         assert!(plans[0].args.iter().any(|a| a.starts_with("--volume=")));
+    }
+}
+
+#[cfg(test)]
+mod spawn_and_device_hardening_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct CountingRunner(Arc<Mutex<Vec<PlayPlan>>>);
+    impl SoundRunner for CountingRunner {
+        fn start(&mut self, plan: PlayPlan) -> Result<String, String> {
+            let via = plan.via.clone();
+            self.0.lock().unwrap().push(plan);
+            Ok(via)
+        }
+    }
+
+    fn plan(program: &str, env: Vec<(String, String)>) -> PlayPlan {
+        PlayPlan {
+            program: program.into(),
+            args: Vec::new(),
+            stdin_pcm: None,
+            env,
+            temp_file: None,
+            via: "test".into(),
+        }
+    }
+
+    #[test]
+    fn invalid_device_is_silent_not_default_output() {
+        // Hand-built settings bypass `SoundSettings::new`.
+        let bad = SoundSettings {
+            volume_percent: 100,
+            output_device: Some("-evil".into()),
+        };
+        for os in [SoundOs::Linux, SoundOs::MacOs, SoundOs::Windows] {
+            assert!(
+                plan_playback_with(
+                    &bad,
+                    os,
+                    &|_| true,
+                    Urgency::Normal,
+                    None,
+                    Path::new("/tmp/x.wav")
+                )
+                .is_none(),
+                "{os:?} fell back to default output"
+            );
+        }
+        // Engine: explicit silence, no plan reaches the runner,
+        // no capability claim.
+        let runner = CountingRunner::default();
+        let plans = runner.0.clone();
+        let mut e = SoundEngine::with_parts(
+            true,
+            SoundOs::Linux,
+            Vec::new(),
+            Box::new(|p| p == "paplay"),
+            Box::new(runner),
+        )
+        .with_settings(bad);
+        assert!(!e.capability_honest());
+        let out = e.play_decision(&SoundDecision::Play(None), Urgency::Critical, 0);
+        assert!(matches!(out, SoundOutcome::Silent(_)), "{out:?}");
+        assert!(plans.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_settings_invalidates_capability_cache() {
+        let runner = CountingRunner::default();
+        let mut e = SoundEngine::with_parts(
+            true,
+            SoundOs::Linux,
+            Vec::new(),
+            Box::new(|p| p == "paplay"),
+            Box::new(runner),
+        );
+        assert!(e.capability_honest(), "cached true");
+        // Same instant, well inside the 30s cache window: the
+        // new settings must still take effect immediately.
+        e.set_settings(SoundSettings::new(0, None).unwrap());
+        assert!(!e.capability_honest(), "0% after set_settings");
+        e.set_settings(SoundSettings {
+            volume_percent: 100,
+            output_device: Some("bad device!".into()),
+        });
+        assert!(!e.capability_honest(), "invalid device after set_settings");
+        e.set_settings(SoundSettings::default());
+        assert!(e.capability_honest(), "restored settings claim again");
+    }
+
+    #[test]
+    fn spawn_env_allowlist_and_env_clear_set() {
+        let parent: Vec<(OsString, OsString)> = [
+            ("HOME", "/home/u"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+            ("PATH", ".:/usr/bin"),
+            ("PULSE_SINK", "speakers"),
+            ("ALSA_CONFIG_PATH", "/tmp/alsa.conf"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ]
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+        let env = spawn_env_for(&plan("paplay", Vec::new()), parent.clone()).unwrap();
+        let keys: Vec<&str> = env.iter().filter_map(|(k, _)| k.to_str()).collect();
+        assert_eq!(keys, ["HOME", "XDG_RUNTIME_DIR"], "{keys:?}");
+
+        // Program allowlist: paths and other binaries refused,
+        // even with an allowlisted basename.
+        for program in ["/tmp/paplay", "./paplay", "paplay.exe", "sh", "curl", ""] {
+            assert!(
+                spawn_env_for(&plan(program, Vec::new()), parent.clone()).is_err(),
+                "{program:?} allowed"
+            );
+        }
+        // Plan env: only the sound-file var, only on PowerShell,
+        // exactly once, control-free.
+        assert!(spawn_env_for(
+            &plan("paplay", vec![(SOUND_FILE_ENV.into(), "/tmp/x.wav".into())]),
+            parent.clone()
+        )
+        .is_err());
+        assert!(spawn_env_for(
+            &plan(
+                "powershell.exe",
+                vec![("LD_PRELOAD".into(), "/tmp/e.so".into())]
+            ),
+            parent.clone()
+        )
+        .is_err());
+        assert!(spawn_env_for(&plan("powershell.exe", Vec::new()), parent.clone()).is_err());
+        assert!(spawn_env_for(
+            &plan(
+                "powershell.exe",
+                vec![
+                    (SOUND_FILE_ENV.into(), "/tmp/x.wav".into()),
+                    (SOUND_FILE_ENV.into(), "/tmp/y.wav".into()),
+                ]
+            ),
+            parent.clone()
+        )
+        .is_err());
+        assert!(spawn_env_for(
+            &plan(
+                "powershell.exe",
+                vec![(SOUND_FILE_ENV.into(), "/tmp/x\n.wav".into())]
+            ),
+            parent.clone()
+        )
+        .is_err());
+        let env = spawn_env_for(
+            &plan(
+                "powershell.exe",
+                vec![(SOUND_FILE_ENV.into(), "C:\\tmp\\x.wav".into())],
+            ),
+            parent,
+        )
+        .unwrap();
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == SOUND_FILE_ENV && v == "C:\\tmp\\x.wav"));
+        assert!(!env.iter().any(|(k, _)| k == "LD_PRELOAD"));
+    }
+
+    #[test]
+    fn spawn_plan_refuses_non_allowlisted_before_temp_file() {
+        let temp = std::env::temp_dir().join(format!(
+            "crabby-sound-refused-{}-{}.wav",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&temp);
+        let mut refused = plan("/tmp/paplay", Vec::new());
+        refused.temp_file = Some((temp.clone(), b"wav".to_vec()));
+        assert!(spawn_plan(&refused).is_err());
+        assert!(!temp.exists(), "refused plan leaked its temp file");
     }
 }
