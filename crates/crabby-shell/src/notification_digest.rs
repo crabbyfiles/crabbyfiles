@@ -1460,3 +1460,50 @@ mod proof24_tests {
         assert_eq!(plan.deliver_now, vec![7], "duplicate id delivered twice");
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_digest_explicit_empty_schedules_not_overridden() {
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t0\t0\t10\t5\t60\nschedules\t0\nschedule\tcustom\t600\t127\t1\n",
+        );
+        assert!(
+            p.schedules.is_empty(),
+            "schedule line overrode the explicit empty marker: {:?}",
+            p.schedules
+        );
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t0\t0\t10\t5\t60\nschedule\tcustom\t600\t127\t1\nschedules\t0\n",
+        );
+        assert!(
+            p.schedules.is_empty(),
+            "explicit empty marker after schedules ignored: {:?}",
+            p.schedules
+        );
+    }
+
+    #[test]
+    fn proof32_digest_case_duplicate_and_control_rules_not_kept() {
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t0\t0\t2\t5\t60\nschedule\tbad%09id\t600\t127\t1\nrule\tMail\timmediate\nrule\tmail\tdigest\nrule\tbad%0Aapp\timmediate\n",
+        );
+        assert!(
+            p.schedules.iter().all(|s| !s.id.chars().any(|c| c.is_control())),
+            "control-char schedule id kept: {:?}",
+            p.schedules
+        );
+        assert_eq!(
+            p.app_rules.len(),
+            1,
+            "case-duplicate/control app rules kept: {:?}",
+            p.app_rules
+        );
+        assert!(
+            p.max_per_app <= p.max_items,
+            "max_per_app > max_items kept: {p:?}"
+        );
+    }
+}

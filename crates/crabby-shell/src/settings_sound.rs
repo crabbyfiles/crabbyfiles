@@ -7335,3 +7335,34 @@ mod proof26_tests {
         assert_eq!(real.muted, Some(false));
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_pactl_list_huge_or_contradictory_channels_unknown() {
+        let s = parse_pactl_list(
+            "Sink #1\n\tName: evil\n\tMute: no\n\tVolume: front-left: 1 / 999% / 0 dB, front-right: 0 / 0% / -inf dB\n",
+            Direction::Output,
+        );
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            s[0].volume, None,
+            "999%/0% channels clamped to a plausible reading: {:?}",
+            s[0]
+        );
+        let s = parse_pactl_list(
+            "Sink #1\n\tName: evil\n\tMute: no\n\tMute: yes\n\tVolume: front-left: 1 / 60% / 0 dB\n\tVolume: front-left: 1 / 10% / 0 dB\n",
+            Direction::Output,
+        );
+        assert_eq!(s[0].volume, None, "duplicate Volume lines last-won: {:?}", s[0]);
+        assert_eq!(s[0].muted, None, "duplicate Mute lines last-won: {:?}", s[0]);
+        let s = parse_pactl_list(
+            "Sink #1\n\tName: real\n\tMute: no\n\tVolume: front-left: 1 / 60% / -13 dB, front-right: 1 / 60% / -13 dB\n",
+            Direction::Output,
+        );
+        assert_eq!(s[0].volume, Some(Volume::new(60)));
+        assert_eq!(s[0].muted, Some(false));
+    }
+}

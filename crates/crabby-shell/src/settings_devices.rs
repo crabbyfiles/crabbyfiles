@@ -4173,3 +4173,94 @@ mod proof26_tests {
         assert_eq!(found.len(), 2, "NEW + plain forms still parse: {found:?}");
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof32_bluetooth_unconfirmed_output_not_applied() {
+        let sysfs = Path::new("/nonexistent-crabby-sysfs");
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "pair", "AA:BB:CC:DD:EE:01"],
+            CommandOutput::ok("Attempting to pair with AA:BB:CC:DD:EE:01\n[agent] Confirm passkey 123456 (yes/no):\n"),
+        );
+        let out = execute_effect(
+            &Effect::BluezPair { address: "AA:BB:CC:DD:EE:01".into() },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(!out.applied(), "unconfirmed pairing reported applied: {}", out.message);
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "pair", "AA:BB:CC:DD:EE:01"],
+            CommandOutput::ok("Pairing successful: no\n"),
+        );
+        let out = execute_effect(
+            &Effect::BluezPair { address: "AA:BB:CC:DD:EE:01".into() },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(!out.applied(), "negated pairing reported applied: {}", out.message);
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "disconnect", "AA:BB:CC:DD:EE:01"],
+            CommandOutput::ok("Attempting to disconnect from AA:BB:CC:DD:EE:01\n"),
+        );
+        let out = execute_effect(
+            &Effect::BluezDisconnect { address: "AA:BB:CC:DD:EE:01".into() },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(!out.applied(), "unconfirmed disconnect reported applied: {}", out.message);
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "remove", "AA:BB:CC:DD:EE:01"],
+            CommandOutput::ok("Removing device AA:BB:CC:DD:EE:01\n"),
+        );
+        let out = execute_effect(
+            &Effect::BluezForget { address: "AA:BB:CC:DD:EE:01".into() },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(!out.applied(), "unconfirmed forget reported applied: {}", out.message);
+        // Exact success lines still apply.
+        let runner = MockRunner::new().on(
+            &["bluetoothctl", "pair", "AA:BB:CC:DD:EE:01"],
+            CommandOutput::ok("Attempting to pair\nPairing successful\n"),
+        );
+        let out = execute_effect(
+            &Effect::BluezPair { address: "AA:BB:CC:DD:EE:01".into() },
+            &runner,
+            sysfs,
+            None,
+        );
+        assert!(out.applied(), "{}", out.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof32_sysfs_battery_capacity_out_of_range_unknown() {
+        let root = std::env::temp_dir().join(format!("crabby-devices-proof32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("class/power_supply/BAT0/type", "Battery\n");
+        write("class/power_supply/BAT0/capacity", "250\n");
+        write("class/power_supply/BAT1/type", "Battery\n");
+        write("class/power_supply/BAT1/capacity", "-5\n");
+        write("class/power_supply/BAT2/type", "Battery\n");
+        write("class/power_supply/BAT2/capacity", "73\n");
+        let snap = read_snapshot_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let pct = |id: &str| snap.batteries.iter().find(|b| b.id == id).map(|b| b.battery_pct);
+        assert_eq!(pct("BAT0"), Some(None), "capacity 250 clamped to 100");
+        assert_eq!(pct("BAT1"), Some(None), "capacity -5 clamped to 0");
+        assert_eq!(pct("BAT2"), Some(Some(73)));
+    }
+}

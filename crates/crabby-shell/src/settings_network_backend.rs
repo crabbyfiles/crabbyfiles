@@ -1237,3 +1237,26 @@ mod proof24_tests {
         assert_eq!(parse_ufw_status("Status: inactive (something)\n"), None);
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_resolvectl_contradictory_or_suffixed_protocols_unknown() {
+        let st = parse_resolvectl_status(
+            "Global\n  Protocols: -DNSOverTLS -DNSSEC\n  DNS Servers: 1.1.1.1\nLink 2 (wlan0)\n  Protocols: +DNSOverTLS +DNSSECfoo\n",
+        );
+        assert_eq!(
+            st.dns_over_tls, None,
+            "contradictory DoT blocks resolved last-wins: {st:?}"
+        );
+        assert_eq!(st.dnssec, None, "+DNSSECfoo read as DNSSEC on: {st:?}");
+        let st = parse_resolvectl_status("Global\n  Protocols: +DNSOverTLS -DNSOverTLS +DNSSEC\n");
+        assert_eq!(st.dns_over_tls, None, "same-line contradiction resolved on");
+        assert_eq!(st.dnssec, Some(true));
+        let st = parse_resolvectl_status("Global\n  Protocols: -DNSOverTLS +DNSSEC\n");
+        assert_eq!(st.dns_over_tls, Some(false));
+        assert_eq!(st.dnssec, Some(true));
+    }
+}

@@ -6061,3 +6061,29 @@ mod proof24_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_nmcli_wifi_huge_signal_and_garbage_security_not_strongest() {
+        let nets = parse_nmcli_wifi_list(
+            ":Evil:AA\\:BB\\:CC\\:DD\\:EE\\:FF:999:0:2437 MHz:BANANA\n:Real:11\\:22\\:33\\:44\\:55\\:66:40:6:2437 MHz:WPA2\n",
+        );
+        assert_eq!(
+            nets.first().map(|n| n.ssid.as_str()),
+            Some("Real"),
+            "forged entry sorted strongest: {nets:?}"
+        );
+        let evil = nets.iter().find(|n| n.ssid == "Evil").expect("evil listed");
+        assert_eq!(evil.signal_percent, None, "SIGNAL 999 clamped: {evil:?}");
+        assert_eq!(evil.signal_dbm, None);
+        assert_eq!(evil.channel, None, "channel 0 presented as real: {evil:?}");
+        assert_ne!(
+            evil.security,
+            WifiSecurity::Wpa2,
+            "garbage SECURITY read as WPA2: {evil:?}"
+        );
+    }
+}

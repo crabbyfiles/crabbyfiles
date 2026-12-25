@@ -4339,3 +4339,21 @@ mod proof28_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_distro_family_substring_and_duplicate_id_not_spoofed() {
+        assert_eq!(distro_family("ID=research\n"), "unknown");
+        assert_eq!(distro_family("ID=notdebian\n"), "unknown");
+        assert_eq!(
+            distro_family("ID=ubuntu\nID=arch\n"),
+            "debian",
+            "appended duplicate ID spoofed the family"
+        );
+        assert_eq!(distro_family("ID=opensuse-leap\nID_LIKE=\"suse\"\n"), "suse");
+        assert_eq!(distro_family("ID=arch\n"), "arch");
+    }
+}

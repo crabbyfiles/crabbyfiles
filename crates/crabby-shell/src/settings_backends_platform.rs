@@ -2779,3 +2779,30 @@ mod proof24_tests {
         assert_eq!(parse_win_battery("DELL|64|6").unwrap().pct, Some(64));
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_netsh_garbage_state_and_second_adapter_not_definite() {
+        assert_eq!(
+            parse_netsh_wlan("Name : Wi-Fi\nState : banana\n"),
+            (Some("Wi-Fi".to_string()), None),
+            "garbage State read as radio definitely off"
+        );
+        assert_eq!(
+            parse_netsh_wlan("Name : Wi-Fi\nName : Wi-Fi 2\nRadio status : Software On\n"),
+            (Some("Wi-Fi".to_string()), None),
+            "second adapter's radio state attributed to the first"
+        );
+        assert_eq!(
+            parse_netsh_wlan("Name : Wi-Fi\nState : connected\n"),
+            (Some("Wi-Fi".to_string()), Some(true))
+        );
+        assert_eq!(
+            parse_netsh_wlan("Name : Wi-Fi\nState : disconnected\n"),
+            (Some("Wi-Fi".to_string()), Some(false))
+        );
+    }
+}

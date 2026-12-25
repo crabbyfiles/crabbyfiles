@@ -1832,3 +1832,61 @@ mod proof26_tests {
         assert_eq!(reloaded, s, "comma in a depends-on id changed identity");
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    fn text_with(scale: &str, crashes: &str, last: &str) -> String {
+        format!(
+            "{SESSION_HEADER}\nsession\t1000\t1\t0\nwindow\teditor\tMain\t0\tPrimary\t{scale}\t0,0,500,500\tnormal\t0\t0\t{crashes}\t{last}\t\nend\n"
+        )
+    }
+
+    #[test]
+    fn proof32_session_scale_clamp_and_crash_incoherence_refused() {
+        assert!(
+            SavedSession::from_text(&text_with("999999", "0", "-")).is_err(),
+            "scale 999999 clamped to a plausible 4000"
+        );
+        assert!(
+            SavedSession::from_text(&text_with("100", "0", "-")).is_err(),
+            "scale 100 clamped to a plausible 500"
+        );
+        assert!(
+            SavedSession::from_text(&text_with("1000", "3", "-")).is_err(),
+            "crash_count without a last-crash time accepted"
+        );
+        assert!(
+            SavedSession::from_text(&text_with("1000", "0", "900")).is_err(),
+            "last-crash time with zero crashes accepted"
+        );
+        assert!(SavedSession::from_text(&text_with("1000", "0", "-")).is_ok());
+        assert!(SavedSession::from_text(&text_with("1000", "3", "900")).is_ok());
+    }
+
+    #[test]
+    fn proof32_session_duplicate_mru_and_self_dependency_refused() {
+        let dup_mru = format!(
+            "{SESSION_HEADER}\nsession\t1000\t1\t0\nmru\teditor\nmru\teditor\nend\n"
+        );
+        assert!(
+            SavedSession::from_text(&dup_mru).is_err(),
+            "duplicate MRU app accepted"
+        );
+        let self_dep = format!(
+            "{SESSION_HEADER}\nsession\t1000\t1\t0\nwindow\teditor\tMain\t0\tPrimary\t1000\t0,0,500,500\tnormal\t0\t0\t0\t-\teditor\nend\n"
+        );
+        assert!(
+            SavedSession::from_text(&self_dep).is_err(),
+            "window depending on itself accepted"
+        );
+        let dup_dep = format!(
+            "{SESSION_HEADER}\nsession\t1000\t1\t0\nwindow\teditor\tMain\t0\tPrimary\t1000\t0,0,500,500\tnormal\t0\t0\t0\t-\tmail,mail\nend\n"
+        );
+        assert!(
+            SavedSession::from_text(&dup_dep).is_err(),
+            "duplicate depends-on entry accepted"
+        );
+    }
+}

@@ -2664,3 +2664,41 @@ mod proof7c_tests {
         assert_eq!(wm.window(a).unwrap().workspace, ws0);
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_layout_huge_monitor_index_and_end_junk_refused() {
+        let text = format!(
+            "{EXPORT_HEADER}\nlayout\tWork\t\t-\t100\t100\t-\t0\nplace\teditor\t-\t0\tindex:{}\trel:0,0,500,500\tnormal\t0\t0\t0\t1\t0\nend\n",
+            usize::MAX
+        );
+        assert!(
+            parse_layouts_text(&text).is_err(),
+            "usize::MAX monitor index accepted (label would overflow)"
+        );
+        let text = format!(
+            "{EXPORT_HEADER}\nlayout\tWork\t\t-\t100\t100\t-\t0\nend\tjunk\n"
+        );
+        assert!(
+            parse_layouts_text(&text).is_err(),
+            "'end' with extra fields accepted"
+        );
+    }
+
+    #[test]
+    fn proof32_layout_dash_title_contains_round_trips() {
+        let mut store = LayoutStore::new();
+        let mut p = Placement::new("editor", 0, PlacementGeometry::Snap(SnapZone::LeftHalf));
+        p.title_contains = Some("-".to_string());
+        store.create("Work", "", vec![p], 100).unwrap();
+        let back = parse_layouts_text(&store.export_text()).unwrap();
+        assert_eq!(
+            back[0].placements[0].title_contains.as_deref(),
+            Some("-"),
+            "literal '-' title filter lost to the none sentinel"
+        );
+    }
+}

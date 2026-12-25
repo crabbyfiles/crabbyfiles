@@ -3349,3 +3349,99 @@ mod proof25_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    fn plan_via(id: &'static str, via: &'static str, steps: &[&[&str]]) -> BackendPlan {
+        BackendPlan {
+            id,
+            label: id.to_string(),
+            alternatives: vec![(
+                via,
+                steps
+                    .iter()
+                    .map(|argv| argv.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+            )],
+            confirmation_required: false,
+        }
+    }
+
+    #[test]
+    fn proof32_powercfg_ac_dc_swapped_indexes_never_verify() {
+        let p = plan_via(
+            "power.sleep",
+            "powercfg",
+            &[
+                &["powercfg", "/change", "standby-timeout-ac", "1"],
+                &["powercfg", "/change", "standby-timeout-dc", "2"],
+            ],
+        );
+        // AC holds the DC value and vice versa: both writes are
+        // wrong, yet each hex string appears somewhere.
+        let r = MockRunner::new().on(
+            &["powercfg", "/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+            CommandOutput::ok(
+                "Current AC Power Setting Index: 0x00000078\nCurrent DC Power Setting Index: 0x0000003c\n",
+            ),
+        );
+        assert!(
+            matches!(verify_plan(&r, &p, "powercfg"), VerifyOutcome::Mismatch { .. }),
+            "swapped AC/DC indexes verified"
+        );
+        // A lone AC write must not verify off the DC line.
+        let p = plan_via(
+            "power.sleep",
+            "powercfg",
+            &[&["powercfg", "/SETACVALUEINDEX", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE", "60"]],
+        );
+        let r = MockRunner::new().on(
+            &["powercfg", "/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+            CommandOutput::ok(
+                "Current AC Power Setting Index: 0x00000078\nCurrent DC Power Setting Index: 0x0000003c\n",
+            ),
+        );
+        assert!(
+            matches!(verify_plan(&r, &p, "powercfg"), VerifyOutcome::Mismatch { .. }),
+            "AC write verified off the DC line"
+        );
+        // Correct sides still verify.
+        let p = plan_via(
+            "power.sleep",
+            "powercfg",
+            &[
+                &["powercfg", "/change", "standby-timeout-ac", "1"],
+                &["powercfg", "/change", "standby-timeout-dc", "2"],
+            ],
+        );
+        let r = MockRunner::new().on(
+            &["powercfg", "/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+            CommandOutput::ok(
+                "Current AC Power Setting Index: 0x0000003c\nCurrent DC Power Setting Index: 0x00000078\n",
+            ),
+        );
+        assert!(matches!(
+            verify_plan(&r, &p, "powercfg"),
+            VerifyOutcome::Verified { .. }
+        ));
+    }
+
+    #[test]
+    fn proof32_xrandr_two_current_modes_or_garbage_star_not_current() {
+        let two = "eDP-1 connected 1920x1080+0+0\n   1920x1080 60.00*\n   1280x720 60.00*\n";
+        assert!(
+            !xrandr_current_mode_is("eDP-1", "1920x1080", two),
+            "two starred modes read as a definite current mode"
+        );
+        let garbage = "eDP-1 connected\n   1920x1080 60.00 garbage*\n";
+        assert!(
+            !xrandr_current_mode_is("eDP-1", "1920x1080", garbage),
+            "star glued to a garbage token counted as current"
+        );
+        let ok = "eDP-1 connected 1920x1080+0+0\n   1920x1080 60.00*+ 59.94\n   1280x720 60.00\n";
+        assert!(xrandr_current_mode_is("eDP-1", "1920x1080", ok));
+    }
+}

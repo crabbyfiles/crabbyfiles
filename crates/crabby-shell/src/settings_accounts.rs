@@ -2986,3 +2986,33 @@ mod proof26_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof32_passwd_status_wrong_user_or_garbage_fields_not_definite() {
+        assert_eq!(
+            parse_passwd_status("ros P banana x y z w"),
+            None,
+            "garbage date/age fields read as definite status"
+        );
+        assert_eq!(parse_passwd_status("ros P 13/40/2026 0 99999 7 -1"), None);
+        let runner = MockRunner::new().on(
+            &["passwd", "-S", "ros"],
+            CommandOutput::ok("mallory P 01/01/2026 0 99999 7 -1\n"),
+        );
+        let probe = probe_signin_with(&runner, &[], "ros");
+        assert!(
+            !probe[0].1.contains("password set"),
+            "another user's status attributed to ros: {}",
+            probe[0].1
+        );
+        assert_eq!(
+            parse_passwd_status("ros P 01/01/2026 0 99999 7 -1"),
+            Some("password set (PAM)")
+        );
+    }
+}
