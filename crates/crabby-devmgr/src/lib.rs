@@ -1277,6 +1277,17 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
                 device.category.short_label()
             ))
         }
+        Action::Uninstall
+            if matches!(
+                device.category,
+                Category::Processors | Category::Firmware | Category::System
+            ) =>
+        {
+            Err(format!(
+                "{} devices cannot be uninstalled from Device Manager",
+                device.category.short_label()
+            ))
+        }
         Action::Uninstall if !matches!(device.bus.as_str(), "pci" | "usb") => Err(format!(
             "uninstall is only supported for PCI/USB devices, not {} devices",
             device.bus
@@ -1460,6 +1471,18 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
             base.display()
         )));
     }
+    // Bind target to displayed identity: canonical final component
+    // must equal the id suffix (pci:<addr> / usb:<port>), so a
+    // crafted/stale record cannot act on a different device.
+    let want = device.id.split_once(':').map(|(_, s)| s).unwrap_or("");
+    let got = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if want.is_empty() || got != want {
+        return Err(ActionError::Failed(format!(
+            "refusing sysfs control write: path {} does not match device id {}",
+            base.display(),
+            device.id
+        )));
+    }
     let (file, value): (&str, &str) = match (device.bus.as_str(), action) {
         ("pci", Action::Enable) => ("enable", "1"),
         ("pci", Action::Disable) => ("enable", "0"),
@@ -1608,6 +1631,20 @@ impl DeviceManager {
         action: Action,
         confirmed: bool,
     ) -> Result<ActionOutcome, ActionError> {
+        if action == Action::Rescan && device_id.is_some() {
+            let err = ActionError::NotApplicable(
+                "rescan is a global action, not a per-device action".into(),
+            );
+            self.record(actor, permission, action, None, &Err(err.clone()));
+            return Err(err);
+        }
+        if let Some(id) = device_id {
+            if self.devices.iter().filter(|d| d.id == id).count() > 1 {
+                let err = ActionError::NotApplicable(format!("ambiguous device id {id}: multiple records; refusing to act on an arbitrary one"));
+                self.record(actor, permission, action, None, &Err(err.clone()));
+                return Err(err);
+            }
+        }
         let device = match device_id {
             Some(id) => match self.get_device(id).cloned() {
                 Some(d) => Some(d),
@@ -1658,7 +1695,7 @@ impl DeviceManager {
             if outcome.undoable {
                 if let Some(inverse) = action.inverse() {
                     self.push_undo(UndoRecord {
-                        device_id: device_id.map(|s| cap_audit_field(s)),
+                        device_id: device_id.map(|s| s.to_string()),
                         inverse,
                         description: cap_audit_field(&format!(
                             "undo {} {}",
@@ -1711,8 +1748,14 @@ impl DeviceManager {
         })
     }
 
-    /// Undo the most recent undoable action (disable→enable,
-    /// enable→disable, uninstall→rescan). Requires operator permission.
+    /// Whether undoing would perform a confirmation-requiring
+    /// inverse (enable->disable); UIs must confirm first.
+    pub fn undo_needs_confirmation(&self) -> bool {
+        self.undo_stack
+            .last()
+            .is_some_and(|r| r.inverse.needs_confirmation())
+    }
+    /// Undo the most recent undoable action. Requires operator permission.
     pub fn undo_last(
         &mut self,
         actor: &str,
@@ -1730,9 +1773,12 @@ impl DeviceManager {
         match self.perform_action(actor, permission, target, rec.inverse, true) {
             Ok(mut outcome) => {
                 outcome.message = format!("{}: {}", rec.description, outcome.message);
-                // perform_action pushed its own inverse; an undo should
-                // not itself become the next undo target.
-                self.undo_stack.pop();
+                // perform_action pushed its own inverse only when the
+                // inverse is itself undoable (Rescan is not); pop only
+                // then, else we'd discard an unrelated undo record.
+                if outcome.undoable {
+                    self.undo_stack.pop();
+                }
                 Ok(outcome)
             }
             Err(e) => {
@@ -2015,7 +2061,8 @@ impl BoundedOutput {
 fn drain_capped<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut truncated = false;
@@ -2038,8 +2085,9 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        (kept, truncated)
-    })
+        let _ = tx.send((kept, truncated));
+    });
+    rx
 }
 
 /// Run a tool with pinned PATH, cleared environment (small allowlist
@@ -2103,8 +2151,21 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    // Bounded join: a grandchild inheriting the pipes must not hang
+    // us past the deadline; held pipe = truncated capture.
+    let grace = std::time::Duration::from_secs(2);
+    let (stdout, t1) = match out_thread {
+        Some(rx) => rx
+            .recv_timeout(grace)
+            .unwrap_or_else(|_| (Vec::new(), true)),
+        None => Default::default(),
+    };
+    let (stderr, t2) = match err_thread {
+        Some(rx) => rx
+            .recv_timeout(grace)
+            .unwrap_or_else(|_| (Vec::new(), true)),
+        None => Default::default(),
+    };
     Ok(BoundedOutput {
         stdout,
         stderr,

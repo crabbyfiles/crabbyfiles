@@ -139,6 +139,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut category: Option<Category> = None;
     let mut section_id = 0usize;
+    let mut blocked: Option<(usize, usize)> = None; // (indent, section) of rejected entry
     for raw in text.lines().take(65_536) {
         if raw.is_empty() {
             continue;
@@ -172,6 +173,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         if let Some(name) = line.strip_suffix(':') {
             if clean(name) && !name.contains(':') && !slug(name).is_empty() && entries.len() < 4096
             {
+                blocked = None;
                 entries.push(Entry {
                     indent,
                     section: section_id,
@@ -179,6 +181,10 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                     category: cat,
                     props: Vec::new(),
                 });
+            } else {
+                // Rejected entry: its properties must not attach to
+                // the previous device.
+                blocked = Some((indent, section_id));
             }
             continue;
         }
@@ -186,7 +192,9 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             if clean(key) && !key.contains(':') && clean(value) {
                 // Attach to the nearest preceding entry exactly one
                 // level up; deeper/shallower rows are another writer.
-                if let Some(entry) = entries
+                if blocked == Some((indent - 2, section_id)) {
+                    // property of a rejected entry: drop
+                } else if let Some(entry) = entries
                     .iter_mut()
                     .rev()
                     .find(|e| e.indent + 2 == indent && e.section == section_id)
@@ -308,7 +316,7 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
     // One invocation, several data types. If it fails entirely we
     // return empty and platform_note explains; never fabricated.
     let out = crate::run_bounded_cmd(
-        "system_profiler",
+        "/usr/sbin/system_profiler",
         &[
             "SPHardwareDataType",
             "SPDisplaysDataType",
@@ -327,7 +335,9 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
         8 * 1024 * 1024,
     );
     match out {
-        Ok(o) if o.success() => parse_system_profiler(&String::from_utf8_lossy(&o.stdout)),
+        Ok(o) if o.success() && !o.truncated => {
+            parse_system_profiler(&String::from_utf8_lossy(&o.stdout))
+        }
         _ => Vec::new(),
     }
 }
@@ -927,5 +937,19 @@ mod proof131_tests {
         assert_eq!(spoof[0].name, "Hardware Overview");
         assert_eq!(spoof[0].manufacturer, None);
         assert_eq!(spoof[0].category, Category::System);
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn rejected_entry_props_do_not_attach_to_previous() {
+        // Second entry header is rejected (double space); its
+        // Manufacturer must not poison the first device.
+        let text = "USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n\n    Bad  Name:\n\n      Manufacturer: Evil\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].manufacturer.as_deref(), Some("Good"));
     }
 }
