@@ -2511,8 +2511,44 @@ fn which_in(prog: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBu
         if !dir.is_absolute() {
             continue;
         }
+        // A group/world-writable search directory lets another
+        // account swap the tool between resolution and the
+        // privileged exec; it is not a trusted directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::metadata(dir) {
+                Ok(m) if m.is_dir() && m.permissions().mode() & 0o022 == 0 => {}
+                _ => continue,
+            }
+        }
         let cand = dir.join(prog);
-        let Ok(meta) = std::fs::metadata(&cand) else {
+        // Resolve a symlinked tool to its canonical target and
+        // execute that: re-resolving the link name at exec time
+        // would let a swapped link redirect a privileged plan
+        // to a different binary than the one validated. The
+        // target must stay inside a trusted directory (an
+        // alternatives chain ending in /usr/sbin is fine; a
+        // link into a home directory is not a system tool).
+        let resolved = match std::fs::symlink_metadata(&cand) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(target) = std::fs::canonicalize(&cand) else {
+                    continue;
+                };
+                let inside_trusted = dirs.iter().any(|d| {
+                    std::fs::canonicalize(d)
+                        .map(|cd| target.starts_with(&cd))
+                        .unwrap_or(false)
+                });
+                if !inside_trusted {
+                    continue;
+                }
+                target
+            }
+            Ok(_) => cand,
+            Err(_) => continue,
+        };
+        let Ok(meta) = std::fs::metadata(&resolved) else {
             continue;
         };
         if !meta.is_file() {
@@ -2521,13 +2557,35 @@ fn which_in(prog: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBu
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
+            // Executable, and not group/world-writable: a tool
+            // another account can rewrite is not the tool that
+            // was validated, whatever its path.
+            if meta.permissions().mode() & 0o111 == 0 || meta.permissions().mode() & 0o022 != 0 {
                 continue;
             }
         }
-        return Some(cand);
+        return Some(resolved);
     }
     None
+}
+
+/// `netsh.exe` path pinned under a validated SystemRoot: the
+/// environment is attacker-influencable, so a SystemRoot of
+/// `C:\evil` must not redirect a privileged plan there.
+fn netsh_path(system_root: Option<&str>) -> String {
+    let valid = system_root.is_some_and(|r| {
+        let b = r.as_bytes();
+        b.len() == 10
+            && b[0].is_ascii_alphabetic()
+            && &r[1..3] == ":\\"
+            && r[3..].eq_ignore_ascii_case("windows")
+    });
+    let root = if valid {
+        system_root.unwrap()
+    } else {
+        r"C:\Windows"
+    };
+    format!(r"{root}\System32\netsh.exe")
 }
 
 #[cfg(target_os = "linux")]
@@ -3546,12 +3604,42 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
     // privileged exec: handing pkexec (or a root shell-out) the
     // bare name re-opens PATH shadowing at the last step.
     let resolved: String = if plan.program.starts_with('/') {
-        plan.program.clone()
+        // The one absolute program a planner emits
+        // (socketfilterfw): validate the file that will run,
+        // not just its name — regular, executable, and not
+        // group/world-writable, resolving a symlink to the
+        // canonical target that was checked.
+        let path = std::path::Path::new(&plan.program);
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("{} not usable: {e}; refusing to execute", plan.program))?;
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("{} not usable: {e}; refusing to execute", plan.program))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !meta.is_file()
+                || meta.permissions().mode() & 0o111 == 0
+                || meta.permissions().mode() & 0o022 != 0
+            {
+                return Err(format!(
+                    "{} is not a trusted executable; refusing to execute",
+                    plan.program
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
+            return Err(format!(
+                "{} is not a trusted executable; refusing to execute",
+                plan.program
+            ));
+        }
+        canonical.to_string_lossy().into_owned()
     } else if plan.program == "netsh" && cfg!(windows) {
         // Windows process search checks the cwd early; pin the
-        // system copy instead of trusting search order.
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        format!(r"{root}\System32\netsh.exe")
+        // system copy instead of trusting search order or an
+        // unvalidated SystemRoot.
+        netsh_path(std::env::var("SystemRoot").ok().as_deref())
     } else {
         match which(&plan.program) {
             Some(p) => p.to_string_lossy().into_owned(),
@@ -4428,16 +4516,20 @@ pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Write a render PNG through the destination guard; errors, never panics.
+///
+/// The check-then-`fs::write` this replaced raced: a destination
+/// (or parent) swapped for a symlink after the check was written
+/// through, and a hardlinked destination truncated the shared
+/// inode under its other name. The write is now the bundle's
+/// fd-relative atomic save (pinned parent, no-follow components,
+/// symlink/hardlink/non-regular destination refused, temp +
+/// rename in the pinned directory), so the entry replaced is
+/// the entry that was validated.
 pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     let dest = std::path::Path::new(path);
     check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
-        }
-    }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    bundle::write_bytes_atomic(dest, png, 0o644, bundle::Expected::Any)
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 /// In-memory audit retention cap (oldest dropped, counted).
@@ -4516,14 +4608,16 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK raw value (no libc dep): Linux/Android
-        // 0o4000, macOS/BSD 0x0004. The Linux value is
-        // O_EXCL on macOS, so a FIFO would block the open.
+        // O_NOFOLLOW|O_NONBLOCK raw values (no libc dep):
+        // Linux/Android 0o400000|0o4000, macOS/BSD 0x100|0x4.
+        // No-follow so a final component swapped for a symlink
+        // after any earlier check is refused, not read through;
+        // nonblocking so a FIFO swap cannot hang the open.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
+        let flags = 0o400_000 | 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
+        let flags = 0x0100 | 0x0004;
+        opts.custom_flags(flags);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -6170,6 +6264,9 @@ mod proof29_tests {
         let base = std::env::temp_dir().join(format!("crabby-fw-proof32-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        // A trusted search directory is not group/world-writable
+        // (the temp parent is, so pin the fixture dir itself).
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         let tool = base.join("nft");
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
         // Non-executable file is not "found".
@@ -7049,5 +7146,72 @@ mod resume1_hardening_tests {
                 let _ = analysis::parse_network(&text);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod firewall2_toctou_tests {
+    use super::*;
+
+    #[test]
+    fn netsh_path_rejects_hostile_system_root() {
+        assert_eq!(
+            netsh_path(Some(r"D:\Windows")),
+            r"D:\Windows\System32\netsh.exe"
+        );
+        for evil in [r"C:\evil", r"C:\Windows\..\evil", r"\\share\Windows", ""] {
+            assert_eq!(
+                netsh_path(Some(evil)),
+                r"C:\Windows\System32\netsh.exe",
+                "{evil}"
+            );
+        }
+        assert_eq!(netsh_path(None), r"C:\Windows\System32\netsh.exe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn which_refuses_writable_or_escaping_tools_and_render_refuses_hardlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-fw2-which-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bin")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        for d in [&base, &base.join("bin"), &base.join("outside")] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let outside = base.join("outside/nft");
+        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Symlink escaping the trusted directory: not a system tool.
+        std::os::unix::fs::symlink(&outside, base.join("bin/nft")).unwrap();
+        assert_eq!(which_in("nft", &[base.join("bin")]), None);
+        // Symlink staying inside resolves to the canonical target
+        // that was validated, not the link name.
+        let real = base.join("bin/nft-real");
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(base.join("bin/nft")).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("bin/nft")).unwrap();
+        assert_eq!(
+            which_in("nft", &[base.join("bin")]),
+            Some(std::fs::canonicalize(&real).unwrap())
+        );
+        // Group/world-writable tool or directory: swap-able, refused.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(which_in("nft", &[base.join("bin")]), None);
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(base.join("bin"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(which_in("nft", &[base.join("bin")]), None);
+        std::fs::set_permissions(base.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Hardlinked render destination: writing would truncate
+        // the shared inode under its other name.
+        let victim = base.join("victim.png");
+        std::fs::write(&victim, b"keep").unwrap();
+        let hard = base.join("hard.png");
+        std::fs::hard_link(&victim, &hard).unwrap();
+        assert!(write_render_png(hard.to_str().unwrap(), b"evil").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
