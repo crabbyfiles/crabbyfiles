@@ -222,6 +222,69 @@ struct App {
     vol_sort: VolumeSort,
 }
 
+/// Pure selection revalidation (see `App::revalidate_selection`).
+fn revalidate_selection(
+    snapshot: &DiskSnapshot,
+    selected_disk: &mut Option<String>,
+    selected_part: &mut Option<String>,
+) {
+    let disk_ok = selected_disk
+        .as_ref()
+        .is_some_and(|n| snapshot.find_disk(n).is_some());
+    if !disk_ok {
+        *selected_disk = snapshot.disks.first().map(|d| d.name.clone());
+        *selected_part = snapshot
+            .disks
+            .first()
+            .and_then(|d| d.partitions.first())
+            .map(|p| p.name.clone());
+        return;
+    }
+    let disk_name = selected_disk.clone().unwrap_or_default();
+    let part_ok = selected_part.as_ref().is_some_and(|p| {
+        snapshot
+            .find_partition(p)
+            .is_some_and(|(disk, _)| disk.name == disk_name)
+    });
+    if !part_ok {
+        *selected_part = snapshot
+            .find_disk(&disk_name)
+            .and_then(|d| d.partitions.first())
+            .map(|p| p.name.clone());
+    }
+}
+
+/// Row index for a click in a list area, or `None` when the
+/// click is below the visible rows (or in the gap under a row):
+/// rows past `max_rows` are not drawn, so they must not be
+/// selectable by clicking where they would have been.
+fn visible_row_index(
+    y: f32,
+    area_y: f32,
+    area_height: f32,
+    start_offset: f32,
+    row_h: f32,
+    row_gap: f32,
+    reserved_height: f32,
+) -> Option<usize> {
+    if row_h <= 0.0 || !y.is_finite() {
+        return None;
+    }
+    let max_rows = (((area_height - reserved_height) / row_h).floor() as usize).max(1);
+    let rel = y - area_y - start_offset;
+    if rel < 0.0 {
+        return None;
+    }
+    let idx = (rel / row_h).floor();
+    if idx < 0.0 || idx as usize >= max_rows {
+        return None;
+    }
+    if rel - idx * row_h >= row_h - row_gap {
+        return None;
+    }
+    Some(idx as usize)
+}
+
 impl App {
     fn new(theme: Theme, locale: &str) -> Self {
         let locale = normalize_locale(locale).to_string();
@@ -322,6 +385,20 @@ impl App {
         self.last_io = Instant::now();
     }
 
+    /// Revalidate disk+partition selection against the current
+    /// snapshot (after refresh and after a confirmed action,
+    /// whose execution re-samples): a vanished disk falls back
+    /// to the first disk, and a partition that vanished or moved
+    /// to another disk falls back to the selected disk's first
+    /// partition — never a stale target.
+    fn revalidate_selection(&mut self) {
+        revalidate_selection(
+            &self.mgr.snapshot,
+            &mut self.selected_disk,
+            &mut self.selected_part,
+        );
+    }
+
     fn refresh(&mut self) {
         // A confirmation dialog is bound to the snapshot it was
         // opened against; refreshing replaces that snapshot, so
@@ -330,35 +407,7 @@ impl App {
         self.dialog = None;
         self.mgr.refresh();
         self.sample_io();
-        if self
-            .selected_disk
-            .as_ref()
-            .map(|n| self.mgr.snapshot.find_disk(n).is_none())
-            .unwrap_or(true)
-        {
-            self.selected_disk = self.mgr.snapshot.disks.first().map(|d| d.name.clone());
-        }
-        if let Some(name) = self.selected_disk.clone() {
-            let keep = self
-                .selected_part
-                .as_ref()
-                .map(|p| {
-                    self.mgr
-                        .snapshot
-                        .find_partition(p)
-                        .map(|(disk, _)| disk.name == name)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
-            if !keep {
-                self.selected_part = self
-                    .mgr
-                    .snapshot
-                    .find_disk(&name)
-                    .and_then(|d| d.partitions.first())
-                    .map(|p| p.name.clone());
-            }
-        }
+        self.revalidate_selection();
         self.status = self.l("refreshed").into();
     }
 
@@ -438,15 +487,10 @@ impl App {
                 d.target_id
             ),
         };
-        // execute() refreshes the snapshot on success; keep selection.
-        if self
-            .selected_disk
-            .as_ref()
-            .map(|n| self.mgr.snapshot.find_disk(n).is_none())
-            .unwrap_or(false)
-        {
-            self.selected_disk = self.mgr.snapshot.disks.first().map(|x| x.name.clone());
-        }
+        // execute() re-samples the snapshot; revalidate both the
+        // disk and partition selection against it, so a vanished
+        // or moved partition never stays the action target.
+        self.revalidate_selection();
     }
 
     fn move_disk_selection(&mut self, delta: i32) {
@@ -1418,7 +1462,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             mount: if disk.mount_points.is_empty() {
                 app.l("not_mounted").into()
             } else {
-                disk.mount_points.join(", ")
+                display_mounts(&disk.mount_points)
             },
             selectable: None,
             color_idx: 0,
@@ -1586,7 +1630,12 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let max_rows = 4;
     for (i, v) in vols.iter().take(max_rows).enumerate() {
         let y = area.y() + 42.0 + i as f32 * 20.0;
-        let label = format!("{}  ({}, {})", v.mount_point, v.source, v.filesystem);
+        let label = format!(
+            "{}  ({}, {})",
+            escape_mount_display(&v.mount_point),
+            escape_mount_display(&v.source),
+            v.filesystem
+        );
         text.draw(
             p,
             &text.fit(&label, 13.0, area.width() * 0.55),
@@ -1686,7 +1735,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if part.mount_points.is_empty() {
                 app.l("not_mounted").to_string()
             } else {
-                app.lf("mounted_at", &[("pts", &part.mount_points.join(", "))])
+                app.lf(
+                    "mounted_at",
+                    &[("pts", &display_mounts(&part.mount_points))],
+                )
             },
             part.usage
                 .map(|u| format!(
@@ -2131,14 +2183,22 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         );
         return;
     }
-    // Disk list rows.
+    // Disk list rows (visible rows only: clicks below them
+    // select nothing).
     if l.disk_list.contains(pt) && y > l.disk_list.y() + 36.0 {
-        let idx = ((y - l.disk_list.y() - 38.0) / disk_row_h())
-            .floor()
-            .max(0.0) as usize;
-        if let Some(disk) = app.mgr.snapshot.disks.get(idx) {
-            let name = disk.name.clone();
-            app.select_disk(&name);
+        if let Some(idx) = visible_row_index(
+            y,
+            l.disk_list.y(),
+            l.disk_list.height(),
+            38.0,
+            disk_row_h(),
+            4.0,
+            44.0,
+        ) {
+            if let Some(disk) = app.mgr.snapshot.disks.get(idx) {
+                let name = disk.name.clone();
+                app.select_disk(&name);
+            }
         }
         return;
     }
@@ -2160,14 +2220,21 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    // Partition rows.
+    // Partition rows (visible rows only).
     if l.part_rows.contains(pt) && y > l.part_rows.y() + 26.0 {
-        let idx = ((y - l.part_rows.y() - 26.0) / part_row_h())
-            .floor()
-            .max(0.0) as usize;
-        if let Some(disk) = app.disk() {
-            if let Some(part) = disk.partitions.get(idx) {
-                app.selected_part = Some(part.name.clone());
+        if let Some(idx) = visible_row_index(
+            y,
+            l.part_rows.y(),
+            l.part_rows.height(),
+            26.0,
+            part_row_h(),
+            3.0,
+            28.0,
+        ) {
+            if let Some(disk) = app.disk() {
+                if let Some(part) = disk.partitions.get(idx) {
+                    app.selected_part = Some(part.name.clone());
+                }
             }
         }
     }
@@ -2182,10 +2249,16 @@ fn theme_from(choice: ThemeChoice) -> Theme {
 }
 
 fn short_mounts(mounts: &[String]) -> String {
+    // Escaped for display: tab/newline in a mount point must not
+    // break the row or the terminal line it is printed on.
     if mounts.len() <= 3 {
-        mounts.join(", ")
+        display_mounts(mounts)
     } else {
-        format!("{}, +{} more", mounts[..3].join(", "), mounts.len() - 3)
+        format!(
+            "{}, +{} more",
+            display_mounts(&mounts[..3]),
+            mounts.len() - 3
+        )
     }
 }
 
@@ -2270,8 +2343,8 @@ fn print_once(snap: &DiskSnapshot) {
     for v in &snap.volumes {
         println!(
             "  {:<28} {:<22} {:<10} {}",
-            v.mount_point,
-            v.source,
+            escape_mount_display(&v.mount_point),
+            escape_mount_display(&v.source),
             v.filesystem,
             v.usage
                 .map(|u| format!(
@@ -2397,6 +2470,32 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Env render is a primary mode too; an empty value is
+    // ignored (unset), a non-empty one conflicts with any CLI
+    // primary mode instead of being silently dropped or winning.
+    let env_render = std::env::var("CRABBY_DISKMGR_RENDER")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if let Some(path) = &env_render {
+        if path.len() > 8192 {
+            eprintln!("crabby-diskmgr: CRABBY_DISKMGR_RENDER value is oversized");
+            std::process::exit(2);
+        }
+        if args.help
+            || args.once
+            || args.json
+            || args.fstab
+            || args.render.is_some()
+            || args.table_for.is_some()
+            || args.actions_for.is_some()
+        {
+            eprintln!(
+                "crabby-diskmgr: CRABBY_DISKMGR_RENDER conflicts with the \
+                 command-line primary mode; give only one"
+            );
+            std::process::exit(2);
+        }
+    }
     if args.help {
         print!("{HELP}");
         return;
@@ -2496,16 +2595,12 @@ fn main() {
     }
     prefs.selected_disk = app.selected_disk.clone();
     // Headless renders stay hermetic: never mutate real prefs.
-    if args.render.is_none() && std::env::var_os("CRABBY_DISKMGR_RENDER").is_none() {
+    if args.render.is_none() && env_render.is_none() {
         let _ = prefs.save();
     }
     let text = Text::load();
 
-    if let Some(path) = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_DISKMGR_RENDER").ok())
-    {
+    if let Some(path) = args.render.clone().or(env_render) {
         render_png(&mut app, &text, &path);
         return;
     }
@@ -2601,5 +2696,82 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_disk3_gui_tests {
+    use super::*;
+
+    #[test]
+    fn clicks_below_visible_rows_select_nothing() {
+        // Disk list geometry: rows start at +38, height 54+4 gap
+        // (row_h 58), area 44 reserved: height 38+3*58+44 = 256
+        // shows exactly 3 rows.
+        let idx = |y: f32| visible_row_index(y, 0.0, 256.0, 38.0, 58.0, 4.0, 44.0);
+        assert_eq!(idx(38.0), Some(0));
+        assert_eq!(idx(38.0 + 53.0), Some(0));
+        assert_eq!(idx(38.0 + 55.0), None, "gap under row 0");
+        assert_eq!(idx(38.0 + 2.0 * 58.0 + 10.0), Some(2));
+        // Row 3 would start here but is not drawn.
+        assert_eq!(idx(38.0 + 3.0 * 58.0 + 10.0), None);
+        assert_eq!(idx(250.0), None);
+        assert_eq!(idx(10.0), None);
+        // Partition rows: start +26, row_h 36, gap 3, reserved 28.
+        let pidx = |y: f32| visible_row_index(y, 100.0, 28.0 + 2.0 * 36.0, 26.0, 36.0, 3.0, 28.0);
+        assert_eq!(pidx(126.0), Some(0));
+        assert_eq!(pidx(126.0 + 36.0 + 5.0), Some(1));
+        assert_eq!(pidx(126.0 + 2.0 * 36.0 + 5.0), None);
+    }
+
+    #[test]
+    fn selection_revalidated_after_snapshot_change() {
+        let mk_disk = |name: &str, parts: &[&str]| Disk {
+            name: name.into(),
+            kind: DiskKind::Physical,
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            size_bytes: 1 << 30,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: parts
+                .iter()
+                .map(|p| Partition {
+                    name: p.to_string(),
+                    parent: name.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            mount_points: Vec::new(),
+            filesystem: None,
+            usage: None,
+            health: Health::Unknown("fixture".into()),
+        };
+        let snap = DiskSnapshot {
+            disks: vec![mk_disk("sda", &["sda1", "sda2"]), mk_disk("sdb", &["sdb1"])],
+            ..Default::default()
+        };
+        // Valid selection kept.
+        let (mut d, mut p) = (Some("sda".into()), Some("sda2".into()));
+        revalidate_selection(&snap, &mut d, &mut p);
+        assert_eq!((d.as_deref(), p.as_deref()), (Some("sda"), Some("sda2")));
+        // Partition vanished/moved to another disk: reset to the
+        // selected disk's first partition, never the stale name.
+        let (mut d, mut p) = (Some("sda".into()), Some("sdb1".into()));
+        revalidate_selection(&snap, &mut d, &mut p);
+        assert_eq!((d.as_deref(), p.as_deref()), (Some("sda"), Some("sda1")));
+        let (mut d, mut p) = (Some("sda".into()), Some("gone1".into()));
+        revalidate_selection(&snap, &mut d, &mut p);
+        assert_eq!(p.as_deref(), Some("sda1"));
+        // Disk vanished: first disk + its first partition.
+        let (mut d, mut p) = (Some("sdz".into()), Some("sdz1".into()));
+        revalidate_selection(&snap, &mut d, &mut p);
+        assert_eq!((d.as_deref(), p.as_deref()), (Some("sda"), Some("sda1")));
+        // Empty snapshot: no selection.
+        let (mut d, mut p) = (Some("sda".into()), Some("sda1".into()));
+        revalidate_selection(&DiskSnapshot::default(), &mut d, &mut p);
+        assert_eq!((d, p), (None, None));
     }
 }
