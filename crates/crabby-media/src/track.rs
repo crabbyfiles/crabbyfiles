@@ -49424,4 +49424,261 @@ mod proof223b_tests {
             "PNG eXIf FocalLengthIn35mmFilm focal plane agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof326_png_exif_predictor_compression_agreement() {
+        // Predictor 2 (horizontal differencing) and
+        // 3 (floating-point differencing) state a
+        // differencing step applied before LZW or
+        // deflate compression; this profile states
+        // Compression only as 1 (uncompressed) or 6
+        // (JPEG), neither of which applies that
+        // step, so a stated differencing predictor
+        // beside a stated Compression states a step
+        // the encoding denies, as the CCITT and JPEG
+        // tags do beside a stated Compression.
+        // Either alone, and Predictor 1 (no
+        // prediction) beside either Compression,
+        // state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states Compression, then Predictor,
+        // in tag order, each a SHORT inline.
+        let exif = |compression: Option<u16>, predictor: Option<u16>| {
+            let mut built = Vec::new();
+            if let Some(compression) = compression {
+                built.push(entry(0x0103, 3, 1, sh(compression)));
+            }
+            if let Some(predictor) = predictor {
+                built.push(entry(0x013D, 3, 1, sh(predictor)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(None, Some(1)), "pin: no prediction alone"),
+            (exif(None, Some(2)), "pin: horizontal predictor alone"),
+            (exif(None, Some(3)), "pin: floating-point predictor alone"),
+            (exif(Some(1), None), "pin: uncompressed alone"),
+            (exif(Some(6), None), "pin: JPEG compression alone"),
+            (
+                exif(Some(1), Some(1)),
+                "pin: no prediction beside uncompressed",
+            ),
+            (
+                exif(Some(6), Some(1)),
+                "pin: no prediction beside JPEG compression",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                exif(Some(1), Some(2)),
+                "horizontal predictor beside uncompressed",
+            ),
+            (
+                exif(Some(6), Some(2)),
+                "horizontal predictor beside JPEG compression",
+            ),
+            (
+                exif(Some(1), Some(3)),
+                "floating-point predictor beside uncompressed",
+            ),
+            (
+                exif(Some(6), Some(3)),
+                "floating-point predictor beside JPEG compression",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Predictor Compression agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof326_png_exif_jpeg_proc_bits_per_sample_agreement() {
+        // JPEGProc 1 states the baseline sequential
+        // JPEG process, which codes 8-bit samples
+        // only, and 14 the lossless sequential
+        // process, which codes samples of 2 to 16
+        // bits, so beside either a stated
+        // BitsPerSample depth outside that process's
+        // precision states samples it cannot code.
+        // Either alone, 8-bit depths beside either
+        // process, and 2- to 16-bit depths beside
+        // the lossless process state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states BitsPerSample, then JPEGProc,
+        // in tag order; more than two depths state
+        // external after the IFD.
+        let exif = |depths: Option<&[u16]>, proc: Option<u16>| {
+            let count = usize::from(depths.is_some()) + usize::from(proc.is_some());
+            let external = 8 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            if let Some(depths) = depths {
+                let bytes: Vec<u8> = depths.iter().flat_map(|d| d.to_le_bytes()).collect();
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(&bytes);
+                    built.push(entry(0x0102, 3, depths.len() as u32, field));
+                } else {
+                    built.push(entry(
+                        0x0102,
+                        3,
+                        depths.len() as u32,
+                        (external as u32).to_le_bytes(),
+                    ));
+                    extra.extend_from_slice(&bytes);
+                }
+            }
+            if let Some(proc) = proc {
+                built.push(entry(0x0200, 3, 1, sh(proc)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(None, Some(1)), "pin: baseline process alone"),
+            (exif(None, Some(14)), "pin: lossless process alone"),
+            (exif(Some(&[16, 16, 16]), None), "pin: 16-bit depths alone"),
+            (exif(Some(&[1]), None), "pin: 1-bit depth alone"),
+            (exif(Some(&[8]), Some(1)), "pin: 8-bit beside baseline"),
+            (
+                exif(Some(&[8, 8, 8]), Some(1)),
+                "pin: 8-bit depths beside baseline",
+            ),
+            (
+                exif(Some(&[8, 8, 8]), Some(14)),
+                "pin: 8-bit depths beside lossless",
+            ),
+            (exif(Some(&[2]), Some(14)), "pin: 2-bit beside lossless"),
+            (
+                exif(Some(&[12, 12, 12]), Some(14)),
+                "pin: 12-bit depths beside lossless",
+            ),
+            (
+                exif(Some(&[16, 16, 16]), Some(14)),
+                "pin: 16-bit depths beside lossless",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(&[16]), Some(1)), "16-bit beside baseline"),
+            (
+                exif(Some(&[12, 12, 12]), Some(1)),
+                "12-bit depths beside baseline",
+            ),
+            (
+                exif(Some(&[8, 8, 16]), Some(1)),
+                "one 16-bit depth beside baseline",
+            ),
+            (exif(Some(&[1]), Some(1)), "1-bit beside baseline"),
+            (exif(Some(&[1]), Some(14)), "1-bit beside lossless"),
+            (exif(Some(&[32]), Some(14)), "32-bit beside lossless"),
+            (
+                exif(Some(&[8, 32]), Some(14)),
+                "one 32-bit depth beside lossless",
+            ),
+            (exif(Some(&[17]), Some(14)), "17-bit beside lossless"),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEGProc BitsPerSample agreement cases wrong: {bad:?}"
+        );
+    }
 }
