@@ -575,11 +575,21 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// character data, comments / processing instructions are not
 /// markup anywhere in the scan, a DOCTYPE internal subset is
 /// stepped over whole, and markup nested inside any other element
-/// is not an entry or entry list.
+/// is not an entry or entry list. Raw CR/CRLF line endings are
+/// normalized to LF before the scan (XML 2.11, applying to
+/// character data, CDATA, and entity values alike); a CR spelled
+/// `&#13;` is character data and stays a CR.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
     if !text.contains("<plist") {
         return None;
     }
+    let normalized;
+    let text = if text.contains('\r') {
+        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        &normalized
+    } else {
+        text
+    };
     // Scope the scan to the top array: `<string>` elements
     // elsewhere in the document (a dict before the array,
     // trailing markup after its close) are not filename entries
@@ -932,6 +942,10 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // A raw CR would be line-ending-normalized to LF by
+            // every XML reader; the character reference is the
+            // only spelling that reads back as a CR.
+            '\r' => out.push_str("&#13;"),
             _ => out.push(c),
         }
     }
