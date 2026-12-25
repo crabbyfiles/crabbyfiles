@@ -3793,6 +3793,20 @@ fn discoverable_effective(s: &Settings) -> bool {
     s.bluetooth_discoverable && bluetooth_effective(s)
 }
 
+/// A radio preference stored on while airplane mode suppresses
+/// it (imported/hand-edited file; turning airplane mode on in
+/// the shell clears both). Every surface reads the radio off,
+/// so an explicit agent "off" must clear the stored bit or the
+/// radio silently resurrects when airplane mode ends.
+fn radio_suppressed_stored_on(s: &Settings, id: &str) -> bool {
+    s.airplane_mode
+        && match id {
+            "network.wifi" => s.wifi,
+            "bluetooth.enabled" => s.bluetooth_enabled,
+            _ => false,
+        }
+}
+
 /// Toggle fields by row id; returns the new value.
 fn toggle_field(s: &mut Settings, id: &str) -> Option<bool> {
     let field = match id {
@@ -6112,8 +6126,22 @@ impl AgentApi {
             "toggle" => {
                 let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
-                if id == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings) {
+                // Dispatched extension rows share the core
+                // radio rules, so judge by the core target.
+                let core = crate::settings_registry::core_dispatch_target(id).unwrap_or(id);
+                if core == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings)
+                {
                     return Err("Bluetooth is off; turn Bluetooth on first".into());
+                }
+                // Apply refuses Bluetooth under airplane mode
+                // (Wi-Fi is the documented exit; Bluetooth is
+                // not), so the plan must refuse too instead of
+                // blessing a set that cannot take effect.
+                if core == "bluetooth.enabled" && want && self.settings.airplane_mode {
+                    return Err(
+                        "Bluetooth is suppressed by airplane mode; turn airplane mode off first"
+                            .into(),
+                    );
                 }
             }
             "choice" => {
@@ -6152,12 +6180,26 @@ impl AgentApi {
             }
             _ => {}
         }
+        // An explicit radio "off" under airplane mode clears
+        // a suppressed stored-on (see set_inner); the plan
+        // says so instead of reading as an off-to-off no-op.
+        let clears_suppressed = desc.kind == "toggle"
+            && parse_bool(value) == Some(false)
+            && radio_suppressed_stored_on(
+                &self.settings,
+                crate::settings_registry::core_dispatch_target(id).unwrap_or(id),
+            );
         Ok(format!(
-            "set {} ({}) from {:?} to {:?}{}",
+            "set {} ({}) from {:?} to {:?}{}{}",
             desc.id,
             desc.label,
             desc.value,
             value,
+            if clears_suppressed {
+                " (clears the stored preference suppressed by airplane mode)"
+            } else {
+                ""
+            },
             if desc.sensitive {
                 " [sensitive: host confirmation required]"
             } else if desc.requires_confirmation {
@@ -6287,6 +6329,37 @@ impl AgentApi {
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
                 if id == "bluetooth.discoverable" && want && !bluetooth_effective(&self.settings) {
                     return Err("Bluetooth is off; turn Bluetooth on first".into());
+                }
+                // Same refusal apply/GUI/tile enforce, as an
+                // error: returning apply's refusal text as Ok
+                // made agents (and the audit log) believe the
+                // radio had turned on under airplane mode.
+                if id == "bluetooth.enabled" && want && self.settings.airplane_mode {
+                    return Err(
+                        "Bluetooth is suppressed by airplane mode; turn airplane mode off first"
+                            .into(),
+                    );
+                }
+                // Explicit "off" for a suppressed stored-on
+                // radio clears the stored bit directly: the
+                // Wi-Fi toggle would turn Wi-Fi on and exit
+                // airplane mode, and the Bluetooth toggle is
+                // refused, so neither apply path can express
+                // "stay in airplane mode, radio preference
+                // off". No backend plan: airplane mode already
+                // holds the radio off.
+                if !want && radio_suppressed_stored_on(&self.settings, id) {
+                    match id {
+                        "network.wifi" => self.settings.wifi = false,
+                        _ => self.settings.bluetooth_enabled = false,
+                    }
+                    return Ok((
+                        Effect::None,
+                        format!(
+                            "{} off (stored preference cleared; airplane mode stays on)",
+                            desc.label
+                        ),
+                    ));
                 }
                 let current = desc.value == "on";
                 // A suppressed stored-on discoverable reads off
@@ -6528,6 +6601,24 @@ impl AgentApi {
             "toggle" => {
                 let want = parse_bool(value)
                     .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                // Dispatched radio rows share the core rules:
+                // a refused core toggle must surface as an
+                // error here too, not as an Ok refusal status
+                // from the dispatched write.
+                match crate::settings_registry::core_dispatch_target(id) {
+                    Some("bluetooth.enabled") if want && self.settings.airplane_mode => {
+                        return Err(
+                            "Bluetooth is suppressed by airplane mode; turn airplane mode off first"
+                                .into(),
+                        );
+                    }
+                    Some("bluetooth.discoverable")
+                        if want && !bluetooth_effective(&self.settings) =>
+                    {
+                        return Err("Bluetooth is off; turn Bluetooth on first".into());
+                    }
+                    _ => {}
+                }
                 if (desc.value == "on") == want {
                     return Ok((
                         Effect::None,
@@ -7326,6 +7417,60 @@ mod tests {
         assert_eq!(fx, Effect::SystemPlan, "{status}");
         assert!(s.bluetooth_discoverable);
         assert!(confirmation_for("bluetooth.discoverable", Action::Toggle, &s, &snap).is_some());
+    }
+
+    #[test]
+    fn agent_radio_sets_follow_airplane_suppression() {
+        // GUI/tile/apply all refuse Bluetooth under airplane
+        // mode, but the agent facade blessed it: plan_set
+        // promised "set Bluetooth from off to on" and set
+        // returned Ok (audit ok) carrying apply's refusal
+        // text, so an agent believed the radio was on.
+        // Likewise an explicit agent "off" for a radio whose
+        // stored-on is suppressed by airplane mode reported
+        // "already off" and left the stored bit to resurrect
+        // the radio when airplane mode ends, unlike the
+        // discoverable clear-suppressed path.
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.wifi = true;
+        s.bluetooth_enabled = true;
+        s.agent_access = true;
+        let mut api = AgentApi::new(s, snap, AgentPermissions::default());
+        api.apply_system_writes = false;
+        api.permissions.can_write = true;
+        assert_eq!(api.get("bluetooth.enabled").unwrap().value, "off");
+        assert!(
+            api.plan_set("bluetooth.enabled", "on").is_err(),
+            "plan must not bless a set apply will refuse"
+        );
+        assert!(
+            api.set("bluetooth.enabled", "on", true).is_err(),
+            "refused toggle must not report Ok"
+        );
+        assert!(
+            !api.audit().last().unwrap().ok,
+            "audit must record the refusal"
+        );
+        // Explicit off clears the suppressed stored-on for
+        // both radios, without leaving airplane mode.
+        let (_, status) = api.set("bluetooth.enabled", "off", true).unwrap();
+        assert!(!api.settings.bluetooth_enabled, "{status}");
+        assert!(api.settings.airplane_mode, "{status}");
+        let (_, status) = api.set("network.wifi", "off", true).unwrap();
+        assert!(!api.settings.wifi, "{status}");
+        assert!(api.settings.airplane_mode, "{status}");
+        // Ending airplane mode now resurrects neither radio.
+        api.set("network.airplane", "off", true).unwrap();
+        assert!(!api.settings.wifi && !api.settings.bluetooth_enabled);
+        // Wi-Fi on under airplane mode stays the documented
+        // exit path, and Bluetooth toggles normally after it.
+        api.set("network.airplane", "on", true).unwrap();
+        api.set("network.wifi", "on", true).unwrap();
+        assert!(api.settings.wifi && !api.settings.airplane_mode);
+        api.set("bluetooth.enabled", "on", true).unwrap();
+        assert!(api.settings.bluetooth_enabled);
     }
 
     #[test]
