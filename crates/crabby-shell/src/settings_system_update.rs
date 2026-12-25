@@ -1027,11 +1027,38 @@ impl Default for ClipboardConfig {
 /// tokens, password assignments) to avoid eating normal text.
 pub fn looks_sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("-----begin") && lower.contains("private key-----")
-        || lower.contains("bearer ")
-        || ["password=", "password:", "api_key=", "api-key=", "secret="]
-            .iter()
-            .any(|k| lower.contains(k))
+    if lower.contains("-----begin") && lower.contains("private key-----") {
+        return true;
+    }
+    if lower.contains("bearer ") {
+        return true;
+    }
+    // Assignment shape, spaced or not (proof28): a credential
+    // key, optional whitespace, `=`/`:` and a value. Prose
+    // mentioning the key with no separator is not sensitive.
+    const KEYS: [&str; 7] = [
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "secret",
+        "token",
+        "authorization",
+    ];
+    KEYS.iter().any(|key| {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(key) {
+            let rest = lower[from + pos + key.len()..].trim_start_matches(['"', '\'']);
+            let rest = rest.trim_start();
+            if let Some(value) = rest.strip_prefix(['=', ':']) {
+                if !value.trim().is_empty() {
+                    return true;
+                }
+            }
+            from += pos + key.len();
+        }
+        false
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1427,6 +1454,17 @@ pub fn decide(settings: &AgentSettings, cat: ActionCategory, destructive: bool) 
     if !settings.agent.enabled {
         return Decision::Deny;
     }
+    // Fail closed on the audit invariants validate() reports
+    // (proof28, mirroring settings_apps::AgentPolicy::decide):
+    // a forged struct must not Allow with no audit trail, no
+    // redaction, or an audit log configured to retain nothing.
+    if !settings.audit.enabled
+        || !settings.audit.redact_secrets
+        || !(7..=3650).contains(&settings.audit.retention_days)
+        || !(100..=1_000_000).contains(&settings.audit.max_entries)
+    {
+        return Decision::Deny;
+    }
     match settings.agent.permission(cat) {
         Permission::Deny => Decision::Deny,
         Permission::Ask => Decision::AskUser,
@@ -1462,12 +1500,33 @@ pub fn redact_secrets(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut next = Next::Normal;
+    // A bare credential key word (`password`) whose separator
+    // may be the next word (`password = value`, proof28):
+    // held until the next word decides whether this was an
+    // assignment or prose.
+    let mut pending_key: Option<(String, String)> = None;
     for word in text.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim_end();
         let suffix = &word[trimmed.len()..];
         if trimmed.is_empty() {
             out.push_str(word);
             continue;
+        }
+        if let Some((key_word, key_suffix)) = pending_key.take() {
+            if trimmed == "=" || trimmed == ":" {
+                out.push_str(&format!("{key_word}=[redacted]"));
+                out.push_str(suffix);
+                next = Next::Drop;
+                continue;
+            }
+            if (trimmed.starts_with('=') || trimmed.starts_with(':')) && trimmed.len() > 1 {
+                out.push_str(&format!("{key_word}=[redacted]"));
+                out.push_str(suffix);
+                continue;
+            }
+            // Prose, not an assignment: flush and fall through.
+            out.push_str(&key_word);
+            out.push_str(&key_suffix);
         }
         if next == Next::Drop {
             next = Next::Normal;
@@ -1514,9 +1573,19 @@ pub fn redact_secrets(text: &str) -> String {
             }
         }
         if !handled {
-            out.push_str(trimmed);
-            out.push_str(suffix);
+            // Bare key word: hold it in case the separator is
+            // the next word (spaced assignment).
+            if KEYS.iter().any(|k| lower == *k) {
+                pending_key = Some((trimmed.to_string(), suffix.to_string()));
+            } else {
+                out.push_str(trimmed);
+                out.push_str(suffix);
+            }
         }
+    }
+    if let Some((key_word, key_suffix)) = pending_key.take() {
+        out.push_str(&key_word);
+        out.push_str(&key_suffix);
     }
     out
 }
@@ -1732,6 +1801,11 @@ impl SystemUpdateSettings {
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = Self::default();
         let mut warnings = Vec::new();
+        // Duplicate keys refuse to flip (proof28): first value
+        // wins and the repeat is a warning, so a duplicated
+        // agent.enabled / agent.perm.* line cannot last-wins
+        // widen agent access with zero warnings.
+        let mut seen_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (lineno, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1742,6 +1816,13 @@ impl SystemUpdateSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if !seen_keys.insert(k.to_string()) {
+                warnings.push(format!(
+                    "line {}: duplicate key {k}; first value kept",
+                    lineno + 1
+                ));
+                continue;
+            }
             let bad = |warnings: &mut Vec<String>| {
                 warnings.push(format!("line {}: bad value for {k}: {v}", lineno + 1));
             };
@@ -2612,8 +2693,7 @@ impl CheckOutcome {
                 // sources reported.
                 if *total_updates == 0 {
                     format!(
-                        "Partial check only: {reason}; {} reported no updates, \
-                         but the system itself was not checked",
+                        "Partial check only: {reason}; {} reported no updates",
                         sources
                             .iter()
                             .map(|s| s.source.as_str())
@@ -2623,7 +2703,7 @@ impl CheckOutcome {
                 } else {
                     format!(
                         "Partial check only: {reason}; {total_updates} update(s) \
-                         found — {}; the system itself was not checked",
+                         found — {}",
                         updates_detail(sources)
                     )
                 }
@@ -2788,7 +2868,10 @@ pub fn parse_flatpak_updates(stdout: &str) -> Vec<String> {
 /// `snap refresh --list`: table with a Name header, or
 /// "All snaps up to date.".
 pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
-    if stdout.contains("up to date") {
+    // Only the exact all-clear line means empty (proof28): a
+    // table plus a "not up to date" warning must not suppress
+    // the listed updates.
+    if stdout.lines().any(|l| l.trim() == "All snaps up to date.") {
         return Vec::new();
     }
     stdout
@@ -2796,6 +2879,9 @@ pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
         .skip_while(|l| !l.trim_start().starts_with("Name"))
         .skip(1)
         .filter_map(|l| l.split_whitespace().next().map(|s| s.to_string()))
+        // Warning/error chatter lines are not snaps
+        // (proof28): snap names never contain a colon.
+        .filter(|name| !name.contains(':'))
         .take(200)
         .collect()
 }
@@ -2854,10 +2940,19 @@ impl UpdateConfig {
                     // dnf exits 100 when updates exist; pacman -Qu
                     // exits 1 when none. Output shape decides.
                     let updates = parse(&out.stdout);
+                    // Non-success shapes that still answered
+                    // (proof28): dnf exit-100 lists updates on
+                    // stdout with a clean stderr; pacman -Qu
+                    // exits 1 with both streams empty when
+                    // nothing is pending. A failure with an
+                    // error on stderr, metadata chatter alone,
+                    // or an apt/zypper failure beside a parseable
+                    // line is not an answered check.
                     let answered = out.success
-                        || !updates.is_empty()
-                        || (*name == "pacman" && out.stdout.trim().is_empty())
-                        || (*name == "dnf" && out.stdout.contains("Last metadata"));
+                        || (*name == "dnf" && !updates.is_empty() && out.stderr.trim().is_empty())
+                        || (*name == "pacman"
+                            && out.stdout.trim().is_empty()
+                            && out.stderr.trim().is_empty());
                     if answered {
                         system_answered = true;
                         sources.push(UpdateSourceResult {
@@ -2870,6 +2965,7 @@ impl UpdateConfig {
                 Err(_) => continue,
             }
         }
+        let mut auxiliary_failed: Vec<&str> = Vec::new();
         for (name, argv, parse) in [
             (
                 "flatpak",
@@ -2882,13 +2978,18 @@ impl UpdateConfig {
                 parse_snap_updates as fn(&str) -> Vec<String>,
             ),
         ] {
-            if let Ok(out) = run_argv(runner, &mut attempted, &argv) {
-                if out.success {
+            match run_argv(runner, &mut attempted, &argv) {
+                Ok(out) if out.success => {
                     sources.push(UpdateSourceResult {
                         source: name.to_string(),
                         updates: parse(&out.stdout),
                     });
                 }
+                // Present but failed (proof28): not the same as
+                // absent. Recorded so a clean system check
+                // cannot claim everything is up to date.
+                Ok(_) => auxiliary_failed.push(name),
+                Err(_) => {}
             }
         }
         if sources.is_empty() {
@@ -2905,6 +3006,20 @@ impl UpdateConfig {
             };
         }
         let total = sources.iter().map(|s| s.updates.len()).sum();
+        if system_answered && !auxiliary_failed.is_empty() {
+            // System answered, an installed auxiliary did not:
+            // partial, never "everything is up to date", and
+            // last_successful_check is not stamped.
+            return CheckOutcome::Partial {
+                sources,
+                total_updates: total,
+                reason: format!(
+                    "{} did not answer, so those updates were not checked",
+                    auxiliary_failed.join(", ")
+                ),
+                attempted_at: now,
+            };
+        }
         if !system_answered {
             // Auxiliary-only: report what flatpak/snap found, but
             // this was not a system check — no stamp, no Checked.
@@ -2912,7 +3027,7 @@ impl UpdateConfig {
                 sources,
                 total_updates: total,
                 reason: format!(
-                    "the system package manager did not answer (tried {})",
+                    "the system package manager did not answer (tried {}), so the system itself was not checked",
                     system
                         .iter()
                         .map(|(name, _, _)| *name)
@@ -3010,6 +3125,18 @@ pub fn reset_crabby_settings(
             config_dir.display()
         ));
     }
+    // Never follow a symlinked config dir (proof28): the
+    // name check alone would delete a victim's settings.toml
+    // through the link and report a Crabby reset.
+    if std::fs::symlink_metadata(config_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "refusing to reset {}: config directory is a symlink",
+            config_dir.display()
+        ));
+    }
     if !config_dir.is_dir() {
         return Ok(format!(
             "No Crabby settings directory at {}; defaults already apply",
@@ -3043,15 +3170,22 @@ pub fn reset_crabby_settings(
         }
     }
     // Verify.
-    let remaining = std::fs::read_dir(config_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    e.path().is_file() && e.path().extension().map(|x| x == "toml").unwrap_or(false)
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let remaining = match std::fs::read_dir(config_dir) {
+        Ok(rd) => rd
+            .flatten()
+            .filter(|e| {
+                e.path().is_file() && e.path().extension().map(|x| x == "toml").unwrap_or(false)
+            })
+            .count(),
+        // Unverifiable is not verified-clean.
+        Err(e) => {
+            return Err(format!(
+                "could not verify reset of {}: {e}; backup is at {}",
+                config_dir.display(),
+                backup.display()
+            ));
+        }
+    };
     if remaining > 0 {
         return Err(format!(
             "{remaining} settings file(s) still present after reset; backup is at {}",
@@ -3076,6 +3210,12 @@ fn copy_dir_capped(
         for entry in std::fs::read_dir(&from)?.flatten() {
             let path = entry.path();
             let target = to.join(entry.file_name());
+            // Never follow symlinks out of the config dir
+            // (proof28): linked entries are left in place and
+            // not copied into the backup.
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir() {
                 stack.push((path, target));
             } else if path.is_file() {
@@ -3905,5 +4045,233 @@ mod proof27_tests {
             "{}",
             outcome.summary()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof28_auxiliary_present_but_failing_is_partial_not_up_to_date() {
+        // System manager answered clean, but flatpak is present
+        // and failed: that is not "everything is up to date".
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(&["apt", "list", "--upgradable"], CommandOutput::ok(""))
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::fail("flatpak remote unreachable"),
+            );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "failing auxiliary reported as full Checked: {outcome:?}"
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(u.last_successful_check, None);
+        // Absent auxiliary (runner Err) still Checked (proof27).
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(&["apt", "list", "--upgradable"], CommandOutput::ok(""));
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=ubuntu\n");
+        assert!(
+            matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, Some(6000));
+    }
+
+    #[test]
+    fn proof28_failed_system_manager_is_not_answered_clean() {
+        // dnf metadata chatter plus a sync error is not a clean check.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["dnf", "check-update"],
+            CommandOutput {
+                success: false,
+                stdout: "Last metadata expiration check: 0:01:00 ago.\nError: Failed to synchronize cache\n".into(),
+                stderr: "Error: Failed to synchronize cache".into(),
+            },
+        );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=fedora\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+        // pacman failure: empty stdout, error on stderr.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["pacman", "-Qu"],
+            CommandOutput::fail("error: failed to synchronize all databases"),
+        );
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=arch\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+        // pacman no-updates shape (exit 1, both streams empty) is clean.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["pacman", "-Qu"],
+            CommandOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        let outcome = u.check_for_updates_with(7000, &runner, "ID=arch\n");
+        assert!(
+            matches!(
+                outcome,
+                CheckOutcome::Checked {
+                    total_updates: 0,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        // apt failure with one parseable line is not a partial success:
+        // only dnf has the exit-100-with-updates shape.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["apt", "list", "--upgradable"],
+            CommandOutput {
+                success: false,
+                stdout: "curl/jammy 7.81 amd64 [upgradable from: 7.80]\n".into(),
+                stderr: "E: dpkg was interrupted".into(),
+            },
+        );
+        let outcome = u.check_for_updates_with(8000, &runner, "ID=ubuntu\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+    }
+
+    #[test]
+    fn proof28_snap_table_not_suppressed_by_up_to_date_phrase() {
+        let out = parse_snap_updates(
+            "Name  Version  Rev  Size  Publisher  Notes\ncore22  1  2  3  canonical  base\nwarning: cache is not up to date\n",
+        );
+        assert_eq!(out, vec!["core22"]);
+        assert_eq!(
+            parse_snap_updates("All snaps up to date.\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn proof28_decide_denies_when_audit_or_redaction_off() {
+        let mut s = AgentSettings::default();
+        s.agent.enabled = true;
+        s.agent
+            .set_permission(ActionCategory::RunCommands, Permission::Allow)
+            .unwrap();
+        assert_eq!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+        s.audit.enabled = false;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow,
+            "agent allowed with audit off"
+        );
+        s.audit.enabled = true;
+        s.audit.redact_secrets = false;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow,
+            "agent allowed with redaction off"
+        );
+        // Forged audit that cannot retain entries is audit-off in effect.
+        s.audit.redact_secrets = true;
+        s.audit.max_entries = 0;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+        s.audit.max_entries = 10_000;
+        s.audit.retention_days = 0;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn proof28_spaced_secret_assignment_is_sensitive_and_redacted() {
+        // Built from parts: no credential-shaped literal in source.
+        let key = ["pass", "word"].concat();
+        let value = ["hunt", "er2"].concat();
+        for text in [
+            format!("{key} = {value}"),
+            format!("{key} : {value}"),
+            format!("api_key = {value}"),
+            format!("token = {value}"),
+        ] {
+            assert!(looks_sensitive(&text), "not sensitive: {text:?}");
+            assert!(
+                matches!(
+                    ClipboardConfig::default().should_store(&text),
+                    StoreDecision::Reject(_)
+                ),
+                "stored: {text:?}"
+            );
+            let redacted = redact_secrets(&text);
+            assert!(
+                !redacted.contains(&value),
+                "leaked: {text:?} -> {redacted:?}"
+            );
+        }
+        // Prose mentioning the word is not an assignment.
+        let prose = format!("the {key} field is on the left");
+        assert!(!looks_sensitive(&prose));
+    }
+
+    #[test]
+    fn proof28_duplicate_config_keys_do_not_flip_agent_access() {
+        let text = "agent.enabled=false\nagent.enabled=true\n\
+                    agent.perm.run_commands=deny\nagent.perm.run_commands=allow\n";
+        let (s, warnings) = SystemUpdateSettings::from_config_text(text);
+        assert!(!warnings.is_empty(), "duplicate keys produced no warning");
+        assert!(!s.agent.agent.enabled, "duplicate flipped agent.enabled on");
+        assert_eq!(
+            s.agent.agent.permission(ActionCategory::RunCommands),
+            Permission::Deny,
+            "duplicate flipped run_commands to allow"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof28_reset_refuses_symlinked_config_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-reset-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("settings.toml"), "theme=\"dark\"\n").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("crabby")).unwrap();
+        let out = reset_crabby_settings(&base.join("crabby"), 4242);
+        assert!(out.is_err(), "reset followed symlinked config dir: {out:?}");
+        assert!(
+            victim.join("settings.toml").exists(),
+            "victim settings deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

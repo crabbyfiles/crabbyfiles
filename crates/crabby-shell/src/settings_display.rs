@@ -1205,6 +1205,8 @@ pub enum DisplayError {
     NoMonitors,
     DuplicateMonitor(MonitorId),
     UnknownMonitor(MonitorId),
+    /// Enabled monitor enumerated but not connected (proof28).
+    DisconnectedMonitor(MonitorId),
     NoPrimary,
     MultiplePrimaries,
     PrimaryDisabled(MonitorId),
@@ -1229,7 +1231,10 @@ pub enum DisplayError {
     InvalidPosition(MonitorId, i32, i32),
     MirrorResolutionMismatch,
     InvalidSleepTimeout(u16),
-    ParseError { line: usize, message: String },
+    ParseError {
+        line: usize,
+        message: String,
+    },
     PermissionDenied(AgentPermission),
 }
 
@@ -1240,6 +1245,7 @@ impl fmt::Display for DisplayError {
             NoMonitors => write!(f, "no displays configured"),
             DuplicateMonitor(id) => write!(f, "duplicate display {id}"),
             UnknownMonitor(id) => write!(f, "unknown display {id}"),
+            DisconnectedMonitor(id) => write!(f, "display {id} is not connected"),
             NoPrimary => write!(f, "no primary display selected"),
             MultiplePrimaries => write!(f, "more than one primary display"),
             PrimaryDisabled(id) => write!(f, "primary display {id} is disabled"),
@@ -1366,10 +1372,34 @@ impl DisplaySettings {
             if !m.mode.refresh.is_valid() {
                 return Err(DisplayError::InvalidRefresh(m.id.clone(), m.mode.refresh));
             }
-            if let Some(info) = infos.iter().find(|i| i.id == m.id) {
-                if !info.supports_mode(m.mode) {
+            // When hardware was enumerated, an enabled monitor
+            // must be in it and connected (proof28): a primary
+            // that is unplugged or never enumerated is not
+            // ready. Disabled stored monitors may be absent
+            // (docked/undocked profiles), and empty `infos`
+            // means enumeration unknown, not failure.
+            if m.enabled && !infos.is_empty() {
+                match infos.iter().find(|i| i.id == m.id) {
+                    None => return Err(DisplayError::UnknownMonitor(m.id.clone())),
+                    Some(info) if !info.connected => {
+                        return Err(DisplayError::DisconnectedMonitor(m.id.clone()));
+                    }
+                    Some(info) => {
+                        if !info.supports_mode(m.mode) {
+                            return Err(DisplayError::UnsupportedMode(m.id.clone(), m.mode));
+                        }
+                    }
+                }
+            } else if let Some(info) = infos.iter().find(|i| i.id == m.id) {
+                if info.connected && !info.supports_mode(m.mode) {
                     return Err(DisplayError::UnsupportedMode(m.id.clone(), m.mode));
                 }
+            }
+            if m.hdr.sdr_brightness_pct > 100 {
+                return Err(DisplayError::InvalidBrightness(
+                    m.id.clone(),
+                    m.hdr.sdr_brightness_pct,
+                ));
             }
             if !m.scale.is_valid() {
                 return Err(DisplayError::InvalidScale(m.id.clone(), m.scale.percent));
@@ -1429,7 +1459,12 @@ impl DisplaySettings {
                 }
             }
             if m.color.space == ColorSpace::CustomIcc
-                && m.color.icc_profile.as_deref().unwrap_or("").is_empty()
+                && m.color
+                    .icc_profile
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
             {
                 return Err(DisplayError::MissingIccProfile(m.id.clone()));
             }
@@ -1742,6 +1777,13 @@ impl DisplaySettings {
                         let Some((id, field)) = rest.split_once('.') else {
                             return Err(err(line, "expected monitor.<id>.<field>"));
                         };
+                        if !MONITOR_FIELDS.contains(&field) {
+                            // Unknown monitor field: ignore the
+                            // line entirely (proof28). Creating
+                            // the monitor first manufactured an
+                            // enabled display from a typo.
+                            continue;
+                        }
                         // The writer only emits canonical ids
                         // (MonitorId-sanitised, bounded). A
                         // non-canonical id would sanitise into a
@@ -1750,6 +1792,7 @@ impl DisplaySettings {
                         // this is stricter than proof27's
                         // sanitise-and-merge, and subsumes it:
                         // accepted ids are already canonical.
+                        // (Also covers proof28's empty id.)
                         if id.is_empty() || id.len() > 64 || MonitorId::new(id).0 != id {
                             return Err(err(line, "non-canonical monitor id"));
                         }
@@ -1816,6 +1859,9 @@ impl DisplaySettings {
                                     .ok_or_else(|| err(line, "unknown color space"))?
                             }
                             "icc_profile" => {
+                                if value.is_empty() || value.chars().any(|c| c.is_control()) {
+                                    return Err(err(line, "empty or control icc_profile"));
+                                }
                                 if value.chars().count() > 1024 {
                                     return Err(err(line, "icc profile path too long"));
                                 }
@@ -1891,10 +1937,16 @@ impl DisplaySettings {
             }
         }
         if nl_custom {
-            settings.night_light.schedule = NightLightSchedule::Custom {
-                start: nl_start.unwrap_or(21 * 60),
-                end: nl_end.unwrap_or(7 * 60),
+            // Both bounds required (proof28): inventing
+            // 21:00-07:00 for a half-written custom schedule
+            // is a silent repair.
+            let (Some(start), Some(end)) = (nl_start, nl_end) else {
+                return Err(err(
+                    text.lines().count().max(1),
+                    "custom night light schedule needs start and end minutes",
+                ));
             };
+            settings.night_light.schedule = NightLightSchedule::Custom { start, end };
         }
         settings.monitors = order.iter().filter_map(|id| monitors.remove(id)).collect();
         Ok(settings)
@@ -2666,11 +2718,17 @@ pub fn parse_displayplacer_list(text: &str) -> Option<(String, Option<Resolution
             }
         } else if id.is_some() {
             if let Some(rest) = line.strip_prefix("Resolution:") {
-                return Some((id?, Resolution::parse(rest.trim())));
+                let id = id?;
+                // Empty id is not an identity (proof28): the
+                // caller's hex/all() check is vacuous on "".
+                if id.is_empty() {
+                    return None;
+                }
+                return Some((id, Resolution::parse(rest.trim())));
             }
         }
     }
-    id.map(|i| (i, None))
+    id.filter(|i| !i.is_empty()).map(|i| (i, None))
 }
 
 /// Fixed Windows mode-set template. Only validated integers are
@@ -4588,5 +4646,108 @@ mod proof27_tests {
             let parsed = DisplaySettings::from_config_str(text);
             assert!(parsed.is_err(), "laundered config accepted: {text:?} -> {parsed:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_config_unknown_monitor_field_creates_no_phantom() {
+        // Unknown top-level keys are ignored without side
+        // effects; an unknown monitor field must not manufacture
+        // an enabled monitor, and an empty monitor id must not
+        // sanitise into a real one.
+        let parsed = DisplaySettings::from_config_str("monitor.FOO.bogus=1\n").unwrap();
+        assert!(
+            parsed.monitors.is_empty(),
+            "phantom monitor: {:?}",
+            parsed.monitors
+        );
+        let parsed = DisplaySettings::from_config_str("monitor.HDMI-A-1.enabeld=false\n").unwrap();
+        assert!(
+            parsed.monitors.is_empty(),
+            "typo created monitor: {:?}",
+            parsed.monitors
+        );
+        assert!(
+            DisplaySettings::from_config_str("monitor..enabled=true\n").is_err(),
+            "empty monitor id accepted"
+        );
+        // Empty/control ICC profile is not a profile.
+        assert!(
+            DisplaySettings::from_config_str("monitor.eDP-1.icc_profile=\n").is_err(),
+            "empty icc_profile accepted"
+        );
+        // Custom night-light schedule without both bounds must
+        // not silently invent 21:00-07:00.
+        assert!(
+            DisplaySettings::from_config_str("night_light.schedule=custom\n").is_err(),
+            "custom schedule without bounds accepted"
+        );
+        assert!(
+            DisplaySettings::from_config_str(
+                "night_light.schedule=custom\nnight_light.start_minute=1200\n"
+            )
+            .is_err(),
+            "custom schedule with one bound accepted"
+        );
+    }
+
+    #[test]
+    fn proof28_validate_rejects_disconnected_or_unknown_enabled_monitor() {
+        let mut m = MonitorSettings::new(
+            MonitorId::new("HDMI-A-1"),
+            DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60)),
+        );
+        m.primary = true;
+        let settings = DisplaySettings {
+            monitors: vec![m],
+            ..Default::default()
+        };
+        // No enumeration supplied: unknown, not a failure.
+        assert!(settings.validate(&[]).is_ok());
+        let disconnected = MonitorInfo {
+            id: MonitorId::new("HDMI-A-1"),
+            connector: ConnectorKind::Hdmi,
+            connected: false,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![DisplayMode::new(
+                Resolution::new(1920, 1080),
+                RefreshRate::from_hz(60),
+            )],
+            diagonal_inches: None,
+        };
+        assert!(
+            settings.validate(&[disconnected]).is_err(),
+            "disconnected primary validated ready"
+        );
+        let other = MonitorInfo {
+            id: MonitorId::new("DP-1"),
+            connector: ConnectorKind::DisplayPort,
+            connected: true,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![DisplayMode::new(
+                Resolution::new(1920, 1080),
+                RefreshRate::from_hz(60),
+            )],
+            diagonal_inches: None,
+        };
+        assert!(
+            settings.validate(&[other]).is_err(),
+            "unknown enabled monitor validated ready"
+        );
+    }
+
+    #[test]
+    fn proof28_displayplacer_empty_screen_id_refused() {
+        assert_eq!(
+            parse_displayplacer_list("Persistent screen id: \nResolution: 1920x1080\n"),
+            None,
+            "empty persistent screen id accepted"
+        );
     }
 }

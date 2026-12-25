@@ -3073,6 +3073,34 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
     if !seen_header {
         return Err(format!("{name} state refused: missing panel header"));
     }
+    // Panels whose Clear arm refuses to empty them must not
+    // load header-only with zero items as ready state
+    // (proof28): at least one item must remain in the file
+    // too. Missing prefs still take defaults.
+    if state.items.is_empty()
+        && matches!(
+            kind,
+            PanelKind::TaskView
+                | PanelKind::Greeter
+                | PanelKind::Flyout
+                | PanelKind::Oobe
+                | PanelKind::SearchProviders
+                | PanelKind::InputMethod
+                | PanelKind::Kiosk
+                | PanelKind::Diagnostics
+                | PanelKind::A11yShortcuts
+                | PanelKind::Extensions
+                | PanelKind::HostLegs
+                | PanelKind::StateRepair
+                | PanelKind::Consistency
+                | PanelKind::PerfBudget
+                | PanelKind::GuestSession
+        )
+    {
+        return Err(format!(
+            "{name} state refused: no items; at least one must remain"
+        ));
+    }
     if kind == PanelKind::Extensions
         && state.pref("require_signature") == "true"
         && state.items.iter().any(|i| {
@@ -6053,6 +6081,7 @@ fn apply_set(
                     | "show_battery_pct"
                     | "show_system_icons"
                     | "show_this_pc"
+                    | "show_recycle_bin"
                     | "show_user_folder"
                     | "show_network"
                     | "context_menu_enabled"
@@ -6170,6 +6199,7 @@ fn apply_set(
                     | "isolate_state"
                     | "wipe_on_signout"
                     | "link_session_power"
+                    | "never_block_existing"
             );
         let growing = matches!(
             key,
@@ -6210,6 +6240,8 @@ fn apply_set(
                 | "memory_warn_pct"
                 | "guest_storage_mb"
                 | "session_timeout_minutes"
+                | "recording_fps"
+                | "delay_secs"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
         // Floors tighten by rising, so lowering one loosens:
         // the mirror image of `growing` above. (save_folder
@@ -6217,8 +6249,34 @@ fn apply_set(
         // screenshots land is loosening, its value is redacted
         // from agent rows so an agent would write blind, and
         // re-setting the same value stays a no-op.)
-        let lowering_floor = matches!(key, "opacity_floor")
-            && canonical.parse::<i64>().unwrap_or(i64::MAX) < old.parse::<i64>().unwrap_or(0);
+        let lowering_floor = matches!(
+            key,
+            "opacity_floor" | "saver_threshold_pct" | "toner_warn_pct"
+        ) && canonical.parse::<i64>().unwrap_or(i64::MAX)
+            < old.parse::<i64>().unwrap_or(0);
+        // Quiet-hours window: agent may widen it, never shrink
+        // or shift it (proof28). Length is (end-start) mod 24.
+        let quiet_shrinking = matches!(key, "quiet_start_hour" | "quiet_end_hour") && {
+            let hour = |v: &str| v.parse::<i64>().unwrap_or(0).rem_euclid(24);
+            let (old_start, old_end) = (
+                hour(state.pref("quiet_start_hour")),
+                hour(state.pref("quiet_end_hour")),
+            );
+            let (new_start, new_end) = if key == "quiet_start_hour" {
+                (hour(&canonical), old_end)
+            } else {
+                (old_start, hour(&canonical))
+            };
+            let len = |a: i64, b: i64| (b - a).rem_euclid(24);
+            len(new_start, new_end) <= len(old_start, old_end)
+                && (new_start, new_end) != (old_start, old_end)
+        };
+        let refresh_rank = |v: &str| match v {
+            "manual" => 0,
+            "daily" => 1,
+            "hourly" => 2,
+            _ => 0,
+        };
         let exposing = (key == "location_mode" && canonical != "none")
             || (key == "city" && !canonical.is_empty())
             || (key == "weather_source" && canonical == "seeded" && old == "none")
@@ -6279,8 +6337,11 @@ fn apply_set(
                     | "severity_floor"
                     | "guest_network"
             ) && canonical != old)
-            || (key == "safe_search" && safe_search_rank(&canonical) > safe_search_rank(&old));
-        if enabling || weakening || growing || lowering_floor || exposing {
+            || (key == "safe_search" && safe_search_rank(&canonical) > safe_search_rank(&old))
+            || (key == "refresh_policy" && refresh_rank(&canonical) > refresh_rank(&old))
+            || (key == "active_desktop" && canonical != old)
+            || (key == "insert_mode" && canonical == "type" && old != "type");
+        if enabling || weakening || growing || lowering_floor || quiet_shrinking || exposing {
             return Err(refuse_loosen(name, &format!("setting {key}")));
         }
     }
@@ -9688,5 +9749,107 @@ mod proof27_tests {
         assert_eq!(rules.state.pref("opacity_floor"), "70");
         assert!(rules.apply(set("opacity_floor", "90"), false).is_applied());
         assert_eq!(rules.state.pref("opacity_floor"), "90");
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn proof28_agent_tighten_only_covers_remaining_loosening_keys() {
+        // Sibling keys the tighten-only lists omitted.
+        let mut menu = PanelSurface::in_memory(PanelKind::DesktopMenu);
+        assert!(menu
+            .apply(set("show_recycle_bin", "false"), true)
+            .is_applied());
+        assert!(
+            !menu
+                .apply(set("show_recycle_bin", "true"), false)
+                .is_applied(),
+            "agent re-showed recycle bin"
+        );
+        let mut flyout = PanelSurface::in_memory(PanelKind::Flyout);
+        assert!(
+            !flyout
+                .apply(set("saver_threshold_pct", "10"), false)
+                .is_applied(),
+            "agent lowered saver threshold (saver engages later)"
+        );
+        let mut snip = PanelSurface::in_memory(PanelKind::Snip);
+        assert!(
+            !snip.apply(set("recording_fps", "60"), false).is_applied(),
+            "agent raised recording fps"
+        );
+        assert!(
+            !snip.apply(set("delay_secs", "30"), false).is_applied(),
+            "agent raised snip delay"
+        );
+        let mut widgets = PanelSurface::in_memory(PanelKind::Widgets);
+        assert!(widgets
+            .apply(set("refresh_policy", "manual"), true)
+            .is_applied());
+        assert!(
+            !widgets
+                .apply(set("refresh_policy", "hourly"), false)
+                .is_applied(),
+            "agent re-enabled widget refresh"
+        );
+        let mut taskview = PanelSurface::in_memory(PanelKind::TaskView);
+        assert!(
+            !taskview
+                .apply(set("active_desktop", "d2"), false)
+                .is_applied(),
+            "agent switched active desktop"
+        );
+        let mut emoji = PanelSurface::in_memory(PanelKind::Emoji);
+        assert!(
+            !emoji.apply(set("insert_mode", "type"), false).is_applied(),
+            "agent switched insert mode to typing"
+        );
+        let mut oobe = PanelSurface::in_memory(PanelKind::Oobe);
+        assert!(
+            !oobe
+                .apply(set("never_block_existing", "false"), false)
+                .is_applied(),
+            "agent weakened never_block_existing"
+        );
+        // Quiet hours: shrinking the window loosens.
+        let mut notif = PanelSurface::in_memory(PanelKind::NotifGroups);
+        assert!(
+            !notif
+                .apply(set("quiet_start_hour", "23"), false)
+                .is_applied(),
+            "agent shrank quiet hours from the start"
+        );
+        assert!(
+            !notif.apply(set("quiet_end_hour", "6"), false).is_applied(),
+            "agent shrank quiet hours from the end"
+        );
+    }
+
+    #[test]
+    fn proof28_parse_checked_refuses_header_only_kiosk() {
+        // Clear refuses to empty these panels because at least
+        // one item must remain; a header-only state file must
+        // not load as a ready panel with zero items.
+        for (kind, text) in [
+            (PanelKind::Kiosk, "panel=kiosk\n"),
+            (PanelKind::Oobe, "panel=oobe\n"),
+            (PanelKind::InputMethod, "panel=inputmethod\n"),
+            (PanelKind::Greeter, "panel=greeter\n"),
+        ] {
+            assert!(
+                PanelState::parse_checked(kind, text).is_err(),
+                "header-only {kind:?} state parsed ready"
+            );
+        }
     }
 }

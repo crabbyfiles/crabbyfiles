@@ -98,7 +98,16 @@ impl MemberMedia {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_PLAN_ID_LEN && id.chars().all(|c| !c.is_control())
+    // Same strict shape as valid_display_id (proof28):
+    // whitespace-only, space-bearing, or option-like ids are
+    // not identities, and a padded twin must not read as a
+    // distinct member/profile.
+    !id.is_empty()
+        && id.len() <= MAX_PLAN_ID_LEN
+        && !id.starts_with(['.', '-'])
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 // ------------------------------------------------------------ storage spaces
@@ -724,13 +733,30 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
     let mut seen_mounts: Vec<String> = Vec::new();
     for drive in drives {
         let mount = drive.mount.trim();
-        if mount.is_empty() || mount.len() > MAX_MOUNT_LEN || mount.chars().any(|c| c.is_control())
+        // Mounts are absolute paths with no parent component
+        // (proof28, mirroring the color planner's profile
+        // paths): relative, option-like, or `..`-escaping
+        // mounts are not actionable TRIM targets.
+        if mount.is_empty()
+            || mount.len() > MAX_MOUNT_LEN
+            || mount.chars().any(|c| c.is_control())
+            || !mount.starts_with('/')
+            || mount.split('/').any(|component| component == "..")
         {
             refusals.push(OptimizeRefusal::InvalidMount {
                 mount: drive.mount.clone(),
             });
         }
-        if seen_mounts.iter().any(|m| m == mount) {
+        // Canonically identical mounts are duplicates:
+        // `/` vs `//`, `/mnt/a` vs `/mnt/a/`.
+        let canonical_mount = {
+            let parts: Vec<&str> = mount
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            format!("/{}", parts.join("/"))
+        };
+        if seen_mounts.iter().any(|m| m == &canonical_mount) {
             let refusal = OptimizeRefusal::DuplicateMount {
                 mount: mount.to_string(),
             };
@@ -738,7 +764,7 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
                 refusals.push(refusal);
             }
         } else {
-            seen_mounts.push(mount.to_string());
+            seen_mounts.push(canonical_mount);
         }
         let filesystem = drive.filesystem.trim();
         if filesystem.is_empty()
@@ -1962,5 +1988,61 @@ mod proof27_tests {
             "{} refusals for hostile assignments",
             refusals.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn drive(mount: &str) -> OptimizeDriveInput {
+        OptimizeDriveInput {
+            mount: mount.into(),
+            filesystem: "ext4".into(),
+            media: MemberMedia::Ssd,
+            size_bytes: 100,
+            free_bytes: 50,
+        }
+    }
+
+    #[test]
+    fn proof28_optimize_refuses_relative_or_parent_mounts_and_canonical_duplicates() {
+        for mount in ["--recursive", "relative/path", "../etc", "/mnt/../etc"] {
+            let out = plan_optimize(&[drive(mount)]);
+            assert!(out.is_err(), "mount {mount:?} planned actionable: {out:?}");
+        }
+        // Canonically identical mounts are duplicates.
+        for pair in [("/", "//"), ("/mnt/a", "/mnt/a/")] {
+            let out = plan_optimize(&[drive(pair.0), drive(pair.1)]);
+            assert!(out.is_err(), "duplicate mounts {pair:?} planned: {out:?}");
+        }
+        assert!(plan_optimize(&[drive("/mnt/a")]).is_ok());
+    }
+
+    #[test]
+    fn proof28_pool_and_profile_ids_refuse_whitespace_and_option_like() {
+        let member = |id: &str| PoolMember {
+            id: id.into(),
+            size_bytes: 1 << 30,
+            media: MemberMedia::Ssd,
+            is_system: false,
+            is_boot: false,
+            has_data: false,
+        };
+        for id in ["   ", "--force", "disk a", " disk-a "] {
+            let out = plan_storage_pool(&PoolPlanRequest {
+                members: vec![member(id)],
+                resiliency: PoolResiliency::Simple,
+                acknowledge_data_erasure: false,
+            });
+            assert!(out.is_err(), "pool member id {id:?} accepted: {out:?}");
+        }
+        // Whitespace-padded twin is a duplicate, not a second disk.
+        let out = plan_storage_pool(&PoolPlanRequest {
+            members: vec![member("disk-a"), member(" disk-a ")],
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: false,
+        });
+        assert!(out.is_err(), "padded duplicate member accepted: {out:?}");
     }
 }

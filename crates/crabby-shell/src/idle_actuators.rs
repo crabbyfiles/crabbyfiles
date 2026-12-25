@@ -789,6 +789,17 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
         .refusals
         .iter()
         .any(|(action, _)| *action == IdleAction::Lock);
+    // Recorded refusals bind every action (proof28), not
+    // only Lock: a hand-built batch carrying both a plan and
+    // a refusal for one action is a shape plan_batch never
+    // emits, and the plan must not run.
+    let recorded_refusal = |action: IdleAction| {
+        batch
+            .refusals
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, reason)| reason.as_str())
+    };
     // Stable sort: declaration order, input order within an
     // action. `plan_batch` already emits this order, so its
     // batches are unaffected.
@@ -799,7 +810,9 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
     // when its argv is the planner's command for the action
     // (a forged plan is refused below, not planned).
     let candidate = |action: IdleAction| plans.iter().copied().find(|p| p.action == action);
-    let runnable = |action: IdleAction| candidate(action).is_some_and(argv_matches_action);
+    let runnable = |action: IdleAction| {
+        recorded_refusal(action).is_none() && candidate(action).is_some_and(argv_matches_action)
+    };
     let hibernate_runnable = runnable(IdleAction::HibernateRequest);
     // A suspend that will actually be attempted: a runnable
     // sleep/hibernate not already blocked by a recorded
@@ -822,6 +835,16 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
             None
         };
         seen.push(plan.action);
+        if let Some(reason) = recorded_refusal(plan.action) {
+            if plan.action == IdleAction::Lock {
+                lock_blocked = true;
+            }
+            results.push((
+                plan.action,
+                Err(format!("not attempted: recorded refusal: {reason}")),
+            ));
+            continue;
+        }
         if let Some(reason) = coalesced {
             results.push((plan.action, Err(format!("not attempted: {reason}"))));
             continue;
@@ -1668,5 +1691,53 @@ mod proof27_tests {
         // silently vanished.
         assert_eq!(results.len(), batch.plans.len());
         assert_eq!(results.iter().filter(|(_, r)| r.is_ok()).count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    struct Fake {
+        ran: Vec<IdleAction>,
+    }
+    impl ActuatorExecutor for Fake {
+        fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+            self.ran.push(plan.action);
+            Ok(())
+        }
+    }
+    fn plan(action: IdleAction, argv: &[&str]) -> ActuatorPlan {
+        ActuatorPlan {
+            action,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof28_execute_batch_honours_recorded_refusals_for_all_actions() {
+        // A hand-built batch carrying both a plan and a recorded
+        // refusal for the same action is forged: plan_batch
+        // never emits that pair, and execute must not run it.
+        for (action, argv) in [
+            (IdleAction::HibernateRequest, vec!["systemctl", "hibernate"]),
+            (IdleAction::SleepRequest, vec!["systemctl", "suspend"]),
+            (IdleAction::DisplayOff, vec!["xset", "dpms", "force", "off"]),
+        ] {
+            let batch = BatchPlan {
+                plans: vec![plan(action, &argv)],
+                refusals: vec![(action, "not available".into())],
+                coalesced: Vec::new(),
+            };
+            let mut fake = Fake { ran: Vec::new() };
+            let results = execute_batch(&mut fake, &batch);
+            assert!(
+                fake.ran.is_empty(),
+                "{action:?} ran despite recorded refusal"
+            );
+            assert_eq!(results.len(), 1);
+            assert!(results[0].1.is_err(), "{action:?} refusal not reported");
+        }
     }
 }

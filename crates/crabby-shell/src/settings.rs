@@ -1567,6 +1567,12 @@ pub fn autostart_set_enabled(text: &str, enabled: bool) -> String {
     if desktop_entry_groups(text) != 1 {
         return text.to_string();
     }
+    // An entry parse_autostart refuses (missing Name/Type/Exec,
+    // garbage or duplicated Hidden) must not flip into a
+    // still-unparseable entry under a success report (proof28).
+    if parse_autostart(text, "entry.desktop").is_none() {
+        return text.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_entry = false;
     let mut wrote = false;
@@ -3972,27 +3978,43 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("Airplane mode {}", on_off(s.airplane_mode)),
             )
         }
-        ("personalization.theme", Action::Choice(i)) => {
-            if let Some(v) = THEMES.get(i) {
+        ("personalization.theme", Action::Choice(i)) => match THEMES.get(i) {
+            Some(v) => {
                 s.theme = v.to_string();
+                (Effect::Theme, format!("Theme: {}", title_case(&s.theme)))
             }
-            (Effect::Theme, format!("Theme: {}", title_case(&s.theme)))
-        }
-        ("personalization.accent", Action::Choice(i)) => {
-            if let Some(v) = ACCENTS.get(i) {
-                s.accent = v.to_string();
-            }
-            (Effect::None, format!("Accent: {}", title_case(&s.accent)))
-        }
-        ("personalization.wallpaper", Action::Choice(i)) => {
-            if let Some(v) = WALLPAPERS.get(i) {
-                s.wallpaper = v.to_string();
-            }
-            (
+            // Out-of-range index (proof28): no effect, no
+            // label for a value never chosen.
+            None => (
                 Effect::None,
-                format!("Wallpaper: {}", title_case(&s.wallpaper)),
-            )
-        }
+                format!("Unknown choice for personalization.theme"),
+            ),
+        },
+        ("personalization.accent", Action::Choice(i)) => match ACCENTS.get(i) {
+            Some(v) => {
+                s.accent = v.to_string();
+                (Effect::None, format!("Accent: {}", title_case(&s.accent)))
+            }
+            // Out-of-range index (proof28): no effect, no
+            // label for a value never chosen.
+            None => (
+                Effect::None,
+                format!("Unknown choice for personalization.accent"),
+            ),
+        },
+        ("personalization.wallpaper", Action::Choice(i)) => match WALLPAPERS.get(i) {
+            Some(v) => {
+                s.wallpaper = v.to_string();
+                (
+                    Effect::None,
+                    format!("Wallpaper: {}", title_case(&s.wallpaper)),
+                )
+            }
+            None => (
+                Effect::None,
+                "Unknown choice for personalization.wallpaper".to_string(),
+            ),
+        },
         ("notifications.dnd", Action::Toggle) => {
             s.do_not_disturb = !s.do_not_disturb;
             (
@@ -4082,6 +4104,37 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
 }
 
 fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) {
+    // Out-of-range index (proof28): refuse with no backend
+    // effect instead of silently keeping the old (possibly
+    // forged) value and reporting it as chosen. The agent
+    // path already validates the index; the GUI path must too.
+    let option_count = match id {
+        "personalization.density_preset" => Some(DENSITY_PRESETS.len()),
+        "display.scale" => Some(DISPLAY_SCALES.len()),
+        "display.orientation" => Some(Orientation::ALL.len()),
+        "accessibility.text_scale" => Some(TEXT_SCALES.len()),
+        "personalization.theme" => Some(THEMES.len()),
+        "personalization.accent" => Some(ACCENTS.len()),
+        "personalization.wallpaper" => Some(WALLPAPERS.len()),
+        "power.plan" => Some(POWER_PLANS.len()),
+        "power.lid_action" => Some(LID_ACTIONS.len()),
+        "power.screen_off" => Some(SCREEN_OFF_MINS.len()),
+        "power.sleep" => Some(SLEEP_MINS.len()),
+        "accounts.lock_after" => Some(LOCK_AFTER_MINS.len()),
+        "storage.cleanup_schedule" => Some(CLEANUP_SCHEDULES.len()),
+        "printers.color" => Some(PRINTER_COLORS.len()),
+        "gaming.capture_quality" => Some(CAPTURE_QUALITIES.len()),
+        "time.language" => Some(LANGUAGES.len()),
+        "time.keyboard_layout" => Some(KEYBOARD_LAYOUTS.len()),
+        "time.time_format" => Some(TIME_FORMATS.len()),
+        "time.date_format" => Some(DATE_FORMATS.len()),
+        "time.first_day" => Some(FIRST_DAYS.len()),
+        "update.channel" => Some(UPDATE_CHANNELS.len()),
+        _ => None,
+    };
+    if option_count.is_some_and(|count| i >= count) {
+        return (Effect::None, format!("Unknown choice for {id}"));
+    }
     fn set_str(field: &mut String, options: &[&str], i: usize) -> bool {
         match options.get(i) {
             Some(v) => {
@@ -4480,6 +4533,18 @@ pub fn confirmation_for(
                 "The Bluetooth radio will be unblocked via rfkill when available.".into()
             },
             if s.bluetooth_enabled { "Turn off" } else { "Turn on" },
+            false,
+        ),
+        ("accounts.auto_login", Action::Toggle) if !s.auto_login => c(
+            "Turn on automatic login?",
+            "Anyone with physical access will reach your desktop without a password.".into(),
+            "Turn on",
+            true,
+        ),
+        ("privacy.nearby_discoverable", Action::Toggle) if !s.nearby_discoverable => c(
+            "Make this device discoverable nearby?",
+            "Nearby devices will be able to see and contact this device.".into(),
+            "Make discoverable",
             false,
         ),
         ("privacy.agent_access", Action::Toggle) if !s.agent_access => c(
@@ -5377,6 +5442,12 @@ pub fn set_startup_enabled(file_name: &str, enabled: bool) -> std::io::Result<()
             "autostart file has no single [Desktop Entry] group",
         ));
     }
+    if parse_autostart(&text, file_name).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "autostart file is not a valid desktop entry",
+        ));
+    }
     std::fs::write(&path, autostart_set_enabled(&text, enabled))
 }
 
@@ -5800,6 +5871,50 @@ impl AgentApi {
         let desc = self.get(id)?;
         if !desc.writable {
             return Err(format!("{id} is not writable ({})", desc.kind));
+        }
+        // The plan is the confirmation surface (proof28): it
+        // must not bless a value set() would refuse. Mirror
+        // set_inner's value validation per kind.
+        match desc.kind {
+            "toggle" => {
+                parse_bool(value)
+                    .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+            }
+            "choice" => {
+                let ok = if is_dynamic_choice(id) {
+                    desc.options
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(value.trim()))
+                        || (id == "time.timezone"
+                            && settings_time_language::valid_timezone(value.trim()))
+                } else {
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .is_ok_and(|i| i < desc.options.len())
+                        || desc.options.iter().any(|o| {
+                            o.eq_ignore_ascii_case(value.trim())
+                                || o.replace(' ', "-").eq_ignore_ascii_case(value.trim())
+                        })
+                };
+                if !ok {
+                    return Err(format!(
+                        "{value} is not an option for {id}: {}",
+                        desc.options.join(", ")
+                    ));
+                }
+            }
+            "stepper" => {
+                let pct: i64 = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
+                if !(0..=100).contains(&pct) {
+                    return Err(format!("percent for {id} out of range: {value}"));
+                }
+            }
+            _ => {}
         }
         Ok(format!(
             "set {} ({}) from {:?} to {:?}{}",
@@ -6266,7 +6381,10 @@ impl AgentApi {
         self.write_gate()?;
         match target {
             None => {
-                if self.permissions.require_confirmation && !confirmed {
+                // Reset-all always touches sensitive rows, so
+                // host confirmation is unconditional (proof28),
+                // exactly as for a sensitive single reset.
+                if !confirmed {
                     return Err(
                         "confirmation required: reset all settings (pass confirmed=true)".into(),
                     );
@@ -6279,7 +6397,11 @@ impl AgentApi {
                 let name = t.trim_start_matches("category:");
                 let cat =
                     Category::from_name(name).ok_or_else(|| format!("no such category: {name}"))?;
-                if self.permissions.require_confirmation && !confirmed {
+                // A category containing sensitive rows needs
+                // unconditional host confirmation (proof28);
+                // other categories follow the host setting.
+                let touches_sensitive = category_setting_ids(cat).iter().any(|id| is_sensitive(id));
+                if (touches_sensitive || self.permissions.require_confirmation) && !confirmed {
                     return Err(format!(
                         "confirmation required: reset {} settings (pass confirmed=true)",
                         cat.label()
@@ -6292,7 +6414,10 @@ impl AgentApi {
                 // Unknown id is explicit; known-but-not-resettable
                 // and sensitive-without-confirmation are distinct.
                 let desc = self.get(id)?;
-                if desc.sensitive && !confirmed {
+                if (desc.sensitive
+                    || (desc.requires_confirmation && self.permissions.require_confirmation))
+                    && !confirmed
+                {
                     return Err(format!(
                         "confirmation required: {} (host must confirm this exact change)",
                         self.plan_reset(Some(id))?
@@ -7768,5 +7893,142 @@ mod proof27_tests {
         // Legitimate set still works.
         let ok = mimeapps_set(text, "text/html", Some("chromium"));
         assert!(ok.contains("text/html=chromium.desktop"), "{ok}");
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn agent(require_confirmation: bool) -> AgentApi {
+        let mut api = AgentApi::new(
+            Settings {
+                agent_access: true,
+                ..Default::default()
+            },
+            Snapshot::default(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation,
+            },
+        );
+        api.apply_system_writes = false;
+        api
+    }
+
+    #[test]
+    fn proof28_agent_reset_requires_confirmation_for_sensitive_and_consequential() {
+        // Sensitive rows need host confirmation on every reset,
+        // even when the host disabled confirmation generally:
+        // a category/all reset must not launder that away.
+        let mut api = agent(false);
+        api.settings.auto_login = true;
+        assert!(
+            api.reset(Some("category:Users"), false).is_err(),
+            "unconfirmed category reset touched sensitive rows"
+        );
+        assert!(
+            api.settings.auto_login,
+            "auto_login reset without confirmation"
+        );
+        assert!(
+            api.reset(None, false).is_err(),
+            "unconfirmed reset-all accepted"
+        );
+        assert!(api.settings.auto_login);
+        // Consequential ids need confirmation when the host
+        // requires it, exactly as set does.
+        let mut api = agent(true);
+        api.settings.power_plan = "performance".into();
+        assert!(
+            api.reset(Some("power.plan"), false).is_err(),
+            "consequential reset without confirmation accepted"
+        );
+        assert_eq!(api.settings.power_plan, "performance");
+        assert!(api.reset(Some("power.plan"), true).is_ok());
+    }
+
+    #[test]
+    fn proof28_apply_choice_out_of_range_is_not_false_success() {
+        let mut s = Settings::default();
+        s.power_plan = "evil".into();
+        let (effect, status) = apply(&mut s, "power.plan", Action::Choice(999));
+        assert_eq!(
+            effect,
+            Effect::None,
+            "out-of-range choice emitted backend effect"
+        );
+        assert!(
+            !status.contains("Evil"),
+            "out-of-range choice reported forged value as chosen: {status}"
+        );
+        assert_eq!(s.power_plan, "evil", "value must stay untouched on refusal");
+        let mut s = Settings::default();
+        s.language = "de".into();
+        let (effect, status) = apply(&mut s, "time.language", Action::Choice(999));
+        assert_eq!(effect, Effect::None);
+        assert!(
+            !status.contains("English"),
+            "false language label: {status}"
+        );
+        assert_eq!(s.language, "de");
+    }
+
+    #[test]
+    fn proof28_plan_set_refuses_garbage_values() {
+        // The plan is the confirmation surface: it must not
+        // bless values set() would refuse.
+        let api = agent(true);
+        for (id, value) in [
+            ("network.wifi", "banana"),
+            ("power.plan", "ludicrous"),
+            ("display.brightness", "banana"),
+        ] {
+            assert!(
+                api.plan_set(id, value).is_err(),
+                "plan_set blessed garbage {id}={value}"
+            );
+        }
+        assert!(api.plan_set("network.wifi", "on").is_ok());
+    }
+
+    #[test]
+    fn proof28_autostart_flip_refuses_invalid_entry() {
+        // A [Desktop Entry] group that parse_autostart refuses
+        // (no Name/Type/Exec, garbage Hidden) must not flip
+        // "successfully" into a still-unparseable entry.
+        for text in [
+            "[Desktop Entry]\nExec=browser\n",
+            "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\nHidden=banana\n",
+            "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\nHidden=true\nHidden=false\n",
+        ] {
+            assert_eq!(
+                autostart_set_enabled(text, false),
+                text,
+                "invalid entry flipped: {text:?}"
+            );
+            assert_eq!(autostart_set_enabled(text, true), text);
+        }
+        let entry = "[Desktop Entry]\nName=Browser\nExec=browser\nType=Application\n";
+        let disabled = autostart_set_enabled(entry, false);
+        assert_eq!(
+            parse_autostart(&disabled, "browser.desktop").map(|e| e.enabled),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proof28_confirmation_for_covers_auto_login_and_nearby() {
+        let s = Settings::default();
+        let snap = Snapshot::default();
+        assert!(
+            confirmation_for("accounts.auto_login", Action::Toggle, &s, &snap).is_some(),
+            "enabling auto-login needs no GUI confirmation"
+        );
+        assert!(
+            confirmation_for("privacy.nearby_discoverable", Action::Toggle, &s, &snap).is_some(),
+            "enabling nearby discoverable needs no GUI confirmation"
+        );
     }
 }

@@ -994,6 +994,15 @@ impl AgentAccessSettings {
         if !self.audit.enabled {
             return Permission::Deny;
         }
+        // An audit log configured to retain nothing is the
+        // silent unlogged Allow proof27 banned, through a
+        // sibling field (proof28): retention/max-entries
+        // outside the ranges validate() accepts deny here.
+        if !(1..=365).contains(&self.audit.retention_days)
+            || !(100..=1_000_000).contains(&self.audit.max_entries)
+        {
+            return Permission::Deny;
+        }
         let requested = self
             .grants
             .iter()
@@ -2521,6 +2530,41 @@ mod proof27_tests {
             agent.decision(AgentAction::ToggleMagnifier, 100),
             Permission::Allow,
             "non-setting action allowed unlogged"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_decision_denies_when_audit_cannot_retain_entries() {
+        // Proof27: an Allow the audit log would not record
+        // downgrades. An audit config that retains nothing
+        // (zero entries / zero retention) is the same silent
+        // Allow through a sibling field.
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        assert_eq!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow
+        );
+        agent.audit.max_entries = 0;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "allowed with max_entries=0 audit"
+        );
+        agent.audit.max_entries = 10_000;
+        agent.audit.retention_days = 0;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "allowed with retention_days=0 audit"
         );
     }
 }
