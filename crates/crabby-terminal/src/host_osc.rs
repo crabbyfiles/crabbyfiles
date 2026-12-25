@@ -405,6 +405,26 @@ impl NotificationAssembler {
                         if let Some(urgency) = urgency {
                             partial.urgency = urgency;
                         }
+                    } else if !done {
+                        // A non-final non-text chunk starts
+                        // the assembly (proof33): icon-first
+                        // urgency had no partial to land on
+                        // and was lost. Same cap/eviction as
+                        // a text-first partial. A final
+                        // non-text chunk with no partial
+                        // still completes nothing (proof32
+                        // chief-call).
+                        if self.pending.len() >= MAX_ASSEMBLIES {
+                            self.pending.pop_front();
+                        }
+                        self.pending.push_back(PartialNotification {
+                            id: id.clone(),
+                            title: String::new(),
+                            body: String::new(),
+                            title_chars: 0,
+                            body_chars: 0,
+                            urgency: urgency.unwrap_or_default(),
+                        });
                     }
                 }
                 if done && !id.is_empty() {

@@ -1302,7 +1302,15 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
     // refuse (delete spec on a query, unknown delete,
     // payload on a put, a continuation naming an id).
     // None, not an EINVAL reply, like forged quiet.
-    if validate_kitty_operands(cmd, &std::collections::HashSet::new()).is_err()
+    // A non-final chunk is not a completed command
+    // (proof33), and the whole chunk revalidates like
+    // the assembler validates it — geometry, offsets,
+    // payload length recomputed, declared size — with
+    // the assembled-total cap in place of the per-chunk
+    // cap, since an assembled transmission legitimately
+    // exceeds one chunk.
+    if cmd.more_chunks
+        || validate_kitty_chunk_capped(cmd, MAX_KITTY_TOTAL_BYTES / 3 * 4 + 4).is_err()
         || (cmd.action == KittyAction::Delete && cmd.delete.is_none())
         || (cmd.delete.is_none() && cmd.delete_frees)
         || (matches!(cmd.delete, Some(KittyDelete::All)) && cmd.delete_frees)
@@ -1330,9 +1338,13 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
         Err(e) => format!("EINVAL:{e}"),
     };
     // Error text is ours, but keep the reply single-line safe.
+    // Reply-body alphabet only (proof33): ';' is the
+    // reply's own field separator, and '=' / ',' are
+    // control-data punctuation a forged error must not
+    // smuggle into the APC body.
     let body: String = body
         .chars()
-        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ':' | '.' | '_' | '-'))
         .take(120)
         .collect();
     Some(format!("\x1b_Gi={id};{body}\x1b\\").into_bytes())
@@ -1345,10 +1357,17 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
 /// the parser enforces, and a final raw transmission must
 /// match its declared geometry.
 fn validate_kitty_chunk(cmd: &KittyCommand) -> Result<(), GraphicsError> {
-    if cmd.payload_b64.len() > MAX_KITTY_CHUNK_BYTES {
+    validate_kitty_chunk_capped(cmd, MAX_KITTY_CHUNK_BYTES)
+}
+
+fn validate_kitty_chunk_capped(
+    cmd: &KittyCommand,
+    payload_cap: usize,
+) -> Result<(), GraphicsError> {
+    if cmd.payload_b64.len() > payload_cap {
         return Err(GraphicsError::TooLarge {
             what: "kitty chunk bytes",
-            limit: MAX_KITTY_CHUNK_BYTES as u64,
+            limit: payload_cap as u64,
             got: cmd.payload_b64.len() as u64,
         });
     }

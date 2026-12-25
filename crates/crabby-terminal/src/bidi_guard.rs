@@ -348,6 +348,68 @@ impl BidiReport {
         {
             return false;
         }
+        // Counter sum, runs and findings consistency
+        // (proof33): every examined char lands in exactly
+        // one class counter; runs are the non-explicit
+        // chars in order (explicit controls form none);
+        // findings index examined chars, and a
+        // MixedDirection finding needs both strong sides.
+        // None of these shapes is producible by analyze.
+        if self.chars > MAX_ANALYZE_CHARS
+            || self.findings.len() > MAX_FINDINGS
+            || self.runs.len() > MAX_RUNS
+            || (self.runs_truncated && self.runs.len() < MAX_RUNS)
+            || self.overrides > self.explicit_controls
+        {
+            return false;
+        }
+        let class_sum = [
+            self.strong_l,
+            self.strong_r,
+            self.strong_al,
+            self.numbers,
+            self.neutrals,
+            self.explicit_controls,
+        ]
+        .iter()
+        .fold(0usize, |acc, n| acc.saturating_add(*n));
+        if class_sum != self.chars {
+            return false;
+        }
+        let mut run_chars = 0usize;
+        let mut prev: Option<&Run> = None;
+        for run in &self.runs {
+            let Some(end) = run.start.checked_add(run.len) else {
+                return false;
+            };
+            if run.len == 0 || run.class == BidiClass::Explicit || end > self.chars {
+                return false;
+            }
+            if let Some(prev) = prev {
+                let prev_end = prev.start + prev.len;
+                if run.start < prev_end || (run.start == prev_end && run.class == prev.class) {
+                    return false;
+                }
+            }
+            run_chars = run_chars.saturating_add(run.len);
+            prev = Some(run);
+        }
+        let accounted = run_chars.saturating_add(self.explicit_controls);
+        if (!self.runs_truncated && accounted != self.chars)
+            || (self.runs_truncated && accounted >= self.chars)
+        {
+            return false;
+        }
+        for finding in &self.findings {
+            if finding.char_index >= self.chars {
+                return false;
+            }
+            if finding.kind == FindingKind::MixedDirection
+                && (self.strong_l == 0 || (self.strong_r == 0 && self.strong_al == 0))
+            {
+                return false;
+            }
+        }
         self.worst_severity()
             .map(|s| s == Severity::Info)
             .unwrap_or(true)
@@ -836,17 +898,22 @@ pub fn wrap_isolate(text: &str) -> String {
 /// Counts-only summary for agent/audit surfaces: never echoes
 /// the analysed text.
 pub fn summary(report: &BidiReport) -> String {
+    // Cap forged counters to the producer domain
+    // (proof33): strong_r + strong_al overflowed on a
+    // forged report, and every count echoed past the
+    // caps analyze enforces.
+    let cap = |n: usize| n.min(MAX_ANALYZE_CHARS);
     format!(
         "bidi analysis: {} char(s), {} strong-L, {} strong-R/AL, {} explicit control(s) ({} override(s), {} isolate(s)), {} invisible(s), max depth {}, {} finding(s), worst {:?}, display-safe {}",
-        report.chars,
-        report.strong_l,
-        report.strong_r + report.strong_al,
-        report.explicit_controls,
-        report.overrides,
-        report.isolates,
-        report.invisibles,
-        report.max_depth,
-        report.findings.len(),
+        cap(report.chars),
+        cap(report.strong_l),
+        cap(report.strong_r.saturating_add(report.strong_al)),
+        cap(report.explicit_controls),
+        cap(report.overrides),
+        cap(report.isolates),
+        cap(report.invisibles),
+        report.max_depth.min(MAX_EMBEDDING_DEPTH),
+        report.findings.len().min(MAX_FINDINGS),
         report.worst_severity(),
         report.is_display_safe()
     )

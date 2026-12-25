@@ -830,7 +830,13 @@ pub fn wire_cost(
     if matches!(protocol, ImageProtocol::None) {
         return (0, 0);
     }
-    if display_w_px > MAX_IMAGE_DIM || display_h_px > MAX_IMAGE_DIM {
+    if display_w_px == 0
+        || display_h_px == 0
+        || display_w_px > MAX_IMAGE_DIM
+        || display_h_px > MAX_IMAGE_DIM
+    {
+        // Zero geometry is outside plan_image's domain
+        // (proof33), not a plausible finite estimate.
         return (u64::MAX, u64::MAX);
     }
     // Sixel cost is geometry-derived, so encoded_bytes is
@@ -873,16 +879,27 @@ pub fn wire_cost(
 /// Content-light summary (geometry and protocol; never the
 /// filename, which is program-controlled text).
 pub fn summary(plan: &ImagePlan) -> String {
+    // Cap forged fields to the producer domain
+    // (proof33), like sibling summaries: display axes
+    // at MAX_IMAGE_DIM, cells at the viewport cap,
+    // scale at 8192px over a 1px intrinsic, wire/chunks
+    // at the kitty base64 maximum for MAX_IMAGE_BYTES.
+    // A None protocol carries no wire cost at all.
+    let (wire_bytes, chunks) = if matches!(plan.protocol, ImageProtocol::None) {
+        (0, 0)
+    } else {
+        (plan.wire_bytes.min(22_544_408), plan.chunks.min(5_462))
+    };
     let mut out = format!(
         "image plan: {} {}x{}px in {}x{} cells at {} permille, ~{} wire byte(s) in {} chunk(s)",
         plan.protocol.name(),
-        plan.display_w_px,
-        plan.display_h_px,
-        plan.cols,
-        plan.rows,
-        plan.scale_permille,
-        plan.wire_bytes,
-        plan.chunks
+        plan.display_w_px.min(MAX_IMAGE_DIM),
+        plan.display_h_px.min(MAX_IMAGE_DIM),
+        plan.cols.min(MAX_VIEWPORT_CELLS),
+        plan.rows.min(MAX_VIEWPORT_CELLS),
+        plan.scale_permille.min(8_192_000),
+        wire_bytes,
+        chunks
     );
     // Forged warnings are not echoed: count only, like
     // every other summary surface (proof 17).

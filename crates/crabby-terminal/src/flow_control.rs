@@ -350,17 +350,24 @@ impl PacingPlan {
     /// planner's domain: forged totals must not mint a
     /// permille no plan could produce (proof26).
     pub fn coalescing_permille(&self) -> usize {
-        if self.frames.is_empty() {
-            return 0;
-        }
-        let events: usize = self
+        // Zero-event frames are forged (proof33):
+        // flush() refuses events==0, so they neither
+        // carry events nor dilute the denominator.
+        let frames: Vec<&Frame> = self
             .frames
             .iter()
             .take(MAX_EVENTS)
+            .filter(|f| f.events > 0)
+            .collect();
+        if frames.is_empty() {
+            return 0;
+        }
+        let events: usize = frames
+            .iter()
             .map(|f| f.events.min(MAX_EVENTS))
             .sum::<usize>()
             .min(MAX_EVENTS);
-        events.saturating_mul(1000) / self.frames.len().min(MAX_EVENTS).max(1)
+        events.saturating_mul(1000) / frames.len().max(1)
     }
 }
 
@@ -669,7 +676,9 @@ pub fn summary(plan: &PacingPlan) -> String {
     // Recompute from retained frames like sibling summaries:
     // forged pub totals are not reported as fact (proof26).
     let frames = &plan.frames[..plan.frames.len().min(MAX_EVENTS)];
-    let events: usize = frames
+    // Zero-event frames mint nothing (proof33).
+    let valid: Vec<&Frame> = frames.iter().filter(|f| f.events > 0).collect();
+    let events: usize = valid
         .iter()
         .map(|f| f.events.min(MAX_EVENTS))
         .sum::<usize>()
@@ -679,31 +688,34 @@ pub fn summary(plan: &PacingPlan) -> String {
     // one max-size event); capping at MAX_EVENT_BYTES
     // silently shaved bytes off honest plans (proof32).
     let frame_byte_cap = 2 * MAX_EVENT_BYTES - 1;
-    let bytes: usize = frames
+    let bytes: usize = valid
         .iter()
         .map(|f| f.bytes.min(frame_byte_cap))
         .fold(0usize, usize::saturating_add)
         .min(MAX_EVENTS.saturating_mul(frame_byte_cap));
-    let immediate = frames
+    let immediate = valid
         .iter()
         .filter(|f| f.reason == FlushReason::ImmediateEcho)
         .count();
     // Honest frame latency is bounded by the sanitized
     // max_latency_ms cap; a forged u64::MAX was echoed
     // as exact (proof32).
-    let worst = frames
+    let worst = valid
         .iter()
         .map(|f| f.max_latency_ms.min(10_000))
         .max()
         .unwrap_or(0);
-    let forged_frames = frames
-        .iter()
-        .any(|f| f.bytes > frame_byte_cap || f.events > MAX_EVENTS || f.max_latency_ms > 10_000);
+    let forged_frames = frames.iter().any(|f| {
+        f.events == 0
+            || f.bytes > frame_byte_cap
+            || f.events > MAX_EVENTS
+            || f.max_latency_ms > 10_000
+    });
     format!(
         "pacing plan: {} event(s), {} byte(s) -> {} frame(s) ({} immediate), worst latency {} ms, coalescing {} permille{}",
         events,
         bytes,
-        frames.len(),
+        valid.len(),
         immediate,
         worst,
         plan.coalescing_permille(),

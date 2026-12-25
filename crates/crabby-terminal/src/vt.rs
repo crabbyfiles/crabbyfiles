@@ -454,8 +454,17 @@ impl Sequence {
             SequenceKind::EscapeOther => {
                 fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
                     && fin != Some(b'y')
-                    && (classify_escape(inter, fin.unwrap_or(0)) == SequenceKind::EscapeOther
-                        && classify_csi(self.private_marker, &[], inter, fin.unwrap_or(0))
+                    && classify_csi(self.private_marker, &[], inter, fin.unwrap_or(0))
+                        == SequenceKind::EscapeOther
+                    // A private marker proves CSI, so the
+                    // ESC-charset reading of intermediates
+                    // like `*` cannot veto it (proof33:
+                    // `CSI ? * x` is EscapeOther, not the
+                    // Malformed the both-classifiers check
+                    // produced). Without a marker the record
+                    // is ambiguous and both must agree.
+                    && (self.private_marker.is_some()
+                        || classify_escape(inter, fin.unwrap_or(0))
                             == SequenceKind::EscapeOther)
             }
             SequenceKind::Query => {
@@ -1199,7 +1208,7 @@ pub(crate) fn classify_csi(
         (Some(b'?'), _, b'u') => return SequenceKind::Query,
         // Kitty keyboard push/set/pop (CSI >/= /< … u) is mode
         // state, not the benign edit plain CSI u is.
-        (Some(b'>' | b'=' | b'<'), _, b'u') => return SequenceKind::Mode,
+        (Some(b'>' | b'=' | b'<'), [], b'u') => return SequenceKind::Mode,
         // DECREQTPARM (CSI Ps x with no intermediate; the
         // $ x / * x forms below are rect fill / DECSACE).
         (_, [], b'x') => return SequenceKind::Query,
@@ -1234,22 +1243,31 @@ pub(crate) fn classify_csi(
             return SequenceKind::HostCommand;
         }
     }
-    match (intermediates, final_byte) {
-        // Rectangular area ops: DECFRA ($x), DECCRA ($v),
-        // DECERA ($z), DECSERA (${), DECRARA ($t).
-        ([b'$'], b'x' | b'v' | b'z' | b'{' | b't') => return SequenceKind::Edit,
-        // xterm stacks: XTPUSHSGR/XTPOPSGR (#{ / #}), colour
-        // stack push/pop (#p / #q). (#R report is Query above.)
-        ([b'#'], b'{' | b'}' | b'p' | b'q') => return SequenceKind::Mode,
-        // DECSCA protection ("q), DECSCL conformance ("p),
-        // DECSACE attribute extent (*x).
-        ([b'"'], b'q' | b'p') => return SequenceKind::Mode,
-        ([b'*'], b'x') => return SequenceKind::Mode,
-        // DECSCUSR cursor style (CSI Ps SP q), DECSTR soft
-        // reset (CSI ! p).
-        ([b' '], b'q') => return SequenceKind::Cursor,
-        ([b'!'], b'p') => return SequenceKind::EscapeOther,
-        _ => {}
+    // Intermediate forms are plain-CSI only too
+    // (proof33): the table ignored the private marker,
+    // so `CSI ? $ x` classified Benign Edit while
+    // risk()'s shape table called the honest record
+    // Malformed. Query/host tables above keep any
+    // marker (fail-closed); benign/stateful forms do
+    // not.
+    if private.is_none() {
+        match (intermediates, final_byte) {
+            // Rectangular area ops: DECFRA ($x), DECCRA ($v),
+            // DECERA ($z), DECSERA (${), DECRARA ($t).
+            ([b'$'], b'x' | b'v' | b'z' | b'{' | b't') => return SequenceKind::Edit,
+            // xterm stacks: XTPUSHSGR/XTPOPSGR (#{ / #}), colour
+            // stack push/pop (#p / #q). (#R report is Query above.)
+            ([b'#'], b'{' | b'}' | b'p' | b'q') => return SequenceKind::Mode,
+            // DECSCA protection ("q), DECSCL conformance ("p),
+            // DECSACE attribute extent (*x).
+            ([b'"'], b'q' | b'p') => return SequenceKind::Mode,
+            ([b'*'], b'x') => return SequenceKind::Mode,
+            // DECSCUSR cursor style (CSI Ps SP q), DECSTR soft
+            // reset (CSI ! p).
+            ([b' '], b'q') => return SequenceKind::Cursor,
+            ([b'!'], b'p') => return SequenceKind::EscapeOther,
+            _ => {}
+        }
     }
     // Final-byte table is for plain CSI only (proof23):
     // a private marker or intermediate makes it a

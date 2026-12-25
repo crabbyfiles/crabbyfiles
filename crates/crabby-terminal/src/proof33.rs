@@ -33,7 +33,6 @@ mod tests {
             b"\x1b[?#{",
             b"\x1b[?\"q",
             b"\x1b[?*x",
-            b"\x1b[>$u",
             b"\x1b[<$v",
             b"\x1b[=$t",
         ] {
@@ -52,6 +51,9 @@ mod tests {
             (b"\x1b[?5i", SequenceKind::HostCommand),
             (b"\x1b[?*z", SequenceKind::HostCommand),
             (b"\x1b[?u", SequenceKind::Query),
+            // DECRQTSR: the $u query form keeps any
+            // private marker (sensitive, fail-closed).
+            (b"\x1b[>$u", SequenceKind::Query),
         ] {
             let seq = scan(input).sequences.remove(0);
             assert_eq!(seq.kind, kind, "{input:?} {seq:?}");

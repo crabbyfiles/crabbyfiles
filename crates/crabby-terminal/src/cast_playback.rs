@@ -667,14 +667,18 @@ pub fn summary(plan: &PlaybackPlan) -> String {
         input_events,
         osc52,
         // proof21: osc52 is a lower bound past the audit
-        // budget; echo the unaudited count (capped like the
-        // other audit echoes) so it cannot read as a total.
-        plan.audit.osc52_unaudited_events.min(MAX_EVENTS),
-        plan.audit.chapters_dropped.min(MAX_EVENTS),
+        // budget; echo the unaudited count so it cannot
+        // read as a total. Audit counts are exact
+        // including excess events (proof31/32), so they
+        // honestly exceed MAX_EVENTS and are echoed
+        // uncapped (proof33): capping understated the
+        // audit the summary exists to report.
+        plan.audit.osc52_unaudited_events,
+        plan.audit.chapters_dropped,
         bad_resizes,
-        plan.audit.out_of_order.min(MAX_EVENTS),
-        plan.audit.over_duration.min(MAX_EVENTS),
-        plan.audit.dropped_events.min(MAX_EVENTS),
+        plan.audit.out_of_order,
+        plan.audit.over_duration,
+        plan.audit.dropped_events,
         plan.truncated
             || plan.audit.dropped_events > 0
             || plan.audit.osc52_unaudited_events > 0

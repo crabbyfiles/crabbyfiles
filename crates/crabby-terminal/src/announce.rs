@@ -195,8 +195,12 @@ impl Announcer {
         for idx in 0..self.queue.len() {
             if self.queue[idx].category == category
                 && self.queue[idx].text == text
-                && (0..COALESCE_WINDOW_MS as i128)
-                    .contains(&age_ms(now_ms, self.queue[idx].created_ms))
+                // Clock regression within the window
+                // still coalesces (proof33), like expiry
+                // and polite spacing already tolerate a
+                // stepped-back clock.
+                && age_ms(now_ms, self.queue[idx].created_ms).abs()
+                    < COALESCE_WINDOW_MS as i128
             {
                 // Queue position tracks last activity
                 // (proof32): refreshing the timestamp in
@@ -212,7 +216,7 @@ impl Announcer {
                 // announcement nor expires while active.
                 // `created_ms` thus reads as last-activity
                 // for a coalesced announcement.
-                pending.created_ms = now_ms;
+                pending.created_ms = pending.created_ms.max(now_ms);
                 // An assertive repeat upgrades politeness: the
                 // second bell matters more than the first.
                 if politeness > pending.politeness {
