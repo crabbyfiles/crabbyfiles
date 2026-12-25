@@ -84,6 +84,18 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Preview WAV/RIFF header parser sweep (2026-12-24)
+
+- [#1039](https://github.com/crabbyfiles/crabbyfiles/issues/1039): the
+  RIFF/WAVE chunk walker in `preview::wav_metadata` had no systematic
+  truncation or mutation coverage (`fuzz_preview_parsers_never_panic`
+  seeds JPEG/ID3/FLAC/PDF only). New tests in `fuzz_parsers.rs` build a
+  minimal valid WAV fixture, verify the happy path through both
+  `wav_metadata` and the `metadata_from_bytes` dispatch, sweep every
+  truncation prefix (plus 0xFF padding tails), and flip every header
+  byte to 0x00 and 0xFF; panics or hangs fail, `None`/`Some` both pass.
+  Tests only; no production behavior or dependency changes.
+
 ## Archive ZIP edge-filename round trips (2026-12-24)
 
 - [#1041](https://github.com/crabbyfiles/crabbyfiles/issues/1041): integration
