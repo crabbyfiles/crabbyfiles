@@ -6,6 +6,35 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 10:11 EST: correctness fixes
+
+- Core: trailing dots/spaces no longer hide a dangerous
+  extension in name identification — `invoice.pdf.exe.` and
+  `setup.MSI...` now identify as the executables Windows
+  would open, with the double-extension and macro warnings
+  intact; the displayed file name keeps its original
+  spelling.
+- Browser: a CSP host-source with an oversized or unusable
+  port (`script-src cdn.example:99999`, `[::1]:abc`) never
+  matches, instead of degrading to "unspecified port" and
+  silently widening the policy to the default port.
+- Mail: raw control characters (CR/LF/NUL/DEL/ESC and kin)
+  in a display-name phrase are refused on every surface, so
+  a header-injection-shaped name no longer parses as one
+  named mailbox; tab-separated, quoted, non-ASCII, and
+  encoded-word names stay literal data (#912, stays open).
+- Office: WEEKDAY return types 11-17 (week numbered 1-7
+  starting Monday through Sunday) now compute instead of
+  returning `#NUM!`, and serial 0 (1900-01-00, a Saturday)
+  wraps correctly in every return type.
+- Shell: the density preset label follows the actual size
+  sliders on every surface — text-size/radius steps, the
+  text-size choice, agent steppers, and single-slider resets
+  all recompute it, resetting the Density preference
+  restores the default sliders, and the row plus the
+  Explorer `appearance.density` mirror render the effective
+  preset from the sliders.
+
 ### Chief cycle 2026-12-25 09:41 EST: correctness fixes
 
 - Core: `.trashinfo` keys outside the `[Trash Info]` group no
