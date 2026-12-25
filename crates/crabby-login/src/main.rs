@@ -2589,7 +2589,7 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     // for a symlink after the check above is refused at open
     // instead of written through.
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true); // never clobber/hardlink-truncate existing file
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2597,7 +2597,7 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         let flags = 0o400000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let flags = 0x0100;
-        options.custom_flags(flags);
+        options.custom_flags(flags).mode(0o600);
     }
     use std::io::Write;
     let mut file = options

@@ -37,7 +37,7 @@ pub struct AgentPermissions {
 
 impl Default for AgentPermissions {
     fn default() -> Self {
-        Self { can_read: true }
+        Self { can_read: false } // deny by default
     }
 }
 
@@ -81,7 +81,7 @@ pub struct LoginSnapshot {
 }
 
 pub struct AgentApi {
-    pub permissions: AgentPermissions,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
 }
@@ -307,7 +307,7 @@ impl AgentApi {
         // The verb name is caller-controlled: sanitise and cap
         // it before it reaches the audit detail or the error,
         // never embed it raw.
-        let action_clean = shell::sanitize_display_text(action, 64);
+        let action_clean: &str = if known_read { action } else { "<unknown>" };
         let detail = if known_read {
             format!("refused: {action_clean} is a read verb; use its dedicated method")
         } else if confirmed {
@@ -317,7 +317,7 @@ impl AgentApi {
         } else {
             format!("refused: {action_clean} is never allowed for agents")
         };
-        self.log(now_unix, action, detail, false);
+        self.log(now_unix, action_clean, detail, false);
         Err(format!(
             "refused: the agent API cannot perform {action_clean}"
         ))
@@ -345,7 +345,7 @@ mod tests {
             "sample".into(),
             "sample".into(),
         );
-        let api = AgentApi::new(AgentPermissions::default());
+        let api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn no_login_or_power_action_and_attempts_are_audited() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let actions = api.actions();
         assert!(actions
             .iter()
@@ -420,7 +420,7 @@ mod shell_depth_tests {
     fn read_verbs_gated_and_mutations_always_refused() {
         let controller =
             GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let tree = api
             .accessibility_tree(
                 &controller,
@@ -471,7 +471,7 @@ mod shell_depth_tests {
 
     #[test]
     fn hostile_action_name_cannot_bloat_or_inject_audit() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let hostile = format!("evil\n\u{202e}{}", "x".repeat(100_000));
         let err = api.attempt_action(&hostile, true, 1_000).unwrap_err();
         assert!(err.chars().count() <= 128, "error bounded: {}", err.len());
@@ -487,7 +487,7 @@ mod shell_depth_tests {
 
     #[test]
     fn audit_trail_is_bounded_and_counted() {
-        let mut api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         for i in 0..(MAX_AUDIT_ENTRIES + 10) {
             let _ = api.attempt_login(i as i64);
         }
@@ -514,7 +514,7 @@ mod proof17_tests {
             other_sessions: 0,
             confirm_deadline_unix: Some(100),
         };
-        let api = AgentApi::new(AgentPermissions::default());
+        let api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -546,5 +546,20 @@ mod proof22_tests {
         let _ = api.attempt_login(1_000);
         assert!(api.audit().is_empty(), "audit readable without can_read");
         assert_eq!(api.audit_dropped(), 0);
+    }
+
+    #[test]
+    fn default_permissions_deny_read_and_unknown_verb_not_echoed() {
+        let mut api = AgentApi::new(AgentPermissions::default());
+        let err = api
+            .attempt_action("submit_credential hunter2", true, 1)
+            .unwrap_err();
+        assert!(!err.contains("hunter2"));
+        let api2 = AgentApi::new(AgentPermissions { can_read: true });
+        assert!(api2.audit().is_empty());
+        let mut api3 = AgentApi::new(AgentPermissions { can_read: true });
+        let _ = api3.attempt_action("submit_credential hunter2", true, 1);
+        assert!(!api3.audit()[0].detail.contains("hunter2"));
+        assert_eq!(api3.audit()[0].action, "<unknown>");
     }
 }

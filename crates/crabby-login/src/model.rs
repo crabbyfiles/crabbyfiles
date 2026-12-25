@@ -684,7 +684,7 @@ pub struct SecureEntry {
 impl SecureEntry {
     pub fn new() -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(128 * 4), // preallocated to max credential: no realloc leaving unwiped prefix
             chars: 0,
         }
     }
@@ -718,6 +718,7 @@ impl SecureEntry {
         let mut buf = [0u8; 4];
         self.bytes
             .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        buf = [0u8; 4];
         self.chars += 1;
         true
     }
@@ -1008,6 +1009,9 @@ impl GreeterController {
     /// Family-limits refusal for starting a greetd conversation
     /// for the selected user/session, if any.
     pub fn greetd_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        if self.current_lockout().remaining_secs(now_unix) > 0 {
+            return Some("locked out: too many failed attempts");
+        }
         if let Some(reason) = self.family_blocked_reason(now_unix) {
             return Some(reason);
         }
@@ -1251,7 +1255,7 @@ impl GreeterController {
         if self.family_session_launch_verdict(now_unix) == Some(GateVerdict::AppNotAllowed) {
             let reason = GateVerdict::AppNotAllowed
                 .reason()
-                .expect("app refusal has a reason");
+                .unwrap_or("app not allowed");
             self.entry_clear();
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
