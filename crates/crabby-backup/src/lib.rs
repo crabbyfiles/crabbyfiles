@@ -3696,9 +3696,10 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             continue;
         }
         let path = snapshot_dir.join("files").join(&f.rel_path);
-        if fs::symlink_metadata(&path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
+        if snapshot_files_ancestor_unsafe(snapshot_dir, &f.rel_path)
+            || fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
         {
             report.corrupt.push(f.rel_path.clone());
             continue;
@@ -3715,6 +3716,10 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     for dir in &manifest.empty_dirs {
         report.empty_dirs_checked += 1;
         let path = snapshot_dir.join("files").join(dir);
+        if snapshot_files_ancestor_unsafe(snapshot_dir, dir) {
+            report.corrupt.push(dir.clone());
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(md) if md.is_dir() && !md.file_type().is_symlink() => report.empty_dirs_ok += 1,
             // Present but a file/symlink where a directory belongs:
@@ -3729,6 +3734,10 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     for link in manifest.symlinks.iter().filter(|l| l.stored) {
         report.links_checked += 1;
         let path = snapshot_dir.join("files").join(&link.rel_path);
+        if snapshot_files_ancestor_unsafe(snapshot_dir, &link.rel_path) {
+            report.corrupt.push(link.rel_path.clone());
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(md) if md.file_type().is_symlink() => {
                 match fs::read_link(&path) {
@@ -3767,13 +3776,22 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
         .collect();
     let mut on_disk = Vec::new();
     let mut dirs_on_disk = Vec::new();
-    collect_snapshot_files(
-        &snapshot_dir.join("files"),
-        "",
-        &mut on_disk,
-        &mut dirs_on_disk,
-        &mut report,
+    // Never list through a symlinked files/ root: its target
+    // is outside the snapshot, and naming its contents as
+    // snapshot extras would vouch for foreign bytes.
+    let files_root_real = matches!(
+        fs::symlink_metadata(snapshot_dir.join("files")),
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink()
     );
+    if files_root_real {
+        collect_snapshot_files(
+            &snapshot_dir.join("files"),
+            "",
+            &mut on_disk,
+            &mut dirs_on_disk,
+            &mut report,
+        );
+    }
     on_disk.sort();
     report.extra = on_disk
         .into_iter()
@@ -4745,6 +4763,74 @@ fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool 
     false
 }
 
+/// True if `snapshot_dir/files` or any ancestor of `rel`
+/// below it exists but is not a real directory. Final-component
+/// checks alone follow a planted ancestor symlink out of the
+/// snapshot, so verify/restore/export would hash (and restore)
+/// foreign bytes that happen to match the manifest.
+pub(crate) fn snapshot_files_ancestor_unsafe(snapshot_dir: &Path, rel: &str) -> bool {
+    let mut cur = snapshot_dir.join("files");
+    let mut comps: Vec<&str> = rel.split('/').collect();
+    comps.pop();
+    let check = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(md) => !(md.is_dir() && !md.file_type().is_symlink()),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
+    if check(&cur) {
+        return true;
+    }
+    for comp in comps {
+        cur.push(comp);
+        if check(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recorded mtime as a `SystemTime`, or `None` when it cannot
+/// be represented. Manifest timestamps are attacker/corruption
+/// controlled u64s; `UNIX_EPOCH + Duration::from_secs(u64::MAX)`
+/// panics, so every conversion goes through here.
+fn recorded_time(modified_unix: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(std::time::Duration::from_secs(modified_unix))
+}
+
+/// Create the parent chain of a restore destination component
+/// by component below `target_root`, refusing any component
+/// that is not a real directory. Write-phase counterpart of
+/// the preflight symlink checks: `create_dir_all` would
+/// happily follow an ancestor swapped for a symlink after
+/// preflight and land bytes outside the target. The root
+/// itself is user-chosen and may be a symlink; it is created
+/// with `create_dir_all` when absent.
+fn ensure_restore_parent_dirs(target_root: &Path, destination: &Path) -> Result<()> {
+    let rel = destination.strip_prefix(target_root).map_err(|_| {
+        BackupError::Invalid(format!(
+            "restore refused: destination {} is not under target {}",
+            destination.display(),
+            target_root.display()
+        ))
+    })?;
+    if fs::symlink_metadata(target_root).is_err() {
+        fs::create_dir_all(target_root)?;
+    }
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = target_root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp);
+        ensure_real_dir(&cur)?;
+    }
+    Ok(())
+}
+
+/// Like [`ensure_restore_parent_dirs`] but including the final
+/// component (empty-dir / dir-metadata destinations).
+fn ensure_restore_dir(target_root: &Path, destination: &Path) -> Result<()> {
+    ensure_restore_parent_dirs(target_root, destination)?;
+    ensure_real_dir(destination)
+}
+
 /// Create a staging temp file in `dir` that no pre-planted
 /// entry can redirect: the name carries pid + a process-wide
 /// sequence and is opened `create_new`, so a symlink (or any
@@ -5084,7 +5170,13 @@ fn apply_restored_metadata(a: &RestoreAction) -> Result<()> {
     if a.modified_unix != 0 {
         let set = |path: &Path| -> io::Result<()> {
             let file = fs::OpenOptions::new().write(true).open(path)?;
-            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(a.modified_unix))
+            let when = recorded_time(a.modified_unix).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "recorded mtime is out of range",
+                )
+            })?;
+            file.set_modified(when)
         };
         if let Err(_e) = set(&a.destination) {
             // Read-only target (recorded mode may itself be
@@ -5140,7 +5232,13 @@ fn apply_restored_dir_metadata(a: &RestoreDirMetaAction) -> Result<()> {
         // even on a read-only directory; a write handle on a
         // directory is refused outright (EISDIR on Unix).
         let dir = fs::File::open(&a.destination)?;
-        dir.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(a.modified_unix))?;
+        let when = recorded_time(a.modified_unix).ok_or_else(|| {
+            BackupError::Invalid(format!(
+                "restore refused: recorded directory mtime for {:?} is out of range",
+                a.rel_path
+            ))
+        })?;
+        dir.set_modified(when)?;
     }
     if let Some(mode) = a.mode {
         #[cfg(unix)]
@@ -5407,6 +5505,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     a.rel_path
                 ));
             }
+            if snapshot_files_ancestor_unsafe(&plan.snapshot_dir, &a.rel_path) {
+                return invalid(format!(
+                    "restore refused: source {} passes through a symlink or non-directory inside the snapshot",
+                    a.source.display()
+                ));
+            }
             match fs::symlink_metadata(&a.source) {
                 Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
                 _ => {
@@ -5488,6 +5592,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     ))
                 }
             }
+        }
+        if a.modified_unix != 0 && recorded_time(a.modified_unix).is_none() {
+            return invalid(format!(
+                "restore refused: recorded mtime for {:?} is out of range; verify the snapshot",
+                a.rel_path
+            ));
         }
         if a.mode.is_some_and(|m| m > 0o7777) {
             return invalid(format!(
@@ -5817,6 +5927,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
         }
         for (i, d) in plan.dir_meta.iter().enumerate() {
             check_rel_path(&d.rel_path)?;
+            if d.modified_unix != 0 && recorded_time(d.modified_unix).is_none() {
+                return invalid(format!(
+                    "restore refused: recorded directory mtime for {:?} is out of range; verify the snapshot",
+                    d.rel_path
+                ));
+            }
             if d.mode.is_some_and(|m| m > 0o7777) {
                 return invalid(format!(
                     "restore refused: recorded dir mode for {:?} exceeds 07777",
@@ -5895,7 +6011,17 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     for d in &plan.empty_dirs {
         match d.kind {
             RestoreDirActionKind::Create => {
-                fs::create_dir_all(&d.destination)?;
+                // Re-validate at write time: preflight proved
+                // absence, so anything now present (real dir
+                // included) appeared since and is a re-plan,
+                // and no ancestor may have become a symlink.
+                if fs::symlink_metadata(&d.destination).is_ok() {
+                    return invalid(format!(
+                        "restore refused: {} appeared since planning; re-plan",
+                        d.destination.display()
+                    ));
+                }
+                ensure_restore_dir(&plan.target_root, &d.destination)?;
                 report.empty_dirs_created += 1;
             }
             RestoreDirActionKind::Skip => report.empty_dirs_skipped += 1,
@@ -5906,6 +6032,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
         match a.kind {
             RestoreActionKind::Skip => report.skipped += 1,
             RestoreActionKind::Metadata => {
+                if restore_path_has_symlink(&plan.target_root, &a.destination) {
+                    return invalid(format!(
+                        "restore refused: {} is or passes through a symlink; re-plan",
+                        a.destination.display()
+                    ));
+                }
                 // An identical-but-separate secondary re-links
                 // to its primary here (planned as metadata-only:
                 // the bytes already match). Unavailable (no
@@ -5919,8 +6051,34 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             }
             RestoreActionKind::Fail => unreachable!("checked above"),
             kind => {
-                if let Some(parent) = a.destination.parent() {
-                    fs::create_dir_all(parent)?;
+                ensure_restore_parent_dirs(&plan.target_root, &a.destination)?;
+                // No-clobber / no-follow recheck immediately
+                // before landing: a destination that appeared
+                // (Copy/Rename), vanished or became a symlink
+                // or directory (Overwrite) since preflight is
+                // a re-plan, never silently replaced, chmodded
+                // through, or written through.
+                match kind {
+                    RestoreActionKind::Copy | RestoreActionKind::Rename
+                        if fs::symlink_metadata(&a.destination).is_ok() =>
+                    {
+                        return invalid(format!(
+                            "restore refused: {} appeared since planning; re-plan",
+                            a.destination.display()
+                        ));
+                    }
+                    RestoreActionKind::Overwrite
+                        if !matches!(
+                            fs::symlink_metadata(&a.destination),
+                            Ok(md) if md.is_file() && !md.file_type().is_symlink()
+                        ) =>
+                    {
+                        return invalid(format!(
+                            "restore refused: {} changed since planning; re-plan",
+                            a.destination.display()
+                        ));
+                    }
+                    _ => {}
                 }
                 if kind == RestoreActionKind::Overwrite {
                     // A previous restore may have left the target
@@ -5985,10 +6143,30 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             RestoreLinkActionKind::Skip => report.links_skipped += 1,
             RestoreLinkActionKind::Fail => unreachable!("checked above"),
             kind => {
-                if let Some(parent) = l.destination.parent() {
-                    fs::create_dir_all(parent)?;
+                ensure_restore_parent_dirs(&plan.target_root, &l.destination)?;
+                if matches!(
+                    kind,
+                    RestoreLinkActionKind::Create | RestoreLinkActionKind::Rename
+                ) && fs::symlink_metadata(&l.destination).is_ok()
+                {
+                    return invalid(format!(
+                        "restore refused: {} appeared since planning; re-plan",
+                        l.destination.display()
+                    ));
                 }
                 if kind == RestoreLinkActionKind::Replace {
+                    // Recheck: only a symlink may be removed; a
+                    // regular file swapped in since preflight
+                    // must never be deleted to make room.
+                    if !matches!(
+                        fs::symlink_metadata(&l.destination),
+                        Ok(md) if md.file_type().is_symlink()
+                    ) {
+                        return invalid(format!(
+                            "restore refused: {} changed since planning; re-plan",
+                            l.destination.display()
+                        ));
+                    }
                     // Preflight proved this is a different
                     // symlink; removing it cannot touch its
                     // target. If creation then fails, the error
@@ -6024,7 +6202,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             RestoreDirMetaKind::Skip => report.dir_metadata_skipped += 1,
             RestoreDirMetaKind::Fail => unreachable!("checked above"),
             RestoreDirMetaKind::Apply => {
-                fs::create_dir_all(&d.destination)?;
+                ensure_restore_dir(&plan.target_root, &d.destination)?;
                 // Re-check after creation: preflight proved no
                 // symlink/file blocked the path, and create_dir_all
                 // on an existing real directory is a no-op — but
@@ -12881,5 +13059,126 @@ mod proof113_tests {
                 "{c:?} notification rules"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod restore_hardening_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-backup-hardening-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn legacy_manifest(mtime: u64) -> SnapshotManifest {
+        SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: snapshot_id_for(1_700_000_000),
+            job_id: "docs".into(),
+            job_name: "Docs".into(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            dirs: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-docs/sub/a.txt".into(),
+                size: 5,
+                modified_unix: mtime,
+                sha256_hex: hex(&foundation::crypto::sha256(b"alpha")),
+                chunks: vec![],
+                mode: None,
+                hardlink_of: None,
+            }],
+        }
+    }
+
+    fn legacy_snapshot(tmp: &TempDir, mtime: u64) -> PathBuf {
+        let snap = tmp.path().join("snap");
+        fs::create_dir_all(snap.join("files/0-docs/sub")).unwrap();
+        fs::write(snap.join("files/0-docs/sub/a.txt"), b"alpha").unwrap();
+        fs::write(snap.join(MANIFEST_NAME), legacy_manifest(mtime).to_text()).unwrap();
+        snap
+    }
+
+    #[test]
+    fn absurd_recorded_mtime_refuses_in_preflight_without_panic_or_writes() {
+        let tmp = TempDir::new("mtime");
+        let snap = legacy_snapshot(&tmp, u64::MAX);
+        // Parses (a u64 is a u64) but cannot be applied:
+        // execute must refuse before landing anything, not
+        // panic in SystemTime addition after the copy.
+        let target = tmp.path().join("target");
+        let plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        let err = execute_restore(&plan).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
+        assert!(!target.join("0-docs/sub/a.txt").exists());
+        assert!(recorded_time(u64::MAX).is_none());
+        assert!(recorded_time(1_700_000_000).is_some());
+    }
+
+    #[test]
+    fn snapshot_ancestor_symlink_is_corrupt_and_restore_refuses() {
+        let tmp = TempDir::new("ancestor");
+        let snap = legacy_snapshot(&tmp, 1_700_000_000);
+        // Replace files/0-docs/sub with a symlink to a foreign
+        // directory holding hash-matching bytes: final-component
+        // checks alone would verify and restore foreign content.
+        let foreign = tmp.path().join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("a.txt"), b"alpha").unwrap();
+        fs::remove_dir_all(snap.join("files/0-docs/sub")).unwrap();
+        std::os::unix::fs::symlink(&foreign, snap.join("files/0-docs/sub")).unwrap();
+        let verify = verify_snapshot(&snap).unwrap();
+        assert!(!verify.is_healthy(), "{}", verify.summary());
+        assert!(verify.corrupt.contains(&"0-docs/sub/a.txt".to_string()));
+        let target = tmp.path().join("target");
+        let plan = plan_restore(&snap, &target, ConflictPolicy::Overwrite).unwrap();
+        assert!(execute_restore(&plan).is_err());
+        assert!(!target.join("0-docs/sub/a.txt").exists());
+    }
+
+    #[test]
+    fn write_phase_parent_symlink_swap_refuses() {
+        // ensure_restore_parent_dirs is the write-phase guard
+        // behind every landing: a parent component that is a
+        // symlink (swapped after preflight) refuses instead of
+        // create_dir_all following it outside the target.
+        let tmp = TempDir::new("swap");
+        let target = tmp.path().join("target");
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(target.join("0-docs")).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, target.join("0-docs/sub")).unwrap();
+        let dest = target.join("0-docs/sub/a.txt");
+        assert!(ensure_restore_parent_dirs(&target, &dest).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        // Real parents still create fine, root included.
+        let fresh = tmp.path().join("fresh/nested");
+        ensure_restore_parent_dirs(&fresh, &fresh.join("x/y.txt")).unwrap();
+        assert!(fresh.join("x").is_dir());
     }
 }

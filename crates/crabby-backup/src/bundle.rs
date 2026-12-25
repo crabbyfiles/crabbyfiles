@@ -69,7 +69,7 @@ use crate::signing::{
 use crate::{
     check_case_collisions, check_rel_path, create_symlink, create_unique_temp, ensure_real_dir,
     ensure_rel_dirs, hex, invalid, is_sha256_hex, read_manifest_text, remove_partial_dir,
-    BackupError, Result, SnapshotManifest, MANIFEST_NAME,
+    snapshot_files_ancestor_unsafe, BackupError, Result, SnapshotManifest, MANIFEST_NAME,
 };
 
 pub const BUNDLE_MAGIC: &[u8] = b"CRABBY-BUNDLE 1\n";
@@ -278,6 +278,12 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
         }
         for f in &legacy {
             let path = snapshot_dir.join("files").join(&f.rel_path);
+            if snapshot_files_ancestor_unsafe(snapshot_dir, &f.rel_path) {
+                return invalid(format!(
+                    "legacy file {} passes through a symlink or non-directory inside the snapshot; bundle not written",
+                    f.rel_path
+                ));
+            }
             match fs::symlink_metadata(&path) {
                 Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
                 _ => {
