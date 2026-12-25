@@ -1367,6 +1367,11 @@ fn yaml_lines(text: &str) -> Res<Vec<YLine>> {
             return Err(err("too many lines"));
         }
     }
+    // The piece after a final newline is a phantom line,
+    // not a blank content line (proof33).
+    if text.ends_with('\n') && lines.len() > 1 {
+        lines.pop();
+    }
     Ok(lines)
 }
 
@@ -1375,7 +1380,8 @@ fn yaml_documents(text: &str) -> Vec<String> {
     let mut docs: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut started = false;
-    for line in text.split('\n') {
+    for piece in text.split_inclusive('\n') {
+        let line = piece.strip_suffix('\n').unwrap_or(piece);
         let t = line.trim_end();
         if t == "---" || t.starts_with("--- ") {
             if started || !cur.trim().is_empty() {
@@ -1390,8 +1396,11 @@ fn yaml_documents(text: &str) -> Vec<String> {
             docs.push(std::mem::take(&mut cur));
             started = false;
         } else {
-            cur.push_str(line);
-            cur.push('\n');
+            // Keep the piece verbatim: re-adding '\n' per
+            // split piece invented a trailing blank line at
+            // EOF, which keep-chomping then counted twice
+            // over (proof33).
+            cur.push_str(piece);
         }
     }
     if started || !cur.trim().is_empty() || docs.is_empty() {

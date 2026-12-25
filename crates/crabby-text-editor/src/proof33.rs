@@ -70,7 +70,10 @@ mod tests {
         let value = crate::leap18::parse_yaml("a: |+\n  x\n").unwrap();
         assert_eq!(
             value,
-            JsonValue::Object(vec![("a".to_string(), JsonValue::String("x\n".to_string()))])
+            JsonValue::Object(vec![(
+                "a".to_string(),
+                JsonValue::String("x\n".to_string())
+            )])
         );
         let value = crate::leap18::parse_yaml("a: |+\n  x\n\n\n").unwrap();
         assert_eq!(
@@ -149,18 +152,14 @@ mod tests {
         // with has/have but not I/you, so "I has" and
         // "you has" passed clean.
         for text in ["I has a cat.", "You has a cat."] {
-            let report = crate::grammar::check_grammar(
-                text,
-                &crate::grammar::GrammarOptions::default(),
-            );
+            let report =
+                crate::grammar::check_grammar(text, &crate::grammar::GrammarOptions::default());
             assert_eq!(report.findings.len(), 1, "{text}: {report:?}");
         }
         // Guard: the correct forms stay clean.
         for text in ["I have a cat.", "You have a cat.", "She has a cat."] {
-            let report = crate::grammar::check_grammar(
-                text,
-                &crate::grammar::GrammarOptions::default(),
-            );
+            let report =
+                crate::grammar::check_grammar(text, &crate::grammar::GrammarOptions::default());
             assert!(report.findings.is_empty(), "{text}: {report:?}");
         }
     }
@@ -182,8 +181,7 @@ mod tests {
         // The Leap-21 splitter has the same abbreviation
         // table copy and the same dotted-abbreviation hole;
         // entry points must agree.
-        let sentences =
-            crate::leap21::split_sentences21("U.S.A. is big. Canada too.").unwrap();
+        let sentences = crate::leap21::split_sentences21("U.S.A. is big. Canada too.").unwrap();
         assert_eq!(sentences.len(), 2, "{sentences:?}");
         assert_eq!(sentences[0].text, "U.S.A. is big.");
     }
@@ -194,9 +192,8 @@ mod tests {
         // on the severity word; that line was unparsed, so
         // the commonest Rust diagnostic never reached the
         // problems list.
-        let report = crate::quickfix::parse_output(
-            "src/main.rs:10:5: error[E0308]: mismatched types",
-        );
+        let report =
+            crate::quickfix::parse_output("src/main.rs:10:5: error[E0308]: mismatched types");
         assert_eq!(report.items.len(), 1, "{report:?}");
         assert_eq!(report.items[0].path, "src/main.rs");
         assert_eq!(report.items[0].line, 9);
@@ -249,10 +246,7 @@ mod tests {
             .collect();
         assert_eq!(
             messages,
-            vec![
-                "row has 1 cells, expected 2",
-                "row has 3 cells, expected 2"
-            ],
+            vec!["row has 1 cells, expected 2", "row has 3 cells, expected 2"],
             "{:?}",
             table.diagnostics
         );
@@ -266,10 +260,7 @@ mod tests {
         // CSS has no line comment; toggle-comment wrote
         // `//` into stylesheets, which is not a comment
         // there and breaks the rule that follows.
-        let mut d = Document::from_path(
-            PathBuf::from("t.css"),
-            "a { color: red; }\n".to_string(),
-        );
+        let mut d = Document::from_path(PathBuf::from("t.css"), "a { color: red; }\n".to_string());
         d.anchor = 0;
         d.cursor = d.text.len();
         assert!(!d.toggle_comment());

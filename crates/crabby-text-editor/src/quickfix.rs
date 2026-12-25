@@ -937,12 +937,21 @@ fn parse_severity_prefix(s: &str) -> Option<(Severity, Option<String>, &str)> {
         }
         None
     }
+    // rustc short form: `error[E0308]: message` — the code
+    // rides on the severity word (proof33).
+    let (first, bracket_code) = match first.split_once('[') {
+        Some((word, rest)) => match rest.strip_suffix(']') {
+            Some(code) if !code.is_empty() => (word, Some(code)),
+            _ => (first, None),
+        },
+        None => (first, None),
+    };
     let second = words.next();
     let (severity, code) = match (first, second) {
         (a, Some(b)) if a.eq_ignore_ascii_case("fatal") && b.eq_ignore_ascii_case("error") => {
             (Severity::Error, words.next())
         }
-        (a, b) => (severity_of(a)?, b),
+        (a, b) => (severity_of(a)?, bracket_code.or(b)),
     };
     if words.next().is_some() {
         return None;

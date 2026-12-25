@@ -350,11 +350,16 @@ fn modal_width(rows: &[Vec<String>]) -> usize {
             None => counts.push((row.len(), 1)),
         }
     }
-    counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        .map(|(w, _)| w)
-        .unwrap_or(0)
+    // Ties go to the earliest-seen width (the header row
+    // defines the shape), not the smallest: widths 2/1/3
+    // flagged the header itself as ragged (proof33).
+    let mut best: Option<(usize, usize)> = None;
+    for (width, count) in counts {
+        if best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((width, count));
+        }
+    }
+    best.map(|(w, _)| w).unwrap_or(0)
 }
 
 /// Guess the delimiter among comma/tab/semicolon/pipe by

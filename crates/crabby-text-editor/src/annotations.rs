@@ -342,8 +342,16 @@ fn earliest_comment_opener_end(line: &str) -> usize {
         }
     }
     let bytes = line.as_bytes();
+    let first_non_ws = bytes.iter().position(|b| !b.is_ascii_whitespace());
     for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, b'#' | b';' | b'%' | b'"') && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        // `"` opens a Vimscript comment only as the first
+        // non-whitespace on the line; after code it is a
+        // string quote, and markers inside strings are not
+        // comment tasks (proof33).
+        let quote_opens = b != b'"' || first_non_ws == Some(i);
+        if matches!(b, b'#' | b';' | b'%' | b'"')
+            && quote_opens
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
         {
             best = best.min(i + 1);
             break;

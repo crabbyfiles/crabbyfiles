@@ -1841,7 +1841,8 @@ pub struct Sentence21 {
 
 const SENTENCE_ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "fig", "no",
-    "vol", "pp", "approx", "dept", "est", "inc", "ltd", "co", "u.s", "u.k", "a.m", "p.m",
+    "vol", "pp", "approx", "dept", "est", "inc", "ltd", "co", "u.s", "u.s.a", "u.k", "a.m", "p.m",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
 ];
 
 /// Split prose into sentences. Handles abbreviations (`Dr.`,
@@ -1917,7 +1918,14 @@ pub fn split_sentences21(text: &str) -> Res<Vec<Sentence21>> {
                     rev.iter().rev().collect()
                 };
                 let word = word.trim_end_matches('.');
+                // Dotted initials/abbreviations (`U.S.A`)
+                // are not sentence stops (proof33).
+                let dotted = word.contains('.')
+                    && word.split('.').all(|part| {
+                        part.chars().count() == 1 && part.chars().all(|c| c.is_alphabetic())
+                    });
                 if SENTENCE_ABBREVIATIONS.contains(&word)
+                    || dotted
                     || (word.chars().count() == 1 && word.chars().all(|c| c.is_alphabetic()))
                 {
                     i += 1;
