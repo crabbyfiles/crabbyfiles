@@ -833,7 +833,7 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             | "CALADRURI" | "CALURI" | "XML" | "EXPERTISE" | "HOBBY" | "INTEREST"
             | "ORG-DIRECTORY" | "CONTACT-URI" | "PRONOUNS" | "SOCIALPROFILE" | "CREATED"
             | "GRAMGENDER" | "BIRTHPLACE" | "DEATHDATE" | "DEATHPLACE" | "LANGUAGE" | "CLASS"
-            | "MAILER" | "SORT-STRING" | "LABEL" | "PROFILE" => {
+            | "MAILER" | "SORT-STRING" | "LABEL" | "PROFILE" | "NAME" | "AGENT" | "DIRECTORY" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1527,6 +1527,10 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("CALENDAR-ADDRESS;")
                     || upper.starts_with("CREATED:")
                     || upper.starts_with("CREATED;")
+                    || upper.starts_with("SEQUENCE:")
+                    || upper.starts_with("SEQUENCE;")
+                    || upper.starts_with("DTSTAMP:")
+                    || upper.starts_with("DTSTAMP;")
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).
@@ -1677,7 +1681,7 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             | "RELATED-TO" | "PERCENT-COMPLETE" | "CONTACT" | "REQUEST-STATUS" | "COLOR"
             | "IMAGE" | "CONFERENCE" | "STYLED-DESCRIPTION" | "STRUCTURED-DATA"
             | "ACKNOWLEDGED" | "PROXIMITY" | "PARTICIPANT" | "LOCATION-TYPE"
-            | "VIRTUAL-LOCATION" | "LINK" | "REFID" => {
+            | "VIRTUAL-LOCATION" | "LINK" | "REFID" | "REFRESH-INTERVAL" | "SOURCE" | "NAME" => {
                 // A TZID parameter naming a zone the
                 // model does not carry on the date-valued
                 // unmodelled properties is a second,

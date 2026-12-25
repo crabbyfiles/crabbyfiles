@@ -3291,6 +3291,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "if it prompts",
         "date-of-birth",
         "date_of_birth",
+        // Round-34 glued labels with no
+        // space-separated marker substring.
+        "place-of-birth",
+        "place_of_birth",
+        "city-of-birth",
+        "city_of_birth",
+        "sign_in_code",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -4090,7 +4097,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
-            if matches!(word(i), "type" | "enter" | "use")
+            if matches!(word(i), "type" | "enter" | "use" | "tap")
                 && word(i + 1) == "the"
                 && matches!(word(i + 2), "pin" | "passcode" | "code")
                 && value_ok(i + 3)
@@ -4122,9 +4129,58 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 && word(i + 2) == "if"
                 && word(i + 3) == "it"
                 && matches!(word(i + 4), "asks" | "prompts")
-                && word(i + 5) == "you"
-                && (i + 6 == tokens.len()
-                    || (word(i + 6) == "for" && word(i + 7) == "it" && i + 8 == tokens.len()))
+                && ((word(i + 5) == "you"
+                    && (i + 6 == tokens.len()
+                        || (word(i + 6) == "for"
+                            && word(i + 7) == "it"
+                            && i + 8 == tokens.len())))
+                    // Round-34: `enter X if it asks for
+                    // it` / `use X if it asks`, no `you`.
+                    || i + 5 == tokens.len()
+                    || (word(i + 5) == "for" && word(i + 6) == "it" && i + 7 == tokens.len()))
+            {
+                return true;
+            }
+            // Round-34 verb forms: `unlock (it) by
+            // tapping the pin/passcode/code X` and
+            // `log/sign in by tapping the code X` (no
+            // `in` after tapping), `password to tap (in)
+            // is X`. Same value guard, so status values
+            // and `tapping the pin carefully` stay
+            // visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && word(i + 2) == "tapping"
+                    && word(i + 3) == "the"
+                    && matches!(word(i + 4), "pin" | "passcode" | "code")
+                    && value_ok(i + 5)
+                    && i + 6 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && word(i + 3) == "tapping"
+                        && word(i + 4) == "the"
+                        && matches!(word(i + 5), "pin" | "passcode" | "code")
+                        && value_ok(i + 6)
+                        && i + 7 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && word(i + 3) == "tapping"
+                && word(i + 4) == "the"
+                && matches!(word(i + 5), "pin" | "passcode" | "code")
+                && value_ok(i + 6)
+                && i + 7 == tokens.len()
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase" | "pin")
+                && word(i + 1) == "to"
+                && word(i + 2) == "tap"
+                && ((word(i + 3) == "is" && value_ok(i + 4))
+                    || (word(i + 3) == "in" && word(i + 4) == "is" && value_ok(i + 5)))
             {
                 return true;
             }
@@ -4740,6 +4796,17 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "date_of_birth"
                         | "two-factor-secret"
                         | "two_factor_secret"
+                        // Round-34 glued labels, same
+                        // value kind as their
+                        // space-separated forms.
+                        | "place-of-birth"
+                        | "place_of_birth"
+                        | "city-of-birth"
+                        | "city_of_birth"
+                        | "access-key-id"
+                        | "access_key_id"
+                        | "sign-in-code"
+                        | "sign_in_code"
                 ) =>
                 {
                     Some((1, 0))
