@@ -478,10 +478,19 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
+    // Lowercase hex is the same escape (`%7c` for `|`):
+    // esc() escapes a literal `%` to `%25`, so a literal
+    // `%7c` in a value arrives as `%257c` and the lowercase
+    // forms cannot be mistaken for data. They decode
+    // before `%25`, exactly like the uppercase forms, and
+    // `%0d`/`%0a` land on the same refused control chars.
     s.replace("%09", "\t")
         .replace("%0D", "\r")
+        .replace("%0d", "\r")
         .replace("%0A", "\n")
+        .replace("%0a", "\n")
         .replace("%7C", "|")
+        .replace("%7c", "|")
         .replace("%25", "%")
 }
 
@@ -1065,6 +1074,69 @@ mod tests {
         assert_eq!(tree.get("system.version"), None);
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(skipped, 7);
+    }
+
+    #[test]
+    fn chief1911_lowercase_percent_escape_hex_round_trip() {
+        // Case tolerance (#1143) folded the kind prefix and
+        // bool payload, but the percent-escapes esc() emits
+        // are still decoded uppercase-only: a hand editor or
+        // other tool writing the same escape in lowercase
+        // hex (`%7c` for `|`) imported as the literal text
+        // `%7c` at skipped == 0 — a silently wrong value.
+        // Lowercase forms are unambiguous framing: esc()
+        // escapes a literal `%` to `%25`, so a literal `%7c`
+        // in a value exports as `%257c` and stays distinct.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.note=str:a%7cb%09c\n\
+             ui.recent=list:x%7cy|z\n\
+             ui.literal=str:%257c\n\
+             ui.mixed=str:p%7Cq%7cr",
+        )
+        .unwrap();
+        assert_eq!(skipped, 0, "lowercase-escape lines counted corrupt");
+        assert_eq!(
+            tree.get("ui.note"),
+            Some(&ConfigValue::Str("a|b\tc".into()))
+        );
+        assert_eq!(
+            tree.get("ui.recent"),
+            Some(&ConfigValue::List(vec!["x|y".into(), "z".into()]))
+        );
+        assert_eq!(
+            tree.get("ui.literal"),
+            Some(&ConfigValue::Str("%7c".into())),
+            "escaped percent must stay literal text"
+        );
+        assert_eq!(
+            tree.get("ui.mixed"),
+            Some(&ConfigValue::Str("p|q|r".into()))
+        );
+        // Lowercase tolerance must not become a bypass:
+        // `%0d`/`%0a` decode to the same refused control
+        // chars as `%0D`/`%0A` (counted, no fabricated key),
+        // a lowercase-escape duplicate still counts (first
+        // wins), and protected/reserved lines still refuse.
+        let (tree, skipped) = ConfigTree::import(
+            "ui.note=str:a%7cb\n\
+             ui.note=str:c%7cd\n\
+             ui.cr=str:a%0dui.glass=bool:true\n\
+             ui.lf=str:a%0ab\n\
+             system.version=str:a%7cb\n\
+             config_editor.show_protected.x=str:a%7cb",
+        )
+        .unwrap();
+        assert_eq!(
+            tree.get("ui.note"),
+            Some(&ConfigValue::Str("a|b".into())),
+            "lowercase-escape duplicate overrode the first value"
+        );
+        assert_eq!(tree.get("ui.cr"), None);
+        assert_eq!(tree.get("ui.glass"), None, "escaped CR fabricated a key");
+        assert_eq!(tree.get("ui.lf"), None);
+        assert_eq!(tree.get("system.version"), None);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(skipped, 5);
     }
 
     #[test]
