@@ -846,49 +846,81 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         loop {
             s = s.trim_end_matches([' ', '\t']);
             if s.ends_with(']') {
-                let mut depth = 0i32;
-                let mut in_quotes = false;
-                let mut escaped = false;
-                let mut group_open = None;
-                let mut last_group = None;
-                for (i, ch) in s.char_indices() {
-                    if in_quotes {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            in_quotes = false;
-                        }
-                        continue;
-                    }
-                    match ch {
-                        '"' if depth == 0 => in_quotes = true,
-                        '[' => {
-                            if depth == 0 {
-                                group_open = Some(i);
+                // A bracket inside quoted, escaped, or
+                // parenthesised tag content (`[Ops "x]y"]`,
+                // `[Ops \] Team]`, `[Ops (x]y)]`) is tag data
+                // under that reading, while an unbalanced
+                // quote in a tag (`[Ops "x]`) only balances
+                // if quotes there are plain tag data. Try
+                // each reading; any one balancing exactly at
+                // the end strips. This only judges
+                // completeness: the entry itself keeps its
+                // closed reading either way, so a permissive
+                // reading can recover neighbours but can
+                // never make a refused entry parse.
+                let mut strip_to = None;
+                'readings: for quote_aware in [false, true] {
+                    for paren_aware in [false, true] {
+                        for escape_aware in [false, true] {
+                            let mut depth = 0i32;
+                            let mut paren_depth = 0i32;
+                            let mut in_quotes = false;
+                            let mut escaped = false;
+                            let mut group_open = None;
+                            let mut last_group = None;
+                            for (i, ch) in s.char_indices() {
+                                if in_quotes {
+                                    if escaped {
+                                        escaped = false;
+                                    } else if ch == '\\' {
+                                        escaped = true;
+                                    } else if ch == '"' {
+                                        in_quotes = false;
+                                    }
+                                    continue;
+                                }
+                                if escaped {
+                                    escaped = false;
+                                    continue;
+                                }
+                                match ch {
+                                    '\\' if escape_aware && depth > 0 => escaped = true,
+                                    '"' if depth == 0 || quote_aware => in_quotes = true,
+                                    '(' if paren_aware && depth > 0 => paren_depth += 1,
+                                    ')' if paren_aware && paren_depth > 0 => paren_depth -= 1,
+                                    '[' if paren_depth == 0 => {
+                                        if depth == 0 {
+                                            group_open = Some(i);
+                                        }
+                                        depth += 1;
+                                    }
+                                    ']' if depth > 0 && paren_depth == 0 => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            if let Some(open) = group_open.take() {
+                                                last_group = Some((open, i));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
-                            depth += 1;
-                        }
-                        ']' if depth > 0 => {
-                            depth -= 1;
-                            if depth == 0 {
-                                if let Some(open) = group_open.take() {
-                                    last_group = Some((open, i));
+                            // A bracket group directly after
+                            // '@' is a domain literal, part of
+                            // the mailbox itself, never
+                            // trailing material.
+                            if let Some((open, close)) = last_group {
+                                if close == s.len() - 1 && !s[..open].ends_with('@') {
+                                    strip_to = Some(open);
+                                    break 'readings;
                                 }
                             }
                         }
-                        _ => {}
                     }
                 }
-                match last_group {
-                    // A bracket group directly after '@' is a
-                    // domain literal, part of the mailbox
-                    // itself, never trailing material.
-                    Some((open, close)) if close == s.len() - 1 && !s[..open].ends_with('@') => {
-                        s = &s[..open]
-                    }
-                    _ => break,
+                match strip_to {
+                    Some(open) => s = &s[..open],
+                    None => break,
                 }
             } else if s.ends_with('"') {
                 let mut depth = 0i32;
@@ -940,11 +972,36 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             return true;
         }
         let stripped = strip_trailing_constructs(cur);
-        Address::parse(stripped).is_some()
+        if Address::parse(stripped).is_some()
             || stripped
                 .split([' ', '\t'])
                 .rfind(|token| !token.is_empty())
                 .is_some_and(is_valid_email)
+        {
+            return true;
+        }
+        // A bracket inside quoted tag content closes the
+        // tag early in the scanner (`[Ops "x]y"]`: the ']'
+        // pops the tag, so the closing '"' then opens a
+        // quoted string), so the construct that never
+        // closes can start before the trailing material
+        // does. Completeness still holds if cutting at a
+        // trailing '[' or '"' leaves a complete entry and
+        // the cut material carries no separator or angle
+        // bracket that would make it another entry. As
+        // above, this only records a resync point: the
+        // entry itself keeps its closed reading.
+        cur.char_indices()
+            .filter(|(_, ch)| *ch == '[' || *ch == '"')
+            .any(|(i, _)| {
+                let (prefix, suffix) = cur.split_at(i);
+                !suffix.contains([',', ';', '<', '>'])
+                    && (Address::parse(prefix).is_some()
+                        || prefix
+                            .split([' ', '\t'])
+                            .rfind(|token| !token.is_empty())
+                            .is_some_and(is_valid_email))
+            })
     }
     for ch in raw.chars() {
         if let Some((_, _, _, tail)) = &mut resync {
