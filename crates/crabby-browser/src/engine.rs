@@ -18251,21 +18251,53 @@ pub fn decode_chunked(data: &[u8]) -> FetchResult<Vec<u8>> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| FetchError::Io("truncated chunk header".into()))?;
-        let line = String::from_utf8_lossy(&data[pos..pos + line_end]).into_owned();
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| FetchError::Io(format!("bad chunk size: {line}")))?;
+        let line = &data[pos..pos + line_end];
+        // Chunk size is 1*HEXDIG (RFC 9112 7.1), optionally
+        // followed by chunk extensions. `from_str_radix` alone
+        // would also accept a leading `+`, so gate the grammar
+        // first; an unrepresentable size is a clean error.
+        let size_text = line.split(|b| *b == b';').next().unwrap_or(b"");
+        let size_text = size_text.trim_ascii();
+        if size_text.is_empty() || !size_text.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FetchError::Io(format!(
+                "bad chunk size: {}",
+                String::from_utf8_lossy(line)
+            )));
+        }
+        let size = usize::from_str_radix(
+            std::str::from_utf8(size_text).expect("hex digits are ASCII"),
+            16,
+        )
+        .map_err(|_| {
+            FetchError::Io(format!("bad chunk size: {}", String::from_utf8_lossy(line)))
+        })?;
         pos += line_end + 2;
         if size == 0 {
+            // Terminal chunk: a trailer section (possibly
+            // empty) terminated by a final CRLF must follow.
+            // EOF right after `0\r\n` is a truncated body, not
+            // a complete one.
+            let rest = &data[pos..];
+            if rest != b"\r\n" && !rest.ends_with(b"\r\n\r\n") {
+                return Err(FetchError::Io("truncated chunk trailer".into()));
+            }
             break;
         }
-        if pos + size > data.len() {
+        // Checked arithmetic: a hostile size near usize::MAX
+        // must error, never overflow-panic (or wrap, in
+        // release, into slicing the wrong bytes).
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| FetchError::Io("truncated chunk body".into()))?;
+        // Chunk data is followed by exactly CRLF; anything
+        // else is broken framing, not bytes to skip over.
+        if end.checked_add(2).map_or(true, |after| after > data.len())
+            || &data[end..end + 2] != b"\r\n"
+        {
             return Err(FetchError::Io("truncated chunk body".into()));
         }
-        out.extend_from_slice(&data[pos..pos + size]);
-        pos += size + 2; // body + CRLF
-        if pos > data.len() {
-            break;
-        }
+        out.extend_from_slice(&data[pos..end]);
+        pos = end + 2;
     }
     Ok(out)
 }
@@ -19314,6 +19346,31 @@ mod tests {
         assert_eq!(
             resp.header("content-type"),
             Some("text/html; charset=utf-8")
+        );
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_hostile_framing() {
+        // A chunk size near usize::MAX must be a clean error,
+        // never an arithmetic-overflow panic on hostile input.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n").is_err());
+        // Same at the boundary where the data end itself is
+        // representable but end + CRLF is not.
+        assert!(decode_chunked(b"ffffffffffffffed\r\nhello\r\n0\r\n\r\n").is_err());
+        // Chunk data must be followed by CRLF; other bytes are
+        // not framing to skip over silently.
+        assert!(decode_chunked(b"5\r\nhelloXX0\r\n\r\n").is_err());
+        // A body cut off inside the CRLF after chunk data, or
+        // before the final CRLF after the terminal chunk, is
+        // truncated, not complete.
+        assert!(decode_chunked(b"5\r\nhello\r").is_err());
+        assert!(decode_chunked(b"5\r\nhello\r\n0\r\n").is_err());
+        // Chunk size is 1*HEXDIG: a sign is not a size.
+        assert!(decode_chunked(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        // Extensions and trailers remain valid.
+        assert_eq!(
+            decode_chunked(b"5; ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(),
+            b"hello"
         );
     }
 
