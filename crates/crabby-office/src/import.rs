@@ -61,7 +61,10 @@ const MAX_CELLS: usize = 1_000_000;
 /// cell (or an XLSX shared string) clones one long string into
 /// many cells, so a ~16 KiB part could otherwise expand to
 /// gigabytes of cloned text while staying under `MAX_CELLS`.
-/// Charged before the clones are made, never after.
+/// Charged before the clones are made, never after. ODS cell
+/// marks (validation names and style:map conditions cloned per
+/// repeated column/row) charge against the same budget: the
+/// mark-count cap alone does not bound their bytes either.
 const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SHEETS: usize = 256;
 const MAX_SLIDES: usize = 2_000;
@@ -157,9 +160,55 @@ fn charge_cell_text(total: &mut usize, bytes: usize) -> Result<()> {
             Ok(())
         }
         _ => Err(ImportError::TooLarge(format!(
-            "more than {} MiB of cell text in the workbook",
+            "more than {} MiB of cell text and cell marks in the workbook",
             MAX_CELL_TEXT_BYTES / (1024 * 1024)
         ))),
+    }
+}
+
+/// Overhead charged per cloned ODS mark string on top of its
+/// bytes (String header plus allocator rounding), so even
+/// zero-length validation names / map conditions charge
+/// something and the entry tuples stay roughly accounted.
+const ODS_MARK_OVERHEAD_BYTES: usize = 32;
+
+/// Bytes one ODS cell mark entry clones: the validation name
+/// plus every style:map condition triple, with per-string
+/// overhead and a fixed entry charge.
+fn ods_mark_entry_bytes(validation: Option<&str>, maps: &[(String, String, String)]) -> usize {
+    let mut bytes = 64usize; // entry tuple and vec slots
+    if let Some(name) = validation {
+        bytes = bytes
+            .saturating_add(name.len())
+            .saturating_add(ODS_MARK_OVERHEAD_BYTES);
+    }
+    for (condition, apply, base) in maps {
+        for text in [condition, apply, base] {
+            bytes = bytes
+                .saturating_add(text.len())
+                .saturating_add(ODS_MARK_OVERHEAD_BYTES);
+        }
+    }
+    bytes
+}
+
+/// Charge ODS mark bytes against the workbook budget without
+/// refusing the import: marks are auxiliary, so exceeding the
+/// budget truncates them (like `MAX_ODS_MARKS`) instead of
+/// failing the whole workbook. `reserved` counts bytes still
+/// live elsewhere (the row template) that must fit alongside.
+/// Returns false when the charge does not fit; nothing is
+/// charged then, and the caller clones nothing.
+fn try_charge_mark_bytes(total: &mut usize, reserved: usize, bytes: usize) -> bool {
+    match total
+        .checked_add(reserved)
+        .and_then(|live| live.checked_add(bytes))
+    {
+        Some(live) if live <= MAX_CELL_TEXT_BYTES => {
+            *total += bytes;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -4405,24 +4454,26 @@ impl OdfStyles {
     }
 
     /// style:map conditions on a style (Leap-24), walking the
-    /// parent chain like `prop`.
-    fn maps(&self, style_name: Option<&str>) -> Vec<(String, String, String)> {
+    /// parent chain like `prop`. Borrowed, not cloned: the
+    /// caller charges the cloned bytes against the workbook
+    /// budget before materialising any copies.
+    fn maps(&self, style_name: Option<&str>) -> &[(String, String, String)] {
         let mut current = style_name;
         let mut guard = 0;
         while let Some(name) = current {
             guard += 1;
             if guard > 32 {
-                return Vec::new();
+                return &[];
             }
             let Some(style) = self.styles.get(name) else {
-                return Vec::new();
+                return &[];
             };
             if !style.maps.is_empty() {
-                return style.maps.clone();
+                return &style.maps;
             }
             current = style.parent.as_deref();
         }
-        Vec::new()
+        &[]
     }
 
     fn char_style(&self, style_name: Option<&str>, base: CharStyle) -> CharStyle {
@@ -6179,6 +6230,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
             // (col, validation name, style:map conditions).
             let mut row_marks: Vec<(u32, Option<String>, Vec<(String, String, String)>)> =
                 Vec::new();
+            // Charged bytes of the row_marks template above,
+            // reserved while it is live so the persistent
+            // marks expanded from it fit alongside it.
+            let mut row_mark_bytes = 0usize;
             let mut col_idx: u32 = 0;
             for cell_el in row_el.elements() {
                 if !matches!(cell_el.local(), "table-cell" | "covered-table-cell") {
@@ -6208,15 +6263,39 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     );
                 }
                 if cell_el.local() == "table-cell" {
-                    let validation = cell_el
-                        .attr("content-validation-name")
-                        .map(|v| v.to_string());
+                    let validation = cell_el.attr("content-validation-name");
                     let maps = styles.maps(cell_el.attr("style-name"));
                     if validation.is_some() || !maps.is_empty() {
-                        for k in 0..cols_repeated {
-                            if col_idx + k <= 16_383 {
-                                row_marks.push((col_idx + k, validation.clone(), maps.clone()));
+                        // Charge the full repeated-column template
+                        // expansion before cloning the validation
+                        // name / map conditions per column, so a
+                        // long name repeated across the grid
+                        // truncates the marks with a warning
+                        // instead of materialising far more than
+                        // the workbook byte budget first.
+                        let effective_cols = if col_idx > 16_383 {
+                            0
+                        } else {
+                            cols_repeated.min(16_384 - col_idx)
+                        };
+                        let projected = ods_mark_entry_bytes(validation, maps)
+                            .checked_mul(effective_cols as usize)
+                            .unwrap_or(usize::MAX);
+                        let fits = total_cell_text
+                            .checked_add(row_mark_bytes)
+                            .and_then(|live| live.checked_add(projected))
+                            .is_some_and(|live| live <= MAX_CELL_TEXT_BYTES);
+                        if fits {
+                            row_mark_bytes += projected;
+                            for k in 0..effective_cols {
+                                row_marks.push((
+                                    col_idx + k,
+                                    validation.map(|v| v.to_string()),
+                                    maps.to_vec(),
+                                ));
                             }
+                        } else if effective_cols > 0 {
+                            marks.truncated = true;
                         }
                     }
                 }
@@ -6262,6 +6341,20 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 }
                 for (col, validation, maps) in &row_marks {
                     if marks.validations.len() + marks.maps.len() >= MAX_ODS_MARKS {
+                        marks.truncated = true;
+                        break;
+                    }
+                    // Charge each persistent mark clone against
+                    // the same budget before cloning it, with
+                    // the still-live row template reserved, so
+                    // a long name repeated down many rows
+                    // truncates at the byte budget instead of
+                    // only at the mark-count cap.
+                    if !try_charge_mark_bytes(
+                        &mut total_cell_text,
+                        row_mark_bytes,
+                        ods_mark_entry_bytes(validation.as_deref(), maps),
+                    ) {
                         marks.truncated = true;
                         break;
                     }
@@ -7929,6 +8022,88 @@ mod tests {
         let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", &small)]);
         let (sheets, _) = import_ods_bytes(&bytes).unwrap();
         assert_eq!(sheets[0].cells.len(), 2);
+    }
+
+    #[test]
+    fn ods_repeated_row_marks_are_charged_before_cloning() {
+        // A 16 KiB validation name (or style:map condition) on
+        // one empty cell repeated across 8192 columns clones
+        // 128 MiB into the row template and another 128 MiB
+        // into the sheet marks, from a ~16 KiB part, while
+        // charging nothing against the 64 MiB workbook budget
+        // and staying far under the 1M mark-count cap. The
+        // same name repeated down 8192 rows amplifies through
+        // the row expansion instead. Marks are auxiliary, so
+        // like the mark-count cap the byte budget truncates
+        // them with a warning rather than refusing the whole
+        // workbook -- but it must charge before cloning, not
+        // materialise the amplification silently.
+        let long = "v".repeat(16 * 1024);
+        let wrap = |styles: &str, row_attrs: &str, cell_attrs: &str| {
+            format!(
+                r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:style="urn:s" xmlns:table="urn:tb">
+{styles}
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row{row_attrs}>
+<table:table-cell{cell_attrs}/>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#
+            )
+        };
+        // A short validation name repeated a few times is well
+        // inside the budget and still imports as a DV rule.
+        let small = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row>
+<table:table-cell table:content-validation-name="V1" table:number-columns-repeated="2"/>
+</table:table-row>
+</table:table>
+<table:content-validations><table:content-validation table:name="V1" table:condition="of:cell-content-is-whole-number() and cell-content()&gt;=0"/></table:content-validations>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", small)]);
+        let (sheets, _) = import_ods_bytes(&bytes).unwrap();
+        assert_eq!(sheets[0].dv_rules.len(), 1);
+
+        let cases = [
+            // Validation name cloned per repeated column.
+            wrap(
+                "",
+                "",
+                &format!(
+                    r#" table:content-validation-name="{long}" table:number-columns-repeated="8192""#
+                ),
+            ),
+            // style:map condition cloned per repeated column.
+            wrap(
+                &format!(
+                    r#"<office:automatic-styles><style:style style:name="Ce1" style:family="table-cell"><style:map style:condition="{long}" style:apply-style-name="Good"/></style:style></office:automatic-styles>"#
+                ),
+                "",
+                r#" table:style-name="Ce1" table:number-columns-repeated="8192""#,
+            ),
+            // Validation name cloned per repeated row.
+            wrap(
+                "",
+                r#" table:number-rows-repeated="8192""#,
+                &format!(r#" table:content-validation-name="{long}""#),
+            ),
+        ];
+        for content in &cases {
+            let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+            let (_, report) = import_ods_bytes(&bytes).unwrap();
+            assert!(
+                report.warnings.iter().any(|w| w.contains("truncated")),
+                "mark amplification must truncate with a warning, got {:?}",
+                report.warnings
+            );
+        }
     }
 
     #[test]
