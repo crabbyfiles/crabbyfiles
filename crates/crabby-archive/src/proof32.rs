@@ -133,11 +133,7 @@ fn proof32_rar5_service_data_contents() {
         rar5_end32(),
     ]);
     assert!(
-        !warn32(
-            "x.rar",
-            &data,
-            &["comment service", "quick-open service"]
-        ),
+        !warn32("x.rar", &data, &["comment service", "quick-open service"]),
         "rar5 agreeing service data flagged: {:?}",
         probe_archive("x.rar", &data).warnings
     );
@@ -168,11 +164,7 @@ fn proof32_rar5_service_header_flags() {
 fn proof32_rar5_service_header_file_records() {
     // Redirection (5), version (4), and owner (6) extra
     // records describe a file, not a service header.
-    for (record, payload) in [
-        (5u64, vec![1, 0, 1, b'x']),
-        (4, vec![1, 3]),
-        (6, vec![0]),
-    ] {
+    for (record, payload) in [(5u64, vec![1, 0, 1, b'x']), (4, vec![1, 3]), (6, vec![0])] {
         let service = rar5_block32(
             3,
             &rar5_fields32(0, 1, b"QO"),
@@ -615,7 +607,11 @@ fn proof32_iso_boot_entry_load_extent_and_unused() {
         data[20 * 2048 + 102..20 * 2048 + 104].copy_from_slice(&0xffffu16.to_le_bytes());
     });
     assert!(
-        warn32("x.iso", &data, &["boot catalog", "boot entry", "boot section"]),
+        warn32(
+            "x.iso",
+            &data,
+            &["boot catalog", "boot entry", "boot section"]
+        ),
         "iso boot section load extent past volume probed clean: {:?}",
         probe_archive("x.iso", &data).warnings
     );
