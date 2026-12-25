@@ -147,7 +147,39 @@ impl MergeOutcome {
 struct Hunk {
     start: usize,
     end: usize,
-    lines: Vec<String>,
+    /// Replacement lines with their own line endings
+    /// ("\r\n", "\n", or "" for an unterminated final line),
+    /// so mixed-ending files are not normalised to the
+    /// majority ending (proof29).
+    lines: Vec<(String, &'static str)>,
+}
+
+/// Per-line endings of `text`, parallel to `split_lines`.
+fn line_endings(text: &str) -> Vec<&'static str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let trailing = text.ends_with('\n');
+    let body = if trailing {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    let parts: Vec<&str> = body.split('\n').collect();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let terminated = trailing || i + 1 < parts.len();
+            if !terminated {
+                ""
+            } else if l.ends_with('\r') {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        })
+        .collect()
 }
 
 fn split_lines(text: &str) -> (Vec<String>, bool) {
@@ -160,11 +192,78 @@ fn split_lines(text: &str) -> (Vec<String>, bool) {
     } else {
         text
     };
-    let lines = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    let parts: Vec<&str> = body.split('\n').collect();
+    let lines = parts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // Only terminated lines can be CRLF; a lone
+            // trailing CR is content.
+            let terminated = trailing || i + 1 < parts.len();
+            if terminated {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
         .collect();
     (lines, trailing)
+}
+
+/// Majority line ending of `text` ("\r\n" or "\n"), or None
+/// when it has no terminated lines.
+fn majority_ending(text: &str) -> Option<&'static str> {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    if crlf == 0 && lf == 0 {
+        None
+    } else if crlf >= lf {
+        Some("\r\n")
+    } else {
+        Some("\n")
+    }
+}
+
+/// Marker run length for emitted conflicts: one longer than
+/// the longest marker-shaped line in any input (min 7), so
+/// marker-shaped content inside a section cannot be mistaken
+/// for the block's own separator/close by conflicts.rs,
+/// which requires the run length to match the opening marker.
+fn marker_run(inputs: [&str; 3]) -> usize {
+    let mut longest = 0usize;
+    let mut present: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for text in inputs {
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let bytes = line.as_bytes();
+            if bytes.len() >= 7 && matches!(bytes[0], b'<' | b'>' | b'|' | b'=') {
+                let run = bytes.iter().take_while(|&&b| b == bytes[0]).count();
+                let rest = &line[run..];
+                let shaped = if bytes[0] == b'=' {
+                    rest.trim().is_empty()
+                } else {
+                    rest.is_empty() || rest.starts_with([' ', '\t'])
+                };
+                if shaped {
+                    longest = longest.max(run);
+                    present.insert(run);
+                }
+            }
+        }
+    }
+    // One longer than the longest, but capping at 128 could
+    // collide with a content line of exactly 128 (proof13).
+    // Past the cap, pick the smallest run >= 7 absent from
+    // the content: bounded by the number of distinct runs.
+    if longest < 128 {
+        (longest + 1).max(7)
+    } else {
+        let mut run = 7usize;
+        while present.contains(&run) {
+            run += 1;
+        }
+        run
+    }
 }
 
 fn check_input(name: &str, text: &str) -> Result<(), String> {
@@ -173,10 +272,18 @@ fn check_input(name: &str, text: &str) -> Result<(), String> {
             "{name} input exceeds merge size cap ({MAX_MERGE_BYTES} bytes)"
         ));
     }
-    // Counting newlines is a cheap line bound that does not
-    // allocate; the exact split happens once, later.
-    let lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
-    if lines > MAX_MERGE_LINES + 1 {
+    // Exact line count without allocating (proof20: the
+    // +1 fudge let 20,001 unterminated lines through on
+    // ours/theirs, whose splits were never re-checked).
+    let newlines = text.bytes().filter(|b| *b == b'\n').count();
+    let lines = if text.is_empty() {
+        0
+    } else if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    if lines > MAX_MERGE_LINES {
         return Err(format!(
             "{name} input exceeds merge line cap ({MAX_MERGE_LINES} lines)"
         ));
@@ -189,19 +296,66 @@ fn check_input(name: &str, text: &str) -> Result<(), String> {
 /// insertion point of a pure insert is the base line it
 /// precedes (or one past the end at EOF).
 fn hunks(base: &str, side: &str) -> Vec<Hunk> {
+    let side_endings = line_endings(side);
     let diff = diff_texts(base, side);
+    // A coarse Myers diff (delete-all/insert-all past its
+    // line cap) groups into one whole-file hunk, turning
+    // disjoint sparse edits into a whole-file conflict
+    // (proof25). Fall back to patience, whose anchors keep
+    // sparse edits separate, when it is not itself coarse.
+    let (ops, new_lines): (Vec<(u8, usize, usize)>, Vec<String>) = if diff.coarse {
+        let patience = crate::patience::patience_diff(base, side);
+        if patience.coarse {
+            (
+                diff.ops
+                    .iter()
+                    .map(|op| match *op {
+                        DiffOp::Equal { old, new } => (0, old, new),
+                        DiffOp::Delete { old } => (1, old, 0),
+                        DiffOp::Insert { new } => (2, 0, new),
+                    })
+                    .collect(),
+                diff.new_lines.clone(),
+            )
+        } else {
+            (
+                patience
+                    .ops
+                    .iter()
+                    .map(|op| match *op {
+                        crate::patience::POp::Equal { old, new } => (0, old, new),
+                        crate::patience::POp::Delete { old } => (1, old, 0),
+                        crate::patience::POp::Insert { new } => (2, 0, new),
+                    })
+                    .collect(),
+                patience.new_lines.clone(),
+            )
+        }
+    } else {
+        (
+            diff.ops
+                .iter()
+                .map(|op| match *op {
+                    DiffOp::Equal { old, new } => (0, old, new),
+                    DiffOp::Delete { old } => (1, old, 0),
+                    DiffOp::Insert { new } => (2, 0, new),
+                })
+                .collect(),
+            diff.new_lines.clone(),
+        )
+    };
     let mut out: Vec<Hunk> = Vec::new();
     let mut cur: Option<Hunk> = None;
     let mut base_pos = 0usize;
-    for op in &diff.ops {
-        match *op {
-            DiffOp::Equal { old, .. } => {
+    for (kind, old, new) in ops {
+        match kind {
+            0 => {
                 if let Some(h) = cur.take() {
                     out.push(h);
                 }
                 base_pos = old + 1;
             }
-            DiffOp::Delete { old } => {
+            1 => {
                 let h = cur.get_or_insert_with(|| Hunk {
                     start: old,
                     end: old,
@@ -210,14 +364,15 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
                 h.end = old + 1;
                 base_pos = old + 1;
             }
-            DiffOp::Insert { new } => {
+            _ => {
                 let h = cur.get_or_insert_with(|| Hunk {
                     start: base_pos,
                     end: base_pos,
                     lines: Vec::new(),
                 });
-                if let Some(line) = diff.new_lines.get(new) {
-                    h.lines.push(line.clone());
+                if let Some(line) = new_lines.get(new) {
+                    h.lines
+                        .push((line.clone(), side_endings.get(new).copied().unwrap_or("\n")));
                 }
             }
         }
@@ -250,8 +405,13 @@ fn overlaps(h: &Hunk, start: usize, end: usize) -> bool {
 /// Apply one side's hunks (all inside `start..end`, sorted)
 /// to the base slice, producing that side's version of the
 /// region.
-fn apply_side(base: &[String], start: usize, end: usize, side: &[Hunk]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn apply_side(
+    base: &[(String, &'static str)],
+    start: usize,
+    end: usize,
+    side: &[Hunk],
+) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut pos = start;
     for h in side {
         let h_start = h.start.clamp(pos, end);
@@ -263,13 +423,25 @@ fn apply_side(base: &[String], start: usize, end: usize, side: &[Hunk]) -> Vec<S
     out
 }
 
+/// Content-only view of lines with endings, for comparisons
+/// and conflict records.
+fn contents(lines: &[(String, &'static str)]) -> Vec<String> {
+    lines.iter().map(|(l, _)| l.clone()).collect()
+}
+
 /// A label safe to put after a conflict marker: one line,
 /// bounded, never empty, and never itself starting with a
 /// marker run that could confuse a parser.
 fn sanitize_label(label: &str, fallback: &str) -> String {
     let cleaned: String = label
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if crate::unicode_audit::is_display_hostile(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(MAX_LABEL_CHARS)
         .collect();
     let trimmed = cleaned.trim();
@@ -282,15 +454,23 @@ fn sanitize_label(label: &str, fallback: &str) -> String {
 
 /// Trim the common prefix/suffix lines two conflict sides
 /// share; returns (prefix, ours_mid, theirs_mid, suffix).
-fn trim_common(ours: &[String], theirs: &[String]) -> (usize, Vec<String>, Vec<String>, usize) {
+fn trim_common(
+    ours: &[(String, &'static str)],
+    theirs: &[(String, &'static str)],
+) -> (
+    usize,
+    Vec<(String, &'static str)>,
+    Vec<(String, &'static str)>,
+    usize,
+) {
     let mut prefix = 0usize;
-    while prefix < ours.len() && prefix < theirs.len() && ours[prefix] == theirs[prefix] {
+    while prefix < ours.len() && prefix < theirs.len() && ours[prefix].0 == theirs[prefix].0 {
         prefix += 1;
     }
     let mut suffix = 0usize;
     while suffix < ours.len() - prefix
         && suffix < theirs.len() - prefix
-        && ours[ours.len() - 1 - suffix] == theirs[theirs.len() - 1 - suffix]
+        && ours[ours.len() - 1 - suffix].0 == theirs[theirs.len() - 1 - suffix].0
     {
         suffix += 1;
     }
@@ -326,15 +506,63 @@ pub fn merge3(
             "base input exceeds merge line cap ({MAX_MERGE_LINES} lines)"
         ));
     }
+    // Identity / one-side-unchanged fast paths (proof20:
+    // split+majority-ending rejoin rewrote mixed endings
+    // even when all three sides were identical).
+    let verbatim: Option<(&str, usize, usize, usize)> = if ours == theirs {
+        Some((ours, 0, 0, usize::from(ours != base)))
+    } else if ours == base {
+        Some((theirs, 0, 1, 0))
+    } else if theirs == base {
+        Some((ours, 1, 0, 0))
+    } else {
+        None
+    };
+    if let Some((text, clean_ours, clean_theirs, clean_both)) = verbatim {
+        let (lines, _) = split_lines(text);
+        return Ok(MergeOutcome {
+            text: text.to_string(),
+            conflicts: Vec::new(),
+            stats: MergeStats {
+                clean_ours,
+                clean_theirs,
+                clean_both,
+                output_lines: lines.len(),
+                ..Default::default()
+            },
+        });
+    }
 
     let ours_hunks = hunks(base, ours);
     let theirs_hunks = hunks(base, theirs);
+    let base_with_endings: Vec<(String, &'static str)> =
+        base_lines.iter().cloned().zip(line_endings(base)).collect();
+    // Majority ending (for conflict markers and as the
+    // fallback for a line with no ending of its own), by
+    // three-way logic: the side that converted endings
+    // relative to base wins (proof14).
+    let (base_e, ours_e, theirs_e) = (
+        majority_ending(base),
+        majority_ending(ours),
+        majority_ending(theirs),
+    );
+    let ending = if ours_e != base_e && theirs_e == base_e {
+        ours_e
+    } else if theirs_e != base_e && ours_e == base_e {
+        theirs_e
+    } else if ours_e == theirs_e {
+        ours_e
+    } else {
+        base_e.or(ours_e).or(theirs_e)
+    }
+    .unwrap_or("\n");
 
+    let run = marker_run([base, ours, theirs]);
     let ours_label = sanitize_label(&options.ours_label, "ours");
     let theirs_label = sanitize_label(&options.theirs_label, "theirs");
     let base_label = sanitize_label(&options.base_label, "base");
 
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut conflicts: Vec<MergeConflict> = Vec::new();
     let mut stats = MergeStats::default();
     let mut pos = 0usize; // next un-emitted base line
@@ -350,7 +578,11 @@ pub fn merge3(
             (None, None) => break,
         };
         let start = start.max(pos);
-        out.extend(base_lines[pos..start.min(base_lines.len())].iter().cloned());
+        out.extend(
+            base_with_endings[pos..start.min(base_lines.len())]
+                .iter()
+                .cloned(),
+        );
 
         // Gather every hunk overlapping the growing region.
         let mut end = start;
@@ -388,8 +620,8 @@ pub fn merge3(
         }
         let end = end.min(base_lines.len());
         let base_slice: Vec<String> = base_lines[start..end].to_vec();
-        let ours_version = apply_side(&base_lines, start, end, &group_o);
-        let theirs_version = apply_side(&base_lines, start, end, &group_t);
+        let ours_version = apply_side(&base_with_endings, start, end, &group_o);
+        let theirs_version = apply_side(&base_with_endings, start, end, &group_t);
 
         if group_t.is_empty() {
             stats.clean_ours += 1;
@@ -397,13 +629,13 @@ pub fn merge3(
         } else if group_o.is_empty() {
             stats.clean_theirs += 1;
             out.extend(theirs_version);
-        } else if ours_version == theirs_version {
+        } else if contents(&ours_version) == contents(&theirs_version) {
             stats.clean_both += 1;
             out.extend(ours_version);
-        } else if ours_version == base_slice {
+        } else if contents(&ours_version) == base_slice {
             stats.clean_theirs += 1;
             out.extend(theirs_version);
-        } else if theirs_version == base_slice {
+        } else if contents(&theirs_version) == base_slice {
             stats.clean_ours += 1;
             out.extend(ours_version);
         } else {
@@ -420,20 +652,42 @@ pub fn merge3(
             };
             match options.favor {
                 Favor::None => {
-                    out.push(format!("<<<<<<< {ours_label}"));
+                    out.push((format!("{} {ours_label}", "<".repeat(run)), ending));
                     out.extend(ours_mid.iter().cloned());
                     if options.include_base {
-                        out.push(format!("||||||| {base_label}"));
+                        out.push((format!("{} {base_label}", "|".repeat(run)), ending));
                         // The base section is the disputed base
-                        // region, trimmed by the same hoisted
-                        // edge lines where they match it.
-                        let b_start = prefix.min(base_slice.len());
-                        let b_end = base_slice.len().saturating_sub(suffix).max(b_start);
-                        out.extend(base_slice[b_start..b_end].iter().cloned());
+                        // region, trimmed only by hoisted edge
+                        // lines that actually match base lines
+                        // (proof20: prefix/suffix counts are in
+                        // ours/theirs coordinates; applying
+                        // them blindly dropped base lines).
+                        let mut b_start = 0usize;
+                        while b_start < prefix
+                            && b_start < base_slice.len()
+                            && base_slice[b_start] == ours_version[b_start].0
+                        {
+                            b_start += 1;
+                        }
+                        let mut b_end = base_slice.len();
+                        let mut trimmed_suffix = 0usize;
+                        while trimmed_suffix < suffix
+                            && b_end > b_start
+                            && base_slice[b_end - 1]
+                                == ours_version[ours_version.len() - 1 - trimmed_suffix].0
+                        {
+                            b_end -= 1;
+                            trimmed_suffix += 1;
+                        }
+                        out.extend(
+                            base_with_endings[start + b_start..start + b_end]
+                                .iter()
+                                .cloned(),
+                        );
                     }
-                    out.push("=======".to_string());
+                    out.push(("=".repeat(run), ending));
                     out.extend(theirs_mid.iter().cloned());
-                    out.push(format!(">>>>>>> {theirs_label}"));
+                    out.push((format!("{} {theirs_label}", ">".repeat(run)), ending));
                 }
                 Favor::Ours => {
                     stats.favor_resolved += 1;
@@ -455,8 +709,8 @@ pub fn merge3(
                     base_start: start,
                     output_line,
                     base_lines: base_slice,
-                    ours_lines: ours_version,
-                    theirs_lines: theirs_version,
+                    ours_lines: contents(&ours_version),
+                    theirs_lines: contents(&theirs_version),
                     resolved_by,
                 });
             } else {
@@ -465,20 +719,59 @@ pub fn merge3(
         }
         pos = end;
     }
-    out.extend(base_lines[pos..].iter().cloned());
+    out.extend(base_with_endings[pos..].iter().cloned());
 
     // Trailing newline: whichever side changed it relative to
     // base wins; if both or neither changed it, ours decides
     // (they agree in the both-changed case by construction).
-    let trailing = if ours_trailing != base_trailing {
+    // Exception (proof23): when the other side APPENDED
+    // lines at EOF, the trailing change was made against
+    // base's last line, not the new last line — applying it
+    // at the new EOF silently ate the appended line's
+    // terminator. The appending side's trailing state wins.
+    let appended_at_eof = |hunks: &[Hunk]| {
+        hunks
+            .iter()
+            .any(|h| h.end == base_lines.len() && h.lines.len() > h.end.saturating_sub(h.start))
+    };
+    let trailing = if ours_trailing != base_trailing && appended_at_eof(&theirs_hunks) {
+        theirs_trailing
+    } else if theirs_trailing != base_trailing && appended_at_eof(&ours_hunks) {
+        ours_trailing
+    } else if ours_trailing != base_trailing {
         ours_trailing
     } else {
         theirs_trailing
     };
     stats.output_lines = out.len();
-    let mut text = out.join("\n");
-    if trailing && !text.is_empty() {
-        text.push('\n');
+    // Per-line endings (proof29): untouched lines keep
+    // theirs, inserted/replaced lines keep the authoring
+    // side's. Exception: a uniform base whose ending a
+    // side cleanly converted (proof14) converts the whole
+    // output, as before.
+    let base_uniform = {
+        let mut it = base_with_endings
+            .iter()
+            .map(|(_, e)| *e)
+            .filter(|e| !e.is_empty());
+        match it.next() {
+            Some(first) => it.all(|e| e == first).then_some(first),
+            None => None,
+        }
+    };
+    let convert_all = base_uniform.is_some_and(|u| u != ending);
+    let mut text = String::new();
+    for (idx, (line, line_ending)) in out.iter().enumerate() {
+        text.push_str(line);
+        let last = idx + 1 == out.len();
+        if !last || trailing {
+            let e = if convert_all || line_ending.is_empty() {
+                ending
+            } else {
+                line_ending
+            };
+            text.push_str(e);
+        }
     }
     Ok(MergeOutcome {
         text,
@@ -675,8 +968,10 @@ mod tests {
 
     #[test]
     fn crlf_inputs_normalise() {
+        // Proof10: CRLF is preserved, not normalised away — a
+        // clean merge must not convert the whole file to LF.
         let m = merge("a\r\nb\r\n", "a\r\nB\r\n", "a\r\nb\r\n");
-        assert_eq!(m.text, "a\nB\n");
+        assert_eq!(m.text, "a\r\nB\r\n");
     }
 
     #[test]
@@ -713,5 +1008,78 @@ mod tests {
         assert!(r.clean);
         assert_eq!(r.clean_regions, 2);
         assert_eq!(r.output_lines, 2);
+    }
+    #[test]
+    fn proof3_single_blank_line_not_lost() {
+        // One empty line: out=[""], join is "", but the trailing
+        // newline is the content and must survive a clean merge.
+        let m = merge("", "\n", "");
+        assert_eq!(m.text, "\n");
+        assert!(m.is_clean());
+        assert_eq!(merge("", "\n", "\n").text, "\n");
+        assert_eq!(merge("", "", "\n").text, "\n");
+        assert_eq!(merge("\n", "", "").text, "");
+    }
+    #[test]
+    fn proof9_label_strips_format_spoofing() {
+        assert_eq!(sanitize_label("ours\u{202e}evil", "ours"), "ours evil");
+        assert_eq!(sanitize_label("\u{e0041}\u{13430}", "ours"), "ours");
+    }
+
+    #[test]
+    fn proof10_crlf_preserved_and_marker_content_round_trips() {
+        // A clean CRLF merge silently converted the whole file
+        // to LF.
+        let m = merge("a\r\nb\r\n", "a\r\nb\r\n", "a\r\nB\r\n");
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nB\r\n");
+        // Marker-shaped content inside a conflict made the
+        // emitted block unresolvable by conflicts.rs (a bare
+        // ======= inside the ours section reads as a second
+        // separator). Longer marker runs keep it round-trippable.
+        let m = merge("a\n", "=======\nours\n", "theirs\n");
+        assert_eq!(m.stats.conflicts, 1);
+        let report = crate::conflicts::conflict_report(&m.text);
+        assert_eq!(report.malformed.len(), 0, "{:?}", report.malformed);
+        assert_eq!(report.total_conflicts, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_marker_run_never_collides_with_content() {
+        let ours = format!("{}\n{}\nours\n", "<".repeat(128), "<".repeat(200));
+        let m = merge3("a\n", &ours, "theirs\n", &MergeOptions::default()).unwrap();
+        assert_eq!(m.stats.conflicts, 1);
+        let report = crate::conflicts::conflict_report(&m.text);
+        assert_eq!(report.total_conflicts, 1, "{}", m.text);
+        assert!(report.malformed.is_empty(), "{:?}", report.malformed);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_line_ending_conversion_merges() {
+        let m = merge3("a\nb\n", "a\r\nb\r\n", "a\nb\n", &MergeOptions::default()).unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nb\r\n");
+        let m = merge3(
+            "a\r\nb\r\n",
+            "a\nb\n",
+            "a\r\nb\r\n",
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\nb\n");
+        // Ending conversion on one side, content edit on the
+        // other: both apply.
+        let m = merge3("a\nb\n", "a\r\nb\r\n", "a\nB\n", &MergeOptions::default()).unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nB\r\n");
     }
 }

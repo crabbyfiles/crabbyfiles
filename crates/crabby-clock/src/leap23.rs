@@ -141,6 +141,108 @@ fn ok23(value: f64) -> Option<f64> {
     }
 }
 
+/// Product of `numerators` over product of `denominators`,
+/// computed on mantissas with a summed binary exponent so
+/// intermediates neither underflow to a false 0 nor
+/// overflow to a false inf/None when the true quotient is
+/// representable (proof 25). `exp_offset` adds a further
+/// power of two (for exp(-y) factors decomposed by the
+/// caller). A zero numerator yields 0; a zero denominator
+/// yields infinity, matching plain division.
+fn scaled_prod_div23(numerators: &[f64], denominators: &[f64]) -> f64 {
+    scaled_prod_div_exp23(numerators, denominators, 0)
+}
+
+#[allow(dead_code)]
+fn scaled_prod_div_exp23(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
+    fn decompose(value: f64) -> (f64, i32) {
+        // (mantissa in [1, 2), exponent) for finite nonzero.
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value.abs() < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.abs().to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut sign = 1.0f64;
+    let mut mantissa = 1.0f64;
+    let mut exponent = exp_offset;
+    for &value in numerators {
+        if value == 0.0 {
+            return 0.0;
+        }
+        if !value.is_finite() {
+            return value;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa *= m;
+        exponent += e;
+        if mantissa >= 2.0 {
+            mantissa /= 2.0;
+            exponent += 1;
+        }
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return sign * f64::INFINITY;
+        }
+        if !value.is_finite() {
+            return 0.0;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa /= m;
+        exponent -= e;
+        if mantissa < 1.0 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    // Split the power of two so subnormal results round
+    // correctly instead of flushing through powi's 0.
+    sign * mantissa * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2)
+}
+
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for `y >= 0`: the plain
+/// exponential underflows to 0 past y ~ 745 although a
+/// large prefactor can bring the product back into range.
+#[allow(dead_code)]
+fn exp_neg_parts23(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
+/// `ln(a / b)` for positive, capped `a`/`b`, without
+/// forming the ratio: `a / b` can overflow to infinity
+/// (or underflow to zero) while the log ratio is a tame
+/// few hundred, and when `a` is near `b` the difference
+/// form through `ln_1p` keeps the small log ratio that
+/// `ln(a) - ln(b)` would cancel away. Callers cap both
+/// arguments far below `f64::MAX / 2`, so `2.0 * b` and
+/// the Sterbenz-exact `a - b` in the near branch are safe.
+fn log_ratio23(a: f64, b: f64) -> f64 {
+    if a >= 0.5 * b && a <= 2.0 * b {
+        ((a - b) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    }
+}
+
 /// A bounded integer argument, checked before any cast so
 /// `i64::MIN` and other extremes are refused, not wrapped.
 fn count_in23(value: i64, lo: i64, hi: i64) -> Option<i64> {
@@ -178,7 +280,12 @@ pub fn reynolds_number23(
     {
         return None;
     }
-    ok23(density_kg_m3 * velocity_m_s * diameter_m / dynamic_viscosity_pa_s)
+    // Scaled: rho v landed deep subnormal although
+    // D / mu restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[density_kg_m3, velocity_m_s, diameter_m],
+        &[dynamic_viscosity_pa_s],
+    ))
 }
 
 /// Reynolds number from kinematic viscosity: `v D / nu`.
@@ -193,7 +300,12 @@ pub fn reynolds_kinematic23(
     {
         return None;
     }
-    ok23(velocity_m_s * diameter_m / kinematic_viscosity_m2_s)
+    // Scaled: v D landed deep subnormal although
+    // 1/nu restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[velocity_m_s, diameter_m],
+        &[kinematic_viscosity_m2_s],
+    ))
 }
 
 /// Flow regime for a Reynolds number (2300 / 4000 band).
@@ -220,18 +332,30 @@ pub fn pipe_area23(diameter_m: f64) -> Option<f64> {
 
 /// Mean velocity from volumetric flow in a circular pipe.
 pub fn mean_velocity_from_flow23(flow_m3_s: f64, diameter_m: f64) -> Option<f64> {
-    if !nonnegative23(flow_m3_s, 1.0e12) {
+    if !nonnegative23(flow_m3_s, 1.0e12) || !positive23(diameter_m, 1.0e6) {
         return None;
     }
-    ok23(flow_m3_s / pipe_area23(diameter_m)?)
+    // Scaled: sequential division still passed a
+    // subnormal flow through the subnormal grid at
+    // 4 Q / pi before the diameter factors restored
+    // range (proof 28).
+    ok23(scaled_prod_div23(
+        &[4.0, flow_m3_s],
+        &[std::f64::consts::PI, diameter_m, diameter_m],
+    ))
 }
 
 /// Volumetric flow from mean velocity in a circular pipe.
 pub fn flow_from_velocity23(velocity_m_s: f64, diameter_m: f64) -> Option<f64> {
-    if !nonnegative23(velocity_m_s, 1.0e6) {
+    if !nonnegative23(velocity_m_s, 1.0e6) || !positive23(diameter_m, 1.0e6) {
         return None;
     }
-    ok23(velocity_m_s * pipe_area23(diameter_m)?)
+    // Scaled: pi/4 * v landed subnormal for subnormal
+    // v although d^2 restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[std::f64::consts::PI, velocity_m_s, diameter_m, diameter_m],
+        &[4.0],
+    ))
 }
 
 /// Hydraulic diameter of a rectangular duct, `2ab/(a+b)`.
@@ -239,7 +363,9 @@ pub fn hydraulic_diameter_rect23(width_m: f64, height_m: f64) -> Option<f64> {
     if !positive23(width_m, 1.0e6) || !positive23(height_m, 1.0e6) {
         return None;
     }
-    ok23(2.0 * width_m * height_m / (width_m + height_m))
+    // Scaled harmonic form: 2ab underflows for tiny ducts.
+    let (small, large) = (width_m.min(height_m), width_m.max(height_m));
+    ok23(2.0 * small / (1.0 + small / large))
 }
 
 /// Plug-flow transit time through a pipe of given length
@@ -248,11 +374,16 @@ pub fn pipe_transit_time23(length_m: f64, flow_m3_s: f64, diameter_m: f64) -> Op
     if !nonnegative23(length_m, 1.0e9) {
         return None;
     }
-    let v = mean_velocity_from_flow23(flow_m3_s, diameter_m)?;
-    if v <= 0.0 {
+    if !nonnegative23(flow_m3_s, 1.0e12) || !positive23(diameter_m, 1.0e6) || flow_m3_s == 0.0 {
         return None;
     }
-    ok23(length_m / v)
+    // Scaled directly, not via the mean velocity: that
+    // underflowed to a false zero (and refusal) although
+    // L pi D^2 / (4 Q) is representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[length_m, std::f64::consts::PI, diameter_m, diameter_m],
+        &[4.0, flow_m3_s],
+    ))
 }
 
 /// Mean residence time of a vessel, `V / Q`, seconds.
@@ -267,10 +398,19 @@ pub fn residence_time23(volume_m3: f64, flow_m3_s: f64) -> Option<f64> {
 /// to fall to `fraction` of its start under clean inflow,
 /// `-(V/Q) ln(fraction)`, seconds.
 pub fn washout_time23(volume_m3: f64, flow_m3_s: f64, fraction: f64) -> Option<f64> {
-    if !positive23(fraction, 1.0) {
+    if !nonnegative23(volume_m3, 1.0e15)
+        || !positive23(flow_m3_s, 1.0e12)
+        || !positive23(fraction, 1.0)
+    {
         return None;
     }
-    ok23(-residence_time23(volume_m3, flow_m3_s)? * fraction.ln())
+    // Scaled directly, not via residence time: V/Q can
+    // overflow although -ln(fraction) restores the
+    // washout (proof 28).
+    ok23(scaled_prod_div23(
+        &[volume_m3, -fraction.ln()],
+        &[flow_m3_s],
+    ))
 }
 
 /// Torricelli efflux velocity under a head, `sqrt(2 g h)`.
@@ -278,7 +418,9 @@ pub fn torricelli_velocity23(head_m: f64) -> Option<f64> {
     if !nonnegative23(head_m, 1.0e6) {
         return None;
     }
-    ok23((2.0 * STANDARD_GRAVITY23 * head_m).sqrt())
+    // sqrt of sides: 2 g h landed subnormal although
+    // its root is normal (proof 28).
+    ok23((2.0 * STANDARD_GRAVITY23).sqrt() * head_m.sqrt())
 }
 
 /// Orifice flow `Cd A sqrt(2 g h)`, m^3/s.
@@ -286,7 +428,14 @@ pub fn orifice_flow23(discharge_coeff: f64, orifice_area_m2: f64, head_m: f64) -
     if !positive23(discharge_coeff, 1.0) || !positive23(orifice_area_m2, 1.0e9) {
         return None;
     }
-    ok23(discharge_coeff * orifice_area_m2 * torricelli_velocity23(head_m)?)
+    ok23(scaled_prod_div23(
+        &[
+            discharge_coeff,
+            orifice_area_m2,
+            torricelli_velocity23(head_m)?,
+        ],
+        &[],
+    ))
 }
 
 /// Time for a prismatic tank (cross-section `tank_area_m2`)
@@ -307,8 +456,24 @@ pub fn tank_drain_time23(
     {
         return None;
     }
-    let denom = discharge_coeff * orifice_area_m2 * (2.0 * STANDARD_GRAVITY23).sqrt();
-    ok23(2.0 * tank_area_m2 * (h0_m.sqrt() - h1_m.sqrt()) / denom)
+    if h0_m == h1_m {
+        return Some(0.0);
+    }
+    // sqrt(h0)-sqrt(h1) factored as
+    // (h0-h1)/(sqrt(h0)+sqrt(h1)): the direct difference
+    // cancels for close heads. Sequential division keeps
+    // the denominator product from underflowing.
+    // Scaled: the numerator underflowed although the
+    // equally tiny denominator restores it (proof 28).
+    ok23(scaled_prod_div23(
+        &[2.0, tank_area_m2, h0_m - h1_m],
+        &[
+            h0_m.sqrt() + h1_m.sqrt(),
+            discharge_coeff,
+            orifice_area_m2,
+            (2.0 * STANDARD_GRAVITY23).sqrt(),
+        ],
+    ))
 }
 
 /// Head remaining after draining a prismatic tank for
@@ -329,8 +494,17 @@ pub fn tank_head_after23(
     {
         return None;
     }
-    let drop = discharge_coeff * orifice_area_m2 * (2.0 * STANDARD_GRAVITY23).sqrt() * elapsed_secs
-        / (2.0 * tank_area_m2);
+    // Scaled: Cd * a underflowed to a false zero drop
+    // although t / A restores it (proof 28).
+    let drop = scaled_prod_div23(
+        &[
+            discharge_coeff,
+            orifice_area_m2,
+            (2.0 * STANDARD_GRAVITY23).sqrt(),
+            elapsed_secs,
+        ],
+        &[2.0, tank_area_m2],
+    );
     let root = (h0_m.sqrt() - drop).max(0.0);
     ok23(root * root)
 }
@@ -370,7 +544,12 @@ pub fn pump_power23(
     {
         return None;
     }
-    ok23(density_kg_m3 * STANDARD_GRAVITY23 * flow_m3_s * head_m / efficiency)
+    // Scaled: rho g Q landed subnormal although
+    // H / eta restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[density_kg_m3, STANDARD_GRAVITY23, flow_m3_s, head_m],
+        &[efficiency],
+    ))
 }
 
 /// Head a pump of given shaft power can sustain at a flow.
@@ -387,7 +566,12 @@ pub fn pump_head_from_power23(
     {
         return None;
     }
-    ok23(power_w * efficiency / (density_kg_m3 * STANDARD_GRAVITY23 * flow_m3_s))
+    // Scaled: rho g Q underflowed to a false inf
+    // denominator (proof 28).
+    ok23(scaled_prod_div23(
+        &[power_w, efficiency],
+        &[density_kg_m3, STANDARD_GRAVITY23, flow_m3_s],
+    ))
 }
 
 /// Velocity head `v^2 / (2g)`, metres.
@@ -411,7 +595,9 @@ pub fn pitot_velocity23(delta_p_pa: f64, density_kg_m3: f64) -> Option<f64> {
     if !nonnegative23(delta_p_pa, 1.0e12) || !positive23(density_kg_m3, 1.0e6) {
         return None;
     }
-    ok23((2.0 * delta_p_pa / density_kg_m3).sqrt())
+    // sqrt of sides: 2 dp / rho over/underflowed
+    // although its root is representable (proof 28).
+    ok23((2.0 * delta_p_pa).sqrt() / density_kg_m3.sqrt())
 }
 
 /// Venturi flow from the throat pressure drop:
@@ -432,12 +618,22 @@ pub fn venturi_flow23(
     {
         return None;
     }
-    let beta2 = (throat_area_m2 / inlet_area_m2).powi(2);
-    ok23(
-        discharge_coeff
-            * throat_area_m2
-            * (2.0 * delta_p_pa / (density_kg_m3 * (1.0 - beta2))).sqrt(),
-    )
+    // Factored: 1 - (A2/A1)^2 cancels for a throat near
+    // the inlet; writing it as (A1-A2)(A1+A2)/A1^2
+    // leaves sqrt sides and a scaled product (proof 28).
+    ok23(scaled_prod_div23(
+        &[
+            discharge_coeff,
+            throat_area_m2,
+            inlet_area_m2,
+            (2.0 * delta_p_pa).sqrt(),
+        ],
+        &[
+            density_kg_m3.sqrt(),
+            (inlet_area_m2 - throat_area_m2).sqrt(),
+            (inlet_area_m2 + throat_area_m2).sqrt(),
+        ],
+    ))
 }
 
 /// Darcy-Weisbach head loss `f (L/D) v^2/(2g)`, metres.
@@ -453,7 +649,14 @@ pub fn darcy_head_loss23(
     {
         return None;
     }
-    ok23(friction_factor * (length_m / diameter_m) * velocity_head23(velocity_m_s)?)
+    velocity_head23(velocity_m_s)?;
+    // Scaled with v^2 expanded: L/D overflowed and v^2
+    // underflowed in the formed factors although the
+    // loss is representable (proof 28).
+    ok23(scaled_prod_div23(
+        &[friction_factor, length_m, velocity_m_s, velocity_m_s],
+        &[diameter_m, 2.0 * STANDARD_GRAVITY23],
+    ))
 }
 
 /// Darcy-Weisbach pressure drop, pascals.
@@ -464,14 +667,27 @@ pub fn darcy_pressure_drop23(
     velocity_m_s: f64,
     density_kg_m3: f64,
 ) -> Option<f64> {
-    if !positive23(density_kg_m3, 1.0e6) {
+    if !positive23(density_kg_m3, 1.0e6)
+        || !nonnegative23(friction_factor, 10.0)
+        || !nonnegative23(length_m, 1.0e9)
+        || !positive23(diameter_m, 1.0e6)
+        || !nonnegative23(velocity_m_s, 1.0e6)
+    {
         return None;
     }
-    ok23(
-        density_kg_m3
-            * STANDARD_GRAVITY23
-            * darcy_head_loss23(friction_factor, length_m, diameter_m, velocity_m_s)?,
-    )
+    // Scaled directly (g cancels), not via the head
+    // loss: that can overflow although rho brings the
+    // pressure drop back (proof 28).
+    ok23(scaled_prod_div23(
+        &[
+            density_kg_m3,
+            friction_factor,
+            length_m,
+            velocity_m_s,
+            velocity_m_s,
+        ],
+        &[2.0, diameter_m],
+    ))
 }
 
 /// Minor (fitting) head loss `K v^2/(2g)`, metres.
@@ -479,7 +695,14 @@ pub fn minor_loss23(loss_coeff: f64, velocity_m_s: f64) -> Option<f64> {
     if !nonnegative23(loss_coeff, 1.0e6) {
         return None;
     }
-    ok23(loss_coeff * velocity_head23(velocity_m_s)?)
+    velocity_head23(velocity_m_s)?;
+    // Scaled with v^2 expanded: the formed velocity
+    // head landed deep subnormal although K restores
+    // it (proof 28).
+    ok23(scaled_prod_div23(
+        &[loss_coeff, velocity_m_s, velocity_m_s],
+        &[2.0 * STANDARD_GRAVITY23],
+    ))
 }
 
 /// Laminar Darcy friction factor `64 / Re`.
@@ -508,8 +731,15 @@ pub fn friction_factor_haaland23(reynolds: f64, relative_roughness: f64) -> Opti
 }
 
 /// Swamee-Jain explicit friction factor (turbulent range).
+/// Below the turbulent threshold the correlation fabricates
+/// a factor (12.6 at Re = 10, where laminar truth is 6.4),
+/// so laminar/transitional Reynolds numbers are refused;
+/// use friction_factor_laminar23 / colebrook there.
 pub fn friction_factor_swamee_jain23(reynolds: f64, relative_roughness: f64) -> Option<f64> {
-    if !positive23(reynolds, 1.0e15) || !nonnegative23(relative_roughness, 1.0) {
+    if !positive23(reynolds, 1.0e15)
+        || reynolds < 4_000.0
+        || !nonnegative23(relative_roughness, 1.0)
+    {
         return None;
     }
     let denom = (relative_roughness / 3.7 + 5.74 / reynolds.powf(0.9)).log10();
@@ -524,6 +754,11 @@ pub fn friction_factor_swamee_jain23(reynolds: f64, relative_roughness: f64) -> 
 pub fn friction_factor_colebrook23(reynolds: f64, relative_roughness: f64) -> Option<f64> {
     if !positive23(reynolds, 1.0e15) || !nonnegative23(relative_roughness, 1.0) {
         return None;
+    }
+    // Colebrook is a turbulent-flow correlation; below the
+    // transition band the exact laminar factor is 64/Re.
+    if reynolds < 2300.0 {
+        return ok23(64.0 / reynolds);
     }
     let mut inv_sqrt = 1.0 / friction_factor_haaland23(reynolds, relative_roughness)?.sqrt();
     for _ in 0..100 {
@@ -559,10 +794,19 @@ pub fn hagen_poiseuille_flow23(
     {
         return None;
     }
-    ok23(
-        std::f64::consts::PI * diameter_m.powi(4) * delta_p_pa
-            / (128.0 * dynamic_viscosity_pa_s * length_m),
-    )
+    // Scaled with D^4 expanded: D^4 and mu L both
+    // underflowed to a 0/0 refusal (proof 28).
+    ok23(scaled_prod_div23(
+        &[
+            std::f64::consts::PI,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+            delta_p_pa,
+        ],
+        &[128.0, dynamic_viscosity_pa_s, length_m],
+    ))
 }
 
 /// Hagen-Poiseuille pressure drop at a given flow, pascals.
@@ -579,10 +823,16 @@ pub fn hagen_poiseuille_pressure_drop23(
     {
         return None;
     }
-    ok23(
-        128.0 * dynamic_viscosity_pa_s * length_m * flow_m3_s
-            / (std::f64::consts::PI * diameter_m.powi(4)),
-    )
+    ok23(scaled_prod_div23(
+        &[128.0, dynamic_viscosity_pa_s, length_m, flow_m3_s],
+        &[
+            std::f64::consts::PI,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+            diameter_m,
+        ],
+    ))
 }
 
 /// Wall shear stress in a pipe from the pressure gradient,
@@ -594,7 +844,12 @@ pub fn pipe_wall_shear23(delta_p_pa: f64, diameter_m: f64, length_m: f64) -> Opt
     {
         return None;
     }
-    ok23(delta_p_pa * diameter_m / (4.0 * length_m))
+    // Scaled: dp D landed subnormal although 4 L
+    // restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[delta_p_pa, diameter_m],
+        &[4.0, length_m],
+    ))
 }
 
 /// Laminar entrance length, about `0.05 Re D`, metres.
@@ -602,7 +857,9 @@ pub fn entrance_length_laminar23(reynolds: f64, diameter_m: f64) -> Option<f64> 
     if !nonnegative23(reynolds, 1.0e15) || !positive23(diameter_m, 1.0e6) {
         return None;
     }
-    ok23(0.05 * reynolds * diameter_m)
+    // Scaled: 0.05 Re landed subnormal although D
+    // restores range (proof 29).
+    ok23(scaled_prod_div23(&[0.05, reynolds, diameter_m], &[]))
 }
 
 /// Manning mean velocity `(1/n) R^(2/3) S^(1/2)`, m/s.
@@ -613,7 +870,12 @@ pub fn manning_velocity23(manning_n: f64, hydraulic_radius_m: f64, slope: f64) -
     {
         return None;
     }
-    ok23(hydraulic_radius_m.powf(2.0 / 3.0) * slope.sqrt() / manning_n)
+    // Scaled: R^(2/3) sqrt(S) landed deep subnormal
+    // although 1/n restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[hydraulic_radius_m.powf(2.0 / 3.0), slope.sqrt()],
+        &[manning_n],
+    ))
 }
 
 /// Manning flow for a channel cross-section, m^3/s.
@@ -623,10 +885,20 @@ pub fn manning_flow23(
     hydraulic_radius_m: f64,
     slope: f64,
 ) -> Option<f64> {
-    if !nonnegative23(area_m2, 1.0e12) {
+    if !positive23(manning_n, 10.0)
+        || !nonnegative23(area_m2, 1.0e12)
+        || !positive23(hydraulic_radius_m, 1.0e6)
+        || !nonnegative23(slope, 10.0)
+    {
         return None;
     }
-    ok23(area_m2 * manning_velocity23(manning_n, hydraulic_radius_m, slope)?)
+    // Scaled directly, not via the velocity: that can
+    // overflow although a tiny area restores the flow
+    // (proof 28).
+    ok23(scaled_prod_div23(
+        &[area_m2, hydraulic_radius_m.powf(2.0 / 3.0), slope.sqrt()],
+        &[manning_n],
+    ))
 }
 
 /// Hydraulic radius of a rectangular open channel of width
@@ -635,7 +907,12 @@ pub fn hydraulic_radius_rect_channel23(width_m: f64, depth_m: f64) -> Option<f64
     if !positive23(width_m, 1.0e6) || !positive23(depth_m, 1.0e6) {
         return None;
     }
-    ok23(width_m * depth_m / (width_m + 2.0 * depth_m))
+    // Scaled: b y underflowed although b + 2y is
+    // equally tiny (proof 28).
+    ok23(scaled_prod_div23(
+        &[width_m, depth_m],
+        &[width_m + 2.0 * depth_m],
+    ))
 }
 
 /// Chezy velocity `C sqrt(R S)`, m/s.
@@ -646,7 +923,12 @@ pub fn chezy_velocity23(chezy_c: f64, hydraulic_radius_m: f64, slope: f64) -> Op
     {
         return None;
     }
-    ok23(chezy_c * (hydraulic_radius_m * slope).sqrt())
+    // sqrt of sides: R S underflowed although its
+    // root is representable (proof 28).
+    ok23(scaled_prod_div23(
+        &[chezy_c, hydraulic_radius_m.sqrt(), slope.sqrt()],
+        &[],
+    ))
 }
 
 /// Critical depth in a rectangular channel for discharge
@@ -655,7 +937,10 @@ pub fn critical_depth_rect23(flow_per_width_m2_s: f64) -> Option<f64> {
     if !nonnegative23(flow_per_width_m2_s, 1.0e9) {
         return None;
     }
-    ok23((flow_per_width_m2_s * flow_per_width_m2_s / STANDARD_GRAVITY23).cbrt())
+    // (q^2/g)^(1/3) as (q/sqrt(g))^(2/3): q^2
+    // underflowed although the depth is representable
+    // (proof 28).
+    ok23((flow_per_width_m2_s / STANDARD_GRAVITY23.sqrt()).powf(2.0 / 3.0))
 }
 
 /// Froude number `v / sqrt(g depth)` for open-channel flow.
@@ -683,7 +968,12 @@ pub fn rect_weir_flow23(weir_coeff: f64, crest_length_m: f64, head_m: f64) -> Op
     {
         return None;
     }
-    ok23(weir_coeff * crest_length_m * head_m.powf(1.5))
+    // Scaled: Cw L landed subnormal although H^1.5
+    // restores range (proof 28).
+    ok23(scaled_prod_div23(
+        &[weir_coeff, crest_length_m, head_m.powf(1.5)],
+        &[],
+    ))
 }
 
 /// V-notch weir flow
@@ -695,14 +985,36 @@ pub fn v_notch_weir_flow23(discharge_coeff: f64, notch_angle_deg: f64, head_m: f
     {
         return None;
     }
+    // Scaled: for a tiny notch angle tan(theta/2) itself
+    // landed on the subnormal grid and the formed
+    // product went deeper, although H^2.5 restores
+    // range; below 1e-6 degrees tan(theta/2) equals
+    // theta pi / 360 to far below f64 precision, so
+    // that form rides as scaled factors (proof 29).
+    if notch_angle_deg < 1.0e-6 {
+        return ok23(scaled_prod_div23(
+            &[
+                8.0,
+                discharge_coeff,
+                (2.0 * STANDARD_GRAVITY23).sqrt(),
+                notch_angle_deg,
+                std::f64::consts::PI,
+                head_m.powf(2.5),
+            ],
+            &[15.0, 360.0],
+        ));
+    }
     let half = (notch_angle_deg.to_radians() / 2.0).tan();
-    ok23(
-        (8.0 / 15.0)
-            * discharge_coeff
-            * (2.0 * STANDARD_GRAVITY23).sqrt()
-            * half
-            * head_m.powf(2.5),
-    )
+    ok23(scaled_prod_div23(
+        &[
+            8.0,
+            discharge_coeff,
+            (2.0 * STANDARD_GRAVITY23).sqrt(),
+            half,
+            head_m.powf(2.5),
+        ],
+        &[15.0],
+    ))
 }
 
 /// Elastic water-hammer wave speed in a thin-walled pipe:
@@ -723,9 +1035,23 @@ pub fn water_hammer_wave_speed23(
     {
         return None;
     }
-    let rigid = (bulk_modulus_pa / density_kg_m3).sqrt();
-    let flex = 1.0 + bulk_modulus_pa * diameter_m / (pipe_modulus_pa * wall_thickness_m);
-    ok23(rigid / flex.sqrt())
+    // 1/a^2 = rho/K + rho D/(E t). Forming the flex term
+    // K D/(E t) overflows (and E t underflows) for extreme
+    // flexibility although a itself is representable; the
+    // hypot of the two root terms does not.
+    let rigid_term = density_kg_m3.sqrt() / bulk_modulus_pa.sqrt();
+    let flex_term =
+        density_kg_m3.sqrt() / pipe_modulus_pa.sqrt() * diameter_m.sqrt() / wall_thickness_m.sqrt();
+    if !flex_term.is_finite() {
+        // Flexibility dominates utterly; a is the reciprocal
+        // product, which stays representable.
+        return ok23(
+            pipe_modulus_pa.sqrt() * wall_thickness_m.sqrt()
+                / density_kg_m3.sqrt()
+                / diameter_m.sqrt(),
+        );
+    }
+    ok23(1.0 / rigid_term.hypot(flex_term))
 }
 
 /// Joukowsky pressure surge `rho a delta_v`, pascals.
@@ -740,7 +1066,12 @@ pub fn joukowsky_pressure_rise23(
     {
         return None;
     }
-    ok23(density_kg_m3 * wave_speed_m_s * velocity_change_m_s)
+    // Scaled: rho a landed subnormal although delta_v
+    // restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[density_kg_m3, wave_speed_m_s, velocity_change_m_s],
+        &[],
+    ))
 }
 
 /// Joukowsky head surge `a delta_v / g`, metres.
@@ -800,10 +1131,17 @@ pub fn capillary_rise23(
     {
         return None;
     }
-    ok23(
-        2.0 * surface_tension_n_m * contact_angle_deg.to_radians().cos()
-            / (density_kg_m3 * STANDARD_GRAVITY23 * tube_radius_m),
-    )
+    // Scaled: the formed denominator rho g r landed
+    // deep subnormal although the equally tiny
+    // numerator makes the rise representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            2.0,
+            surface_tension_n_m,
+            contact_angle_deg.to_radians().cos(),
+        ],
+        &[density_kg_m3, STANDARD_GRAVITY23, tube_radius_m],
+    ))
 }
 
 /// Quadratic-drag terminal velocity of a sphere:
@@ -822,11 +1160,17 @@ pub fn terminal_velocity_sphere23(
     {
         return None;
     }
-    ok23(
-        (4.0 * STANDARD_GRAVITY23 * diameter_m * (particle_density_kg_m3 - fluid_density_kg_m3)
-            / (3.0 * drag_coeff * fluid_density_kg_m3))
-            .sqrt(),
-    )
+    // Sqrt of scaled sides: the formed denominator
+    // underflowed to a false inf although the root of
+    // the ratio is representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            (4.0 * STANDARD_GRAVITY23).sqrt(),
+            diameter_m.sqrt(),
+            (particle_density_kg_m3 - fluid_density_kg_m3).sqrt(),
+        ],
+        &[3.0f64.sqrt(), drag_coeff.sqrt(), fluid_density_kg_m3.sqrt()],
+    ))
 }
 
 /// Cavitation number `(p - p_vapour) / (rho v^2 / 2)`.
@@ -838,11 +1182,19 @@ pub fn cavitation_number23(
 ) -> Option<f64> {
     if !nonnegative23(pressure_pa, 1.0e12)
         || !nonnegative23(vapour_pressure_pa, 1.0e12)
+        || !positive23(density_kg_m3, 1.0e6)
         || !positive23(velocity_m_s, 1.0e6)
     {
         return None;
     }
-    ok23((pressure_pa - vapour_pressure_pa) / dynamic_pressure23(density_kg_m3, velocity_m_s)?)
+    // Scaled directly, not via the dynamic pressure:
+    // that underflowed to a false zero denominator
+    // although 2 dp / (rho v^2) is representable
+    // (proof 29).
+    ok23(scaled_prod_div23(
+        &[2.0, pressure_pa - vapour_pressure_pa],
+        &[density_kg_m3, velocity_m_s, velocity_m_s],
+    ))
 }
 
 /// Peclet number for plug-flow dispersion, `v L / D_ax`.
@@ -853,7 +1205,12 @@ pub fn peclet_number23(velocity_m_s: f64, length_m: f64, dispersion_m2_s: f64) -
     {
         return None;
     }
-    ok23(velocity_m_s * length_m / dispersion_m2_s)
+    // Scaled: v L landed deep subnormal although
+    // 1/D restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[velocity_m_s, length_m],
+        &[dispersion_m2_s],
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -880,7 +1237,16 @@ pub fn diffusion_rms_displacement23(
     if !nonnegative23(diffusivity_m2_s, 1.0e3) || !nonnegative23(elapsed_secs, 1.0e15) {
         return None;
     }
-    ok23((2.0 * d * diffusivity_m2_s * elapsed_secs).sqrt())
+    // Sqrt of scaled sides: 2 d D t landed deep
+    // subnormal although its root is normal (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            (2.0 * d).sqrt(),
+            diffusivity_m2_s.sqrt(),
+            elapsed_secs.sqrt(),
+        ],
+        &[],
+    ))
 }
 
 /// Characteristic diffusion time over a length in one
@@ -889,7 +1255,8 @@ pub fn diffusion_time23(length_m: f64, diffusivity_m2_s: f64) -> Option<f64> {
     if !nonnegative23(length_m, 1.0e9) || !positive23(diffusivity_m2_s, 1.0e3) {
         return None;
     }
-    ok23(length_m * length_m / (2.0 * diffusivity_m2_s))
+    // Sequential: L^2 underflows for tiny L.
+    ok23(length_m / diffusivity_m2_s * length_m / 2.0)
 }
 
 /// Time for the RMS displacement to reach a length in
@@ -903,7 +1270,7 @@ pub fn time_to_rms_displacement23(
     if !nonnegative23(length_m, 1.0e9) || !positive23(diffusivity_m2_s, 1.0e3) {
         return None;
     }
-    ok23(length_m * length_m / (2.0 * d * diffusivity_m2_s))
+    ok23(length_m / diffusivity_m2_s * length_m / (2.0 * d))
 }
 
 /// Stokes-Einstein diffusivity `k_B T / (6 pi mu r)`, m^2/s.
@@ -918,10 +1285,18 @@ pub fn stokes_einstein_diffusivity23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (6.0 * std::f64::consts::PI * dynamic_viscosity_pa_s * particle_radius_m),
-    )
+    // Scaled: k_B T and 6 pi mu r both underflowed
+    // (0/0 refusal) although the diffusivity is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            6.0,
+            std::f64::consts::PI,
+            dynamic_viscosity_pa_s,
+            particle_radius_m,
+        ],
+    ))
 }
 
 /// Hydrodynamic radius implied by a measured diffusivity,
@@ -937,10 +1312,18 @@ pub fn hydrodynamic_radius23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (6.0 * std::f64::consts::PI * dynamic_viscosity_pa_s * diffusivity_m2_s),
-    )
+    // Scaled: k_B T and 6 pi mu D both underflowed
+    // (0/0 refusal) although the radius is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            6.0,
+            std::f64::consts::PI,
+            dynamic_viscosity_pa_s,
+            diffusivity_m2_s,
+        ],
+    ))
 }
 
 /// Rotational diffusivity of a sphere,
@@ -956,10 +1339,20 @@ pub fn rotational_diffusivity23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (8.0 * std::f64::consts::PI * dynamic_viscosity_pa_s * particle_radius_m.powi(3)),
-    )
+    // Scaled with r^3 expanded: k_B T underflowed to a
+    // false zero although mu r^3 restores range
+    // (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            8.0,
+            std::f64::consts::PI,
+            dynamic_viscosity_pa_s,
+            particle_radius_m,
+            particle_radius_m,
+            particle_radius_m,
+        ],
+    ))
 }
 
 /// Rotational correlation time `1 / (6 D_r)`, seconds.
@@ -983,7 +1376,12 @@ pub fn membrane_permeability23(
     {
         return None;
     }
-    ok23(partition_coeff * membrane_diffusivity_m2_s / thickness_m)
+    // Scaled: K D_m landed deep subnormal although
+    // 1/thickness restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[partition_coeff, membrane_diffusivity_m2_s],
+        &[thickness_m],
+    ))
 }
 
 /// Membrane flux `P delta_C`, mol/(m^2 s) for a molar
@@ -1001,7 +1399,7 @@ pub fn membrane_lag_time23(thickness_m: f64, diffusivity_m2_s: f64) -> Option<f6
     if !nonnegative23(thickness_m, 1.0e3) || !positive23(diffusivity_m2_s, 1.0e3) {
         return None;
     }
-    ok23(thickness_m * thickness_m / (6.0 * diffusivity_m2_s))
+    ok23(thickness_m / diffusivity_m2_s * thickness_m / 6.0)
 }
 
 /// van't Hoff osmotic pressure `c R T`, pascals, for a
@@ -1010,7 +1408,12 @@ pub fn osmotic_pressure23(conc_mol_m3: f64, temperature_k: f64) -> Option<f64> {
     if !nonnegative23(conc_mol_m3, 1.0e9) || !positive23(temperature_k, 1.0e6) {
         return None;
     }
-    ok23(conc_mol_m3 * GAS_CONSTANT23 * temperature_k)
+    // Scaled: c R landed subnormal although T restores
+    // range (proof 29).
+    ok23(scaled_prod_div23(
+        &[conc_mol_m3, GAS_CONSTANT23, temperature_k],
+        &[],
+    ))
 }
 
 /// Dialysis half-time for a well-mixed volume exchanging
@@ -1023,7 +1426,13 @@ pub fn dialysis_half_time23(volume_m3: f64, permeability_m_s: f64, area_m2: f64)
     {
         return None;
     }
-    ok23(std::f64::consts::LN_2 * volume_m3 / (permeability_m_s * area_m2))
+    // Scaled: P A underflowed to a false zero
+    // denominator although ln2 V / (P A) is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[std::f64::consts::LN_2, volume_m3],
+        &[permeability_m_s, area_m2],
+    ))
 }
 
 /// Stokes sedimentation velocity
@@ -1042,13 +1451,20 @@ pub fn stokes_settling_velocity23(
     {
         return None;
     }
-    ok23(
-        2.0 * particle_radius_m
-            * particle_radius_m
-            * (particle_density_kg_m3 - fluid_density_kg_m3)
-            * STANDARD_GRAVITY23
-            / (9.0 * dynamic_viscosity_pa_s),
-    )
+    // Scaled with r^2 expanded: the sequential form
+    // overflowed at the density gap although the final
+    // radius factor brings the velocity back into
+    // range (proof 29).
+    ok23(scaled_prod_div23(
+        &[
+            2.0,
+            STANDARD_GRAVITY23,
+            particle_radius_m,
+            particle_radius_m,
+            particle_density_kg_m3 - fluid_density_kg_m3,
+        ],
+        &[9.0, dynamic_viscosity_pa_s],
+    ))
 }
 
 /// Time to settle (or rise) a given height at the Stokes
@@ -1063,16 +1479,27 @@ pub fn settling_time23(
     if !nonnegative23(height_m, 1.0e9) {
         return None;
     }
-    let v = stokes_settling_velocity23(
-        particle_radius_m,
-        particle_density_kg_m3,
-        fluid_density_kg_m3,
-        dynamic_viscosity_pa_s,
-    )?;
-    if v == 0.0 {
+    if !positive23(particle_radius_m, 1.0)
+        || !positive23(particle_density_kg_m3, 1.0e7)
+        || !positive23(fluid_density_kg_m3, 1.0e6)
+        || !positive23(dynamic_viscosity_pa_s, 1.0e6)
+        || particle_density_kg_m3 == fluid_density_kg_m3
+    {
         return None;
     }
-    ok23(height_m / v.abs())
+    // Scaled directly, not via the Stokes velocity:
+    // that can over/underflow although the settling
+    // time itself is representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[height_m, 9.0, dynamic_viscosity_pa_s],
+        &[
+            2.0,
+            STANDARD_GRAVITY23,
+            particle_radius_m,
+            particle_radius_m,
+            (particle_density_kg_m3 - fluid_density_kg_m3).abs(),
+        ],
+    ))
 }
 
 /// Relative centrifugal force (multiples of g) from rotor
@@ -1082,7 +1509,12 @@ pub fn centrifuge_rcf23(rotor_radius_cm: f64, rpm: f64) -> Option<f64> {
     if !positive23(rotor_radius_cm, 1.0e4) || !nonnegative23(rpm, 1.0e7) {
         return None;
     }
-    ok23(1.118e-5 * rotor_radius_cm * rpm * rpm)
+    // Scaled: 1.118e-5 r landed subnormal although
+    // rpm^2 restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[1.118e-5, rotor_radius_cm, rpm, rpm],
+        &[],
+    ))
 }
 
 /// Rotor speed in rpm for a target RCF at a radius in cm.
@@ -1090,7 +1522,9 @@ pub fn centrifuge_rpm23(rcf: f64, rotor_radius_cm: f64) -> Option<f64> {
     if !nonnegative23(rcf, 1.0e9) || !positive23(rotor_radius_cm, 1.0e4) {
         return None;
     }
-    ok23((rcf / (1.118e-5 * rotor_radius_cm)).sqrt())
+    // Root of a ratio, split: the ratio itself overflows
+    // for a tiny radius although the root is tame.
+    ok23(rcf.sqrt() / (1.118e-5_f64).sqrt() / rotor_radius_cm.sqrt())
 }
 
 /// Angular velocity in rad/s from rpm.
@@ -1115,7 +1549,18 @@ pub fn sedimentation_coefficient_svedberg23(
     {
         return None;
     }
-    ok23(velocity_m_s / (angular_velocity_rad_s * angular_velocity_rad_s * radius_m) / 1.0e-13)
+    // Scaled: omega^2 underflowed to a false zero
+    // denominator although the coefficient is
+    // representable (proof 29).
+    ok23(scaled_prod_div23(
+        &[velocity_m_s],
+        &[
+            angular_velocity_rad_s,
+            angular_velocity_rad_s,
+            radius_m,
+            1.0e-13,
+        ],
+    ))
 }
 
 /// Time to pellet from radius `r1` to `r2` for a particle
@@ -1135,9 +1580,14 @@ pub fn pelleting_time23(
     {
         return None;
     }
+    // log_ratio23 keeps ln(r2/r1) when the ratio rounds to
+    // 1 + epsilon; sequential division for the rest.
     ok23(
-        (r2_m / r1_m).ln()
-            / (s_svedberg * 1.0e-13 * angular_velocity_rad_s * angular_velocity_rad_s),
+        log_ratio23(r2_m, r1_m)
+            / s_svedberg
+            / 1.0e-13
+            / angular_velocity_rad_s
+            / angular_velocity_rad_s,
     )
 }
 
@@ -1154,7 +1604,12 @@ pub fn electrophoretic_mobility23(
     {
         return None;
     }
-    ok23(permittivity_f_m * zeta_potential_v / dynamic_viscosity_pa_s)
+    // Scaled: epsilon zeta landed deep subnormal
+    // although 1/mu restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[permittivity_f_m, zeta_potential_v],
+        &[dynamic_viscosity_pa_s],
+    ))
 }
 
 /// Migration time over a distance at mobility `mu` in a
@@ -1171,7 +1626,13 @@ pub fn electrophoresis_time23(
     {
         return None;
     }
-    ok23(distance_m / (mobility_m2_v_s * field_v_m).abs())
+    // Scaled: mu E landed deep subnormal although the
+    // equally tiny distance makes the time tame
+    // (proof 29).
+    ok23(scaled_prod_div23(
+        &[distance_m],
+        &[mobility_m2_v_s.abs(), field_v_m],
+    ))
 }
 
 /// Chromatographic retention factor `k' = (t_R - t_M)/t_M`.
@@ -1299,7 +1760,7 @@ pub fn van_deemter_optimum_velocity23(b_m2_s: f64, c_s: f64) -> Option<f64> {
     if !positive23(b_m2_s, 1.0) || !positive23(c_s, 1.0e6) {
         return None;
     }
-    ok23((b_m2_s / c_s).sqrt())
+    ok23(b_m2_s.sqrt() / c_s.sqrt())
 }
 
 /// Minimum plate height `A + 2 sqrt(B C)`, metres.
@@ -1307,7 +1768,9 @@ pub fn van_deemter_min_h23(a_m: f64, b_m2_s: f64, c_s: f64) -> Option<f64> {
     if !nonnegative23(a_m, 1.0) || !nonnegative23(b_m2_s, 1.0) || !nonnegative23(c_s, 1.0e6) {
         return None;
     }
-    ok23(a_m + 2.0 * (b_m2_s * c_s).sqrt())
+    // sqrt(B) sqrt(C): the product B C underflows for
+    // tiny B and C although its root does not.
+    ok23(a_m + 2.0 * b_m2_s.sqrt() * c_s.sqrt())
 }
 
 /// Column void (dead) volume from geometry and porosity:
@@ -1316,7 +1779,12 @@ pub fn column_void_volume23(radius_m: f64, length_m: f64, porosity: f64) -> Opti
     if !positive23(radius_m, 1.0e3) || !positive23(length_m, 1.0e6) || !positive23(porosity, 1.0) {
         return None;
     }
-    ok23(porosity * std::f64::consts::PI * radius_m * radius_m * length_m)
+    // Scaled: pi r^2 landed deep subnormal although
+    // the column length restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[porosity, std::f64::consts::PI, radius_m, radius_m, length_m],
+        &[],
+    ))
 }
 
 /// Gaussian peak height from area and standard deviation:
@@ -1343,7 +1811,7 @@ pub fn rms_molecular_speed23(temperature_k: f64, molar_mass_kg_mol: f64) -> Opti
     if !positive23(temperature_k, 1.0e7) || !positive23(molar_mass_kg_mol, 10.0) {
         return None;
     }
-    ok23((3.0 * GAS_CONSTANT23 * temperature_k / molar_mass_kg_mol).sqrt())
+    ok23((3.0 * GAS_CONSTANT23 * temperature_k).sqrt() / molar_mass_kg_mol.sqrt())
 }
 
 /// Mean molecular speed `sqrt(8 R T / (pi M))`, m/s.
@@ -1351,7 +1819,10 @@ pub fn mean_molecular_speed23(temperature_k: f64, molar_mass_kg_mol: f64) -> Opt
     if !positive23(temperature_k, 1.0e7) || !positive23(molar_mass_kg_mol, 10.0) {
         return None;
     }
-    ok23((8.0 * GAS_CONSTANT23 * temperature_k / (std::f64::consts::PI * molar_mass_kg_mol)).sqrt())
+    ok23(
+        (8.0 * GAS_CONSTANT23 * temperature_k / std::f64::consts::PI).sqrt()
+            / molar_mass_kg_mol.sqrt(),
+    )
 }
 
 /// Most probable molecular speed `sqrt(2 R T / M)`, m/s.
@@ -1359,7 +1830,7 @@ pub fn most_probable_speed23(temperature_k: f64, molar_mass_kg_mol: f64) -> Opti
     if !positive23(temperature_k, 1.0e7) || !positive23(molar_mass_kg_mol, 10.0) {
         return None;
     }
-    ok23((2.0 * GAS_CONSTANT23 * temperature_k / molar_mass_kg_mol).sqrt())
+    ok23((2.0 * GAS_CONSTANT23 * temperature_k).sqrt() / molar_mass_kg_mol.sqrt())
 }
 
 /// Graham's law effusion-rate ratio of gas 1 to gas 2,
@@ -1368,7 +1839,7 @@ pub fn graham_effusion_ratio23(molar_mass1_kg_mol: f64, molar_mass2_kg_mol: f64)
     if !positive23(molar_mass1_kg_mol, 10.0) || !positive23(molar_mass2_kg_mol, 10.0) {
         return None;
     }
-    ok23((molar_mass2_kg_mol / molar_mass1_kg_mol).sqrt())
+    ok23(molar_mass2_kg_mol.sqrt() / molar_mass1_kg_mol.sqrt())
 }
 
 /// Knudsen diffusivity in a cylindrical pore,
@@ -1397,14 +1868,18 @@ pub fn mean_free_path23(
     {
         return None;
     }
-    ok23(
-        BOLTZMANN23 * temperature_k
-            / (std::f64::consts::SQRT_2
-                * std::f64::consts::PI
-                * collision_diameter_m
-                * collision_diameter_m
-                * pressure_pa),
-    )
+    // Scaled: k_B T underflowed to a false zero
+    // although d^2 p restores range (proof 29).
+    ok23(scaled_prod_div23(
+        &[BOLTZMANN23, temperature_k],
+        &[
+            std::f64::consts::SQRT_2,
+            std::f64::consts::PI,
+            collision_diameter_m,
+            collision_diameter_m,
+            pressure_pa,
+        ],
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -1488,13 +1963,33 @@ pub fn nth_order_conc23(
     if (order - 1.0).abs() < 1.0e-12 {
         return first_order_conc23(initial, rate_constant, elapsed_secs);
     }
-    let exponent = 1.0 - order;
-    let inner = initial.powf(exponent) + (order - 1.0) * rate_constant * elapsed_secs;
-    if inner <= 0.0 {
-        // Zero-order-like depletion: fully consumed.
+    if rate_constant == 0.0 || elapsed_secs == 0.0 {
+        return Some(initial);
+    }
+    // Log form: [A] = [A]0 * exp(-ln1p(x)/(n-1)) with
+    // x = (n-1) k t [A]0^(n-1). The direct inner^(1/(1-n))
+    // amplified rounding by 1/|1-n| near n = 1 and
+    // overflowed initial^(1-n) for tiny initial at large
+    // order, reporting 0 for an unchanged concentration
+    // (proof round 12).
+    let d = order - 1.0;
+    let log_abs_x = d.abs().ln() + rate_constant.ln() + elapsed_secs.ln() + d * initial.ln();
+    if d < 0.0 && log_abs_x >= 0.0 {
+        // x <= -1: zero-order-like depletion.
         return Some(0.0);
     }
-    ok23(inner.powf(1.0 / exponent))
+    let ln1p_x = if d > 0.0 {
+        if log_abs_x > 40.0 {
+            log_abs_x
+        } else if log_abs_x < -40.0 {
+            log_abs_x.exp()
+        } else {
+            log_abs_x.exp().ln_1p()
+        }
+    } else {
+        (-log_abs_x.exp()).ln_1p()
+    };
+    ok23((initial.ln() - ln1p_x / d).exp())
 }
 
 /// General nth-order half-life. For `n != 1`:
@@ -1509,10 +2004,12 @@ pub fn nth_order_half_life23(initial: f64, rate_constant: f64, order: f64) -> Op
     if (order - 1.0).abs() < 1.0e-12 {
         return first_order_half_life23(rate_constant);
     }
-    ok23(
-        (2.0_f64.powf(order - 1.0) - 1.0)
-            / ((order - 1.0) * rate_constant * initial.powf(order - 1.0)),
-    )
+    // expm1((n-1) ln2) instead of 2^(n-1) - 1, which
+    // cancelled near n = 1; log domain for the power of
+    // the initial concentration (proof round 12).
+    let d = order - 1.0;
+    let numerator = (d * std::f64::consts::LN_2).exp_m1();
+    ok23((numerator.abs().ln() - d.abs().ln() - rate_constant.ln() - d * initial.ln()).exp())
 }
 
 /// Time for a first-order decay to reach `fraction` of
@@ -1537,7 +2034,9 @@ pub fn second_order_time_to_fraction23(
     {
         return None;
     }
-    ok23((1.0 / fraction - 1.0) / (rate_constant * initial))
+    // (1 - f)/f, not 1/f - 1: the latter cancels at
+    // fraction near 1 (proof round 12).
+    ok23((1.0 - fraction) / rate_constant / initial / fraction)
 }
 
 /// First-order rate constant from two concentrations a
@@ -1550,7 +2049,14 @@ pub fn first_order_k_from_two_points23(conc1: f64, conc2: f64, interval_secs: f6
     {
         return None;
     }
-    ok23((conc1 / conc2).ln() / interval_secs)
+    // ln1p form when the drop is small; the formed ratio
+    // rounds before the log (proof round 12).
+    let log_ratio = if conc1 <= 2.0 * conc2 {
+        ((conc1 - conc2) / conc2).ln_1p()
+    } else {
+        conc1.ln() - conc2.ln()
+    };
+    ok23(log_ratio / interval_secs)
 }
 
 /// Second-order rate constant from two concentrations:
@@ -1563,7 +2069,9 @@ pub fn second_order_k_from_two_points23(conc1: f64, conc2: f64, interval_secs: f
     {
         return None;
     }
-    ok23((1.0 / conc2 - 1.0 / conc1) / interval_secs)
+    // (c1 - c2)/(c1 c2 dt) as sequential divisions:
+    // 1/c2 - 1/c1 cancels for close concentrations.
+    ok23((conc1 - conc2) / conc1 / conc2 / interval_secs)
 }
 
 /// Concentrations in a consecutive first-order chain
@@ -1592,10 +2100,18 @@ pub fn consecutive_chain23(
         return None;
     }
     let a = initial_a * (-k1 * elapsed_secs).exp();
-    let b = if (k1 - k2).abs() < 1.0e-15 {
+    // B = A0 k1 (exp(-k1 t) - exp(-k2 t)) / (k2 - k1), in
+    // the expm1 form that stays accurate for near-equal
+    // rates at any scale. The old absolute 1e-15 threshold
+    // treated k1=9e-16, k2=0 as "equal" and fabricated
+    // product C that can never form (proof round 7).
+    let d = k2 - k1;
+    let b = if d == 0.0 {
         initial_a * k1 * elapsed_secs * (-k1 * elapsed_secs).exp()
+    } else if d > 0.0 {
+        initial_a * k1 * (-k1 * elapsed_secs).exp() * (-(-d * elapsed_secs).exp_m1()) / d
     } else {
-        initial_a * k1 / (k2 - k1) * ((-k1 * elapsed_secs).exp() - (-k2 * elapsed_secs).exp())
+        initial_a * k1 * (-k2 * elapsed_secs).exp() * (d * elapsed_secs).exp_m1() / d
     };
     let c = (initial_a - a - b).max(0.0);
     if a.is_finite() && b.is_finite() && c.is_finite() {
@@ -1611,16 +2127,38 @@ pub fn consecutive_b_peak_time23(k1: f64, k2: f64) -> Option<f64> {
     if !positive23(k1, 1.0e15) || !positive23(k2, 1.0e15) {
         return None;
     }
-    if (k1 - k2).abs() < 1.0e-15 {
+    // ln(k2/k1)/(k2-k1) without the absolute near-equal
+    // threshold (k1=1e-16, k2=2e-16 are not equal) and
+    // without forming k2/k1 when it would overflow.
+    let d = k2 - k1;
+    if d == 0.0 {
         return ok23(1.0 / k1);
     }
-    ok23((k2 / k1).ln() / (k2 - k1))
+    let ln_ratio = if (d / k1).abs() < 0.5 {
+        (d / k1).ln_1p()
+    } else {
+        k2.ln() - k1.ln()
+    };
+    ok23(ln_ratio / d)
 }
 
 /// Peak intermediate concentration in a consecutive chain.
 pub fn consecutive_b_peak_conc23(initial_a: f64, k1: f64, k2: f64) -> Option<f64> {
-    let t = consecutive_b_peak_time23(k1, k2)?;
-    Some(consecutive_chain23(initial_a, k1, k2, t)?.b)
+    if !nonnegative23(initial_a, 1.0e15) || !positive23(k1, 1.0e15) || !positive23(k2, 1.0e15) {
+        return None;
+    }
+    // Closed form B_max = A0 * exp(ln(k1/k2) / (1 - k1/k2)),
+    // written -(k2/(k2-k1)) * ln1p((k2-k1)/k1) so near-equal
+    // rates keep precision. Evaluating the chain at the
+    // peak time refused when that time overflowed (tiny
+    // equal rates) although B_max = A0/e is tame (proof 25).
+    let exponent = if k1 == k2 {
+        -1.0
+    } else {
+        let d = k2 - k1;
+        -(k2 / d) * (d / k1).ln_1p()
+    };
+    ok23(initial_a * exponent.exp())
 }
 
 /// Reversible first-order A <-> B: equilibrium fraction
@@ -1658,7 +2196,7 @@ pub fn reversible_b_conc23(
     }
     let frac = reversible_equilibrium_fraction_b23(k_forward, k_reverse)?;
     let rate = reversible_relaxation_rate23(k_forward, k_reverse)?;
-    ok23(initial_a * frac * (1.0 - (-rate * elapsed_secs).exp()))
+    ok23(initial_a * frac * (-(-rate * elapsed_secs).exp_m1()))
 }
 
 /// Branching fraction of one channel among parallel
@@ -1689,8 +2227,12 @@ pub fn eyring_rate23(temperature_k: f64, delta_g_activation_j_mol: f64) -> Optio
     if !positive23(temperature_k, 1.0e6) || !finite_in23(delta_g_activation_j_mol, -1.0e7, 1.0e7) {
         return None;
     }
-    let prefactor = BOLTZMANN23 * temperature_k / (2.0 * std::f64::consts::PI * HBAR23);
-    ok23(prefactor * (-delta_g_activation_j_mol / (GAS_CONSTANT23 * temperature_k)).exp())
+    // Log domain: the prefactor underflows at tiny T
+    // although the Boltzmann factor brings the rate back
+    // into range (proof 25).
+    let ln_prefactor =
+        (BOLTZMANN23 / (2.0 * std::f64::consts::PI * HBAR23)).ln() + temperature_k.ln();
+    ok23((ln_prefactor - delta_g_activation_j_mol / (GAS_CONSTANT23 * temperature_k)).exp())
 }
 
 /// Activation free energy implied by an Eyring rate, J/mol.
@@ -1698,8 +2240,12 @@ pub fn eyring_delta_g23(temperature_k: f64, rate_per_sec: f64) -> Option<f64> {
     if !positive23(temperature_k, 1.0e6) || !positive23(rate_per_sec, 1.0e30) {
         return None;
     }
-    let prefactor = BOLTZMANN23 * temperature_k / (2.0 * std::f64::consts::PI * HBAR23);
-    ok23(-GAS_CONSTANT23 * temperature_k * (rate_per_sec / prefactor).ln())
+    // Log domain: rate/prefactor overflowed (prefactor
+    // underflows at tiny T) although the log ratio and
+    // dG are representable (proof 25).
+    let ln_prefactor =
+        (BOLTZMANN23 / (2.0 * std::f64::consts::PI * HBAR23)).ln() + temperature_k.ln();
+    ok23(-GAS_CONSTANT23 * temperature_k * (rate_per_sec.ln() - ln_prefactor))
 }
 
 /// Activation free energy from enthalpy and entropy,
@@ -1724,7 +2270,7 @@ pub fn michaelis_menten_rate23(vmax: f64, km: f64, substrate: f64) -> Option<f64
     {
         return None;
     }
-    ok23(vmax * substrate / (km + substrate))
+    ok23(scaled_prod_div23(&[vmax, substrate], &[km + substrate]))
 }
 
 /// Integrated Michaelis-Menten time to consume substrate
@@ -1739,7 +2285,7 @@ pub fn michaelis_menten_time23(vmax: f64, km: f64, s0: f64, s: f64) -> Option<f6
     {
         return None;
     }
-    ok23(((s0 - s) + km * (s0 / s).ln()) / vmax)
+    ok23(((s0 - s) + km * log_ratio23(s0, s)) / vmax)
 }
 
 /// Substrate remaining after a given time under
@@ -1761,22 +2307,28 @@ pub fn michaelis_menten_substrate_after23(
     if elapsed_secs == 0.0 {
         return Some(s0);
     }
-    // t(s) decreases as s rises toward s0; bracket (tiny, s0].
-    let mut lo = s0 * 1.0e-15;
-    let mut hi = s0;
-    if michaelis_menten_time23(vmax, km, s0, lo)? < elapsed_secs {
-        return Some(lo);
+    // Bisect on u = ln(s/s0) over [-800, 0] instead of on s
+    // over [s0*1e-15, s0]: the old bracket floor was
+    // returned as a clamped answer when the true substrate
+    // had decayed far below it (proof round 7). At
+    // u = -800 the substrate underflows f64 for every
+    // admitted s0, so a longer elapsed time is honestly 0.
+    // t(u) = ((s0 - s0 e^u) + km (-u)) / vmax, decreasing
+    // in u.
+    let time_at = |u: f64| ((s0 - s0 * u.exp()) + km * (-u)) / vmax;
+    if time_at(-800.0) <= elapsed_secs {
+        return Some(0.0);
     }
+    let (mut lo, mut hi) = (-800.0f64, 0.0f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        let t = michaelis_menten_time23(vmax, km, s0, mid)?;
-        if t > elapsed_secs {
+        if time_at(mid) > elapsed_secs {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    ok23(0.5 * (lo + hi))
+    ok23(s0 * (0.5 * (lo + hi)).exp())
 }
 
 /// Turnover number `kcat = Vmax / [E]_total`, 1/s.
@@ -1801,7 +2353,20 @@ pub fn competitive_apparent_km23(km: f64, inhibitor: f64, ki: f64) -> Option<f64
     if !positive23(km, 1.0e15) || !nonnegative23(inhibitor, 1.0e15) || !positive23(ki, 1.0e15) {
         return None;
     }
-    ok23(km * (1.0 + inhibitor / ki))
+    // km + km*I/ki: forming I/ki overflowed for tiny ki
+    // even when the apparent Km is finite (proof 14). The
+    // direct product is exact in the normal range; the
+    // log form covers the extremes (including I = 0 with
+    // a subnormal ki, where km/ki * 0 would be NaN).
+    if inhibitor == 0.0 {
+        return ok23(km);
+    }
+    let term = km / ki * inhibitor;
+    if term.is_finite() {
+        ok23(km + term)
+    } else {
+        ok23(km + (km.ln() + inhibitor.ln() - ki.ln()).exp())
+    }
 }
 
 /// Apparent Vmax under pure noncompetitive inhibition,
@@ -1811,7 +2376,9 @@ pub fn noncompetitive_apparent_vmax23(vmax: f64, inhibitor: f64, ki: f64) -> Opt
     {
         return None;
     }
-    ok23(vmax / (1.0 + inhibitor / ki))
+    // vmax*ki/(ki + I): forming 1 + I/ki overflowed to
+    // inf for tiny ki and collapsed the result to 0.
+    ok23(scaled_prod_div23(&[vmax, ki], &[ki + inhibitor]))
 }
 
 /// Apparent Vmax and Km under uncompetitive inhibition:
@@ -1824,8 +2391,14 @@ pub fn uncompetitive_apparent23(vmax: f64, km: f64, inhibitor: f64, ki: f64) -> 
     {
         return None;
     }
-    let factor = 1.0 + inhibitor / ki;
-    Some((vmax / factor, km / factor))
+    // Both scaled by ki/(ki + I); the formed factor
+    // 1 + I/ki overflowed to inf for tiny ki, collapsing
+    // both apparent values to 0 (proof round 12).
+    // Scaled: vmax*ki / km*ki underflowed to 0 although
+    // the apparent values are representable (proof 25).
+    let vmax_app = scaled_prod_div23(&[vmax, ki], &[ki + inhibitor]);
+    let km_app = scaled_prod_div23(&[km, ki], &[ki + inhibitor]);
+    (vmax_app.is_finite() && km_app.is_finite()).then_some((vmax_app, km_app))
 }
 
 /// Cheng-Prusoff Ki from a competitive IC50:
@@ -1834,7 +2407,7 @@ pub fn cheng_prusoff_ki23(ic50: f64, substrate: f64, km: f64) -> Option<f64> {
     if !positive23(ic50, 1.0e15) || !nonnegative23(substrate, 1.0e15) || !positive23(km, 1.0e15) {
         return None;
     }
-    ok23(ic50 / (1.0 + substrate / km))
+    ok23(scaled_prod_div23(&[ic50, km], &[km + substrate]))
 }
 
 /// Hill response `Vmax S^n / (K^n + S^n)`; `K` is the
@@ -1847,15 +2420,24 @@ pub fn hill_response23(vmax: f64, k_half: f64, hill_n: f64, substrate: f64) -> O
     {
         return None;
     }
-    if substrate == 0.0 {
+    if substrate == 0.0 || vmax == 0.0 {
         return Some(0.0);
     }
-    // Ratio form keeps large powers from overflowing.
-    let ratio = (substrate / k_half).powf(hill_n);
-    if !ratio.is_finite() {
-        return Some(vmax);
-    }
-    ok23(vmax * ratio / (1.0 + ratio))
+    // Log-sigmoid form: the fraction is
+    // 1 / (1 + exp(-n * ln(S/K))). Forming the ratio
+    // (S/K)^n first overflowed in `vmax * ratio` for a
+    // finite-but-huge ratio (1e300), giving inf/inf, and
+    // S/K itself can overflow/underflow for extreme K
+    // even when n * ln(S/K) is moderate. The sigmoid
+    // saturates to exactly 0 or 1 at the extremes.
+    let z = hill_n * log_ratio23(substrate, k_half);
+    let fraction = if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp();
+        e / (1.0 + e)
+    };
+    ok23(vmax * fraction)
 }
 
 /// Hill coefficient from two fractional responses
@@ -1872,7 +2454,10 @@ pub fn hill_coefficient23(f1: f64, s1: f64, f2: f64, s2: f64) -> Option<f64> {
     {
         return None;
     }
-    ok23(((f2 / (1.0 - f2)) / (f1 / (1.0 - f1))).ln() / (s2 / s1).ln())
+    // Log-ratio form: the odds ratio and s2/s1 each
+    // overflow/underflow although their logs are tame
+    // (proof 25).
+    ok23(log_ratio23(f2 / (1.0 - f2), f1 / (1.0 - f1)) / log_ratio23(s2, s1))
 }
 
 /// Lineweaver-Burk estimates from `(substrate, rate)`
@@ -1884,28 +2469,50 @@ pub fn lineweaver_burk23(points: &[(f64, f64)]) -> Option<(f64, f64)> {
         return None;
     }
     let n = points.len() as f64;
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    // Centered sums on reciprocals scaled into (0, 1] by
+    // the smallest substrate/rate and shifted by the
+    // first point. Unscaled reciprocals of tiny
+    // substrates overflowed the centered squares
+    // (substrate ~1e-200 gives dx ~1e200, dx*dx = inf)
+    // although (vmax, km) are representable (proof 26);
+    // the uncentered normal equations also cancel
+    // catastrophically when reciprocals are large and
+    // close, which the shift avoids. With x = s_min/s
+    // and y = v_min/v, the scaled line y = a + b x maps
+    // back as vmax = v_min/a, km = b*s_min/a.
+    let (mut s_min, mut v_min) = (f64::INFINITY, f64::INFINITY);
     for &(s, v) in points {
         if !positive23(s, 1.0e15) || !positive23(v, 1.0e15) {
             return None;
         }
-        let (x, y) = (1.0 / s, 1.0 / v);
-        sx += x;
-        sy += y;
-        sxx += x * x;
-        sxy += x * y;
+        s_min = s_min.min(s);
+        v_min = v_min.min(v);
     }
-    let denom = n * sxx - sx * sx;
-    if denom == 0.0 || !denom.is_finite() {
+    let (x0, y0) = (s_min / points[0].0, v_min / points[0].1);
+    let (mut mean_dx, mut mean_dy) = (0.0, 0.0);
+    for &(s, v) in points {
+        mean_dx += (s_min / s - x0) / n;
+        mean_dy += (v_min / v - y0) / n;
+    }
+    let (mut sxx, mut sxy) = (0.0, 0.0);
+    for &(s, v) in points {
+        let dx = (s_min / s - x0) - mean_dx;
+        let dy = (v_min / v - y0) - mean_dy;
+        sxx += dx * dx;
+        sxy += dx * dy;
+    }
+    if sxx <= 0.0 || !sxx.is_finite() || !sxy.is_finite() {
         return None;
     }
-    let slope = (n * sxy - sx * sy) / denom;
-    let intercept = (sy - slope * sx) / n;
-    if intercept <= 0.0 || slope < 0.0 {
+    let slope = sxy / sxx;
+    // Intercept grouped so the small centered correction
+    // is not rounded away against y0 - slope*x0.
+    let intercept = (y0 - slope * x0) + (mean_dy - slope * mean_dx);
+    if !slope.is_finite() || !intercept.is_finite() || intercept <= 0.0 || slope < 0.0 {
         return None;
     }
-    let vmax = 1.0 / intercept;
-    let km = slope * vmax;
+    let vmax = scaled_prod_div23(&[v_min], &[intercept]);
+    let km = scaled_prod_div23(&[slope, s_min], &[intercept]);
     if vmax.is_finite() && km.is_finite() {
         Some((vmax, km))
     } else {
@@ -2003,6 +2610,28 @@ pub fn turnover_frequency23(product_rate_mol_s: f64, catalyst_mol: f64) -> Optio
     ok23(product_rate_mol_s / catalyst_mol)
 }
 
+/// Shared logistic core `K / (1 + ((K - x0)/x0) exp(-r t))`
+/// for already-validated inputs (`0 < x0 <= K`, `r, t >= 0`).
+/// Evaluated through the log-odds: the odds `(K - x0)/x0`
+/// overflow to infinity for a tiny `x0`, and `inf * exp(-r t)`
+/// is NaN once the exponential underflows, even though the
+/// true value has simply saturated at `K`. With
+/// `log_q = ln(odds) - r t` the result is `K / (1 + e^log_q)`,
+/// branched so the exponential argument is never positive.
+fn logistic_core23(carrying: f64, initial: f64, rate: f64, elapsed: f64) -> Option<f64> {
+    if initial == carrying || rate == 0.0 || elapsed == 0.0 {
+        return Some(initial);
+    }
+    let log_odds = (carrying - initial).ln() - initial.ln();
+    let log_q = log_odds - rate * elapsed;
+    if log_q > 0.0 {
+        let inv_q = (-log_q).exp();
+        ok23(carrying * inv_q / (1.0 + inv_q))
+    } else {
+        ok23(carrying / (1.0 + log_q.exp()))
+    }
+}
+
 /// Autocatalytic logistic concentration
 /// `K / (1 + ((K - x0)/x0) exp(-r t))`, the solution of
 /// `dx/dt = r x (1 - x/K)`; shared with population growth
@@ -2020,8 +2649,7 @@ pub fn autocatalytic_conc23(
     {
         return None;
     }
-    let odds = (carrying - initial) / initial;
-    ok23(carrying / (1.0 + odds * (-rate * elapsed_secs).exp()))
+    logistic_core23(carrying, initial, rate, elapsed_secs)
 }
 
 // ---------------------------------------------------------------------
@@ -2069,7 +2697,7 @@ pub fn growth_rate_from_counts23(n1: f64, n2: f64, interval: f64) -> Option<f64>
     if !positive23(n1, 1.0e18) || !positive23(n2, 1.0e18) || !positive23(interval, 1.0e12) {
         return None;
     }
-    ok23((n2 / n1).ln() / interval)
+    ok23(log_ratio23(n2, n1) / interval)
 }
 
 /// Compound annual growth rate `(N2/N1)^(1/years) - 1`.
@@ -2077,17 +2705,33 @@ pub fn cagr23(n1: f64, n2: f64, years: f64) -> Option<f64> {
     if !positive23(n1, 1.0e18) || !positive23(n2, 1.0e18) || !positive23(years, 1.0e9) {
         return None;
     }
-    ok23((n2 / n1).powf(1.0 / years) - 1.0)
+    // expm1 of the log ratio: forming the power first
+    // rounds a tiny growth rate onto the f64 grid at 1
+    // (spacing 2.2e-16), and N2/N1 itself can overflow.
+    ok23((log_ratio23(n2, n1) / years).exp_m1())
 }
 
 /// Logistic population `K / (1 + ((K-N0)/N0) exp(-r t))`.
+/// Carrying capacity up to 1e18, matching the other
+/// logistic population functions; this previously
+/// delegated to the 1e15-capped autocatalytic form and
+/// refused large populations the rest of the family
+/// accepts. Rate/elapsed caps are the ones the
+/// delegation previously imposed.
 pub fn logistic_population23(
     carrying_capacity: f64,
     initial: f64,
     rate: f64,
     elapsed: f64,
 ) -> Option<f64> {
-    autocatalytic_conc23(carrying_capacity, initial, rate, elapsed)
+    if !positive23(carrying_capacity, 1.0e18)
+        || !positive23(initial, carrying_capacity)
+        || !nonnegative23(rate, 1.0e15)
+        || !nonnegative23(elapsed, 1.0e15)
+    {
+        return None;
+    }
+    logistic_core23(carrying_capacity, initial, rate, elapsed)
 }
 
 /// Logistic inflection time `ln((K-N0)/N0) / r`, when the
@@ -2101,7 +2745,9 @@ pub fn logistic_inflection_time23(carrying_capacity: f64, initial: f64, rate: f6
     {
         return None;
     }
-    ok23(((carrying_capacity - initial) / initial).ln() / rate)
+    // Log-ratio form: (K - N0)/N0 overflows for tiny N0
+    // although its logarithm is tame.
+    ok23(log_ratio23(carrying_capacity - initial, initial) / rate)
 }
 
 /// Maximum logistic growth rate `r K / 4`, at `N = K/2`.
@@ -2129,8 +2775,11 @@ pub fn logistic_time_to_fraction23(
     {
         return None;
     }
-    let odds0 = (carrying_capacity - initial) / initial;
-    ok23((odds0 * fraction / (1.0 - fraction)).ln() / rate)
+    // Log-odds throughout: the formed odds overflow when
+    // the initial population is subnormal (proof 14).
+    let log_odds0 = log_ratio23(carrying_capacity - initial, initial);
+    let log_odds_target = log_ratio23(fraction, 1.0 - fraction);
+    ok23((log_odds0 + log_odds_target) / rate)
 }
 
 /// Gompertz population `K exp(-b exp(-r t))`.
@@ -2176,7 +2825,9 @@ pub fn lotka_volterra_equilibrium23(
     {
         return None;
     }
-    Some((gamma / delta, alpha / beta))
+    let prey = gamma / delta;
+    let predator = alpha / beta;
+    (prey.is_finite() && predator.is_finite()).then_some((prey, predator))
 }
 
 /// Linearised Lotka-Volterra oscillation period near
@@ -2223,7 +2874,11 @@ pub fn herd_immunity_threshold23(r0: f64) -> Option<f64> {
     if r0 <= 1.0 {
         return Some(0.0);
     }
-    ok23(1.0 - 1.0 / r0)
+    // (R0 - 1)/R0, not 1 - 1/R0: at R0 = 1 + EPSILON the
+    // latter rounds 1/R0 to 1 and reports a zero threshold
+    // for a threshold of EPSILON. The subtraction is exact
+    // (Sterbenz) for R0 in [1, 2], where it matters.
+    ok23((r0 - 1.0) / r0)
 }
 
 /// Critical vaccination coverage for a vaccine of given
@@ -2258,7 +2913,9 @@ pub fn sir_final_size23(r0: f64) -> Option<f64> {
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if 1.0 - (-r0 * mid).exp() > mid {
+        // expm1 form: 1 - exp(-R0 z) is rounding noise at
+        // the z ~ 2(R0-1) scale near R0 = 1 (proof 12).
+        if -(-r0 * mid).exp_m1() > mid {
             lo = mid;
         } else {
             hi = mid;
@@ -2277,7 +2934,30 @@ pub fn sir_peak_prevalence23(r0: f64) -> Option<f64> {
     if r0 <= 1.0 {
         return Some(0.0);
     }
-    ok23(1.0 - (1.0 + r0.ln()) / r0)
+    // (R0 - 1 - ln R0)/R0, not 1 - (1 + ln R0)/R0: near
+    // R0 = 1 the peak is ~(R0-1)^2/2, far below the f64
+    // spacing at 1, so the latter rounds to exactly 0.
+    // For small x = R0 - 1 even x - ln_1p(x) cancels, so
+    // use its series x^2/2 - x^3/3 + x^4/4 - ... there.
+    let x = r0 - 1.0;
+    let numerator = if x <= 0.01 {
+        // Horner form of x^2 * (1/2 - x/3 + x^2/4 - ...);
+        // at x <= 0.01 the first omitted term is below
+        // 1e-18 relative.
+        let series = 1.0 / 2.0
+            + x * (-1.0 / 3.0
+                + x * (1.0 / 4.0
+                    + x * (-1.0 / 5.0
+                        + x * (1.0 / 6.0
+                            + x * (-1.0 / 7.0
+                                + x * (1.0 / 8.0 + x * (-1.0 / 9.0 + x * (1.0 / 10.0))))))));
+        x * x * series
+    } else if r0 <= 2.0 {
+        x - x.ln_1p()
+    } else {
+        x - r0.ln()
+    };
+    ok23(numerator / r0)
 }
 
 /// Early exponential growth rate of an SIR epidemic,
@@ -2336,6 +3016,12 @@ pub fn simulate_sir23(
     }
     let n = count_in23(steps, 1, MAX_SIM_STEPS23)? as usize;
     let dt = duration / n as f64;
+    // Refuse step sizes RK4 cannot integrate honestly;
+    // clamping an exploded step into [0,1] fabricates a
+    // plausible summary (R0=10 in 1 step read as no spread).
+    if dt * (beta + gamma) > 1.0 {
+        return None;
+    }
     let (mut s, mut i) = (1.0 - initial_infected, initial_infected);
     let deriv = |s: f64, i: f64| (-beta * s * i, beta * s * i - gamma * i);
     let (mut peak_i, mut peak_t) = (i, 0.0);
@@ -2385,6 +3071,9 @@ pub fn simulate_seir23(
     }
     let n = count_in23(steps, 1, MAX_SIM_STEPS23)? as usize;
     let dt = duration / n as f64;
+    if dt * (beta + sigma + gamma) > 1.0 {
+        return None;
+    }
     let (mut s, mut e, mut i) = (1.0 - initial_infected, 0.0, initial_infected);
     let deriv = |s: f64, e: f64, i: f64| {
         (
@@ -2422,7 +3111,9 @@ pub fn simulate_seir23(
 }
 
 /// Branching-process extinction probability for Poisson
-/// offspring with mean `R`: `1/R` when R > 1, else 1.
+/// offspring with mean `R`: the smallest root of
+/// `q = exp(R (q - 1))` when R > 1, else 1. (`1/R` is the
+/// geometric-offspring answer; proof round 7.)
 pub fn branching_extinction_probability23(r: f64) -> Option<f64> {
     if !nonnegative23(r, 1.0e12) {
         return None;
@@ -2430,7 +3121,19 @@ pub fn branching_extinction_probability23(r: f64) -> Option<f64> {
     if r <= 1.0 {
         return Some(1.0);
     }
-    ok23(1.0 / r)
+    // Bisection on f(q) = exp(R(q-1)) - q over [0, 1/R]:
+    // f(0) = exp(-R) > 0 (or underflows to the honest 0
+    // root at huge R) and f(1/R) = exp(1-R) - 1/R < 0.
+    let (mut lo, mut hi) = (0.0f64, 1.0 / r);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (r * (mid - 1.0)).exp() > mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    ok23(0.5 * (lo + hi))
 }
 
 /// Expected total progeny (including the ancestor) of a
@@ -2471,7 +3174,23 @@ pub fn gompertz_survival23(a: f64, b: f64, age: f64) -> Option<f64> {
     if !nonnegative23(a, 1.0e9) || !positive23(b, 10.0) || !nonnegative23(age, 1.0e6) {
         return None;
     }
-    ok23((-(a / b) * ((b * age).exp() - 1.0)).exp())
+    if a == 0.0 || age == 0.0 {
+        return Some(1.0);
+    }
+    // Exponent (a/b)(exp(b*age) - 1), rewritten as
+    // a*age * expm1(u)/u with u = b*age: exp(u) - 1
+    // vanishes for tiny u (b*age = 1e-18 read as survival
+    // 1 instead of exp(-1) when a/b = 1e18), and a/b
+    // itself overflows for tiny b. expm1(u)/u -> 1 as
+    // u -> 0, and overflow of expm1 at huge u honestly
+    // saturates the survival to 0 (a, age > 0 here).
+    let u = b * age;
+    let exponent = if u == 0.0 {
+        a * age
+    } else {
+        a * age * (u.exp_m1() / u)
+    };
+    ok23((-exponent).exp())
 }
 
 /// Life expectancy from a survivorship curve sampled at
@@ -2481,9 +3200,15 @@ pub fn life_expectancy_from_survival23(survival: &[f64], dt: f64) -> Option<f64>
     if survival.len() < 2 || survival.len() > MAX_ITEMS23 || !positive23(dt, 1.0e9) {
         return None;
     }
+    // A survivorship curve starts at l = 1 and cannot
+    // increase; impossible curves integrated to plausible
+    // life expectancies (proof 18).
+    if !fraction23(survival[0]) || (survival[0] - 1.0).abs() > 1e-9 {
+        return None;
+    }
     let mut area = 0.0_f64;
     for pair in survival.windows(2) {
-        if !fraction23(pair[0]) || !fraction23(pair[1]) {
+        if !fraction23(pair[0]) || !fraction23(pair[1]) || pair[1] > pair[0] {
             return None;
         }
         area += 0.5 * (pair[0] + pair[1]) * dt;
@@ -2513,7 +3238,9 @@ pub fn heterozygosity_after_drift23(
     {
         return None;
     }
-    ok23(h0 * (1.0 - 1.0 / (2.0 * effective_population)).powf(generations))
+    // ln_1p form: 1 - 1/(2Ne) rounds to 1 for Ne > ~4e15
+    // and the drift vanished entirely (proof round 7).
+    ok23(h0 * (generations * (-1.0 / (2.0 * effective_population)).ln_1p()).exp())
 }
 
 /// Generations for heterozygosity to halve under drift,
@@ -2522,7 +3249,7 @@ pub fn heterozygosity_half_life_generations23(effective_population: f64) -> Opti
     if !positive23(effective_population, 1.0e18) || effective_population <= 0.5 {
         return None;
     }
-    ok23(std::f64::consts::LN_2 / -(1.0 - 1.0 / (2.0 * effective_population)).ln())
+    ok23(std::f64::consts::LN_2 / -(-1.0 / (2.0 * effective_population)).ln_1p())
 }
 
 /// Allele frequency under genic selection
@@ -2539,11 +3266,17 @@ pub fn selection_allele_frequency23(
     {
         return None;
     }
-    let odds = (p0 / (1.0 - p0)) * (selection_coeff * generations).exp();
-    if !odds.is_finite() {
-        return Some(if selection_coeff > 0.0 { 1.0 } else { 0.0 });
-    }
-    ok23(odds / (1.0 + odds))
+    // Logistic of log-odds: forming odds overflowed to
+    // inf and saturated p to exactly 1 (or 0) for a
+    // representable frequency (proof round 12).
+    let log_odds = p0.ln() - (1.0 - p0).ln() + selection_coeff * generations;
+    let p = if log_odds >= 0.0 {
+        1.0 / (1.0 + (-log_odds).exp())
+    } else {
+        let e = log_odds.exp();
+        e / (1.0 + e)
+    };
+    ok23(p)
 }
 
 /// Generations for a selected allele to move from `p0` to
@@ -2558,7 +3291,15 @@ pub fn selection_sweep_time23(p0: f64, p1: f64, selection_coeff: f64) -> Option<
     {
         return None;
     }
-    ok23(((p1 / (1.0 - p1)) / (p0 / (1.0 - p0))).ln() / selection_coeff)
+    // Difference of log-odds, not log of formed odds.
+    let logit = |p: f64| p.ln() - (1.0 - p).ln();
+    let generations = (logit(p1) - logit(p0)) / selection_coeff;
+    // A negative time means the requested direction is
+    // impossible for the sign of the selection coefficient.
+    if generations < 0.0 {
+        return None;
+    }
+    ok23(generations)
 }
 
 /// Mutation-selection balance frequency for a deleterious
@@ -2570,7 +3311,9 @@ pub fn mutation_selection_balance_recessive23(
     if !nonnegative23(mutation_rate, 1.0) || !positive23(selection_coeff, 100.0) {
         return None;
     }
-    ok23((mutation_rate / selection_coeff).sqrt())
+    // A balance above 1 is not a frequency (proof 23).
+    let balance = (mutation_rate / selection_coeff).sqrt();
+    (balance <= 1.0).then(|| ok23(balance)).flatten()
 }
 
 /// Mutation-selection balance for a deleterious dominant
@@ -2582,7 +3325,8 @@ pub fn mutation_selection_balance_dominant23(
     if !nonnegative23(mutation_rate, 1.0) || !positive23(selection_coeff, 100.0) {
         return None;
     }
-    ok23(mutation_rate / selection_coeff)
+    let balance = mutation_rate / selection_coeff;
+    (balance <= 1.0).then(|| ok23(balance)).flatten()
 }
 
 /// Hardy-Weinberg genotype frequencies `(AA, Aa, aa)` for
@@ -2687,10 +3431,12 @@ pub fn hawking_evaporation_time23(mass_kg: f64) -> Option<f64> {
     if !positive23(mass_kg, 1.0e45) {
         return None;
     }
-    ok23(
-        5120.0 * std::f64::consts::PI * GRAVITATIONAL_CONSTANT23.powi(2) * mass_kg.powi(3)
-            / (HBAR23 * SPEED_OF_LIGHT23.powi(4)),
-    )
+    // Constant folded first, then M thrice: M^3 overflows
+    // at the mass cap although the lifetime does not.
+    let coeff = 5120.0 * std::f64::consts::PI * GRAVITATIONAL_CONSTANT23 * GRAVITATIONAL_CONSTANT23
+        / HBAR23
+        / SPEED_OF_LIGHT23.powi(4);
+    ok23(coeff * mass_kg * mass_kg * mass_kg)
 }
 
 /// Mass remaining after Hawking evaporation for a given
@@ -2722,7 +3468,9 @@ pub fn chirp_mass23(m1_kg: f64, m2_kg: f64) -> Option<f64> {
     if !positive23(m1_kg, 1.0e45) || !positive23(m2_kg, 1.0e45) {
         return None;
     }
-    ok23((m1_kg * m2_kg).powf(0.6) / (m1_kg + m2_kg).powf(0.2))
+    // Interleaved: m1 m2 overflows at the cap and
+    // underflows for tiny masses.
+    ok23(m1_kg.powf(0.6) / (m1_kg + m2_kg).powf(0.2) * m2_kg.powf(0.6))
 }
 
 /// Symmetric mass ratio `m1 m2 / (m1 + m2)^2` (max 0.25).
@@ -2731,7 +3479,7 @@ pub fn symmetric_mass_ratio23(m1_kg: f64, m2_kg: f64) -> Option<f64> {
         return None;
     }
     let total = m1_kg + m2_kg;
-    ok23(m1_kg * m2_kg / (total * total))
+    ok23(m1_kg / total * (m2_kg / total))
 }
 
 /// Leading-order time to merger from gravitational-wave
@@ -2753,9 +3501,15 @@ pub fn gw_freq_before_merger23(chirp_mass_kg: f64, secs_before_merger: f64) -> O
     if !positive23(chirp_mass_kg, 1.0e45) || !positive23(secs_before_merger, 1.0e30) {
         return None;
     }
-    let tau = GRAVITATIONAL_CONSTANT23 * chirp_mass_kg / SPEED_OF_LIGHT23.powi(3);
-    let inner = (5.0 / 256.0) * tau.powf(-5.0 / 3.0) / secs_before_merger;
-    ok23(inner.powf(3.0 / 8.0) / std::f64::consts::PI)
+    // tau = G Mc/c^3 underflows for a tiny chirp mass.
+    // Split the powers: f = ((5/256)/t)^(3/8) *
+    // (G/c^3)^(-5/8) * Mc^(-5/8) / pi.
+    ok23(
+        ((5.0 / 256.0) / secs_before_merger).powf(3.0 / 8.0)
+            * (GRAVITATIONAL_CONSTANT23 / SPEED_OF_LIGHT23.powi(3)).powf(-5.0 / 8.0)
+            * chirp_mass_kg.powf(-5.0 / 8.0)
+            / std::f64::consts::PI,
+    )
 }
 
 /// Frequency derivative (chirp rate) of the GW signal:
@@ -2794,9 +3548,13 @@ pub fn gw_inspiral_time_from_separation23(
     {
         return None;
     }
+    // Interleaved: the denominator product overflows at
+    // the mass cap although the time does not.
+    let coeff = 5.0 * SPEED_OF_LIGHT23.powi(5) / (256.0 * GRAVITATIONAL_CONSTANT23.powi(3));
     ok23(
-        5.0 * SPEED_OF_LIGHT23.powi(5) * separation_m.powi(4)
-            / (256.0 * GRAVITATIONAL_CONSTANT23.powi(3) * m1_kg * m2_kg * (m1_kg + m2_kg)),
+        coeff / m1_kg * separation_m / m2_kg * separation_m / (m1_kg + m2_kg)
+            * separation_m
+            * separation_m,
     )
 }
 
@@ -2822,14 +3580,12 @@ pub fn eddington_luminosity23(mass_kg: f64) -> Option<f64> {
     if !positive23(mass_kg, 1.0e45) {
         return None;
     }
-    ok23(
-        4.0 * std::f64::consts::PI
-            * GRAVITATIONAL_CONSTANT23
-            * mass_kg
-            * PROTON_MASS23
-            * SPEED_OF_LIGHT23
-            / THOMSON_CROSS_SECTION23,
-    )
+    // Constant folded first: the sequential product
+    // underflowed to zero for a tiny mass.
+    let coeff =
+        4.0 * std::f64::consts::PI * GRAVITATIONAL_CONSTANT23 * PROTON_MASS23 * SPEED_OF_LIGHT23
+            / THOMSON_CROSS_SECTION23;
+    ok23(coeff * mass_kg)
 }
 
 /// Eddington accretion rate `L_Edd / (eta c^2)`, kg/s.
@@ -2858,7 +3614,10 @@ pub fn free_fall_time23(density_kg_m3: f64) -> Option<f64> {
     if !positive23(density_kg_m3, 1.0e20) {
         return None;
     }
-    ok23((3.0 * std::f64::consts::PI / (32.0 * GRAVITATIONAL_CONSTANT23 * density_kg_m3)).sqrt())
+    ok23(
+        (3.0 * std::f64::consts::PI / (32.0 * GRAVITATIONAL_CONSTANT23)).sqrt()
+            / density_kg_m3.sqrt(),
+    )
 }
 
 /// Dynamical time `sqrt(R^3 / (G M))`, seconds.
@@ -2866,7 +3625,9 @@ pub fn dynamical_time23(radius_m: f64, mass_kg: f64) -> Option<f64> {
     if !positive23(radius_m, 1.0e30) || !positive23(mass_kg, 1.0e45) {
         return None;
     }
-    ok23((radius_m.powi(3) / (GRAVITATIONAL_CONSTANT23 * mass_kg)).sqrt())
+    // Root split: R^3/(G M) overflows (and G M is
+    // subnormal) for a tiny mass.
+    ok23(radius_m * radius_m.sqrt() / GRAVITATIONAL_CONSTANT23.sqrt() / mass_kg.sqrt())
 }
 
 /// Jeans length `c_s sqrt(pi / (G rho))`, metres.
@@ -2901,7 +3662,8 @@ pub fn kelvin_helmholtz_time23(mass_kg: f64, radius_m: f64, luminosity_w: f64) -
     {
         return None;
     }
-    ok23(GRAVITATIONAL_CONSTANT23 * mass_kg * mass_kg / (radius_m * luminosity_w))
+    // Interleaved: M^2 and R L both overflow at the caps.
+    ok23(GRAVITATIONAL_CONSTANT23 * mass_kg / radius_m / luminosity_w * mass_kg)
 }
 
 /// Nuclear fuel timescale `eta M c^2 / L`, seconds, for a
@@ -2939,15 +3701,16 @@ pub fn bondi_accretion_rate23(
     {
         return None;
     }
-    let denom = (sound_speed_m_s * sound_speed_m_s + relative_velocity_m_s * relative_velocity_m_s)
-        .powf(1.5);
+    if density_kg_m3 == 0.0 {
+        return Some(0.0);
+    }
+    // hypot + sequential division: c_s^2 underflows for a
+    // tiny sound speed (0/0 at zero density), and M^2
+    // overflows at the mass cap.
+    let speed = sound_speed_m_s.hypot(relative_velocity_m_s);
+    let gm_over_speed = GRAVITATIONAL_CONSTANT23 * mass_kg / speed;
     ok23(
-        4.0 * std::f64::consts::PI
-            * lambda
-            * GRAVITATIONAL_CONSTANT23.powi(2)
-            * mass_kg.powi(2)
-            * density_kg_m3
-            / denom,
+        4.0 * std::f64::consts::PI * lambda * gm_over_speed * gm_over_speed * density_kg_m3 / speed,
     )
 }
 
@@ -2994,7 +3757,7 @@ pub fn roche_limit_rigid23(
     {
         return None;
     }
-    ok23(1.26 * primary_radius_m * (primary_density_kg_m3 / satellite_density_kg_m3).cbrt())
+    ok23(1.26 * primary_radius_m * primary_density_kg_m3.cbrt() / satellite_density_kg_m3.cbrt())
 }
 
 /// Fluid Roche limit
@@ -3010,7 +3773,7 @@ pub fn roche_limit_fluid23(
     {
         return None;
     }
-    ok23(2.44 * primary_radius_m * (primary_density_kg_m3 / satellite_density_kg_m3).cbrt())
+    ok23(2.44 * primary_radius_m * primary_density_kg_m3.cbrt() / satellite_density_kg_m3.cbrt())
 }
 
 /// Hill radius `a (m / (3 M))^(1/3)`, metres.
@@ -3025,7 +3788,7 @@ pub fn hill_radius23(
     {
         return None;
     }
-    ok23(semimajor_axis_m * (body_mass_kg / (3.0 * central_mass_kg)).cbrt())
+    ok23(semimajor_axis_m * body_mass_kg.cbrt() / (3.0 * central_mass_kg).cbrt())
 }
 
 /// Tidal disruption radius
@@ -3041,7 +3804,7 @@ pub fn tidal_disruption_radius23(
     {
         return None;
     }
-    ok23(star_radius_m * (hole_mass_kg / star_mass_kg).cbrt())
+    ok23(star_radius_m * hole_mass_kg.cbrt() / star_mass_kg.cbrt())
 }
 
 /// Breakup (critical) rotation period of a self-gravitating
@@ -3113,10 +3876,11 @@ pub fn plasma_frequency23(electron_density_per_m3: f64) -> Option<f64> {
     if !nonnegative23(electron_density_per_m3, 1.0e40) {
         return None;
     }
+    // Root split: n e^2 underflows for a tiny density
+    // although the frequency does not.
     ok23(
-        (electron_density_per_m3 * ELEMENTARY_CHARGE23 * ELEMENTARY_CHARGE23
-            / (VACUUM_PERMITTIVITY23 * ELECTRON_MASS23))
-            .sqrt()
+        electron_density_per_m3.sqrt() * ELEMENTARY_CHARGE23
+            / (VACUUM_PERMITTIVITY23 * ELECTRON_MASS23).sqrt()
             / (2.0 * std::f64::consts::PI),
     )
 }
@@ -3138,7 +3902,9 @@ pub fn alfven_speed23(magnetic_field_t: f64, density_kg_m3: f64) -> Option<f64> 
     if !nonnegative23(magnetic_field_t, 1.0e12) || !positive23(density_kg_m3, 1.0e20) {
         return None;
     }
-    ok23(magnetic_field_t / (VACUUM_PERMEABILITY23 * density_kg_m3).sqrt())
+    // Root split: mu0 rho is subnormal for tiny rho and
+    // its root lost precision.
+    ok23(magnetic_field_t / VACUUM_PERMEABILITY23.sqrt() / density_kg_m3.sqrt())
 }
 
 // ---------------------------------------------------------------------
@@ -3163,7 +3929,9 @@ pub fn sp_interval23(distance_m: f64, vp_m_s: f64, vs_m_s: f64) -> Option<f64> {
     {
         return None;
     }
-    ok23(distance_m * (1.0 / vs_m_s - 1.0 / vp_m_s))
+    // Factored (vp-vs)/(vs vp): the reciprocal
+    // difference cancels for close speeds.
+    ok23(distance_m * (vp_m_s - vs_m_s) / vs_m_s / vp_m_s)
 }
 
 /// Hypocentral distance from an S-P interval,
@@ -3176,7 +3944,7 @@ pub fn distance_from_sp_interval23(sp_interval_secs: f64, vp_m_s: f64, vs_m_s: f
     {
         return None;
     }
-    ok23(sp_interval_secs / (1.0 / vs_m_s - 1.0 / vp_m_s))
+    ok23(sp_interval_secs * vs_m_s / (vp_m_s - vs_m_s) * vp_m_s)
 }
 
 /// Vp/Vs ratio from Poisson's ratio,
@@ -3191,7 +3959,9 @@ pub fn vp_vs_ratio_from_poisson23(poisson_ratio: f64) -> Option<f64> {
 /// Poisson's ratio from the Vp/Vs ratio `r`:
 /// `(r^2 - 2) / (2 (r^2 - 1))`.
 pub fn poisson_from_vp_vs_ratio23(ratio: f64) -> Option<f64> {
-    if !positive23(ratio, 1.0e6) || ratio <= 1.0 {
+    // nu >= -1 needs ratio >= 2/sqrt(3); below that the
+    // implied Poisson ratio is physically impossible.
+    if !positive23(ratio, 1.0e6) || ratio < 2.0 / 3.0_f64.sqrt() {
         return None;
     }
     let r2 = ratio * ratio;
@@ -3238,7 +4008,13 @@ pub fn rayleigh_wave_speed23(vs_m_s: f64, poisson_ratio: f64) -> Option<f64> {
     if !positive23(vs_m_s, 1.0e6) || !finite_in23(poisson_ratio, -0.9, 0.499) {
         return None;
     }
-    ok23(vs_m_s * (0.862 + 1.14 * poisson_ratio) / (1.0 + poisson_ratio))
+    let factor = (0.862 + 1.14 * poisson_ratio) / (1.0 + poisson_ratio);
+    if factor <= 0.0 {
+        // Strongly auxetic nu drives the approximation
+        // negative; refuse rather than report it.
+        return None;
+    }
+    ok23(vs_m_s * factor)
 }
 
 /// Gutenberg-Richter annual rate of events at or above a
@@ -3273,7 +4049,7 @@ pub fn poisson_event_probability23(annual_rate: f64, years: f64) -> Option<f64> 
     if !nonnegative23(annual_rate, 1.0e12) || !nonnegative23(years, 1.0e12) {
         return None;
     }
-    ok23(1.0 - (-annual_rate * years).exp())
+    ok23(-(-annual_rate * years).exp_m1())
 }
 
 /// Omori aftershock rate `K / (t + c)^p` at time `t` after
@@ -3285,6 +4061,9 @@ pub fn omori_rate23(k: f64, c: f64, p: f64, elapsed: f64) -> Option<f64> {
         || !nonnegative23(elapsed, 1.0e12)
     {
         return None;
+    }
+    if k == 0.0 {
+        return Some(0.0);
     }
     ok23(k / (elapsed + c).powf(p))
 }
@@ -3300,10 +4079,18 @@ pub fn omori_cumulative23(k: f64, c: f64, p: f64, elapsed: f64) -> Option<f64> {
     {
         return None;
     }
-    if (p - 1.0).abs() < 1.0e-12 {
-        return ok23(k * ((elapsed + c) / c).ln());
+    if k == 0.0 {
+        return Some(0.0);
     }
-    ok23(k / (1.0 - p) * ((elapsed + c).powf(1.0 - p) - c.powf(1.0 - p)))
+    // K c^(1-p) expm1((1-p) ln((t+c)/c)) / (1-p): the
+    // power difference cancels as p -> 1, and the log
+    // ratio keeps t << c honest.
+    let q = 1.0 - p;
+    let log_ratio = log_ratio23(elapsed + c, c);
+    if q == 0.0 {
+        return ok23(k * log_ratio);
+    }
+    ok23(k * (q * log_ratio).exp_m1() / q * c.powf(q))
 }
 
 /// Seismic moment from moment magnitude,
@@ -3338,7 +4125,8 @@ pub fn stress_drop23(seismic_moment_n_m: f64, rupture_radius_m: f64) -> Option<f
     if !positive23(seismic_moment_n_m, 1.0e35) || !positive23(rupture_radius_m, 1.0e9) {
         return None;
     }
-    ok23(7.0 * seismic_moment_n_m / (16.0 * rupture_radius_m.powi(3)))
+    // Sequential: r^3 underflows for a tiny radius.
+    ok23(7.0 * seismic_moment_n_m / 16.0 / rupture_radius_m / rupture_radius_m / rupture_radius_m)
 }
 
 /// Brune corner frequency
@@ -3354,7 +4142,7 @@ pub fn brune_corner_freq23(
     {
         return None;
     }
-    ok23(0.49 * vs_m_s * (stress_drop_pa / seismic_moment_n_m).cbrt())
+    ok23(0.49 * vs_m_s * stress_drop_pa.cbrt() / seismic_moment_n_m.cbrt())
 }
 
 /// Rupture duration estimate `length / (0.8 vs)`, seconds,
@@ -3392,7 +4180,9 @@ pub fn shoaling_amplitude_ratio23(depth_offshore_m: f64, depth_inshore_m: f64) -
     if !positive23(depth_offshore_m, 1.0e6) || !positive23(depth_inshore_m, 1.0e6) {
         return None;
     }
-    ok23((depth_offshore_m / depth_inshore_m).powf(0.25))
+    // Fourth root split: the depth ratio overflows for
+    // a tiny inshore depth.
+    ok23(depth_offshore_m.sqrt().sqrt() / depth_inshore_m.sqrt().sqrt())
 }
 
 /// Deep-water wave phase speed `sqrt(g lambda / (2 pi))`.
@@ -3686,9 +4476,12 @@ pub fn potential_temperature23(
     {
         return None;
     }
+    // Extreme exponent overflowed to inf and the power
+    // underflowed to exactly 0 K inside Some (proof 16).
     ok23(
         temperature_k * (reference_pressure_pa / pressure_pa).powf(gas_constant_j_kg_k / cp_j_kg_k),
     )
+    .filter(|theta| *theta > 0.0)
 }
 
 /// Atmospheric scale height `R_specific T / g`, metres.
@@ -4236,7 +5029,12 @@ mod tests {
 
     #[test]
     fn branching_mortality_genetics() {
-        close(branching_extinction_probability23(2.0).unwrap(), 0.5, 1e-12);
+        // Poisson offspring root of q = exp(2(q-1)), not 1/R.
+        close(
+            branching_extinction_probability23(2.0).unwrap(),
+            0.203_187_87,
+            1e-8,
+        );
         assert_eq!(branching_extinction_probability23(0.8), Some(1.0));
         close(branching_expected_total23(0.5).unwrap(), 2.0, 1e-12);
         close(branching_generation_size23(2.0, 10).unwrap(), 1024.0, 1e-9);

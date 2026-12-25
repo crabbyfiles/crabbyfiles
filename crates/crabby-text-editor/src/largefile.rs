@@ -26,8 +26,9 @@
 //!   binary suspicion) without materialising lines.
 //!
 //! Line semantics match the rest of the crate: `\n` terminates,
-//! a trailing `\r` is part of the line range's end trimming in
-//! `line_range` (CRLF files index identically to LF), a final
+//! a `\r` before it is trimmed in `line_range` (CRLF files
+//! index identically to LF; a lone trailing `\r` at EOF is
+//! content), a final
 //! line without a newline still counts, and empty input is one
 //! empty line. Hostile input: chunk feeds are capped, counts
 //! saturate, and lookups clamp instead of panicking.
@@ -95,10 +96,15 @@ impl LineIndexBuilder {
         if self.truncated {
             return false;
         }
-        if self.total_bytes.saturating_add(chunk.len()) > MAX_INDEX_BYTES {
-            self.truncated = true;
-            return false;
-        }
+        // Index the fitting prefix of an oversized chunk
+        // before truncating: rejecting it whole left a huge
+        // file indexed as empty.
+        let (chunk, over_cap) = if self.total_bytes.saturating_add(chunk.len()) > MAX_INDEX_BYTES {
+            let fit = MAX_INDEX_BYTES.saturating_sub(self.total_bytes);
+            (&chunk[..fit.min(chunk.len())], true)
+        } else {
+            (chunk, false)
+        };
         let base = self.total_bytes;
         for (i, &b) in chunk.iter().enumerate() {
             if b == 0 {
@@ -136,10 +142,17 @@ impl LineIndexBuilder {
             }
         }
         self.total_bytes = base + chunk.len();
+        if over_cap {
+            self.truncated = true;
+            return false;
+        }
         true
     }
 
     pub fn finish(self) -> LineIndex {
+        // A trailing lone CR at EOF is content, not half of
+        // a CRLF (proof15): it counts toward the final
+        // line's length, matching `line_range`.
         let longest = self.longest_line.max(self.current_line_len);
         LineIndex {
             checkpoints: self.checkpoints,
@@ -217,6 +230,9 @@ impl LineIndex {
     /// last line). Scans at most [`CHECKPOINT_EVERY`] lines
     /// from the nearest checkpoint.
     pub fn line_start(&self, bytes: &[u8], line: usize) -> usize {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let line = line.min(self.line_count.saturating_sub(1));
         let checkpoint = (line / CHECKPOINT_EVERY).min(self.checkpoints.len() - 1);
         let mut at = self.checkpoints[checkpoint].min(bytes.len());
@@ -237,13 +253,18 @@ impl LineIndex {
     /// CRLF's `\r`, matching `Document::line_range` on
     /// LF-normalised text.
     pub fn line_range(&self, bytes: &[u8], line: usize) -> (usize, usize) {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let start = self.line_start(bytes, line);
         let mut end = bytes[start..]
             .iter()
             .position(|&b| b == b'\n')
             .map(|off| start + off)
             .unwrap_or(bytes.len());
-        if end > start && bytes[end - 1] == b'\r' {
+        // Strip CR only as half of a CRLF terminator: a lone
+        // trailing CR at EOF is content (proof15).
+        if end < bytes.len() && end > start && bytes[end - 1] == b'\r' {
             end -= 1;
         }
         (start, end)
@@ -252,6 +273,9 @@ impl LineIndex {
     /// 0-based line containing byte `offset` (clamped). An
     /// offset on a `\n` belongs to the line it terminates.
     pub fn line_of_offset(&self, bytes: &[u8], offset: usize) -> usize {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let offset = offset.min(bytes.len());
         // Last checkpoint at or before offset.
         let checkpoint = self
@@ -276,13 +300,42 @@ impl LineIndex {
     /// `count` entries and the document end — the viewport
     /// extraction a lazy renderer needs.
     pub fn window(&self, bytes: &[u8], start: usize, count: usize) -> Vec<(usize, usize, usize)> {
+        // A longer mismatched buffer must not fabricate
+        // content past the indexed bytes (proof26).
+        let bytes = &bytes[..bytes.len().min(self.total_bytes)];
         let count = count.min(10_000);
         let mut out = Vec::with_capacity(count.min(self.line_count));
         let mut line = start.min(self.line_count);
+        if count == 0 || line >= self.line_count {
+            return out;
+        }
+        // One checkpoint seek, then walk forward: calling
+        // line_range per line rescanned up to CHECKPOINT_EVERY
+        // lines each, quadratic in the window size.
+        let mut at = self.line_start(bytes, line);
         while out.len() < count && line < self.line_count {
-            let (s, e) = self.line_range(bytes, line);
-            out.push((line, s, e));
+            // A buffer shorter than the indexed one must not
+            // fabricate phantom empty rows up to the claimed
+            // line count (proof24). The one legitimate row
+            // at/past the end is the final claimed line
+            // itself (e.g. the trailing empty line of
+            // "a\n", or the sole line of an empty buffer).
+            if at >= bytes.len() && line + 1 < self.line_count {
+                break;
+            }
+            let mut end = bytes[at.min(bytes.len())..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|off| at + off)
+                .unwrap_or(bytes.len());
+            let next = if end < bytes.len() { end + 1 } else { end };
+            // CRLF's CR only; a lone CR at EOF is content.
+            if end < bytes.len() && end > at && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            out.push((line, at, end));
             line += 1;
+            at = next;
         }
         out
     }
@@ -340,7 +393,12 @@ impl LargeFilePolicy {
     pub fn for_stats(stats: &IndexStats) -> LargeFilePolicy {
         let mut reasons = Vec::new();
         let huge_line = stats.longest_line >= HUGE_LINE_BYTES;
-        let large = stats.bytes >= LARGE_BYTES || stats.lines >= LARGE_LINES || huge_line;
+        // Truncated counts are floors: the real file is at
+        // least cap-sized, so it is large by construction.
+        let large = stats.truncated
+            || stats.bytes >= LARGE_BYTES
+            || stats.lines >= LARGE_LINES
+            || huge_line;
         let very_large = stats.bytes >= VERY_LARGE_BYTES;
         if stats.bytes >= LARGE_BYTES {
             reasons.push(format!(
@@ -363,16 +421,22 @@ impl LargeFilePolicy {
         if very_large {
             reasons.push("very large file: minimap and outline off".to_string());
         }
+        if stats.truncated {
+            reasons.push("index truncated at cap: counts are floors, treating as large".into());
+        }
         if stats.saw_nul {
             reasons.push("contains NUL bytes: treated as binary-leaning".to_string());
         }
         LargeFilePolicy {
             is_large: large,
-            syntax_highlight: !large,
+            // NUL/binary-leaning content gets no highlighting
+            // or spell-check at any size (proof15: the reason
+            // was recorded but both stayed on for small files).
+            syntax_highlight: !large && !stats.saw_nul,
             word_wrap: !huge_line && !very_large,
             minimap: !very_large,
             outline: !very_large,
-            spell_check: !large,
+            spell_check: !large && !stats.saw_nul,
             folding: !very_large,
             undo_depth: if very_large {
                 20
@@ -540,5 +604,26 @@ mod tests {
         let _ = index.line_range(&bytes[..10], 599);
         let _ = index.line_of_offset(&bytes[..10], 5000);
         let _ = index.window(&[], 0, 5);
+    }
+    #[test]
+    fn proof7_largefile_oversized_chunk_prefix_and_policy() {
+        // One chunk crossing the byte cap indexed nothing, and
+        // policy ignored `truncated`, so a huge file could
+        // report as small/normal.
+        let mut builder = LineIndexBuilder::new();
+        builder.total_bytes = MAX_INDEX_BYTES - 10;
+        assert!(!builder.feed(b"0123456789ABCDEF"));
+        let index = builder.finish();
+        assert!(index.truncated());
+        assert_eq!(index.total_bytes(), MAX_INDEX_BYTES);
+        let stats = IndexStats {
+            bytes: 10,
+            lines: 1,
+            longest_line: 10,
+            mean_line_bytes: 10,
+            saw_nul: false,
+            truncated: true,
+        };
+        assert!(LargeFilePolicy::for_stats(&stats).is_large);
     }
 }
