@@ -36,8 +36,8 @@ pub use snapshot_plan::{
 };
 pub use winmac::{
     parse_reagentc_info, parse_tmutil_destinationinfo, parse_tmutil_listbackups,
-    parse_tmutil_status, parse_vss_creation_time, parse_vssadmin_shadows, ReagentcInfo,
-    TmDestination, TmStatus,
+    parse_tmutil_listbackups_report, parse_tmutil_status, parse_vss_creation_time,
+    parse_vssadmin_shadows, parse_vssadmin_shadows_report, ReagentcInfo, TmDestination, TmStatus,
 };
 
 // ------------------------------------------------------------------
@@ -120,6 +120,57 @@ fn provider_belongs_on_platform(kind: ProviderKind, platform: PlatformKind) -> b
     }
 }
 
+/// Provider kinds usable in this state: exactly one row,
+/// on-platform, Available, and not sample data. Every
+/// readiness/agent/export verdict binds through this, never
+/// status alone.
+fn usable_provider_kinds(state: &RecoveryState) -> Vec<ProviderKind> {
+    if state.sample_data {
+        return Vec::new();
+    }
+    let mut kinds: Vec<ProviderKind> = Vec::new();
+    let mut duplicated: Vec<ProviderKind> = Vec::new();
+    for p in &state.providers {
+        if kinds.contains(&p.kind) {
+            if !duplicated.contains(&p.kind) {
+                duplicated.push(p.kind);
+            }
+        } else {
+            kinds.push(p.kind);
+        }
+    }
+    kinds.retain(|kind| {
+        !duplicated.contains(kind)
+            && provider_belongs_on_platform(*kind, state.platform)
+            && state
+                .providers
+                .iter()
+                .any(|p| p.kind == *kind && p.status.is_usable())
+    });
+    kinds
+}
+
+/// A Healthy backup row that actually proves freshness:
+/// unique row, bound to a usable provider, sane timestamp
+/// inside the freshness window. Healthy with last=1/None
+/// or a duplicated row proves nothing.
+fn healthy_backup_confirmed(state: &RecoveryState, now_unix: i64) -> bool {
+    let usable = usable_provider_kinds(state);
+    state.backups.iter().any(|b| {
+        b.state == BackupState::Healthy
+            && usable.iter().any(|k| k.id() == b.provider_id)
+            && state
+                .backups
+                .iter()
+                .filter(|other| other.provider_id == b.provider_id)
+                .count()
+                == 1
+            && b.last_backup_unix.is_some_and(|t| {
+                sane_point_time(t, now_unix) && now_unix.saturating_sub(t) <= 7 * 86_400
+            })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderStatus {
     Available,
@@ -128,6 +179,10 @@ pub enum ProviderStatus {
     Stub,
     PermissionDenied,
     UnsupportedPlatform,
+    /// Tool ran but its answer could not be read/trusted:
+    /// distinct from NotConfigured, which claims a known
+    /// absence the evidence does not support.
+    Unknown,
 }
 
 impl ProviderStatus {
@@ -139,6 +194,7 @@ impl ProviderStatus {
             ProviderStatus::Stub => "Stub",
             ProviderStatus::PermissionDenied => "No access",
             ProviderStatus::UnsupportedPlatform => "Unsupported",
+            ProviderStatus::Unknown => "Unknown",
         }
     }
     pub fn is_usable(self) -> bool {
@@ -387,30 +443,7 @@ impl RecoveryState {
         // platform: duplicate rows, or verified rows naming a
         // provider that is absent/unusable/off-platform, prove
         // no coverage and must not inflate the count.
-        let usable_kinds: Vec<ProviderKind> = {
-            // Duplicate provider rows are ambiguous and score
-            // nothing (parity with usable_providers/plan gates).
-            let mut kinds: Vec<ProviderKind> = Vec::new();
-            let mut duplicated: Vec<ProviderKind> = Vec::new();
-            for p in &self.providers {
-                if kinds.contains(&p.kind) {
-                    if !duplicated.contains(&p.kind) {
-                        duplicated.push(p.kind);
-                    }
-                } else {
-                    kinds.push(p.kind);
-                }
-            }
-            kinds.retain(|kind| {
-                !duplicated.contains(kind)
-                    && provider_belongs_on_platform(*kind, self.platform)
-                    && self
-                        .providers
-                        .iter()
-                        .any(|p| p.kind == *kind && p.status.is_usable())
-            });
-            kinds
-        };
+        let usable_kinds = usable_provider_kinds(self);
         // Duplicated (provider, id) is ambiguous in either
         // order: an unverified copy listed first must not
         // suppress a verified twin, nor vice versa. Neither
@@ -482,12 +515,7 @@ impl RecoveryState {
         let fresh_verified = latest
             .map(|t| now_unix.saturating_sub(t) <= 7 * 86_400)
             .unwrap_or(false);
-        if fresh_verified
-            && self.backups.iter().any(|b| {
-                b.state == BackupState::Healthy
-                    && usable_kinds.iter().any(|k| k.id() == b.provider_id)
-            })
-        {
+        if fresh_verified && healthy_backup_confirmed(self, now_unix) {
             score += 15;
             reasons.push("A backup is up to date".into());
         } else {
@@ -675,6 +703,40 @@ pub fn sanitize_text(s: &str) -> String {
 /// A timestamp is sane for a restore point when it is after
 /// 2000-01-01 and not more than a day in the future (clock
 /// skew allowance). Future-dated points are never "fresh".
+/// Redact URL userinfo and common key=value secrets from
+/// retained text (audit fields, findings).
+pub(crate) fn redact_secret_text(s: &str) -> String {
+    s.split_whitespace()
+        .map(|tok| {
+            if let Some((scheme, rest)) = tok.split_once("://") {
+                if let Some((_, host)) = rest.rsplit_once('@') {
+                    return format!("{scheme}://[redacted]@{host}");
+                }
+            }
+            if let Some((k, _)) = tok.split_once('=') {
+                let lk = k.to_ascii_lowercase();
+                if matches!(
+                    lk.as_str(),
+                    "password"
+                        | "passwd"
+                        | "passphrase"
+                        | "token"
+                        | "secret"
+                        | "api_key"
+                        | "apikey"
+                        | "credential"
+                        | "credentials"
+                        | "authorization"
+                ) {
+                    return format!("{k}=[redacted]");
+                }
+            }
+            tok.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn sane_point_time(t: i64, now: i64) -> bool {
     t >= 946_684_800 && t <= now.saturating_add(86_400)
 }
@@ -2822,7 +2884,7 @@ fn plan_create_point_inner(
     // the plan only to be truncated afterwards.
     let label: String = match label_ok {
         Ok(l) => l,
-        Err(_) => label.trim().chars().take(128).collect(),
+        Err(_) => sanitize_text(&label.trim().chars().take(128).collect::<String>()),
     };
     let provider_id_owned: String = provider_id.chars().take(128).collect();
     let provider_id = provider_id_owned.as_str();
@@ -2993,7 +3055,7 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
             .into(),
     );
     RecoveryDrivePlan {
-        candidate_label: candidate.label.chars().take(128).collect(),
+        candidate_label: sanitize_text(&candidate.label.chars().take(128).collect::<String>()),
         required_bytes: RECOVERY_DRIVE_MIN_BYTES,
         target_filesystem: "Not determined (unsupported: no recovery image in this build)".into(),
         steps: vec![
@@ -3120,7 +3182,10 @@ impl AuditLog {
             if it.next().is_some() {
                 t.push_str("...[truncated]");
             }
-            t
+            // Audit fields are retained/exported: no raw
+            // control/format residue, no URL userinfo or
+            // key=value secrets.
+            redact_secret_text(&sanitize_text(&t))
         };
         let mut entry = AuditEntry {
             seq,
@@ -3342,22 +3407,38 @@ fn capped_json_str(s: &str) -> Json {
     // only past the cap must not render identical, and a
     // truncated id must not exactly match another object's
     // full id (wrong-object follow-up).
-    if s.chars().count() > 1024 {
-        Json::Str(format!(
-            "{}...[truncated]",
-            s.chars().take(1024).collect::<String>()
-        ))
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(1024).collect();
+    if it.next().is_some() {
+        Json::Str(format!("{head}...[truncated]"))
     } else {
-        Json::Str(s.to_string())
+        Json::Str(head)
     }
 }
 
-fn provider_json(p: &Provider) -> Json {
+fn provider_json(state: &RecoveryState, p: &Provider) -> Json {
     Json::obj(vec![
         ("id", Json::str(&format!("provider:{}", p.id()))),
         ("name", Json::str(p.name())),
         ("status", Json::str(p.status.label())),
-        ("usable", Json::Bool(p.status.is_usable())),
+        (
+            "usable",
+            Json::Bool(usable_provider_kinds(state).contains(&p.kind)),
+        ),
+        (
+            "configs",
+            Json::Arr(
+                p.configs
+                    .iter()
+                    .take(64)
+                    .map(|c| capped_json_str(c))
+                    .collect(),
+            ),
+        ),
+        (
+            "configs_truncated",
+            Json::Bool(p.configs_truncated || p.configs.len() > 64),
+        ),
         ("detail", capped_json_str(&p.detail)),
         (
             "executable",
@@ -3396,6 +3477,7 @@ fn point_json(p: &RestorePoint) -> Json {
             "tags",
             Json::Arr(p.tags.iter().take(64).map(|t| capped_json_str(t)).collect()),
         ),
+        ("tags_truncated", Json::Bool(p.tags.len() > 64)),
     ])
 }
 
@@ -3431,7 +3513,7 @@ fn summary_json(state: &RecoveryState) -> Json {
                     .providers
                     .iter()
                     .take(1024)
-                    .map(provider_json)
+                    .map(|p| provider_json(state, p))
                     .collect(),
             ),
         ),
@@ -3484,10 +3566,11 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
                 .into(),
         );
     }
+    let usable = usable_provider_kinds(state);
     let verified_latest = state
         .points
         .iter()
-        .filter(|p| p.verified)
+        .filter(|p| p.verified && usable.iter().any(|k| k.id() == p.provider_id))
         .filter_map(|p| p.created_unix)
         .filter(|t| sane_point_time(*t, now_unix))
         .max();
@@ -3521,11 +3604,7 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
             "A restore point is future-dated: check the system clock and provider metadata.".into(),
         );
     }
-    if !state
-        .backups
-        .iter()
-        .any(|b| b.state == BackupState::Healthy)
-    {
+    if !healthy_backup_confirmed(state, now_unix) {
         out.push("No up-to-date backup confirmed: snapshots are not a backup.".into());
     }
     if out.is_empty() {
@@ -3537,13 +3616,14 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
 fn csv_field(raw: &str) -> String {
     // Cap before cloning/sanitizing: one fabricated multi-MB
     // field must not be copied whole into the export.
-    let capped: String = if raw.chars().count() > 1024 {
-        format!(
-            "{}...[truncated]",
-            raw.chars().take(1024).collect::<String>()
-        )
-    } else {
-        raw.to_string()
+    let capped: String = {
+        let mut it = raw.chars();
+        let head: String = it.by_ref().take(1024).collect();
+        if it.next().is_some() {
+            format!("{head}...[truncated]")
+        } else {
+            head
+        }
     };
     // Control/ANSI characters are escaped first: a scan-derived
     // label must not smuggle terminal escapes into an export.
@@ -3575,23 +3655,30 @@ fn csv_field(raw: &str) -> String {
 /// Inventory export: providers, points, backups. Read-only data,
 /// safe to share; sample data is labelled in the first row.
 pub fn export_inventory_csv(state: &RecoveryState) -> String {
-    // Cap rows before building the string: a fabricated huge
-    // state must not produce an unbounded export. Truncation
-    // is a labelled meta row, never silent.
+    // Cap rows and total bytes before building: sanitized
+    // fields expand, so a row cap alone still allowed a
+    // hundreds-of-MiB export from fabricated state.
+    // Truncation is a labelled meta row, never silent.
     const MAX_EXPORT_ROWS: usize = 8192;
-    let truncated = state.providers.len() > MAX_EXPORT_ROWS
+    const MAX_EXPORT_BYTES: usize = 4 * 1024 * 1024;
+    let mut truncated = state.providers.len() > MAX_EXPORT_ROWS
         || state.points.len() > MAX_EXPORT_ROWS
         || state.backups.len() > MAX_EXPORT_ROWS;
-    let mut out = String::from("kind,id,provider,label,created_unix,state_or_kind,detail\n");
+    let mut out = String::from(
+        "kind,id,provider,label,created_unix,state_or_kind,detail,verified
+",
+    );
     if state.sample_data {
-        out.push_str("meta,sample_data,,,,sample,Not read from this machine\n");
+        out.push_str(
+            "meta,sample_data,,,,sample,Not read from this machine,
+",
+        );
     }
-    if truncated {
-        out.push_str("meta,truncated,,,,truncated,Export capped; inventory may be incomplete\n");
-    }
+    let mut rows: Vec<String> = Vec::new();
     for p in state.providers.iter().take(MAX_EXPORT_ROWS) {
-        out.push_str(&format!(
-            "provider,{},{},{},,{},{}\n",
+        rows.push(format!(
+            "provider,{},{},{},,{},{},
+",
             csv_field(p.id()),
             csv_field(p.id()),
             csv_field(p.name()),
@@ -3600,19 +3687,22 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
         ));
     }
     for p in state.points.iter().take(MAX_EXPORT_ROWS) {
-        out.push_str(&format!(
-            "point,{},{},{},{},{},{}\n",
+        rows.push(format!(
+            "point,{},{},{},{},{},{},{}
+",
             csv_field(&p.id),
             csv_field(&p.provider_id),
             csv_field(&p.label),
             p.created_unix.map(|n| n.to_string()).unwrap_or_default(),
             csv_field(p.kind.label()),
-            csv_field(&p.description)
+            csv_field(&p.description),
+            p.verified
         ));
     }
     for b in state.backups.iter().take(MAX_EXPORT_ROWS) {
-        out.push_str(&format!(
-            "backup,{},{},,{},{},{}\n",
+        rows.push(format!(
+            "backup,{},{},,{},{},{},
+",
             csv_field(&format!("backup:{}", b.provider_id)),
             csv_field(&b.provider_id),
             b.last_backup_unix
@@ -3621,6 +3711,19 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
             csv_field(b.state.label()),
             csv_field(&b.detail)
         ));
+    }
+    for row in rows {
+        if out.len() + row.len() > MAX_EXPORT_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(&row);
+    }
+    if truncated {
+        out.push_str(
+            "meta,truncated,,,,truncated,Export capped; inventory may be incomplete,
+",
+        );
     }
     out
 }
@@ -3746,7 +3849,7 @@ pub fn agent_dispatch(
                                 .providers
                                 .iter()
                                 .take(MAX_LIST_ENTRIES)
-                                .map(provider_json)
+                                .map(|p| provider_json(state, p))
                                 .collect(),
                         ),
                     ),
@@ -3770,8 +3873,8 @@ pub fn agent_dispatch(
                                 .take(MAX_LIST_ENTRIES)
                                 .map(|b| {
                                     Json::obj(vec![
-                                        ("id", Json::str(&format!("boot:{}", b.id))),
-                                        ("title", Json::str(&b.title)),
+                                        ("id", capped_json_str(&format!("boot:{}", b.id))),
+                                        ("title", capped_json_str(&b.title)),
                                         ("availability", Json::str(b.availability.label())),
                                     ])
                                 })
@@ -3787,8 +3890,8 @@ pub fn agent_dispatch(
                                 .take(MAX_LIST_ENTRIES)
                                 .map(|r| {
                                     Json::obj(vec![
-                                        ("id", Json::str(&format!("reset:{}", r.id))),
-                                        ("title", Json::str(&r.title)),
+                                        ("id", capped_json_str(&format!("reset:{}", r.id))),
+                                        ("title", capped_json_str(&r.title)),
                                         ("danger", Json::str(r.danger.label())),
                                         ("enabled", Json::Bool(r.enabled)),
                                     ])
@@ -3837,7 +3940,7 @@ pub fn agent_dispatch(
                 );
             }
             let found: Option<Json> = if let Some(id) = target.strip_prefix("provider:") {
-                state.provider(id).map(provider_json)
+                state.provider(id).map(|p| provider_json(state, p))
             } else if let Some(id) = target.strip_prefix("boot:") {
                 state.boot_options.iter().find(|b| b.id == id).map(|b| {
                     Json::obj(vec![
@@ -3866,7 +3969,7 @@ pub fn agent_dispatch(
             } else if let Some(id) = target.strip_prefix("backup:") {
                 state.backups.iter().find(|b| b.provider_id == id).map(|b| {
                     Json::obj(vec![
-                        ("id", Json::str(&format!("backup:{}", b.provider_id))),
+                        ("id", capped_json_str(&format!("backup:{}", b.provider_id))),
                         ("state", Json::str(b.state.label())),
                         (
                             "last_backup_unix",
@@ -3995,8 +4098,17 @@ pub fn agent_dispatch(
                 let matches: Vec<&Provider> =
                     state.providers.iter().filter(|p| p.id() == id).take(2).collect();
                 match matches.as_slice() {
-                    [p] if provider_belongs_on_platform(p.kind, state.platform) => {
+                    [p] if usable_provider_kinds(state).contains(&p.kind) => {
                         Some(id.to_string())
+                    }
+                    [p] if provider_belongs_on_platform(p.kind, state.platform) => {
+                        return respond(
+                            audit,
+                            false,
+                            "invalid_argument",
+                            "Retention target provider is not usable; refusing to propose pruning its points.".into(),
+                            Json::Null,
+                        );
                     }
                     [_] => {
                         return respond(
@@ -4078,6 +4190,25 @@ pub fn agent_dispatch(
                     Json::Null,
                 );
             }
+            // Every scoped point must bind to exactly one
+            // usable on-platform provider: empty scope over
+            // points naming unknown/off-platform/duplicated/
+            // unusable providers must not propose pruning them.
+            {
+                let usable = usable_provider_kinds(state);
+                if scoped
+                    .iter()
+                    .any(|p| !usable.iter().any(|k| k.id() == p.provider_id))
+                {
+                    return respond(
+                        audit,
+                        false,
+                        "invalid_argument",
+                        "Restore points in scope name a provider that is unknown, duplicated, off-platform or unusable; refusing to plan retention.".into(),
+                        Json::Null,
+                    );
+                }
+            }
             // Duplicate point ids in scope are ambiguous
             // identity: refuse rather than emit decisions a
             // caller might apply to the wrong copy.
@@ -4104,6 +4235,22 @@ pub fn agent_dispatch(
                     scope.as_deref().map(Json::str).unwrap_or(Json::Null),
                 ),
                 ("keep_last", Json::num(keep_last as i64)),
+                ("keep_daily_days", Json::num(policy.keep_daily_days)),
+                ("keep_weekly_weeks", Json::num(policy.keep_weekly_weeks)),
+                ("scanned_unix", Json::num(state.scanned_unix)),
+                (
+                    "point_set_digest",
+                    Json::str(&{
+                        let mut ids: Vec<String> = scoped
+                            .iter()
+                            .map(|p| format!("{}:{}", p.provider_id, p.id))
+                            .collect();
+                        ids.sort();
+                        foundation::audit::to_hex(&foundation::crypto::sha256(
+                            ids.join("\n").as_bytes(),
+                        ))
+                    }),
+                ),
                 ("prune_candidates", Json::num(prune as i64)),
                 ("executable", Json::Bool(false)),
                 (
@@ -4148,7 +4295,9 @@ pub fn agent_dispatch(
             // a published constant. For Actor::Agent the gates
             // are evaluated as unconfirmed, so the runnable
             // preview is withheld; a human confirms in the GUI.
-            let (admin_ack, phrase) = if actor == Actor::Agent {
+            // Only a Human attests confirmation; System is
+            // not human and is sealed exactly like Agent.
+            let (admin_ack, phrase) = if actor != Actor::Human {
                 (false, None)
             } else {
                 (req.admin_acknowledged, req.typed_phrase.as_deref())
@@ -6293,6 +6442,11 @@ mod recovery3_tests {
         snap.id = "snapper:1".into();
         snap.provider_id = "snapper".into();
         state.points.push(snap);
+        for p in &mut state.providers {
+            if p.kind == ProviderKind::Snapper {
+                p.status = ProviderStatus::Available;
+            }
+        }
         let both = perms(&[Permission::Read, Permission::Plan]);
         let mut audit = AuditLog::new();
         // Scoped to snapper: no timeshift decisions leak in.
@@ -6581,5 +6735,78 @@ mod recovery4_tests {
         let summary = summary_json(&state).to_string();
         assert!(summary.contains("\"scan_stale\":true"), "{summary}");
         assert!(summary.contains("\"scanned_unix\""), "{summary}");
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    fn perms() -> BTreeSet<Permission> {
+        [Permission::Read, Permission::Plan].into_iter().collect()
+    }
+    #[test]
+    fn retention_binds_usable_provider_and_system_cannot_attest() {
+        let now = now_unix();
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        let mut audit = AuditLog::new();
+        // Empty scope over a point naming an unknown provider refuses.
+        let mut evil = state.points[0].clone();
+        evil.id = "evil:1".into();
+        evil.provider_id = "evil".into();
+        state.points.push(evil);
+        let mut req = AgentRequest::new("recovery.plan_retention");
+        req.label = "1".into();
+        let r = agent_dispatch(&state, Actor::Agent, &perms(), &req, &mut audit);
+        assert_eq!(r.code, "invalid_argument", "{}", r.message);
+        state.points.pop();
+        // Scoped NotInstalled provider refuses.
+        req.target = "provider:snapper".into();
+        let r = agent_dispatch(&state, Actor::Agent, &perms(), &req, &mut audit);
+        assert_eq!(r.code, "invalid_argument", "{}", r.message);
+        // System is sealed like Agent for confirmation.
+        let mut req = AgentRequest::new("recovery.plan_create");
+        req.target = "provider:timeshift".into();
+        req.label = "x".into();
+        req.admin_acknowledged = true;
+        req.typed_phrase = Some(CREATE_PHRASE.into());
+        let r = agent_dispatch(&state, Actor::System, &perms(), &req, &mut audit);
+        let data = r.data.to_string();
+        assert!(data.contains("\"gates_passed\":false"), "{data}");
+    }
+    #[test]
+    fn healthy_backup_needs_fresh_timestamp_and_csv_verified() {
+        let now = now_unix();
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        for p in &mut state.points {
+            p.verified = true;
+        }
+        state.backups = vec![BackupStatus {
+            provider_id: "timeshift".into(),
+            state: BackupState::Healthy,
+            last_backup_unix: Some(1),
+            destination: None,
+            detail: String::new(),
+        }];
+        let (_, reasons) = state.readiness(now);
+        assert!(
+            !reasons.iter().any(|r| r.contains("backup is up to date")),
+            "{reasons:?}"
+        );
+        assert!(recommendations(&state, now)
+            .iter()
+            .any(|r| r.to_lowercase().contains("backup")));
+        let csv = export_inventory_csv(&state);
+        assert!(
+            csv.starts_with("kind,id,provider,label,created_unix,state_or_kind,detail,verified\n")
+        );
+        assert!(csv.contains(",true\n"), "{csv}");
+        // provider_json usable binds state, configs surfaced.
+        let dup = state.providers[0].clone();
+        state.providers.push(dup);
+        let j = provider_json(&state, &state.providers[0]).to_string();
+        assert!(j.contains("\"usable\":false"), "{j}");
+        assert!(j.contains("\"configs\""), "{j}");
     }
 }

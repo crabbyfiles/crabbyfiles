@@ -60,6 +60,7 @@ impl Prefs {
             }
         }
         let (mut theme_seen, mut section_seen, mut locale_seen) = (None, None, None);
+        let mut extra_conflicted: Vec<String> = Vec::new();
         // Exact writer spelling `key=value` per line: trim()
         // (and lines() eating CR) repaired padded/NBSP/CRLF
         // spellings into applied preferences. split('\n')
@@ -125,13 +126,24 @@ impl Prefs {
                     let safe_value = v.len() <= 512
                         && v.chars()
                             .all(|c| !c.is_control() && !crate::is_format_char(c));
-                    if safe_key
-                        && safe_value
-                        && p.extra.len() < 64
-                        && p.extra.iter().map(|l| l.len()).sum::<usize>() < 16 * 1024
-                        && !p.extra.iter().any(|l| l == line)
-                    {
-                        p.extra.push(line.to_string());
+                    // Unknown keys dedup by key: conflicting
+                    // duplicates are ambiguous evidence and
+                    // both spellings drop, never accumulate.
+                    if safe_key && safe_value && !extra_conflicted.iter().any(|c| c == k) {
+                        if let Some(pos) = p
+                            .extra
+                            .iter()
+                            .position(|l| l.split_once('=').map(|(ek, _)| ek) == Some(k))
+                        {
+                            if p.extra[pos] != line {
+                                p.extra.remove(pos);
+                                extra_conflicted.push(k.to_string());
+                            }
+                        } else if p.extra.len() < 64
+                            && p.extra.iter().map(|l| l.len()).sum::<usize>() < 16 * 1024
+                        {
+                            p.extra.push(line.to_string());
+                        }
                     }
                 }
             }
@@ -159,10 +171,15 @@ impl Prefs {
         // Re-validate extras at write time: a programmatically
         // built Prefs must not inject extra lines (in
         // particular a second theme=/section=/locale= line).
+        let mut extra_keys: Vec<&str> = Vec::new();
         for line in self.extra.iter().take(64) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            if extra_keys.contains(&k) {
+                continue;
+            }
+            extra_keys.push(k);
             if !k.is_empty()
                 && k.len() <= 64
                 && k.bytes()
@@ -371,7 +388,12 @@ impl Prefs {
     fn with_existing_extras(&self, path: &std::path::Path) -> Prefs {
         let mut merged = self.clone();
         for line in Self::load_from(path).extra {
-            if !merged.extra.contains(&line) && merged.extra.len() < 64 {
+            let key = line.split_once('=').map(|(k, _)| k.to_string());
+            let known = merged
+                .extra
+                .iter()
+                .any(|l| l.split_once('=').map(|(k, _)| k.to_string()) == key);
+            if !known && merged.extra.len() < 64 {
                 merged.extra.push(line);
             }
         }
@@ -389,6 +411,28 @@ impl Prefs {
             return Err("prefs path is not absolute".to_string());
         }
         let parent = path.parent().ok_or("prefs path has no parent")?;
+        // Oversized/non-UTF8 existing prefs are another
+        // writer's data load() could not read: refuse to
+        // rename-replace (destroy) them on save.
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if md.is_file() && !md.file_type().is_symlink() {
+                use std::io::Read;
+                let unreadable = std::fs::File::open(path)
+                    .and_then(|f| {
+                        let mut buf = Vec::new();
+                        f.take(64 * 1024 + 1).read_to_end(&mut buf)?;
+                        Ok(buf)
+                    })
+                    .map(|buf| buf.len() > 64 * 1024 || std::str::from_utf8(&buf).is_err())
+                    .unwrap_or(true);
+                if unreadable {
+                    return Err(
+                        "existing prefs file is oversized or not UTF-8; refusing to overwrite it"
+                            .to_string(),
+                    );
+                }
+            }
+        }
         // Fd-relative save: temp creation and rename happen
         // inside the pinned parent directory (renameat), so a
         // parent component swapped after a check cannot
@@ -610,6 +654,7 @@ mod fdio {
                     created = true;
                 }
             }
+            let prev = cur.try_clone()?;
             cur = open_at(
                 &cur,
                 name,
@@ -630,9 +675,12 @@ mod fdio {
             })?;
             if created {
                 // mkdirat mode is umask-masked; guarantee
-                // 0700 on the directory we just created.
+                // 0700 on the directory we just created, and
+                // fsync the parent so the new directory entry
+                // itself is durable.
                 use std::os::unix::fs::PermissionsExt;
                 cur.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                prev.sync_all()?;
             }
         }
         Ok(cur)
@@ -1170,5 +1218,26 @@ mod hardening_tests {
         assert!(p.save_to(&dest).is_err());
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    #[test]
+    fn unknown_conflicts_drop_and_unreadable_existing_preserved() {
+        let p = Prefs::parse("future=1\nfuture=2\nother=3\n");
+        assert_eq!(p.extra, vec!["other=3"]);
+        let dir = std::env::temp_dir().join(format!("crabby-prefs5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        std::fs::write(&path, vec![0xffu8; 100]).unwrap();
+        assert!(Prefs::default().save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xffu8; 100]);
+        std::fs::write(&path, "x".repeat(70 * 1024)).unwrap();
+        assert!(Prefs::default().save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap().len(), 70 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
