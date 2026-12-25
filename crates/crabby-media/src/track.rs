@@ -50004,4 +50004,293 @@ mod proof223b_tests {
             "PNG eXIf JPEG Compression PhotometricInterpretation agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof328_png_exif_jpeg_compression_sample_format_agreement() {
+        // Compression 6 states JPEG encoding, which
+        // codes unsigned integer samples, so beside
+        // it a stated SampleFormat stating a signed
+        // (2), floating-point (3), complex-integer
+        // (5), or complex-floating-point (6) sample
+        // states a sample JPEG does not code. Either
+        // alone, those formats beside uncompressed,
+        // and unsigned (1) or undefined (4) beside
+        // JPEG state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states Compression, then
+        // SampleFormat, in tag order; more than two
+        // formats state external after the IFD.
+        let exif = |compression: Option<u16>, formats: Option<&[u16]>| {
+            let count = usize::from(compression.is_some()) + usize::from(formats.is_some());
+            let external = 8 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            if let Some(compression) = compression {
+                built.push(entry(0x0103, 3, 1, sh(compression)));
+            }
+            if let Some(formats) = formats {
+                let bytes: Vec<u8> = formats.iter().flat_map(|f| f.to_le_bytes()).collect();
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(&bytes);
+                    built.push(entry(0x0153, 3, formats.len() as u32, field));
+                } else {
+                    built.push(entry(
+                        0x0153,
+                        3,
+                        formats.len() as u32,
+                        (external as u32).to_le_bytes(),
+                    ));
+                    extra.extend_from_slice(&bytes);
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(6), None), "pin: JPEG compression alone"),
+            (exif(None, Some(&[2])), "pin: signed format alone"),
+            (exif(None, Some(&[3])), "pin: float format alone"),
+            (exif(Some(1), Some(&[2])), "pin: signed beside uncompressed"),
+            (exif(Some(1), Some(&[3])), "pin: float beside uncompressed"),
+            (
+                exif(Some(1), Some(&[5, 6])),
+                "pin: complex beside uncompressed",
+            ),
+            (exif(Some(6), Some(&[1])), "pin: unsigned beside JPEG"),
+            (
+                exif(Some(6), Some(&[1, 1, 1])),
+                "pin: unsigned formats beside JPEG",
+            ),
+            (exif(Some(6), Some(&[4])), "pin: undefined beside JPEG"),
+            (
+                exif(Some(6), Some(&[1, 4])),
+                "pin: unsigned/undefined beside JPEG",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(6), Some(&[2])), "signed beside JPEG compression"),
+            (exif(Some(6), Some(&[3])), "float beside JPEG compression"),
+            (
+                exif(Some(6), Some(&[5])),
+                "complex integer beside JPEG compression",
+            ),
+            (
+                exif(Some(6), Some(&[6])),
+                "complex float beside JPEG compression",
+            ),
+            (
+                exif(Some(6), Some(&[1, 1, 2])),
+                "one signed format beside JPEG compression",
+            ),
+            (
+                exif(Some(6), Some(&[1, 3])),
+                "one float format beside JPEG compression",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEG Compression SampleFormat agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof328_png_exif_palette_sample_format_agreement() {
+        // PhotometricInterpretation 3 states a
+        // palette image, whose first sample is an
+        // unsigned index into the ColorMap, so
+        // beside it a stated first SampleFormat
+        // stating a signed (2), floating-point (3),
+        // complex-integer (5), or
+        // complex-floating-point (6) sample states
+        // an index that is not an index. Either
+        // alone, an unsigned (1) or undefined (4)
+        // index format, a non-unsigned extra sample
+        // past the index, and those formats beside
+        // a grayscale, RGB, or YCbCr photometric
+        // state as before.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // IFD0 states PhotometricInterpretation,
+        // then SampleFormat, in tag order; more
+        // than two formats state external after
+        // the IFD.
+        let exif = |photo: Option<u16>, formats: Option<&[u16]>| {
+            let count = usize::from(photo.is_some()) + usize::from(formats.is_some());
+            let external = 8 + 2 + 12 * count + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            if let Some(photo) = photo {
+                built.push(entry(0x0106, 3, 1, sh(photo)));
+            }
+            if let Some(formats) = formats {
+                let bytes: Vec<u8> = formats.iter().flat_map(|f| f.to_le_bytes()).collect();
+                if bytes.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..bytes.len()].copy_from_slice(&bytes);
+                    built.push(entry(0x0153, 3, formats.len() as u32, field));
+                } else {
+                    built.push(entry(
+                        0x0153,
+                        3,
+                        formats.len() as u32,
+                        (external as u32).to_le_bytes(),
+                    ));
+                    extra.extend_from_slice(&bytes);
+                }
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(built.len() as u16).to_le_bytes());
+            for e in &built {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&extra);
+            rgb(d)
+        };
+        for (png, label) in [
+            (exif(Some(3), None), "pin: palette alone"),
+            (exif(None, Some(&[2])), "pin: signed format alone"),
+            (
+                exif(Some(3), Some(&[1])),
+                "pin: unsigned index beside palette",
+            ),
+            (
+                exif(Some(3), Some(&[4])),
+                "pin: undefined index beside palette",
+            ),
+            (
+                exif(Some(3), Some(&[1, 3])),
+                "pin: float extra sample beside palette",
+            ),
+            (
+                exif(Some(3), Some(&[1, 2])),
+                "pin: signed extra sample beside palette",
+            ),
+            (
+                exif(Some(0), Some(&[2])),
+                "pin: signed beside white-is-zero",
+            ),
+            (exif(Some(1), Some(&[3])), "pin: float beside black-is-zero"),
+            (
+                exif(Some(2), Some(&[3, 3, 3])),
+                "pin: float formats beside RGB",
+            ),
+            (
+                exif(Some(6), Some(&[2, 2, 2])),
+                "pin: signed formats beside YCbCr",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (exif(Some(3), Some(&[2])), "signed index beside palette"),
+            (exif(Some(3), Some(&[3])), "float index beside palette"),
+            (
+                exif(Some(3), Some(&[5])),
+                "complex integer index beside palette",
+            ),
+            (
+                exif(Some(3), Some(&[6])),
+                "complex float index beside palette",
+            ),
+            (
+                exif(Some(3), Some(&[2, 1])),
+                "signed index, unsigned extra, beside palette",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf palette SampleFormat agreement cases wrong: {bad:?}"
+        );
+    }
 }
