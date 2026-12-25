@@ -40986,4 +40986,205 @@ mod proof223b_tests {
             "PNG eXIf ink tag photometric cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof298_heif_icc_cicp_code_points_assigned() {
+        // The cicp element (proof297) states four
+        // one-byte H.273 coding-independent code
+        // points: colour primaries, transfer
+        // characteristics, matrix coefficients, and
+        // the video full-range flag. As the nclx
+        // colour form states them, only the assigned
+        // H.273 values name a colour: primaries
+        // 1, 2 (unspecified), 4..=12, or 22;
+        // transfer 1, 2 (unspecified), or 4..=18;
+        // matrix 0..=2 (2 unspecified) or 4..=14.
+        // Reserved/unassigned values (primaries 0/3,
+        // transfer 0/3, matrix 3, and past the
+        // assigned ranges) state no colour a decoder
+        // can agree on, whichever tag carries the
+        // element. Unspecified stays stated, as in
+        // nclx; PNG cICP's stricter form is its own.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with = |sig: &'static [u8; 4], values: [u8; 4]| {
+            let mut element = b"cicp".to_vec();
+            element.extend_from_slice(&[0; 4]);
+            element.extend_from_slice(&values);
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        for (sig, values, label) in [
+            (
+                b"cicp" as &'static [u8; 4],
+                [9, 16, 0, 1],
+                "pin: cicp BT.2020 PQ",
+            ),
+            (b"cicp", [1, 13, 0, 1], "pin: cicp sRGB"),
+            (b"cicp", [2, 2, 2, 0], "pin: cicp unspecified"),
+            (b"cicp", [22, 18, 14, 1], "pin: cicp maximal assigned"),
+            (b"priv", [12, 4, 4, 0], "pin: private cicp assigned"),
+        ] {
+            add(&with(sig, values), true, label);
+        }
+        for (sig, values, label) in [
+            (
+                b"cicp" as &'static [u8; 4],
+                [0, 13, 0, 1],
+                "cicp primaries reserved 0",
+            ),
+            (b"cicp", [3, 13, 0, 1], "cicp primaries reserved 3"),
+            (b"cicp", [13, 13, 0, 1], "cicp primaries unassigned 13"),
+            (b"cicp", [23, 13, 0, 1], "cicp primaries unassigned 23"),
+            (b"cicp", [255, 13, 0, 1], "cicp primaries maximal"),
+            (b"cicp", [9, 0, 0, 1], "cicp transfer reserved 0"),
+            (b"cicp", [9, 3, 0, 1], "cicp transfer reserved 3"),
+            (b"cicp", [9, 19, 0, 1], "cicp transfer unassigned 19"),
+            (b"cicp", [9, 255, 0, 1], "cicp transfer maximal"),
+            (b"cicp", [9, 16, 3, 1], "cicp matrix reserved 3"),
+            (b"cicp", [9, 16, 15, 1], "cicp matrix unassigned 15"),
+            (b"cicp", [9, 16, 255, 1], "cicp matrix maximal"),
+            (b"priv", [3, 13, 0, 1], "private cicp primaries reserved"),
+            (b"priv", [9, 3, 0, 1], "private cicp transfer reserved"),
+            (b"priv", [9, 16, 3, 1], "private cicp matrix reserved"),
+        ] {
+            add(&with(sig, values), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "HEIF ICC cicp code point cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof298_png_exif_subfile_type_agreement() {
+        // SubfileType (0x00FF) is the deprecated form
+        // NewSubfileType (0x00FE) replaced: 1 a
+        // full-resolution image, 2 a reduced-
+        // resolution image, 3 a single page of a
+        // multi-page image. NewSubfileType states
+        // the same image kind in bits: bit 0
+        // reduced-resolution, bit 1 a page of a
+        // multi-page image, bit 2 a transparency
+        // mask (proof294). When both state, neither
+        // may deny what the other states: a
+        // full-resolution SubfileType beside the
+        // reduced-resolution bit, a reduced-
+        // resolution SubfileType beside a clear
+        // bit 0, or a page SubfileType beside a
+        // clear bit 1 contradicts itself. Either
+        // alone, and agreeing pairs, state as
+        // before; combined NewSubfileType bits the
+        // old tag cannot express stay unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let sh = |value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            field
+        };
+        // Entries in tag order: NewSubfileType,
+        // then SubfileType.
+        let case = |new: Option<u32>, old: Option<u16>| {
+            let mut entries = Vec::new();
+            if let Some(value) = new {
+                entries.push(entry(0x00FE, 4, 1, value.to_le_bytes()));
+            }
+            if let Some(value) = old {
+                entries.push(entry(0x00FF, 3, 1, sh(value)));
+            }
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in &entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            rgb(d)
+        };
+        for (new, old, label) in [
+            (None, Some(1), "pin: SubfileType full alone"),
+            (None, Some(2), "pin: SubfileType reduced alone"),
+            (None, Some(3), "pin: SubfileType page alone"),
+            (Some(0), None, "pin: NewSubfileType none alone"),
+            (Some(1), None, "pin: NewSubfileType reduced alone"),
+            (Some(2), None, "pin: NewSubfileType page alone"),
+            (Some(0), Some(1), "pin: full agrees with none"),
+            (Some(1), Some(2), "pin: reduced agrees"),
+            (Some(2), Some(3), "pin: page agrees"),
+        ] {
+            add(&case(new, old), true, label);
+        }
+        for (new, old, label) in [
+            (Some(1), Some(1), "full beside reduced bit"),
+            (Some(5), Some(1), "full beside reduced mask bits"),
+            (Some(0), Some(2), "reduced beside no bits"),
+            (Some(2), Some(2), "reduced beside page bit only"),
+            (Some(4), Some(2), "reduced beside mask bit only"),
+            (Some(0), Some(3), "page beside no bits"),
+            (Some(1), Some(3), "page beside reduced bit only"),
+            (Some(4), Some(3), "page beside mask bit only"),
+        ] {
+            add(&case(new, old), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf SubfileType agreement cases wrong: {bad:?}"
+        );
+    }
 }
