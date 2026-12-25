@@ -18227,12 +18227,50 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     };
+    // Content-Length is 1*DIGIT (RFC 9110 section 8.6), and a
+    // response carrying conflicting values -- separate fields
+    // or one comma list -- is invalid framing a recipient must
+    // reject (RFC 9112 section 6.3), never resolve by taking
+    // the first. An unparseable value likewise must not fall
+    // through to "no framing", which would deliver every byte
+    // after the head (a smuggled second response included) as
+    // this body. Identical duplicates are deduplicated, as
+    // RFC 9112 allows. Validated even beside chunked
+    // Transfer-Encoding: CL+TE is the classic smuggling shape,
+    // and only a well-formed, self-consistent CL may ride
+    // along ignored.
+    let mut content_length: Option<usize> = None;
+    for (name, value) in &headers {
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in value.split(',') {
+            let part = part.trim();
+            let len = if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse::<usize>().ok()
+            } else {
+                None
+            }
+            .ok_or_else(|| {
+                FetchError::Io(format!("invalid Content-Length: {value:?}"))
+            })?;
+            match content_length {
+                None => content_length = Some(len),
+                Some(prev) if prev == len => {}
+                Some(prev) => {
+                    return Err(FetchError::Io(format!(
+                        "conflicting Content-Length values: {prev} and {len}"
+                    )));
+                }
+            }
+        }
+    }
     if header("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
         body = decode_chunked(&body)?;
-    } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
+    } else if let Some(len) = content_length {
         body.truncate(len);
     }
     Ok(HttpResponse {
@@ -19372,6 +19410,45 @@ mod tests {
             decode_chunked(b"5; ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(),
             b"hello"
         );
+    }
+
+    #[test]
+    fn http_response_rejects_conflicting_or_invalid_content_length() {
+        // Conflicting duplicates are response-smuggling framing
+        // (RFC 9112 section 6.3): the first value must not win
+        // silently while a downstream cache/proxy reads the other.
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 44\r\n\r\nhelloHTTP/1.1 200 OK\r\n\r\nsmuggled"
+        )
+        .is_err());
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 44\r\n\r\nhello"
+        )
+        .is_err());
+        // An unparseable value is not "no framing": ignoring it
+        // would deliver every byte after the head, including a
+        // smuggled second response, as this response's body.
+        for bad in ["+5", "-1", "5x", "5 5", "", "99999999999999999999999999"] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {bad}\r\n\r\nhello"
+            );
+            assert!(
+                parse_http_response(raw.as_bytes()).is_err(),
+                "Content-Length: {bad:?} must be rejected"
+            );
+        }
+        // Identical duplicates (separate fields or one list) are
+        // the one duplicate form RFC 9112 allows a recipient to
+        // deduplicate, and leading zeros are still 1*DIGIT.
+        for head in [
+            "Content-Length: 5\r\nContent-Length: 5",
+            "Content-Length: 5, 5",
+            "Content-Length: 005",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\nhelloEXTRA");
+            let resp = parse_http_response(raw.as_bytes()).unwrap();
+            assert_eq!(resp.body, b"hello", "{head}");
+        }
     }
 
     #[test]
