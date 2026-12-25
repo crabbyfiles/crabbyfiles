@@ -21,6 +21,7 @@
 //! reported, not hidden); it is not semantic duplicate detection.
 
 use crate::model::{Attachment, Id, Reminder, Store};
+use crate::persist::{MAX_ATTACHMENTS_PER_NOTE, MAX_BODY_BYTES, MAX_TAGS_PER_RECORD};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const MAX_DEDUP_NOTES: usize = 2_000;
@@ -498,6 +499,49 @@ pub fn apply_merge(
             Some(_) => {}
         }
     }
+    // Preflight before mutating: a stale plan must not plant a
+    // state persist refuses (dangling notebook, tag/attachment/
+    // body over cap), or the merge succeeds in memory and every
+    // later save fails. Attachments the survivor already gained
+    // since planning (same dedupe key) are not added twice.
+    let survivor = store
+        .note(plan.survivor)
+        .ok_or("survivor vanished during merge")?;
+    if plan
+        .notebook_id
+        .is_some_and(|nb| store.notebook(nb).is_none())
+    {
+        return Err("plan notebook no longer exists; plan is stale".into());
+    }
+    if plan.tags_union.len() > MAX_TAGS_PER_RECORD {
+        return Err("merged tag union exceeds the per-note tag cap".into());
+    }
+    let have: HashSet<String> = survivor.attachments.iter().map(attachment_key).collect();
+    let mut fresh_attachments: Vec<Attachment> = Vec::new();
+    let mut seen_keys = have;
+    for att in &plan.attachments_to_add {
+        if seen_keys.insert(attachment_key(att)) {
+            fresh_attachments.push(att.clone());
+        }
+    }
+    if survivor.attachments.len() + fresh_attachments.len() > MAX_ATTACHMENTS_PER_NOTE {
+        return Err("merged attachments exceed the per-note attachment cap".into());
+    }
+    if !plan.unique_lines.is_empty() {
+        let appended: usize = plan.unique_lines.iter().map(|l| l.len() + 1).sum::<usize>()
+            + "\n## Merged from duplicate notes\n\n".len()
+            + 1;
+        if survivor.body.len().saturating_add(appended) > MAX_BODY_BYTES {
+            return Err("merged body exceeds the per-note body cap".into());
+        }
+    }
+    // Copied attachments get fresh local ids: the merged notes
+    // stay in the store (trashed, recoverable) carrying the
+    // original ids, so cloning them verbatim onto the survivor
+    // duplicates a global id and persist refuses every save.
+    for att in &mut fresh_attachments {
+        att.id = store.alloc_id();
+    }
     let (tags_added, attachments_added, lines_appended) = {
         let s = store
             .note_mut(plan.survivor)
@@ -510,9 +554,8 @@ pub fn apply_merge(
         if plan.reminder.is_some() {
             s.reminder = plan.reminder.clone();
         }
-        let attachments_added = plan.attachments_to_add.len();
-        s.attachments
-            .extend(plan.attachments_to_add.iter().cloned());
+        let attachments_added = fresh_attachments.len();
+        s.attachments.extend(fresh_attachments);
         let lines_appended = plan.unique_lines.len();
         if lines_appended > 0 {
             if !s.body.ends_with('\n') {
@@ -684,6 +727,22 @@ mod tests {
             relative_path: "scan.pdf".into(),
         });
         let mut s = store(vec![a, b]);
+        // Notebook records must exist: apply refuses a plan
+        // whose notebook is gone rather than planting a
+        // dangling reference persist would reject.
+        s.notebooks = vec![
+            crate::model::Notebook {
+                id: 10,
+                name: "Ten".into(),
+                color_rgb: 0,
+            },
+            crate::model::Notebook {
+                id: 20,
+                name: "Twenty".into(),
+                color_rgb: 0,
+            },
+        ];
+        s.next_id = 21;
         let plan = plan_merge(&s, &[2, 1]).unwrap();
         assert_eq!(plan.survivor, 2, "pinned + longest wins");
         assert_eq!(plan.merged, vec![1]);
@@ -754,5 +813,76 @@ mod tests {
         assert_eq!(r1, r2);
         assert_eq!(r1.exact_groups, vec![vec![3, 5], vec![7, 9]]);
         assert!(r1.summary().contains("2 exact group(s)"));
+    }
+
+    #[test]
+    fn apply_reallocates_attachment_ids_and_refuses_stale_plans() {
+        let mut a = note(1, "A", &format!("{BODY}\nonly in a"));
+        a.pinned = true;
+        let mut b = note(2, "B", &format!("{BODY}\nonly in b"));
+        b.attachments.push(Attachment {
+            id: 7,
+            file_name: "photo.png".into(),
+            mime: "image/png".into(),
+            size_bytes: 10,
+            sha256_hex: None,
+            relative_path: "photo.png".into(),
+        });
+        let mut s = store(vec![a, b]);
+        s.next_id = 8;
+        let plan = plan_merge(&s, &[1, 2]).unwrap();
+        let report = apply_merge(&mut s, &plan, true, 42).unwrap();
+        assert_eq!(report.attachments_added, 1);
+        // Survivor copy carries a fresh id; the trashed original
+        // keeps id 7, so no global id is duplicated.
+        let survivor_att = s.note(1).unwrap().attachments[0].id;
+        assert_ne!(survivor_att, 7);
+        assert_eq!(s.note(2).unwrap().attachments[0].id, 7);
+
+        // Stale plan: survivor gained the same attachment after
+        // planning -> not added a second time.
+        let mut a2 = note(1, "A", &format!("{BODY}\nonly in a"));
+        a2.pinned = true;
+        let mut b2 = note(2, "B", &format!("{BODY}\nonly in b"));
+        b2.attachments.push(Attachment {
+            id: 7,
+            file_name: "photo.png".into(),
+            mime: "image/png".into(),
+            size_bytes: 10,
+            sha256_hex: None,
+            relative_path: "photo.png".into(),
+        });
+        let mut s2 = store(vec![a2, b2]);
+        s2.next_id = 8;
+        let plan2 = plan_merge(&s2, &[1, 2]).unwrap();
+        s2.note_mut(1).unwrap().attachments.push(Attachment {
+            id: 9,
+            file_name: "photo.png".into(),
+            mime: "image/png".into(),
+            size_bytes: 10,
+            sha256_hex: None,
+            relative_path: "photo.png".into(),
+        });
+        s2.next_id = 10;
+        let report2 = apply_merge(&mut s2, &plan2, true, 42).unwrap();
+        assert_eq!(report2.attachments_added, 0);
+        assert_eq!(s2.note(1).unwrap().attachments.len(), 1);
+
+        // Stale notebook / over-cap tag union refuse unmutated.
+        let mut s3 = store(vec![
+            note(1, "A", &format!("{BODY}\nonly in a")),
+            note(2, "B", &format!("{BODY}\nonly in b")),
+        ]);
+        let mut plan3 = plan_merge(&s3, &[1, 2]).unwrap();
+        plan3.notebook_id = Some(424_242);
+        assert!(apply_merge(&mut s3, &plan3, true, 42).is_err());
+        assert!(!s3.note(2).unwrap().trashed);
+        plan3.notebook_id = None;
+        plan3.tags_union = (0..=crate::persist::MAX_TAGS_PER_RECORD)
+            .map(|i| format!("t{i}"))
+            .collect();
+        assert!(apply_merge(&mut s3, &plan3, true, 42).is_err());
+        assert!(!s3.note(2).unwrap().trashed);
+        assert!(s3.note(1).unwrap().tags.is_empty());
     }
 }
