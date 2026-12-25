@@ -2968,6 +2968,67 @@ mod tests {
     }
 
     #[test]
+    fn squared_abbreviation_host_spellings_canonicalize() {
+        // Squared/enclosed Latin abbreviations and the
+        // partnership sign expand to plain ASCII letters
+        // in UTS46 domain-to-ASCII, so they are the same
+        // host as the ASCII spelling, never a distinct
+        // origin. (Verified against Node's WHATWG URL
+        // parser, codepoint by codepoint: all fifteen
+        // expand, plain and percent-encoded, including
+        // as the TLD; neighbours U+324F, U+32C0,
+        // U+1F12A, U+1F12F, U+1F150, U+1F169, U+1F16D,
+        // U+1F18F and U+1F191 stay distinct/punycode
+        // there and unmapped here. Parenthesized letters
+        // U+1F110..=U+1F129 map to "(a)".."(z)" and
+        // digits-with-comma U+1F101..=U+1F10A to
+        // "0,"..="9,", non-alphanumeric, so they stay
+        // refused by the label rules per policy.)
+        for (cp, expansion) in [
+            (0x3250, "pte"),
+            (0x1f12b, "c"),
+            (0x1f12c, "r"),
+            (0x1f12d, "cd"),
+            (0x1f12e, "wz"),
+            (0x1f14a, "hv"),
+            (0x1f14b, "mv"),
+            (0x1f14c, "sd"),
+            (0x1f14d, "ss"),
+            (0x1f14e, "ppv"),
+            (0x1f14f, "wc"),
+            (0x1f16a, "mc"),
+            (0x1f16b, "md"),
+            (0x1f16c, "mr"),
+            (0x1f190, "dj"),
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let raw = format!("https://{c}.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("{expansion}.example.com"), "{raw}");
+            assert!(!u.is_local(), "{raw}");
+            // Embedded in a label and as the TLD (letters,
+            // so no ends-in-a-number refusal).
+            let raw = format!("https://x{c}y.example.com/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("x{expansion}y.example.com"), "{raw}");
+            let raw = format!("https://example.{c}/a");
+            let u = parse_absolute(&raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, format!("example.{expansion}"), "{raw}");
+        }
+        // Percent-encoded UTF-8 decodes, then maps
+        // (U+3250, U+1F12E, U+1F14A, U+1F190).
+        for (raw, host) in [
+            ("https://%e3%89%90.example.com/a", "pte.example.com"),
+            ("https://%f0%9f%84%ae.example.com/a", "wz.example.com"),
+            ("https://%f0%9f%85%8a.example.com/a", "hv.example.com"),
+            ("https://%f0%9f%86%90.example.com/a", "dj.example.com"),
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, host, "{raw}");
+        }
+    }
+
+    #[test]
     fn segmented_digit_host_spellings_canonicalize() {
         // Segmented digits (U+1FBF0..=U+1FBF9, the
         // seven-segment display forms) are another digit
