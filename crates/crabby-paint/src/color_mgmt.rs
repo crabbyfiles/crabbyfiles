@@ -369,6 +369,38 @@ pub fn parse_icc(bytes: &[u8]) -> Result<IccSummary, String> {
                 size,
             });
         }
+        // Required-tag sets per device class (proof30): a
+        // desc-only "monitor profile" defines no transform
+        // a reader could apply, however well it frames.
+        // desc/cprt everywhere; wtpt for the device/space
+        // classes; a real transform — matrix/TRC tags or
+        // A2B0 for input/display, both directions for
+        // output/space, A2B0 for link/abstract, ncl2 for
+        // named colour.
+        let has = |sig: &str| tags.iter().any(|t| t.signature == sig);
+        let class = &bytes[12..16];
+        let space = &bytes[16..20];
+        let matrix_transform = if space == b"RGB " {
+            ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+                .iter()
+                .all(|sig| has(sig))
+        } else if space == b"GRAY" {
+            has("kTRC")
+        } else {
+            false
+        };
+        let required_ok = has("desc")
+            && has("cprt")
+            && match class {
+                b"mntr" | b"scnr" => has("wtpt") && (has("A2B0") || matrix_transform),
+                b"prtr" | b"spac" => has("wtpt") && has("A2B0") && has("B2A0"),
+                b"link" | b"abst" => has("A2B0"),
+                b"nmcl" => has("ncl2"),
+                _ => false,
+            };
+        if !required_ok {
+            return Err("ICC profile is missing required tags for its device class".into());
+        }
     }
 
     Ok(IccSummary {
@@ -635,11 +667,19 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     // Semantic state (proof29): one frame, unique table
     // ids, one JFIF header, one Exif/XMP APP1.
     let mut seen_sof = false;
+    let mut sof_marker = 0u8;
+    let mut sof_ids: Vec<u8> = Vec::new();
     let mut seen_jfif = false;
     let mut seen_exif_app1 = false;
     let mut seen_xmp_app1 = false;
     let mut dqt_ids: Vec<u8> = Vec::new();
     let mut dht_ids: Vec<u8> = Vec::new();
+    // Restart interval (proof30): unique DRI, and restart
+    // markers in the scan only when one is set.
+    let mut restart_interval: Option<u16> = None;
+    // APP2 ICC_PROFILE sequence state (proof30):
+    // (declared chunk count, sequence numbers seen).
+    let mut icc_chunks: Option<(u8, Vec<u8>)> = None;
     let mut at = 2usize;
     loop {
         if segments.len() >= MAX_METADATA_ITEMS {
@@ -659,6 +699,11 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
         if marker == 0xD9 {
             if at + 2 != bytes.len() {
                 return Err("trailing bytes after JPEG EOI".into());
+            }
+            if let Some((count, seen)) = &icc_chunks {
+                if seen.len() != *count as usize {
+                    return Err("JPEG ICC APP2 sequence is incomplete".into());
+                }
             }
             segments.push(JpegSegment { marker, length: 0 });
             return Ok(segments);
@@ -695,6 +740,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 return Err("JPEG has more than one frame (SOF)".into());
             }
             seen_sof = true;
+            sof_marker = marker;
             if payload.len() < 6 {
                 return Err("JPEG SOF segment is truncated".into());
             }
@@ -702,7 +748,15 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             let height = u16::from_be_bytes([payload[1], payload[2]]);
             let width = u16::from_be_bytes([payload[3], payload[4]]);
             let components = payload[5] as usize;
-            if !(8..=12).contains(&precision)
+            // Baseline (SOF0) is 8-bit only; extended /
+            // progressive (SOF1/SOF2) allow 8 or 12
+            // (proof30).
+            let precision_ok = match marker {
+                0xC0 => precision == 8,
+                0xC1 | 0xC2 => matches!(precision, 8 | 12),
+                _ => (8..=12).contains(&precision),
+            };
+            if !precision_ok
                 || height == 0
                 || width == 0
                 || !(1..=4).contains(&components)
@@ -710,18 +764,25 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             {
                 return Err("JPEG SOF header is inconsistent".into());
             }
-            let mut ids: Vec<u8> = Vec::new();
+            let mut sampling_sum = 0usize;
             for i in 0..components {
-                let (id, sampling) = (payload[6 + 3 * i], payload[7 + 3 * i]);
-                if ids.contains(&id)
+                let (id, sampling, quant) =
+                    (payload[6 + 3 * i], payload[7 + 3 * i], payload[8 + 3 * i]);
+                if sof_ids.contains(&id)
                     || sampling >> 4 == 0
                     || sampling >> 4 > 4
                     || sampling & 0x0f == 0
                     || sampling & 0x0f > 4
+                    || quant > 3
                 {
                     return Err("JPEG SOF component spec is inconsistent".into());
                 }
-                ids.push(id);
+                sampling_sum += (sampling >> 4) as usize * (sampling & 0x0f) as usize;
+                sof_ids.push(id);
+            }
+            // The interleaved MCU holds at most 10 blocks.
+            if sampling_sum > 10 {
+                return Err("JPEG SOF sampling factors exceed the MCU limit".into());
             }
         }
         match marker {
@@ -746,6 +807,17 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         return Err("JPEG has a duplicate DQT table id".into());
                     }
                     dqt_ids.push(id);
+                    // A zero quantiser divides by zero in
+                    // every decoder (proof30).
+                    let values = &rest[1..table];
+                    let zero = if precision == 0 {
+                        values.contains(&0)
+                    } else {
+                        values.chunks_exact(2).any(|v| v == [0, 0])
+                    };
+                    if zero {
+                        return Err("JPEG DQT table has a zero quantiser".into());
+                    }
                     rest = &rest[table..];
                 }
             }
@@ -771,6 +843,28 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     if symbols > 256 || rest.len() < 17 + symbols {
                         return Err("JPEG DHT symbol counts do not match its length".into());
                     }
+                    // A real Huffman table (proof30): at
+                    // least one code, Kraft sum within the
+                    // code space, no duplicate symbols, DC
+                    // symbols are magnitude categories
+                    // 0..=11 and AC size nibbles are <= 10
+                    // (0x00 EOB / 0xF0 ZRL excepted by their
+                    // zero size).
+                    let kraft: u32 = rest[1..17]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| (c as u32) << (15 - i))
+                        .sum();
+                    let table_symbols = &rest[17..17 + symbols];
+                    let mut seen_symbols: Vec<u8> = Vec::new();
+                    let symbol_bad = table_symbols.iter().any(|&s| {
+                        let dup = seen_symbols.contains(&s);
+                        seen_symbols.push(s);
+                        dup || (class == 0 && s > 11) || (class == 1 && s & 0x0f > 10)
+                    });
+                    if symbols == 0 || kraft > 1 << 16 || symbol_bad {
+                        return Err("JPEG DHT table is not a valid Huffman table".into());
+                    }
                     rest = &rest[17 + symbols..];
                 }
             }
@@ -778,23 +872,62 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 if payload.is_empty() {
                     return Err("JPEG SOS segment is truncated".into());
                 }
+                // A scan needs its frame, and this reader
+                // certifies one complete scan: every frame
+                // component, once, with in-range Huffman
+                // selectors (proof30).
+                if !seen_sof {
+                    return Err("JPEG SOS segment has no preceding frame".into());
+                }
+                if let Some((count, seen)) = &icc_chunks {
+                    if seen.len() != *count as usize {
+                        return Err("JPEG ICC APP2 sequence is incomplete".into());
+                    }
+                }
                 let components = payload[0] as usize;
-                if !(1..=4).contains(&components) || payload.len() != 4 + 2 * components {
+                if !(1..=4).contains(&components)
+                    || payload.len() != 4 + 2 * components
+                    || components != sof_ids.len()
+                {
                     return Err("JPEG SOS header is inconsistent".into());
                 }
                 let mut ids: Vec<u8> = Vec::new();
                 for i in 0..components {
-                    let id = payload[1 + 2 * i];
-                    if ids.contains(&id) {
+                    let (id, tables) = (payload[1 + 2 * i], payload[2 + 2 * i]);
+                    if ids.contains(&id)
+                        || !sof_ids.contains(&id)
+                        || tables >> 4 > 3
+                        || tables & 0x0f > 3
+                    {
                         return Err("JPEG SOS component spec is inconsistent".into());
                     }
                     ids.push(id);
+                }
+                // Spectral parameters: sequential scans are
+                // Ss=0, Se=63, Ah=Al=0; progressive scans
+                // stay inside the coefficient range.
+                let (ss, se, ah_al) = (
+                    payload[1 + 2 * components],
+                    payload[2 + 2 * components],
+                    payload[3 + 2 * components],
+                );
+                let params_ok = if sof_marker == 0xC2 {
+                    ss <= se && se <= 63 && ah_al >> 4 <= 13 && ah_al & 0x0f <= 13
+                } else {
+                    ss == 0 && se == 63 && ah_al == 0
+                };
+                if !params_ok {
+                    return Err("JPEG SOS spectral parameters are inconsistent".into());
                 }
             }
             0xDD => {
                 if payload.len() != 2 {
                     return Err("JPEG DRI segment is not one restart interval".into());
                 }
+                if restart_interval.is_some() {
+                    return Err("JPEG has more than one restart interval".into());
+                }
+                restart_interval = Some(u16::from_be_bytes([payload[0], payload[1]]));
             }
             0xE0 => {
                 // APP0 is the JFIF/JFXX header; an anonymous
@@ -846,6 +979,41 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     }
                 }
             }
+            0xE2 => {
+                // APP2 ICC_PROFILE chunks (proof30): the
+                // sequence/count bytes must form one
+                // complete, consistent set by SOS/EOI; a
+                // partial profile is not a profile.
+                if let Some(rest) = payload.strip_prefix(b"ICC_PROFILE\0") {
+                    if rest.len() < 3 {
+                        return Err("JPEG ICC APP2 chunk is truncated".into());
+                    }
+                    let (seq, count) = (rest[0], rest[1]);
+                    if count == 0 || seq == 0 || seq > count {
+                        return Err("JPEG ICC APP2 sequence is inconsistent".into());
+                    }
+                    match &mut icc_chunks {
+                        None => icc_chunks = Some((count, vec![seq])),
+                        Some((declared, seen)) => {
+                            if *declared != count || seen.contains(&seq) {
+                                return Err("JPEG ICC APP2 sequence is inconsistent".into());
+                            }
+                            seen.push(seq);
+                        }
+                    }
+                }
+            }
+            0xEE => {
+                // Adobe APP14 (proof30): version 100 and a
+                // transform of 0 (CMYK/RGB), 1 (YCbCr) or
+                // 2 (YCCK); anything else mislabels the
+                // colour transform a decoder would apply.
+                if payload.starts_with(b"Adobe") {
+                    if payload.len() != 12 || payload[5..7] != [0, 100] || payload[11] > 2 {
+                        return Err("JPEG Adobe APP14 header is inconsistent".into());
+                    }
+                }
+            }
             _ => {}
         }
         segments.push(JpegSegment { marker, length });
@@ -858,6 +1026,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
             // one entropy byte and a final EOI.
             let mut i = at;
             let mut entropy = 0usize;
+            let mut restarts = 0usize;
             loop {
                 let Some(&b) = bytes.get(i) else {
                     return Err("JPEG scan is truncated (no EOI)".into());
@@ -876,7 +1045,19 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         i += 2;
                     }
                     0xFF => i += 1, // fill byte
-                    0xD0..=0xD7 => i += 2,
+                    0xD0..=0xD7 => {
+                        // Restart markers only occur when a
+                        // restart interval is set, cycling
+                        // RST0..RST7 from RST0 (proof30).
+                        if restart_interval.is_none_or(|interval| interval == 0) {
+                            return Err("JPEG restart marker with no restart interval".into());
+                        }
+                        if m != 0xD0 + (restarts % 8) as u8 {
+                            return Err("JPEG restart markers are out of sequence".into());
+                        }
+                        restarts += 1;
+                        i += 2;
+                    }
                     0xD9 => {
                         if entropy == 0 {
                             return Err("JPEG scan has no entropy data".into());
@@ -958,6 +1139,94 @@ fn valid_exif_datetime(s: &str) -> bool {
     }
 }
 
+/// Validate one non-IFD0 IFD (next-IFD chain link or
+/// Exif/GPS sub-IFD) the way IFD0 entries are validated:
+/// non-empty, ascending tags, real types, values inside
+/// the block without aliasing the header, IFD0 or this
+/// IFD's own framing, word-aligned external offsets and
+/// zero inline padding (proof30; proof27/29 checked
+/// framing only, so corrupt entries certified). Returns
+/// the IFD's next-offset word.
+fn validate_exif_ifd(
+    bytes: &[u8],
+    little: bool,
+    ifd0: (usize, usize),
+    at: usize,
+) -> Result<u32, String> {
+    let u16_at = |p: usize| -> Option<u16> {
+        let b = bytes.get(p..p.checked_add(2)?)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |p: usize| -> Option<u32> {
+        let b = bytes.get(p..p.checked_add(4)?)?;
+        Some(if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let type_size = |t: u16| -> Option<usize> {
+        match t {
+            1 | 2 | 6 | 7 => Some(1),
+            3 | 8 => Some(2),
+            4 | 9 | 11 => Some(4),
+            5 | 10 | 12 => Some(8),
+            _ => None,
+        }
+    };
+    let count = u16_at(at).ok_or("EXIF IFD offset out of range")? as usize;
+    if count == 0 || count > MAX_EXIF_ENTRIES {
+        return Err("EXIF IFD has no entries or too many".into());
+    }
+    let entries_end = at
+        .checked_add(2)
+        .and_then(|v| v.checked_add(count.checked_mul(12)?))
+        .ok_or("EXIF IFD overflow")?;
+    let next = u32_at(entries_end).ok_or("EXIF IFD missing next-offset word")?;
+    let frame = (at, entries_end + 4);
+    let aliases =
+        |offset: usize, end: usize, range: (usize, usize)| offset < range.1 && end > range.0;
+    let mut previous_tag: Option<u16> = None;
+    for i in 0..count {
+        let entry = at + 2 + i * 12;
+        let tag = u16_at(entry).ok_or("truncated EXIF entry")?;
+        if previous_tag.is_some_and(|prev| tag <= prev) {
+            return Err("EXIF IFD entries are not in ascending tag order".into());
+        }
+        previous_tag = Some(tag);
+        let ty = u16_at(entry + 2).ok_or("truncated EXIF entry")?;
+        let n = u32_at(entry + 4).ok_or("truncated EXIF entry")? as usize;
+        let total = type_size(ty)
+            .and_then(|s| s.checked_mul(n))
+            .ok_or_else(|| format!("EXIF tag {tag:#06x} has an invalid type/count"))?;
+        if total <= 4 {
+            if total < 4
+                && bytes
+                    .get(entry + 8 + total..entry + 12)
+                    .is_some_and(|pad| pad.iter().any(|&b| b != 0))
+            {
+                return Err(format!("EXIF tag {tag:#06x} inline padding is not zero"));
+            }
+        } else {
+            let offset = u32_at(entry + 8).ok_or("truncated EXIF entry")? as usize;
+            let end = offset.checked_add(total).ok_or("EXIF value overflow")?;
+            if offset < 8
+                || offset % 2 != 0
+                || end > bytes.len()
+                || aliases(offset, end, ifd0)
+                || aliases(offset, end, frame)
+            {
+                return Err(format!("EXIF tag {tag:#06x} value runs past the block"));
+            }
+        }
+    }
+    Ok(next)
+}
+
 /// Parse an EXIF TIFF block (the bytes after `Exif\0\0` in a
 /// JPEG APP1, or a raw TIFF header). IFD0 only; every offset
 /// and count is checked against the buffer.
@@ -1021,24 +1290,27 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
     // when nonzero, point inside the block (a cycle back
     // to IFD0 is a classic hostile TIFF).
     let next_ifd = u32_at(entries_end).ok_or("EXIF IFD missing next-offset word")? as usize;
-    if next_ifd != 0 {
-        if next_ifd % 2 != 0 {
-            return Err("EXIF next-IFD offset is not word-aligned".into());
-        }
-        if next_ifd < 8 || next_ifd >= bytes.len() || (ifd0..entries_end + 4).contains(&next_ifd) {
-            return Err("EXIF next-IFD offset out of range".into());
-        }
-        // Framing only (IFD0 is what we read): the target
-        // must at least hold a complete IFD — count,
-        // entries and next word (proof27).
-        let next_count = u16_at(next_ifd).ok_or("EXIF next-IFD is truncated")? as usize;
-        let next_end = next_ifd
-            .checked_add(2)
-            .and_then(|v| v.checked_add(next_count.checked_mul(12)?))
-            .and_then(|v| v.checked_add(4))
-            .ok_or("EXIF next-IFD overflow")?;
-        if next_count > MAX_EXIF_ENTRIES || next_end > bytes.len() {
-            return Err("EXIF next-IFD does not frame a complete IFD".into());
+    // Walk the whole next-IFD chain (proof30): every link
+    // is a real IFD with validated entries, and the chain
+    // cannot cycle back to IFD0 or itself. The visited
+    // cap bounds a hostile chain of distinct offsets.
+    {
+        let mut visited: Vec<usize> = vec![ifd0];
+        let mut cur = next_ifd;
+        while cur != 0 {
+            if cur % 2 != 0 {
+                return Err("EXIF next-IFD offset is not word-aligned".into());
+            }
+            if cur < 8
+                || cur >= bytes.len()
+                || (ifd0..entries_end + 4).contains(&cur)
+                || visited.contains(&cur)
+                || visited.len() > 64
+            {
+                return Err("EXIF next-IFD offset out of range".into());
+            }
+            visited.push(cur);
+            cur = validate_exif_ifd(bytes, little, (ifd0, entries_end + 4), cur)? as usize;
         }
     }
 
@@ -1257,29 +1529,23 @@ pub fn parse_exif_tiff(bytes: &[u8]) -> Result<ExifSummary, String> {
                 4 => {
                     // Sub-IFD pointer: one LONG offset to a
                     // complete IFD outside the header/IFD0,
-                    // word-aligned, framing like next-IFD
-                    // (proof29).
+                    // word-aligned (proof29), with validated
+                    // entries and a zero next pointer — an
+                    // Exif/GPS sub-IFD does not chain
+                    // (proof30).
                     if count != 1 {
                         return Err(format!("EXIF tag {tag:#06x} count is not 1"));
                     }
                     let target = u32_at(at + 8).ok_or("truncated EXIF entry")? as usize;
-                    let sub_count = u16_at(target)
-                        .ok_or_else(|| format!("EXIF tag {tag:#06x} sub-IFD offset out of range"))?
-                        as usize;
-                    let sub_end = target
-                        .checked_add(2)
-                        .and_then(|v| v.checked_add(sub_count.checked_mul(12)?))
-                        .and_then(|v| v.checked_add(4))
-                        .ok_or("EXIF sub-IFD overflow")?;
-                    if target < 8
-                        || target % 2 != 0
-                        || (ifd0..entries_end + 4).contains(&target)
-                        || sub_count > MAX_EXIF_ENTRIES
-                        || sub_end > bytes.len()
-                    {
+                    if target < 8 || target % 2 != 0 || (ifd0..entries_end + 4).contains(&target) {
                         return Err(format!(
                             "EXIF tag {tag:#06x} sub-IFD does not frame a complete IFD"
                         ));
+                    }
+                    let sub_next =
+                        validate_exif_ifd(bytes, little, (ifd0, entries_end + 4), target)?;
+                    if sub_next != 0 {
+                        return Err(format!("EXIF tag {tag:#06x} sub-IFD chains onward"));
                     }
                 }
                 _ => {}
@@ -1332,7 +1598,7 @@ mod tests {
     use super::*;
 
     fn fake_icc() -> Vec<u8> {
-        let mut b = vec![0u8; 132 + 12 + 16];
+        let mut b = vec![0u8; 132 + 9 * 12 + 16];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes()); // v4.3
@@ -1349,11 +1615,21 @@ mod tests {
         }
         b[64..68].copy_from_slice(&1u32.to_be_bytes()); // relative
         b[80..84].copy_from_slice(b"CRAB");
-        b[128..132].copy_from_slice(&1u32.to_be_bytes());
-        b[132..136].copy_from_slice(b"desc");
-        b[136..140].copy_from_slice(&144u32.to_be_bytes());
-        b[140..144].copy_from_slice(&16u32.to_be_bytes());
-        b[144..148].copy_from_slice(b"desc"); // tag element type (proof29)
+        // Required mntr/RGB tag set (proof30), sharing
+        // one identical element at 240.
+        b[128..132].copy_from_slice(&9u32.to_be_bytes());
+        for (i, sig) in [
+            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = 132 + i * 12;
+            b[at..at + 4].copy_from_slice(*sig);
+            b[at + 4..at + 8].copy_from_slice(&240u32.to_be_bytes());
+            b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
+        }
+        b[240..244].copy_from_slice(b"desc"); // tag element type (proof29)
         b
     }
 
@@ -1478,13 +1754,17 @@ mod tests {
         b.extend([0, 0]);
         b.extend([0xFF, 0xE1, 0, 8]); // APP1 len 8
         b.extend([0u8; 6]);
+        // SOF0: 8-bit 16x16, 3 components (proof30: a
+        // scan needs its frame).
+        b.extend([0xFF, 0xC0, 0, 17, 8, 0, 16, 0, 16, 3]);
+        b.extend([1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
         // SOS: 3 components, length 6 + 2*3 (proof29).
         b.extend([0xFF, 0xDA, 0, 12]);
         b.extend([3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]);
         b.extend([0x11, 0x22, 0xFF, 0xD9]); // scan data + EOI (unwalked)
         let segs = list_jpeg_segments(&b).unwrap();
         let labels: Vec<String> = segs.iter().map(|s| s.label()).collect();
-        assert_eq!(labels, ["SOI", "APP0", "APP1", "SOS"]);
+        assert_eq!(labels, ["SOI", "APP0", "APP1", "SOF0", "SOS"]);
         assert!(segs[1].is_metadata() && segs[2].is_metadata());
         assert!(!segs[3].is_metadata());
 

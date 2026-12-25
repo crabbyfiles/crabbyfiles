@@ -1093,6 +1093,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     let mut seen_plte = false;
     let mut plte_entries = 0usize;
     let mut seen_idat = false;
+    // sPLT palette names seen (proof30): the chunk may
+    // repeat under distinct names, never the same name.
+    let mut splt_names: Vec<Vec<u8>> = Vec::new();
     let mut idat_bytes = 0usize;
     let mut idat_head: Vec<u8> = Vec::new();
     let mut idat_ended = false;
@@ -1153,6 +1156,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 | b"bKGD"
                 | b"sBIT"
                 | b"hIST"
+                | b"cICP"
         ) {
             if seen_singletons.contains(&kind) {
                 return Err(format!("PNG has a duplicate {name} chunk"));
@@ -1175,6 +1179,22 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         if matches!(kind, b"bKGD" | b"hIST") && seen_idat {
             return Err(format!("PNG {name} chunk is out of order"));
         }
+        // cICP precedes PLTE/IDAT and supersedes the older
+        // colour chunks; sPLT precedes IDAT (proof30).
+        // Coexistence in either order describes two colour
+        // spaces at once.
+        if kind == b"cICP" && (seen_plte || seen_idat) {
+            return Err("PNG cICP chunk is out of order".into());
+        }
+        if kind == b"sPLT" && seen_idat {
+            return Err("PNG sPLT chunk is out of order".into());
+        }
+        let superseded: [&[u8]; 4] = [b"gAMA", b"cHRM", b"sRGB", b"iCCP"];
+        if (kind == b"cICP" && superseded.iter().any(|k| seen_singletons.contains(k)))
+            || (superseded.contains(&kind) && seen_singletons.contains(&b"cICP".as_slice()))
+        {
+            return Err("PNG cICP chunk coexists with a superseded colour chunk".into());
+        }
         if kind == b"IDAT" {
             if idat_ended {
                 return Err("PNG IDAT chunks are not consecutive".into());
@@ -1194,6 +1214,14 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
             b"PLTE" => {
                 if seen_idat {
                     return Err("PNG PLTE chunk after IDAT".into());
+                }
+                // bKGD/tRNS follow PLTE when PLTE is
+                // present; a PLTE arriving after them is
+                // out of order (proof30).
+                if seen_singletons.contains(&b"bKGD".as_slice())
+                    || seen_singletons.contains(&b"tRNS".as_slice())
+                {
+                    return Err("PNG PLTE chunk after bKGD/tRNS".into());
                 }
                 if matches!(meta.color_type, 0 | 4) {
                     return Err("PNG greyscale image must not have PLTE".into());
@@ -1307,6 +1335,60 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     return Err("PNG IHDR fields are invalid".into());
                 }
                 meta.interlaced = data[12] == 1;
+            }
+            b"sPLT" => {
+                // Suggested palette (proof30): keyword
+                // name, depth 8 or 16, then whole RGBA +
+                // frequency entries sorted by decreasing
+                // frequency, at least one entry.
+                let nul = data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or("PNG sPLT has no name separator")?;
+                if !png_keyword_ok(&data[..nul]) {
+                    return Err("PNG sPLT palette name is not a valid keyword".into());
+                }
+                if splt_names.iter().any(|n| n == &data[..nul]) {
+                    return Err("PNG has a duplicate sPLT palette name".into());
+                }
+                splt_names.push(data[..nul].to_vec());
+                let depth = data.get(nul + 1).copied().unwrap_or(0);
+                let entry = match depth {
+                    8 => 8,
+                    16 => 12,
+                    _ => return Err("PNG sPLT sample depth is not 8 or 16".into()),
+                };
+                let entries = &data[nul + 2..];
+                if entries.is_empty() || entries.len() % entry != 0 {
+                    return Err("PNG sPLT entries are truncated".into());
+                }
+                let mut previous_freq: Option<u32> = None;
+                for chunk in entries.chunks_exact(entry) {
+                    let freq = u32::from_be_bytes([
+                        chunk[entry - 4],
+                        chunk[entry - 3],
+                        chunk[entry - 2],
+                        chunk[entry - 1],
+                    ]);
+                    if previous_freq.is_some_and(|prev| freq > prev) {
+                        return Err("PNG sPLT frequencies are not decreasing".into());
+                    }
+                    previous_freq = Some(freq);
+                }
+            }
+            b"cICP" if len == 4 => {
+                // Coding-independent code points (proof30):
+                // assigned primaries/transfer values only,
+                // matrix coefficients 0 (RGB) in PNG, and
+                // a 0/1 full-range flag.
+                let primaries_ok = matches!(data[0], 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 22);
+                let transfer_ok = matches!(
+                    data[1],
+                    1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18
+                );
+                if !primaries_ok || !transfer_ok || data[2] != 0 || data[3] > 1 {
+                    return Err("PNG cICP code points are invalid".into());
+                }
             }
             b"pHYs" if len == 9 => {
                 let ppux = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
@@ -1586,7 +1668,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 }
                 return Ok(meta);
             }
-            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" => {
+            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"cICP" => {
                 return Err(format!("PNG {name} chunk has the wrong length"));
             }
             _ => {}

@@ -55,13 +55,16 @@ pub const MAX_QUANTIZE_PIXELS: usize = 16_777_216;
 /// A palette swatch is opaque RGB. A fully transparent
 /// input has no colour to keep (its stored RGB is not a
 /// colour), so it canonicalises to opaque black instead
-/// of leaking hidden RGB as a swatch; semi-transparent
-/// inputs keep their RGB and become opaque.
+/// of leaking hidden RGB as a swatch; a semi-transparent
+/// input is its display colour over white — alpha-128
+/// red is pink, not opaque red (proof30, matching
+/// `quantize`'s sampling; straight RGB promoted to
+/// opaque certified a colour nobody sees).
 fn opaque_swatch(color: u32) -> u32 {
     if color >> 24 == 0 {
         0xff00_0000
     } else {
-        color | 0xff00_0000
+        crate::canvas::blend_over(0xffff_ffff, color)
     }
 }
 
@@ -488,6 +491,10 @@ pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
     while i < total {
         let px = canvas.pixels[i];
         if (px >> 24) & 0xff >= 128 {
+            // Display colour over white, not straight RGB:
+            // a semi-transparent pixel's swatch is what a
+            // viewer sees (proof30, cf. quantize sampling).
+            let px = opaque_swatch(px);
             samples.push([
                 ((px >> 16) & 0xff) as u8,
                 ((px >> 8) & 0xff) as u8,

@@ -516,7 +516,7 @@ mod tests {
     // --- ICC ---
 
     fn icc() -> Vec<u8> {
-        let mut b = vec![0u8; 132 + 12 + 16];
+        let mut b = vec![0u8; 132 + 9 * 12 + 16];
         let size = b.len() as u32;
         b[0..4].copy_from_slice(&size.to_be_bytes());
         b[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes());
@@ -531,11 +531,21 @@ mod tests {
         {
             b[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
         }
-        b[128..132].copy_from_slice(&1u32.to_be_bytes());
-        b[132..136].copy_from_slice(b"desc");
-        b[136..140].copy_from_slice(&144u32.to_be_bytes());
-        b[140..144].copy_from_slice(&16u32.to_be_bytes());
-        b[144..148].copy_from_slice(b"desc"); // tag element type (proof29)
+        // Required mntr/RGB tag set (proof30), sharing
+        // one identical element at 240.
+        b[128..132].copy_from_slice(&9u32.to_be_bytes());
+        for (i, sig) in [
+            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = 132 + i * 12;
+            b[at..at + 4].copy_from_slice(*sig);
+            b[at + 4..at + 8].copy_from_slice(&240u32.to_be_bytes());
+            b[at + 8..at + 12].copy_from_slice(&16u32.to_be_bytes());
+        }
+        b[240..244].copy_from_slice(b"desc"); // tag element type (proof29)
         b
     }
 
@@ -685,9 +695,22 @@ mod tests {
             parse_exif_tiff(&truncated_next).is_err(),
             "truncated IFD1 certified"
         );
-        // A complete empty IFD1 (count 0 + next 0) frames.
-        let framed_next = exif(&one, &[0u8; 6], (8 + 2 + 12 + 4) as u32);
+        // A complete IFD1 with one entry frames; an empty
+        // IFD1 refuses like an empty IFD0 (proof30).
+        let mut ifd1 = Vec::new();
+        ifd1.extend_from_slice(&1u16.to_le_bytes());
+        ifd1.extend_from_slice(&0x0112u16.to_le_bytes());
+        ifd1.extend_from_slice(&3u16.to_le_bytes());
+        ifd1.extend_from_slice(&1u32.to_le_bytes());
+        ifd1.extend_from_slice(&[6, 0, 0, 0]);
+        ifd1.extend_from_slice(&0u32.to_le_bytes());
+        let framed_next = exif(&one, &ifd1, (8 + 2 + 12 + 4) as u32);
         assert!(parse_exif_tiff(&framed_next).is_ok(), "framed IFD1 refused");
+        let empty_next = exif(&one, &[0u8; 6], (8 + 2 + 12 + 4) as u32);
+        assert!(
+            parse_exif_tiff(&empty_next).is_err(),
+            "empty IFD1 certified"
+        );
     }
 
     #[test]

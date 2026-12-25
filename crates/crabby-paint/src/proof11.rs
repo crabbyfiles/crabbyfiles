@@ -367,6 +367,30 @@ mod tests {
     // --- ICC: duplicate tags, intent, signatures ---
 
     fn icc_with(tags: &[(&[u8; 4], u32, u32)], intent: u32) -> Vec<u8> {
+        // Required mntr/RGB tag set (proof30): append
+        // any missing required tags sharing the first
+        // element, shifting supplied offsets past the
+        // grown table. An empty tag list stays empty.
+        const REQUIRED: [&[u8; 4]; 9] = [
+            b"desc", b"cprt", b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        ];
+        let mut all: Vec<(&[u8; 4], u32, u32)> = tags.to_vec();
+        if !tags.is_empty() {
+            let missing: Vec<&[u8; 4]> = REQUIRED
+                .iter()
+                .filter(|req| !tags.iter().any(|(sig, _, _)| *sig == **req))
+                .copied()
+                .collect();
+            let shift = missing.len() as u32 * 12;
+            for entry in &mut all {
+                entry.1 += shift;
+            }
+            let (off, sz) = (all[0].1, all[0].2);
+            for req in missing {
+                all.push((req, off, sz));
+            }
+        }
+        let tags = &all[..];
         let table_end = 132 + tags.len() * 12;
         let mut b = vec![0u8; table_end + 32];
         let size = b.len() as u32;
