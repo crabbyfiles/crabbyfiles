@@ -1317,7 +1317,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// sample depths all above one bit), FillOrder
 /// states 1 or 2,
 /// JPEGProc
-/// states 1 or 14, InkSet states 1 or 2 (1, CMYK,
+/// states 1 or 14 (1, baseline sequential, coding
+/// 8-bit samples only, and 14, lossless sequential,
+/// coding 2- to 16-bit samples, so never beside a
+/// stated BitsPerSample depth outside that
+/// precision), InkSet states 1 or 2 (1, CMYK,
 /// stating four inks against a stated ink/name/
 /// DotRange count; the ink tags state a separated
 /// image, one sample per ink, so never beside
@@ -1335,7 +1339,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
 /// included; 2, horizontal differencing,
-/// contradicting a floating-point sample),
+/// contradicting a floating-point sample; a
+/// differencing predictor, 2 or 3, stating a step
+/// before LZW/deflate compression, so never beside
+/// a stated Compression, which this profile states
+/// only as uncompressed or JPEG),
 /// TransferRange states
 /// three SHORT black/white pairs (black below
 /// white, for the three colour components, so
@@ -4266,6 +4274,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
         {
             return false;
         }
+        // Predictor 2/3 state a differencing step
+        // applied before LZW or deflate compression;
+        // this profile states Compression only as 1
+        // (uncompressed) or 6 (JPEG), neither of
+        // which applies that step, so a stated
+        // differencing predictor beside a stated
+        // Compression states a step the encoding
+        // denies. Either alone, and Predictor 1 (no
+        // prediction) beside either, state as before.
+        if matches!(predictor_value, Some(2 | 3)) && compression.is_some() {
+            return false;
+        }
         // A stated minimum does not exceed its
         // maximum, and a SHORT bound fits the stated
         // sample depth (at most 2^BitsPerSample - 1).
@@ -4542,6 +4562,26 @@ fn png_exif_exact(data: &[u8]) -> bool {
         if (jpeg_lossless_tag && jpeg_proc == Some(1)) || (jpeg_table_tag && jpeg_proc == Some(14))
         {
             return false;
+        }
+        // JPEGProc 1 states the baseline sequential
+        // process, which codes 8-bit samples only,
+        // and 14 the lossless sequential process,
+        // which codes samples of 2 to 16 bits, so
+        // beside either a stated BitsPerSample depth
+        // outside that precision states samples the
+        // process cannot code. Either alone states
+        // as before.
+        if let (Some(proc), Some(depths)) = (jpeg_proc, &bps_values) {
+            let coded = |depth: &u16| {
+                if proc == 1 {
+                    *depth == 8
+                } else {
+                    (2..=16).contains(depth)
+                }
+            };
+            if depths.iter().any(|depth| !coded(depth)) {
+                return false;
+            }
         }
         // A stated JPEG table lies whole in the
         // profile, as a strip does: a quantization
