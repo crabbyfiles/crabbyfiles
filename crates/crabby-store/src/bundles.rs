@@ -154,7 +154,9 @@ impl Bundle {
     }
 
     pub fn parts_sum_cents(&self) -> u64 {
-        self.items.iter().map(|i| i.price_cents).sum()
+        self.items
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.price_cents))
     }
 
     /// Complete-my-bundle quote: owned items credit their
@@ -174,8 +176,12 @@ impl Bundle {
                 missing.push(item.clone());
             }
         }
-        let owned_credit: u64 = owned_items.iter().map(|i| i.price_cents).sum();
-        let missing_sum: u64 = missing.iter().map(|i| i.price_cents).sum();
+        let owned_credit: u64 = owned_items
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.price_cents));
+        let missing_sum: u64 = missing
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.price_cents));
         let complete_price = self.bundle_price_cents.saturating_sub(owned_credit);
         Ok(BundleQuote {
             bundle_id: self.id.clone(),
@@ -190,7 +196,9 @@ impl Bundle {
             // negative when completing costs more (possible
             // when the owned credit is small) — reported,
             // never hidden.
-            saving_cents: missing_sum as i64 - complete_price as i64,
+            saving_cents: i64::try_from(missing_sum)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(complete_price).unwrap_or(i64::MAX)),
         })
     }
 
@@ -494,7 +502,8 @@ pub fn load_bundles(home: &Path) -> Result<Option<Bundles>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BUNDLES_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -508,6 +517,9 @@ pub fn load_bundles(home: &Path) -> Result<Option<Bundles>, String> {
 }
 
 pub fn save_bundles(home: &Path, bundles: &Bundles) -> Result<PathBuf, String> {
+    // Round-trip first: public fields must never persist a
+    // book the strict decoder (and next load) would refuse.
+    Bundles::decode(&bundles.encode())?;
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = bundles_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {

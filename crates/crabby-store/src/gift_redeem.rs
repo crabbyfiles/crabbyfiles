@@ -227,6 +227,27 @@ impl GiftPlans {
     }
 
     pub fn move_state(&mut self, id: &str, next: RedeemState) -> Result<RedeemPlan, String> {
+        // Moving back to Planned must keep the one-planned-per
+        // masked-code invariant plan() enforces, or the book
+        // becomes unsavable (decode refuses two Planned).
+        if next == RedeemState::Planned {
+            if let Some(masked) = self
+                .entries
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.masked.clone())
+            {
+                if self
+                    .entries
+                    .iter()
+                    .any(|p| p.id != id && p.masked == masked && p.state == RedeemState::Planned)
+                {
+                    return Err(format!(
+                        "a planned redeem for {masked} already exists; cancel it first"
+                    ));
+                }
+            }
+        }
         let plan = self
             .entries
             .iter_mut()
@@ -390,7 +411,8 @@ pub fn load_gift_plans(home: &Path) -> Result<Option<GiftPlans>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_GIFT_BYTES as u64 + 1)
         .read_to_end(&mut buf)

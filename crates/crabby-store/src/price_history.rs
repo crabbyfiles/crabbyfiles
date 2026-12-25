@@ -253,6 +253,13 @@ impl PriceHistory {
             .iter_mut()
             .find(|a| a.app_id == alert.app_id && a.currency == alert.currency)
         {
+            if matches!(existing.state, AlertState::Triggered | AlertState::Expired) {
+                return Err(format!(
+                    "sale alert for {} is {} (terminal); record a fresh alert instead, refusing overwrite",
+                    alert.app_id,
+                    existing.state.token()
+                ));
+            }
             if !existing.state.can_move_to(alert.state) {
                 return Err(format!(
                     "sale alert for {} cannot move {} -> {}; record a fresh alert instead, refusing",
@@ -287,8 +294,10 @@ impl PriceHistory {
         valid_currency(currency)?;
         valid_price(target_cents, "alert target")?;
         let current = self
-            .latest(app_id)
-            .filter(|o| o.currency == currency)
+            .observations
+            .iter()
+            .filter(|o| o.app_id == app_id && o.currency == currency)
+            .max_by_key(|o| o.observed_unix)
             .map(|o| money(o.price_cents, currency))
             .unwrap_or_else(|| "no recorded price".into());
         let lowest = self
@@ -536,7 +545,8 @@ pub fn load_price_history(home: &Path) -> Result<Option<PriceHistory>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_PRICE_HISTORY_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -553,6 +563,9 @@ pub fn load_price_history(home: &Path) -> Result<Option<PriceHistory>, String> {
 }
 
 pub fn save_price_history(home: &Path, history: &PriceHistory) -> Result<PathBuf, String> {
+    // Round-trip first: public fields must never persist a
+    // book the strict decoder (and next load) would refuse.
+    PriceHistory::decode(&history.encode())?;
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = price_history_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {

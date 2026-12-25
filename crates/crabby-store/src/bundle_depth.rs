@@ -304,6 +304,19 @@ impl BundleDepthBook {
     /// Illegal transitions refuse; nothing is charged,
     /// refunded or sent.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: a refused record leaves the book
+        // exactly as it was (no mutate-then-validate residue).
+        let snapshot = self.clone();
+        match self.apply_record_inner(spec) {
+            Ok(lines) => Ok(lines),
+            Err(e) => {
+                *self = snapshot;
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_record_inner(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let note = "Recorded model only: no checkout, refund or gift was executed.";
         if let Some(rest) = spec.strip_prefix("update:") {
             let parts: Vec<&str> = rest.split(':').collect();
@@ -648,7 +661,8 @@ pub fn load_bundle_depth(dir: &Path) -> Result<Option<BundleDepthBook>, String> 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

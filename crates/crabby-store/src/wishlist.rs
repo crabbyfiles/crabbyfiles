@@ -140,7 +140,8 @@ pub fn load_wishlist(home: &Path) -> Result<Option<Wishlist>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_WISHLIST_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -155,6 +156,9 @@ pub fn load_wishlist(home: &Path) -> Result<Option<Wishlist>, String> {
 
 /// Atomic owner-only save. Refuses to replace a symlink.
 pub fn save_wishlist(home: &Path, wishlist: &Wishlist) -> Result<PathBuf, String> {
+    // Round-trip first: public fields must never persist a
+    // book the strict decoder (and next load) would refuse.
+    Wishlist::decode(&wishlist.encode())?;
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = wishlist_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {

@@ -187,9 +187,20 @@ impl DownloadQueue {
             return Err("queue priority must be -100..=100".into());
         }
         if self.entries.len() >= MAX_QUEUE_ENTRIES {
-            return Err(format!(
-                "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
-            ));
+            // Terminal entries must not brick the queue forever:
+            // drop the oldest finished records to make room.
+            while self.entries.len() >= MAX_QUEUE_ENTRIES {
+                match self.entries.iter().position(|e| e.state.is_terminal()) {
+                    Some(pos) => {
+                        self.entries.remove(pos);
+                    }
+                    None => {
+                        return Err(format!(
+                            "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
+                        ));
+                    }
+                }
+            }
         }
         // App ids become directory names, so duplicates are
         // case-insensitive (matching decode): `Com.Example.App`
@@ -696,7 +707,8 @@ pub fn load_queue(home: &Path) -> Result<Option<DownloadQueue>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_QUEUE_BYTES as u64 + 1)
         .read_to_end(&mut buf)

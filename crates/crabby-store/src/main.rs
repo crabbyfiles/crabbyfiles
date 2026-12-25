@@ -12839,7 +12839,8 @@ fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> 
 
 fn read_bounded(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    let file = open_regular_nofollow(std::path::Path::new(path))
+        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
     let mut buf = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut buf)
@@ -15641,7 +15642,17 @@ fn run_cli(args: &[String]) -> Option<i32> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Non-UTF8 argv is a usage error, never a panic.
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => {
+                eprintln!("crabby-store: argument is not valid UTF-8; refusing");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(code) = run_cli(&args) {
         std::process::exit(code);
     }

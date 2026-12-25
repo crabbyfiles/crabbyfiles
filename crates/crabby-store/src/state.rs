@@ -776,11 +776,15 @@ impl StoreState {
     /// [`Self::record_uninstall`] with a real timestamp for the
     /// journal.
     pub fn record_uninstall_at(&mut self, app_id: &str, now_unix: i64) -> Option<Version> {
-        // Policy for an app that is gone would silently bind a
-        // later reinstall; clear it with the install.
-        self.pinned.remove(app_id);
-        self.skipped.remove(app_id);
         let removed = self.installed.remove(app_id);
+        if removed.is_some() {
+            // Policy for an app that is gone would silently bind
+            // a later reinstall; clear it with the install. An
+            // uninstall of a never-installed app must not
+            // silently destroy pin/skip policy.
+            self.pinned.remove(app_id);
+            self.skipped.remove(app_id);
+        }
         if let Some(version) = &removed {
             self.push_journal(
                 now_unix,
@@ -948,6 +952,11 @@ impl StoreState {
 
     /// Advance the anti-rollback clock; never moves backwards.
     pub fn note_accepted_manifest(&mut self, generated_at_epoch: i64) {
+        // Refuse epochs the strict decoder would reject on save:
+        // a poisoned clock must not make state unpersistable.
+        if !(0..=MAX_STATE_EPOCH).contains(&generated_at_epoch) {
+            return;
+        }
         self.last_seen_manifest_epoch = Some(
             self.last_seen_manifest_epoch
                 .map(|last| last.max(generated_at_epoch))

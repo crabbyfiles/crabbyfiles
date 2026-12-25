@@ -394,6 +394,14 @@ pub struct HistoryRecord {
 
 impl VersionHistory {
     pub fn record(&mut self, version: Version, installed_at_unix: i64, known_good: bool) {
+        // Re-recording the same version updates its entry in
+        // place: repeated same-version installs must not evict
+        // genuine known-good rollback targets from the bound.
+        if let Some(existing) = self.entries.iter_mut().find(|r| r.version == version) {
+            existing.installed_at_unix = installed_at_unix;
+            existing.known_good = existing.known_good || known_good;
+            return;
+        }
         self.entries.push(HistoryRecord {
             version,
             installed_at_unix,

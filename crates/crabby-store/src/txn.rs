@@ -294,7 +294,7 @@ pub fn pending_txn(home: &Path) -> Result<Option<InstallTxn>, String> {
         ));
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)
+    crate::open_regular_nofollow(&path)
         .and_then(|f| f.take(64 * 1024 + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() > 64 * 1024 {
@@ -557,17 +557,34 @@ fn artifact_verifies(path: &Path, sha256_hex: &str, size: u64) -> bool {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != size {
         return false;
     }
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(mut file) = crate::open_regular_nofollow(path) else {
         return false;
     };
+    // Bind verification to the opened inode and cap bytes read
+    // at the expected size: a swapped/grown artifact (or a
+    // symlink to /dev/zero) cannot hash forever.
+    match file.metadata() {
+        Ok(m) if m.is_file() && m.len() == size => {}
+        _ => return false,
+    }
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                total += n as u64;
+                if total > size {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+            }
             Err(_) => return false,
         }
+    }
+    if total != size {
+        return false;
     }
     hex_encode(&hasher.finalize()) == sha256_hex
 }

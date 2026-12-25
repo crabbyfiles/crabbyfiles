@@ -774,7 +774,7 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
             sha.replace(v.to_string()).map(|_| ())
         } else if let Some(v) = line.strip_prefix("size: ") {
             match v.parse::<u64>() {
-                Ok(n) if n.to_string() == v && n <= MAX_ARTIFACT_BYTES => {
+                Ok(n) if n.to_string() == v && n > 0 && n <= MAX_ARTIFACT_BYTES => {
                     size.replace(n).map(|_| ())
                 }
                 _ => return invalid("bad staged marker size"),
@@ -939,13 +939,19 @@ fn ensure_no_symlink_components(root: &Path, app_id: &str, version: &Version) ->
         root.join(app_id),
         root.join(app_id).join(&version.raw),
     ] {
-        if let Ok(meta) = fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return invalid(format!(
-                    "refusing to use non-directory {} in store home",
-                    dir.display()
-                ));
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return invalid(format!(
+                        "refusing to use non-directory {} in store home",
+                        dir.display()
+                    ));
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // A metadata failure other than absence is not
+            // proof the component is safe: fail closed.
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -1008,6 +1014,12 @@ pub fn stage_artifact_bytes(
     source_label: &str,
 ) -> Result<StagedInstall> {
     ensure_not_revoked(entry)?;
+    if entry.size_bytes == 0 || bytes.is_empty() {
+        return invalid(format!(
+            "artifact for {} is empty; refusing zero-size install",
+            entry.app_id
+        ));
+    }
     if entry.size_bytes > MAX_ARTIFACT_BYTES {
         return invalid(format!("artifact for {} exceeds size cap", entry.app_id));
     }
@@ -1926,15 +1938,31 @@ pub fn uninstall_artifact(install_root: &Path, app_id: &str, version: &Version) 
             dir.display()
         ));
     }
+    // Honest removal: marker-only deletion is not an artifact
+    // removal, and unknown files left in the version directory
+    // are surfaced, not silently reported as a clean uninstall.
     let mut removed = false;
     for name in ["artifact.bin", "installed.txt"] {
         match fs::remove_file(dir.join(name)) {
-            Ok(()) => removed = true,
+            Ok(()) => {
+                if name == "artifact.bin" {
+                    removed = true;
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = fs::remove_dir(&dir);
+    match fs::remove_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return invalid(format!(
+                "uninstall left unknown files in {}; refusing to report clean removal",
+                dir.display()
+            ));
+        }
+    }
     Ok(removed)
 }
 

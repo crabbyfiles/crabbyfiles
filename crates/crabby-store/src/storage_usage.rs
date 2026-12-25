@@ -410,7 +410,8 @@ pub fn load_usage(home: &Path) -> Result<Option<StorageUsage>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_USAGE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -427,6 +428,9 @@ pub fn load_usage(home: &Path) -> Result<Option<StorageUsage>, String> {
 }
 
 pub fn save_usage(home: &Path, usage: &StorageUsage) -> Result<PathBuf, String> {
+    // Round-trip first: public fields must never persist a
+    // book the strict decoder (and next load) would refuse.
+    StorageUsage::decode(&usage.encode())?;
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = usage_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -816,7 +820,7 @@ pub fn execute_clear_cache(
                 continue;
             }
             let (mut entries, _) = walk_root(&root, true)?;
-            let bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+            let bytes: u64 = entries.iter().fold(0u64, |a, e| a.saturating_add(e.bytes));
             if bytes > MAX_CATEGORY_BYTES {
                 return Err(format!(
                     "{app} {} is {} bytes, over the per-category bound; refusing, nothing deleted",

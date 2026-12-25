@@ -395,7 +395,7 @@ pub fn load(dir: &Path) -> Result<Option<RatingsHistogramBook>, String> {
             p.display()
         ));
     }
-    let f = fs::File::open(&p).map_err(|e| e.to_string())?;
+    let f = crate::open_regular_nofollow(&p).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     f.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
