@@ -715,6 +715,66 @@ fn decode_phrase_atom_run(run: &[&str]) -> String {
     out
 }
 
+/// Remove CFWS directly beside the `@` of an addr-spec:
+/// dot-atom, quoted-string, and domain-literal all carry
+/// optional CFWS in RFC 5322, so `maya @ example.com`,
+/// `maya (note) @ (note) example.com` (comments already
+/// stripped to spaces by the caller), and
+/// `"a b" @ [127.0.0.1]` are one mailbox each, stored in
+/// the usual spaceless form. Only space/tab adjacent to an
+/// `@` outside any quoted-string is removed: an `@` inside
+/// quotes is data (`"a @ b" @ example.com` keeps its
+/// quoted local part byte for byte), and whitespace
+/// anywhere else (`maya @ exam ple.com`,
+/// `maya . chen @ example.com`) survives, so the result
+/// still fails mailbox validation exactly as before.
+fn normalize_addr_spec_cfws(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &ch) in chars.iter().enumerate() {
+        if in_quotes {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                out.push(ch);
+            }
+            ' ' | '\t' => {
+                // CFWS only when it touches an `@`: look
+                // past the whole whitespace run on both
+                // sides, so `maya  @  example.com` joins
+                // but a space between two atoms does not.
+                let before_at = out.ends_with('@')
+                    || chars[..i]
+                        .iter()
+                        .rev()
+                        .find(|c| **c != ' ' && **c != '\t')
+                        .is_some_and(|c| *c == '@');
+                let after_at = chars[i..]
+                    .iter()
+                    .find(|c| **c != ' ' && **c != '\t')
+                    .is_some_and(|c| *c == '@');
+                if !before_at && !after_at {
+                    out.push(ch);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 impl Address {
     pub fn new(name: Option<&str>, email: &str) -> Self {
         Self {
@@ -756,6 +816,56 @@ impl Address {
                 }
             }
         }
+        // A comment glued directly to the `@`
+        // (`maya(note)@example.com`,
+        // `maya@(note)example.com`) stays refused, the
+        // deliberate narrowing pinned by
+        // `issue912_list_comment_never_joins_tokens`: a
+        // comment is a token separator, never glue. The
+        // CFWS reading below is for literal whitespace
+        // beside `@`, with any comment itself separated
+        // by that whitespace (`maya (note) @ example.com`).
+        // Stripping comments to spaces would erase the
+        // distinction, so check the raw spelling first.
+        {
+            let chars: Vec<char> = raw.chars().collect();
+            let mut in_quotes = false;
+            let mut escaped = false;
+            let mut comment_depth = 0i32;
+            for (i, &ch) in chars.iter().enumerate() {
+                if comment_depth > 0 {
+                    match ch {
+                        '\\' if !escaped => escaped = true,
+                        '(' if !escaped => comment_depth += 1,
+                        ')' if !escaped => {
+                            comment_depth -= 1;
+                            if comment_depth == 0
+                                && chars.get(i + 1).is_some_and(|next| *next == '@')
+                            {
+                                return None;
+                            }
+                        }
+                        _ => escaped = false,
+                    }
+                    if ch != '\\' {
+                        escaped = false;
+                    }
+                    continue;
+                }
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && in_quotes {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if !in_quotes && ch == '(' {
+                    if i > 0 && chars[i - 1] == '@' {
+                        return None;
+                    }
+                    comment_depth = 1;
+                }
+            }
+        }
         let stripped = strip_address_comments(raw)?;
         let raw = stripped.trim_matches([' ', '\t']);
         if raw.is_empty() {
@@ -789,7 +899,7 @@ impl Address {
             if gt <= lt || gt != raw.len() - 1 {
                 return None;
             }
-            let email = raw[lt + 1..gt].trim_matches([' ', '\t']).to_string();
+            let email = normalize_addr_spec_cfws(raw[lt + 1..gt].trim_matches([' ', '\t']));
             if !is_valid_email(&email) {
                 return None;
             }
@@ -842,11 +952,16 @@ impl Address {
                 email,
             });
         }
-        if is_valid_email(raw) {
-            return Some(Address {
-                name: None,
-                email: raw.to_string(),
-            });
+        // Bare addr-spec, CFWS beside `@` included
+        // (`maya @ example.com`); the stored mailbox is
+        // the spaceless form. A display name without
+        // angle brackets still refuses: normalizing only
+        // removes whitespace touching `@`, so
+        // `Maya maya @ example.com` keeps its inner space
+        // and fails validation as before.
+        let email = normalize_addr_spec_cfws(raw);
+        if is_valid_email(&email) {
+            return Some(Address { name: None, email });
         }
         None
     }
@@ -1018,6 +1133,12 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // every separator/group label, so it can never go stale.
     let mut resync: Option<(bool, bool, String, String)> = None;
     let mut comment_depth = 0i32;
+    // The open comment began immediately after `@`
+    // (`maya@(note)example.com`): glued to the addr-spec,
+    // so the entry keeps its pinned refusal (see the
+    // comment-close arm) instead of the CFWS reading a
+    // whitespace-separated comment now gets.
+    let mut comment_after_at = false;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
     // before ':' is not an address, ';' closes the group. A
@@ -1194,10 +1315,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         // still keeps its closed reading (refused: the '>'
         // never came); only neighbours are recovered. An
         // incomplete mailbox after '<' earns no resync.
-        if stripped
-            .rsplit_once('<')
-            .is_some_and(|(_, mailbox)| is_valid_email(mailbox.trim_matches([' ', '\t'])))
-        {
+        if stripped.rsplit_once('<').is_some_and(|(_, mailbox)| {
+            is_valid_email(&normalize_addr_spec_cfws(mailbox.trim_matches([' ', '\t'])))
+        }) {
             return true;
         }
         // A bracket inside quoted tag content closes the
@@ -1245,6 +1365,32 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // `Address::parse`, so only neighbours are recovered,
     // and a tag or angle that later closes clears it.
     fn entry_has_bare_mailbox_token(cur: &str) -> bool {
+        // A CFWS mailbox spans three whitespace tokens
+        // (`maya @ example.com`, also `<maya @
+        // example.com` and with comment/quoted/bracket
+        // material attached to the domain token): no
+        // single token is a mailbox, but the joined
+        // addr-spec is, so it earns the same resync.
+        let tokens: Vec<&str> = cur
+            .split([' ', '\t'])
+            .filter(|token| !token.is_empty())
+            .collect();
+        if tokens.windows(3).any(|window| {
+            if window[1] != "@" {
+                return false;
+            }
+            let local = window[0]
+                .rsplit_once('<')
+                .map_or(window[0], |(_, suffix)| suffix);
+            let domain = window[2];
+            is_valid_email(&format!("{local}@{domain}"))
+                || domain
+                    .char_indices()
+                    .filter(|(_, ch)| *ch == '(' || *ch == '"' || *ch == '[')
+                    .any(|(i, _)| is_valid_email(&format!("{local}@{}", &domain[..i])))
+        }) {
+            return true;
+        }
         if cur.split([' ', '\t']).any(|token| {
             let candidate = token.rsplit_once('<').map_or(token, |(_, suffix)| suffix);
             is_valid_email(candidate)
@@ -1296,7 +1442,8 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
         }
         depth > 0
     }
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         if let Some((_, _, _, tail)) = &mut resync {
             tail.push(ch);
         }
@@ -1318,7 +1465,29 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 ')' if !escaped => {
                     comment_depth -= 1;
                     if comment_depth == 0 {
-                        cur.push(' ');
+                        // A comment glued directly to the
+                        // `@` on either side
+                        // (`maya@(note)example.com`,
+                        // `maya(note)@example.com`) keeps
+                        // the refusal pinned by
+                        // `issue912_list_comment_never_joins_tokens`:
+                        // dropping it to a space would now
+                        // read as CFWS beside `@` and
+                        // fabricate the mailbox that pin
+                        // refuses. Leave a ':' marker in
+                        // its place instead: no mailbox,
+                        // phrase, or group label accepts
+                        // one there, so the entry refuses
+                        // while its neighbours split and
+                        // parse as usual. (The single-address
+                        // path checks the raw spelling for
+                        // the same glue.)
+                        if comment_after_at || chars.peek() == Some(&'@') {
+                            cur.push(':');
+                        } else {
+                            cur.push(' ');
+                        }
+                        comment_after_at = false;
                         // Closed: its separators were data.
                         resync = None;
                     }
@@ -1404,6 +1573,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                     // refused (`Address::parse` decides).
                     resync = Some((!angle_closed, true, cur.clone(), String::new()));
                 }
+                comment_after_at = cur.ends_with('@');
                 comment_depth = 1;
             }
             '<' if !in_quotes => {
@@ -14081,5 +14251,178 @@ mod address_list_corpus_912_tests {
             failures.len(),
             cases.len()
         );
+    }
+
+    /// Issue #912 follow-up: CFWS around the `@` of an
+    /// addr-spec is RFC 5322 grammar, not damage: dot-atom,
+    /// quoted-string, and domain-literal all carry optional
+    /// CFWS, so `maya @ example.com`,
+    /// `maya (note) @ (note) example.com`, and
+    /// `"a b" @ [127.0.0.1]` are one mailbox each, stored
+    /// in the usual spaceless form. Dropping them lost a
+    /// real mailbox (and, inside an unterminated display
+    /// tag, its neighbours too, because the completeness
+    /// check only recognised a one-token mailbox). Only
+    /// whitespace directly beside the `@` (outside any
+    /// quoted-string) is CFWS: a space inside the local
+    /// part or domain, around a dot, or a second `@` is
+    /// still refused, a comment inside a token still
+    /// never joins it (`maya@exam(note)ple.com`), and a
+    /// comment glued directly to the `@` keeps the
+    /// refusal pinned by
+    /// `issue912_list_comment_never_joins_tokens`.
+    #[test]
+    fn issue912_cfws_around_at_sign_parses() {
+        let cases: &[(&str, &[&str])] = &[
+            // Bare, angle-addr, group member, neighbours.
+            ("maya @ example.com", &["maya@example.com"]),
+            (
+                "maya@example.com, sam @ example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya Chen <maya @ example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Team: maya @ example.com, sam@example.com;",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("maya\t@\texample.com", &["maya@example.com"]),
+            ("maya @example.com", &["maya@example.com"]),
+            ("maya@ example.com", &["maya@example.com"]),
+            // A comment separated by whitespace is CFWS
+            // on either side of `@`; one glued directly
+            // to the `@` keeps its pinned refusal.
+            (
+                "maya (note) @ (note) example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya(note)@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@(note)example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya <maya (note) @ example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            // Quoted local part and domain literal carry
+            // CFWS the same way; `@` inside the quotes is
+            // data and is never touched.
+            (
+                "\"a b\" @ example.com, sam@example.com",
+                &["\"a b\"@example.com", "sam@example.com"],
+            ),
+            (
+                "\"a @ b\" @ example.com, sam@example.com",
+                &["\"a @ b\"@example.com", "sam@example.com"],
+            ),
+            (
+                "maya @ [127.0.0.1], sam@example.com",
+                &["maya@[127.0.0.1]", "sam@example.com"],
+            ),
+            (
+                "\"a b\" @ [127.0.0.1], sam@example.com",
+                &["\"a b\"@[127.0.0.1]", "sam@example.com"],
+            ),
+            // Unterminated trailing material after a CFWS
+            // mailbox resyncs like after any complete entry:
+            // the mailbox (or its neighbours) survive.
+            (
+                "maya @ example.com (unterminated, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya @ example.com [EXTERNAL, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL maya @ example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL maya @ example.com note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "[EXTERNAL Maya <maya @ example.com note, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // Pins: the spaceless spellings are unchanged.
+            (
+                "maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"a @ b\"@example.com, sam@example.com",
+                &["\"a @ b\"@example.com", "sam@example.com"],
+            ),
+            // Guards: whitespace anywhere else is not CFWS
+            // around `@`, so these stay refused and only
+            // the neighbour survives.
+            ("maya @ exam ple.com, sam@example.com", &["sam@example.com"]),
+            (
+                "maya chen @ example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya . chen @ example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya @ example . com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya @ @ example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            ("@ example.com, sam@example.com", &["sam@example.com"]),
+            ("maya @, sam@example.com", &["sam@example.com"]),
+            (
+                "maya @ example.com extra, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Maya maya @ example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "maya@exam(note)ple.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            ("maya @ example.com\r\nBcc: evil@example.com", &[]),
+        ];
+        let failures: Vec<(&str, Vec<String>, &[&str])> = cases
+            .iter()
+            .filter_map(|(raw, expected)| {
+                let got = emails(raw);
+                (got != *expected).then_some((*raw, got, *expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of {} seed cases failed: {failures:?}",
+            failures.len(),
+            cases.len()
+        );
+        // Single-address path agrees, name intact, and the
+        // stored mailbox is the spaceless form `full()`
+        // renders and reparses.
+        let named = Address::parse("Maya Chen <maya @ example.com>").unwrap();
+        assert_eq!(named.name.as_deref(), Some("Maya Chen"));
+        assert_eq!(named.email, "maya@example.com");
+        assert_eq!(named.full(), "Maya Chen <maya@example.com>");
+        assert_eq!(
+            Address::parse("maya (note) @ example.com").unwrap().email,
+            "maya@example.com"
+        );
+        // `is_valid_email` stays the strict stored-form
+        // check; CFWS is address syntax, not a mailbox.
+        assert!(!is_valid_email("maya @ example.com"));
     }
 }
