@@ -146,6 +146,8 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
     let mut set_expected: Option<u32> = None;
     let mut set_count_conflict = false;
     let mut set_copies = 0usize;
+    let mut set_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut set_bad_id = false;
     let mut set_indices: Vec<usize> = Vec::new();
     fn finalize_set(
         points: &mut [RestorePoint],
@@ -185,7 +187,11 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             let created_unix = creation.as_deref().and_then(parse_vss_creation_time);
             // Only ClientAccessible shadows are System Restore
             // points; other shadow types verify nothing here.
+            // No parsed Original Volume: a shadow of an unknown
+            // (possibly data) volume is not a proven System
+            // Restore point for the OS volume.
             let verified = kind == SnapshotKind::System
+                && original_volume.is_some()
                 && created_unix
                     .map(|t| sane_point_time(t, now_unix()))
                     .unwrap_or(false);
@@ -234,7 +240,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                     &set_indices,
                     set_expected,
                     set_copies,
-                    set_count_conflict,
+                    set_count_conflict || set_bad_id,
                 );
                 shadow_id = None;
                 original_volume = None;
@@ -247,6 +253,8 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             set_expected = None;
             set_count_conflict = false;
             set_copies = 0;
+            set_ids.clear();
+            set_bad_id = false;
             set_indices.clear();
             continue;
         }
@@ -282,7 +290,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                     &set_indices,
                     set_expected,
                     set_copies,
-                    set_count_conflict,
+                    set_count_conflict || set_bad_id,
                 );
                 shadow_id = None;
                 original_volume = None;
@@ -294,6 +302,8 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 set_expected = None;
                 set_count_conflict = false;
                 set_copies = 0;
+                set_ids.clear();
+                set_bad_id = false;
                 set_indices.clear();
             }
             // A repeated header declaring a different count is
@@ -326,12 +336,18 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             ) {
                 set_indices.push(i);
             }
-            set_copies += 1;
             let raw = rest.trim();
             shadow_id = raw
                 .strip_prefix('{')
                 .and_then(|r| r.strip_suffix('}'))
                 .map(str::to_string);
+            // Declared set count must be satisfied by distinct
+            // valid GUIDs: duplicate/invalid ID lines are
+            // inconsistent set evidence, not copies.
+            match shadow_id.as_deref().filter(|id| is_guid(id)) {
+                Some(id) if set_ids.insert(id.to_ascii_lowercase()) => set_copies += 1,
+                _ => set_bad_id = true,
+            }
             original_volume = None;
             seen_volume = false;
             kind = SnapshotKind::Unknown;
@@ -392,7 +408,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
         &set_indices,
         set_expected,
         set_copies,
-        set_count_conflict,
+        set_count_conflict || set_bad_id,
     );
     points
 }
@@ -615,6 +631,16 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
 /// `/Volumes/Backup/Backups.backupdb/MyMac/2026-12-15-101500` or
 /// newer APFS form `.../2026-12-15-101500.backup`.
 pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
+    parse_tmutil_listbackups_for(text, None)
+}
+
+/// Backups bound to the configured destination mount: paths
+/// under any other /Volumes disk are not this destination's
+/// backups, however well-formed.
+pub(crate) fn parse_tmutil_listbackups_for(
+    text: &str,
+    mount_point: Option<&str>,
+) -> Vec<RestorePoint> {
     let mut points = Vec::new();
     // Bounded scan like every sibling parser: unbounded junk
     // lines must not be scanned (with per-line dedup work)
@@ -635,6 +661,12 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         // Time Machine destinations mount under /Volumes; a
         // timestamped .backup tree elsewhere (e.g. /tmp) is not
         // a backup, however well-formed its leaf looks.
+        if mount_point
+            .map(|m| !path.starts_with(&format!("{m}/")))
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if !path.starts_with("/Volumes/")
             || path
                 .chars()
@@ -816,7 +848,7 @@ fn parse_percent_fraction(value: &str) -> Option<f64> {
 /// the cap is drained and discarded (the parsers cap points
 /// anyway); a tool that hangs is killed at the deadline.
 #[allow(dead_code)]
-fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
+fn run_capture(prog: &str, args: &[&str]) -> Result<(String, bool), String> {
     use std::io::Read;
     const CAP: usize = 4 * 1024 * 1024;
     const DEADLINE_SECS: u64 = 30;
@@ -827,25 +859,44 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not run {prog}: {e}"))?;
+    // Drain via channel so collection is deadline-aware: a
+    // grandchild inheriting the pipe must not hang the scan in
+    // join() past the deadline. Total drained bytes are also
+    // capped, so a detached drain thread cannot discard
+    // unbounded output forever.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
+            let mut truncated = false;
+            let mut drained: usize = 0;
             if let Some(mut pipe) = pipe {
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            drained = drained.saturating_add(n);
                             if buf.len() < CAP {
                                 let keep = (CAP - buf.len()).min(n);
                                 buf.extend_from_slice(&chunk[..keep]);
+                                if keep < n {
+                                    truncated = true;
+                                }
+                            } else {
+                                truncated = true;
+                            }
+                            if drained > 64 * 1024 * 1024 {
+                                truncated = true;
+                                break;
                             }
                         }
                     }
                 }
             }
-            buf
-        })
+            let _ = tx.send((buf, truncated));
+        });
+        rx
     };
     let out_thread = drain(
         child
@@ -877,11 +928,18 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
             Err(e) => return Err(format!("could not wait for {prog}: {e}")),
         }
     };
-    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).to_string();
+    let collect = |rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>| {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        rx.recv_timeout(remaining.max(std::time::Duration::from_secs(1)))
+            .unwrap_or_else(|_| (Vec::new(), true))
+    };
+    let (out_buf, out_truncated) = collect(out_thread);
+    let stdout = String::from_utf8_lossy(&out_buf).to_string();
     if status.success() {
-        Ok(stdout)
+        Ok((stdout, out_truncated))
     } else {
-        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).to_string();
+        let (err_buf, _) = collect(err_thread);
+        let stderr = String::from_utf8_lossy(&err_buf).to_string();
         let msg = if stderr.trim().is_empty() {
             stdout
         } else {
@@ -908,27 +966,46 @@ fn looks_like_permission_denied(msg: &str) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider {
-    let winre = run_capture(r"C:\Windows\System32\reagentc.exe", &["/info"])
-        .map(|t| parse_reagentc_info(&t))
-        .unwrap_or_default();
+    let (winre, winre_err) = match run_capture(r"C:\Windows\System32\reagentc.exe", &["/info"]) {
+        Ok((t, _)) => (parse_reagentc_info(&t), String::new()),
+        Err(e) => (
+            ReagentcInfo::default(),
+            format!(" WinRE status could not be read ({e})."),
+        ),
+    };
+    let winre_note_owned;
     let winre_note = match winre.winre_enabled {
         Some(true) => " WinRE is enabled (reagentc /info).",
         Some(false) => " WinRE is DISABLED (reagentc /info) — recovery boot may not work.",
-        None => "",
+        None => {
+            winre_note_owned = winre_err.clone();
+            &winre_note_owned
+        }
     };
     match run_capture(r"C:\Windows\System32\vssadmin.exe", &["list", "shadows"]) {
-        Ok(text) => {
+        Ok((text, truncated)) => {
             let mut found = parse_vssadmin_shadows(&text);
+            if truncated {
+                // Partial inventory: nothing in it is verified.
+                for pt in &mut found {
+                    pt.verified = false;
+                }
+            }
+            let trunc_note = if truncated {
+                " Output was truncated; inventory is partial and no point is verified."
+            } else {
+                ""
+            };
             let count = found.len();
             points.append(&mut found);
             Provider {
                 kind: ProviderKind::WindowsRestore,
                 status: ProviderStatus::Available,
                 detail: format!(
-                    "Enumerated {count} shadow cop{} via vssadmin list shadows (unverified on hardware).{winre_note}",
+                    "Enumerated {count} shadow cop{} via vssadmin list shadows (unverified on hardware).{winre_note}{trunc_note}",
                     if count == 1 { "y" } else { "ies" }
                 ),
-                executable: Some("vssadmin".into()),
+                executable: Some(r"C:\Windows\System32\vssadmin.exe".into()),
                 store_path: winre.winre_location,
             }
         }
@@ -942,7 +1019,7 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
             detail: format!(
                 "Shadow copies could not be enumerated ({e}). vssadmin needs administrator rights; no points are claimed.{winre_note}"
             ),
-            executable: Some("vssadmin".into()),
+            executable: Some(r"C:\Windows\System32\vssadmin.exe".into()),
             store_path: winre.winre_location,
         },
     }
@@ -950,39 +1027,70 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
 
 #[cfg(target_os = "macos")]
 pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
-    let dest = run_capture("/usr/bin/tmutil", &["destinationinfo"])
-        .map(|t| parse_tmutil_destinationinfo(&t))
-        .unwrap_or_default();
+    let dest = match run_capture("/usr/bin/tmutil", &["destinationinfo"]) {
+        Ok((t, _)) => parse_tmutil_destinationinfo(&t),
+        Err(e) => {
+            // A tool failure is not "no destination configured".
+            return Provider {
+                kind: ProviderKind::TimeMachine,
+                status: if looks_like_permission_denied(&e) {
+                    ProviderStatus::PermissionDenied
+                } else {
+                    ProviderStatus::NotConfigured
+                },
+                detail: format!(
+                    "Time Machine destination could not be read ({e}); no backups are claimed."
+                ),
+                executable: Some("/usr/bin/tmutil".into()),
+                store_path: None,
+            };
+        }
+    };
     if !dest.configured {
         return Provider {
             kind: ProviderKind::TimeMachine,
             status: ProviderStatus::NotConfigured,
             detail: "No Time Machine destination is configured (tmutil destinationinfo). No backups are claimed.".into(),
-            executable: Some("tmutil".into()),
+            executable: Some("/usr/bin/tmutil".into()),
             store_path: None,
         };
     }
-    let status = run_capture("/usr/bin/tmutil", &["status"])
-        .map(|t| parse_tmutil_status(&t))
-        .unwrap_or_default();
+    let (status, status_err) = match run_capture("/usr/bin/tmutil", &["status"]) {
+        Ok((t, _)) => (parse_tmutil_status(&t), String::new()),
+        Err(e) => (
+            TmStatus::default(),
+            format!(" Backup status could not be read ({e})."),
+        ),
+    };
     let running_note = match (status.running, status.percent) {
         (Some(true), Some(p)) => format!(" A backup is running ({:.0}%).", p * 100.0),
         (Some(true), None) => " A backup is currently running.".into(),
         _ => String::new(),
     };
     match run_capture("/usr/bin/tmutil", &["listbackups"]) {
-        Ok(text) => {
-            let mut found = parse_tmutil_listbackups(&text);
+        Ok((text, truncated)) => {
+            let mut found =
+                parse_tmutil_listbackups_for(&text, dest.mount_point.as_deref());
+            if truncated {
+                for pt in &mut found {
+                    pt.verified = false;
+                }
+            }
+            let trunc_note = if truncated {
+                " Output was truncated; inventory is partial and no backup is verified."
+            } else {
+                ""
+            };
             let count = found.len();
             points.append(&mut found);
             Provider {
                 kind: ProviderKind::TimeMachine,
                 status: ProviderStatus::Available,
                 detail: format!(
-                    "Destination {} via tmutil; {count} backup(s) listed (unverified on hardware).{running_note}",
+                    "Destination {} via tmutil; {count} backup(s) listed (unverified on hardware).{running_note}{status_err}{trunc_note}",
                     dest.name.as_deref().map(sanitize_text).as_deref().unwrap_or("(unnamed)")
                 ),
-                executable: Some("tmutil".into()),
+                executable: Some("/usr/bin/tmutil".into()),
                 store_path: dest.mount_point,
             }
         }
@@ -997,7 +1105,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 "Time Machine destination {} is configured but backups could not be listed ({e}). Listing usually needs Full Disk Access; no backups are claimed.{running_note}",
                 dest.name.as_deref().map(sanitize_text).as_deref().unwrap_or("(unnamed)")
             ),
-            executable: Some("tmutil".into()),
+            executable: Some("/usr/bin/tmutil".into()),
             store_path: dest.mount_point,
         },
     }
@@ -1415,5 +1523,39 @@ mod proof144_tests {
         let text = "Contained 001 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: ClientAccessible\n";
         let pts = parse_vssadmin_shadows(text);
         assert!(pts.iter().all(|p| !p.verified), "{pts:?}");
+    }
+}
+
+#[cfg(test)]
+mod recovery2_tests {
+    use super::*;
+
+    #[test]
+    fn vss_duplicate_id_does_not_satisfy_set_count() {
+        let text = "Contained 2 shadow copies at creation time: 12/15/2026 10:00:00 AM\n\
+            Shadow Copy ID: {11111111-1111-1111-1111-111111111111}\n\
+            Original Volume: (C:)\\\\?\\Volume{99999999-8888-7777-6666-555555555555}\\\n\
+            Type: ClientAccessible\n\
+            Shadow Copy ID: {11111111-1111-1111-1111-111111111111}\n\
+            Original Volume: (C:)\\\\?\\Volume{99999999-8888-7777-6666-555555555555}\\\n\
+            Type: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified, "{pts:?}");
+        // No original volume: not verified either.
+        let text = "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\n\
+            Shadow Copy ID: {11111111-1111-1111-1111-111111111111}\n\
+            Type: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert!(pts.iter().all(|p| !p.verified), "{pts:?}");
+    }
+
+    #[test]
+    fn tm_backups_bound_to_destination_mount() {
+        let text = "/Volumes/Backup/Backups.backupdb/Mac/2026-12-15-101500\n\
+                    /Volumes/Other/Backups.backupdb/Mac/2026-12-15-101500\n";
+        let pts = parse_tmutil_listbackups_for(text, Some("/Volumes/Backup"));
+        assert_eq!(pts.len(), 1);
+        assert!(pts[0].id.contains("/Volumes/Backup/"));
     }
 }

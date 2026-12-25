@@ -61,6 +61,11 @@ impl Manifest {
     /// Paths appearing more than once (sorted, unique). A
     /// duplicate is reported, never silently collapsed.
     pub fn duplicate_paths(&self) -> Vec<String> {
+        // Report caps: a caller-supplied manifest with a 10 MB
+        // path must not pin unbounded clones in every report.
+        // (Refusal decisions use these lists; capping the report
+        // can only under-report duplicates past the cap, and
+        // plan_restore additionally blocks on any duplicate.)
         // Exact duplicates AND aliases that collide on the
         // filesystems a restore may land on: case-insensitive
         // (Windows/macOS), separator-insensitive, trailing
@@ -85,7 +90,10 @@ impl Manifest {
                 }
             }
         }
-        dup.into_iter().collect()
+        dup.into_iter()
+            .take(1024)
+            .map(|p| p.chars().take(1024).collect())
+            .collect()
     }
     /// Entries whose recorded checksum is present but malformed
     /// (not 64 lower-case hex): present-but-unusable is not
@@ -103,6 +111,9 @@ impl Manifest {
             .collect();
         out.sort();
         out.dedup();
+        out.truncate(1024);
+        out.iter_mut()
+            .for_each(|p| *p = p.chars().take(1024).collect());
         out
     }
     /// Paths that escape the snapshot root or are unusable:
@@ -117,6 +128,9 @@ impl Manifest {
             .collect();
         out.sort();
         out.dedup();
+        out.truncate(1024);
+        out.iter_mut()
+            .for_each(|p| *p = p.chars().take(1024).collect());
         out
     }
     pub fn checksummed_entries(&self) -> usize {
@@ -556,6 +570,10 @@ impl Default for RetentionPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionDecision {
     pub point_id: String,
+    /// Provider the decision is bound to: a prune proposal must
+    /// never be applied to another provider's point that happens
+    /// to share an id spelling.
+    pub provider_id: String,
     pub keep: bool,
     pub reason: String,
 }
@@ -577,6 +595,7 @@ pub fn plan_retention(
             .iter()
             .map(|p| RetentionDecision {
                 point_id: p.id.clone(),
+                provider_id: p.provider_id.clone(),
                 keep: true,
                 reason: "Invalid retention policy (negative window); nothing pruned".into(),
             })
@@ -613,27 +632,41 @@ pub fn plan_retention(
         .filter(|(_, p)| id_counts.get(&p.id.to_lowercase()).copied().unwrap_or(0) > 1)
         .map(|(i, _)| i)
         .collect();
-    let newest_idx = dated
-        .iter()
-        .copied()
-        .find(|&i| points[i].created_unix.unwrap() <= now_unix);
+    // Retention is per provider: pooling all providers let
+    // recent Snapper points fill keep_last/daily buckets and
+    // propose pruning every Timeshift point including its
+    // newest. Newest, rank and buckets are provider-scoped.
+    let mut newest_by_provider: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for &i in &dated {
+        if points[i].created_unix.unwrap() <= now_unix {
+            newest_by_provider
+                .entry(points[i].provider_id.as_str())
+                .or_insert(i);
+        }
+    }
     // keep_last rank counts only eligible points: future-dated
     // and duplicate-id points are kept by their own rules and
     // must not shrink the window for real points.
     let mut eligible_rank: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
+    let mut rank_by_provider: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
     for &i in &dated {
         if points[i].created_unix.unwrap() <= now_unix && !duplicate_idx.contains(&i) {
-            let rank = eligible_rank.len();
-            eligible_rank.insert(i, rank);
+            let rank = rank_by_provider
+                .entry(points[i].provider_id.as_str())
+                .or_insert(0);
+            eligible_rank.insert(i, *rank);
+            *rank += 1;
         }
     }
     let daily_window = policy.keep_daily_days;
     let weekly_window = policy
         .keep_daily_days
         .saturating_add(policy.keep_weekly_weeks.saturating_mul(7));
-    let mut kept_days: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    let mut kept_weeks: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut kept_days: std::collections::BTreeSet<(&str, i64)> = std::collections::BTreeSet::new();
+    let mut kept_weeks: std::collections::BTreeSet<(&str, i64)> = std::collections::BTreeSet::new();
     let mut decisions: Vec<Option<RetentionDecision>> = vec![None; points.len()];
     for &idx in &dated {
         let rank = eligible_rank.get(&idx).copied().unwrap_or(usize::MAX);
@@ -650,14 +683,17 @@ pub fn plan_retention(
                 true,
                 "Future-dated point (never prune what cannot be dated sanely)".to_string(),
             )
-        } else if Some(idx) == newest_idx {
-            (true, "Newest restore point (always kept)".to_string())
+        } else if newest_by_provider.get(point.provider_id.as_str()) == Some(&idx) {
+            (
+                true,
+                "Newest restore point for its provider (always kept)".to_string(),
+            )
         } else if point.kind == SnapshotKind::Manual {
             (true, "Manual restore point (always kept)".to_string())
         } else if rank < policy.keep_last {
             (true, format!("Within newest {} points", policy.keep_last))
         } else if age_days <= daily_window {
-            let day_bucket = created.div_euclid(day);
+            let day_bucket = (point.provider_id.as_str(), created.div_euclid(day));
             if kept_days.contains(&day_bucket) {
                 (
                     false,
@@ -668,7 +704,7 @@ pub fn plan_retention(
                 (true, "Daily keeper".to_string())
             }
         } else if age_days <= weekly_window {
-            let week_bucket = created.div_euclid(day * 7);
+            let week_bucket = (point.provider_id.as_str(), created.div_euclid(day * 7));
             if kept_weeks.contains(&week_bucket) {
                 (
                     false,
@@ -683,6 +719,7 @@ pub fn plan_retention(
         };
         decisions[idx] = Some(RetentionDecision {
             point_id: point.id.clone(),
+            provider_id: point.provider_id.clone(),
             keep,
             reason,
         });
@@ -691,6 +728,7 @@ pub fn plan_retention(
         if point.created_unix.is_none() {
             decisions[idx] = Some(RetentionDecision {
                 point_id: point.id.clone(),
+                provider_id: point.provider_id.clone(),
                 keep: true,
                 reason: if duplicate_idx.contains(&idx) {
                     "Duplicate point id (reported, never pruned on ambiguous identity)".into()
@@ -1455,5 +1493,45 @@ mod resume1_tests {
         let plan = plan_restore(&m, None);
         assert_eq!(plan.files_to_restore, 1);
         assert_eq!(plan.bytes_to_write, 4);
+    }
+}
+
+#[cfg(test)]
+mod recovery2_tests {
+    use super::*;
+    use crate::{RestorePoint, SnapshotKind};
+
+    fn pt(id: &str, provider: &str, created: i64) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: id.into(),
+            created_unix: Some(created),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: true,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retention_is_per_provider() {
+        let now = 1_800_000_000i64;
+        let day = 86_400i64;
+        let mut points = Vec::new();
+        // Recent snapper points must not evict timeshift's newest.
+        for i in 0..5 {
+            points.push(pt(&format!("snapper:{i}"), "snapper", now - i * day));
+        }
+        points.push(pt("timeshift:old", "timeshift", now - 200 * day));
+        let decisions = plan_retention(&points, &RetentionPolicy::default(), now);
+        let ts = decisions
+            .iter()
+            .find(|d| d.point_id == "timeshift:old")
+            .unwrap();
+        assert!(ts.keep, "{ts:?}");
+        assert_eq!(ts.provider_id, "timeshift");
     }
 }

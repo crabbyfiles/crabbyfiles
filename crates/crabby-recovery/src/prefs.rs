@@ -161,8 +161,16 @@ impl Prefs {
         if let Some(p) = env_prefs.map(PathBuf::from) {
             // An explicit override that is relative refuses
             // outright instead of silently writing the default
-            // location the caller did not name.
-            return if usable(&p) { Some(p) } else { None };
+            // location the caller did not name. It must also
+            // name a prefs.txt file: save rename-replaces its
+            // target, so an env pointing at a config/autostart
+            // file would overwrite it on window close.
+            let named_prefs = p.file_name().map(|n| n == "prefs.txt").unwrap_or(false);
+            return if usable(&p) && named_prefs {
+                Some(p)
+            } else {
+                None
+            };
         }
         let base = xdg_state
             .map(PathBuf::from)
@@ -182,6 +190,7 @@ impl Prefs {
         Self::load_from(&path)
     }
 
+    #[allow(unreachable_code)]
     fn load_from(path: &std::path::Path) -> Prefs {
         use std::io::Read;
         // Parity with save: a relative/traversing path or a
@@ -193,6 +202,15 @@ impl Prefs {
         {
             return Prefs::default();
         }
+        // Fd-relative load (Linux/Android/macOS): parent
+        // components are pinned by fd, so a component swapped
+        // for a symlink after any check cannot redirect the
+        // read. Path-based fallback elsewhere.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            return fdio::load(path);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         if let Some(parent) = path.parent() {
             if check_parent_components(parent).is_err() {
                 return Prefs::default();
@@ -245,6 +263,7 @@ impl Prefs {
         self.save_to(&path)
     }
 
+    #[allow(unreachable_code, unused_variables)]
     fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         use std::io::Write;
         if !path.is_absolute()
@@ -255,6 +274,15 @@ impl Prefs {
             return Err("prefs path is not absolute".to_string());
         }
         let parent = path.parent().ok_or("prefs path has no parent")?;
+        // Fd-relative save: temp creation and rename happen
+        // inside the pinned parent directory (renameat), so a
+        // parent component swapped after a check cannot
+        // redirect the write into a link target.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            return fdio::save(path, &self.serialize());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         check_parent_components(parent)?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         // Re-check after creation: a component swapped for a
@@ -297,6 +325,244 @@ impl Prefs {
             let _ = std::fs::remove_file(&tmp);
         }
         result
+    }
+}
+
+/// Fd-relative prefs IO (house pattern from crabby-lock):
+/// parent components opened relative to a pinned fd with
+/// O_NOFOLLOW|O_DIRECTORY, temp created O_EXCL in the pinned
+/// dir, renameat over the prefs name. No check-then-use by
+/// path. openat/mkdirat/renameat/unlinkat are libc OS-API
+/// declarations; no new dep.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+mod fdio {
+    use super::Prefs;
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Component, Path, PathBuf};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0o100;
+        pub const O_EXCL: i32 = 0o200;
+        pub const O_NONBLOCK: i32 = 0o4000;
+        pub const O_DIRECTORY: i32 = 0o200_000;
+        pub const O_NOFOLLOW: i32 = 0o400_000;
+        pub const O_CLOEXEC: i32 = 0o2_000_000;
+    }
+    #[cfg(target_os = "macos")]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0x200;
+        pub const O_EXCL: i32 = 0x800;
+        pub const O_NONBLOCK: i32 = 0x4;
+        pub const O_DIRECTORY: i32 = 0x10_0000;
+        pub const O_NOFOLLOW: i32 = 0x100;
+        pub const O_CLOEXEC: i32 = 0x100_0000;
+    }
+    use flags::*;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        fn renameat(
+            olddirfd: i32,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: i32,
+            newpath: *const std::ffi::c_char,
+        ) -> i32;
+        fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "prefs path contains NUL"))
+    }
+
+    fn open_at(dir: &File, name: &OsStr, flags: i32, mode: u32) -> io::Result<File> {
+        let cname = c_name(name)?;
+        // SAFETY: cname valid for the call; dir is a live fd.
+        let fd = unsafe { openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            // ELOOP from O_NOFOLLOW: name it for callers/tests.
+            if matches!(e.raw_os_error(), Some(40) | Some(62)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "prefs directory component is a symlink",
+                ));
+            }
+            return Err(e);
+        }
+        // SAFETY: fd just returned by openat, owned by nobody else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn canonical_macos_parent(parent: &Path) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            for (link, target) in [
+                ("/tmp", "/private/tmp"),
+                ("/var", "/private/var"),
+                ("/etc", "/private/etc"),
+            ] {
+                if let Ok(rest) = parent.strip_prefix(link) {
+                    return Path::new(target).join(rest);
+                }
+            }
+        }
+        parent.to_path_buf()
+    }
+
+    fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
+        let parent = canonical_macos_parent(parent);
+        let mut cur = File::open("/")?;
+        for comp in parent.components() {
+            let name = match comp {
+                Component::RootDir | Component::CurDir => continue,
+                Component::Normal(name) => name,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "prefs path component refused",
+                    ))
+                }
+            };
+            if create {
+                let cname = c_name(name)?;
+                // SAFETY: as open_at; EEXIST verified by the
+                // no-follow open below.
+                let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(17) {
+                        return Err(err);
+                    }
+                }
+            }
+            cur = open_at(
+                &cur,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0,
+            )
+            .map_err(|e| {
+                // Linux reports ENOTDIR for O_DIRECTORY|O_NOFOLLOW
+                // on a symlink component.
+                if e.raw_os_error() == Some(20) {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "prefs directory component is a symlink",
+                    )
+                } else {
+                    e
+                }
+            })?;
+        }
+        Ok(cur)
+    }
+
+    pub fn load(path: &Path) -> Prefs {
+        let (Some(parent), Some(file)) = (path.parent(), path.file_name()) else {
+            return Prefs::default();
+        };
+        let Ok(dir) = open_parent(parent, false) else {
+            return Prefs::default();
+        };
+        let Ok(handle) = open_at(
+            &dir,
+            file,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) else {
+            return Prefs::default();
+        };
+        let Ok(meta) = handle.metadata() else {
+            return Prefs::default();
+        };
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Prefs::default();
+        }
+        let mut buf = Vec::new();
+        if (&handle).take(64 * 1024 + 1).read_to_end(&mut buf).is_err()
+            || buf.len() > 64 * 1024
+            || buf.len() as u64 != meta.len()
+        {
+            return Prefs::default();
+        }
+        String::from_utf8(buf)
+            .map(|t| Prefs::parse(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(path: &Path, text: &str) -> Result<(), String> {
+        let (parent, file) = match (path.parent(), path.file_name()) {
+            (Some(p), Some(f)) => (p, f),
+            _ => return Err("prefs path has no file name".into()),
+        };
+        let dir = open_parent(parent, true).map_err(|e| e.to_string())?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..16u32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(
+                ".prefs.txt.tmp-{}-{nonce}-{seq}-{attempt}",
+                std::process::id()
+            );
+            let tmp = OsStr::new(&tmp_name);
+            match open_at(
+                &dir,
+                tmp,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600,
+            ) {
+                Ok(mut handle) => {
+                    let result = handle
+                        .write_all(text.as_bytes())
+                        .and_then(|()| handle.sync_all());
+                    drop(handle);
+                    let result = result.and_then(|()| {
+                        let c_tmp = c_name(tmp)?;
+                        let c_file = c_name(file)?;
+                        // SAFETY: valid names; pinned dir fd.
+                        let rc = unsafe {
+                            renameat(
+                                dir.as_raw_fd(),
+                                c_tmp.as_ptr(),
+                                dir.as_raw_fd(),
+                                c_file.as_ptr(),
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        dir.sync_all()
+                    });
+                    if let Err(e) = result {
+                        if let Ok(c_tmp) = c_name(tmp) {
+                            // SAFETY: unlinkat in pinned dir
+                            // names only our temp entry.
+                            unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                        }
+                        return Err(e.to_string());
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("temp prefs file exists".into())
     }
 }
 
