@@ -11843,6 +11843,12 @@ impl NetworkState {
                     .into(),
             );
         }
+        // Same for the other extra field: always-on with no
+        // desired VPN profile claims protection with nothing
+        // for the host leg to keep up.
+        if state.vpn_always_on && state.settings.desired_vpn.is_none() {
+            return Err("network state refused: VPN always-on needs a desired VPN profile".into());
+        }
         Ok(state)
     }
 }
@@ -12670,6 +12676,19 @@ impl NetworkSurface {
                     .collect::<Vec<_>>()
                     .join("; ")
             ));
+        }
+        // Extra-field invariant model validation cannot see:
+        // always-on needs a desired VPN to keep up. Checking
+        // the whole next state covers turning always-on on
+        // with none chosen and clearing/removing the desired
+        // profile under it, instead of orphaning the flag or
+        // silently weakening it.
+        if next.vpn_always_on && next.settings.desired_vpn.is_none() {
+            return SurfaceOutcome::refused(
+                "network write refused: VPN always-on needs a desired VPN profile; \
+                 choose a desired VPN first, or turn VPN always-on off before \
+                 clearing or removing it",
+            );
         }
         let text = next.to_text();
         if let Err(e) = NetworkState::parse_checked(&text) {
@@ -20914,6 +20933,81 @@ mod proof6_tests {
         assert!(
             NetworkState::parse_checked(&bad.to_text()).is_err(),
             "airplane+mobile data must not round-trip"
+        );
+    }
+
+    #[test]
+    fn vpn_always_on_requires_a_desired_vpn() {
+        // `vpn_always_on` is the other extra surface field
+        // outside model validation (like mobile data): it
+        // could be stored on with no desired VPN profile at
+        // all, so state rows claimed always-on protection
+        // with nothing for the host leg to keep up, and
+        // removing/clearing the desired profile orphaned it
+        // the same way. A hand-edited file holding that
+        // contradiction must not load either.
+        let mut n = NetworkSurface::in_memory();
+        let out = n.apply(NetworkAction::SetVpnAlwaysOn { on: true }, false);
+        assert!(refused(&out), "{}", out.message);
+        assert!(
+            out.message.contains("desired VPN"),
+            "refusal names the missing desired VPN: {}",
+            out.message
+        );
+        assert!(!n.state.vpn_always_on);
+        // With a stored, desired profile it turns on normally.
+        assert!(n
+            .apply(
+                NetworkAction::AddVpn {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    kind: VpnKind::WireGuard,
+                    endpoint: "vpn.example.com".into(),
+                },
+                true,
+            )
+            .is_applied());
+        // A profile alone is not a target: still refused
+        // until it is the desired VPN.
+        assert!(refused(
+            &n.apply(NetworkAction::SetVpnAlwaysOn { on: true }, true)
+        ));
+        assert!(n
+            .apply(
+                NetworkAction::SetDesiredVpn {
+                    id: Some("work".into()),
+                },
+                true,
+            )
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::SetVpnAlwaysOn { on: true }, false)
+            .is_applied());
+        assert!(n.state.vpn_always_on);
+        // Clearing or removing the desired profile while
+        // always-on is on must not orphan the flag (and must
+        // not silently weaken it): refuse, state unchanged,
+        // until always-on is turned off first.
+        let out = n.apply(NetworkAction::SetDesiredVpn { id: None }, true);
+        assert!(refused(&out), "{}", out.message);
+        assert_eq!(n.state.settings.desired_vpn.as_deref(), Some("work"));
+        let out = n.apply(NetworkAction::RemoveVpn { id: "work".into() }, true);
+        assert!(refused(&out), "{}", out.message);
+        assert_eq!(n.state.settings.vpn_profiles.len(), 1);
+        assert!(n.state.vpn_always_on);
+        assert!(n
+            .apply(NetworkAction::SetVpnAlwaysOn { on: false }, true)
+            .is_applied());
+        assert!(n
+            .apply(NetworkAction::RemoveVpn { id: "work".into() }, true)
+            .is_applied());
+        assert!(n.state.settings.desired_vpn.is_none());
+        // Contradictory persisted state refuses to load.
+        let mut bad = NetworkState::default();
+        bad.vpn_always_on = true;
+        assert!(
+            NetworkState::parse_checked(&bad.to_text()).is_err(),
+            "always-on with no desired VPN must not round-trip"
         );
     }
 
