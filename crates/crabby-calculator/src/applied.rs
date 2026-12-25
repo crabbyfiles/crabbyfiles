@@ -189,6 +189,32 @@ pub(crate) fn ln_gamma_dd(z0: crate::numeric::Dd) -> crate::numeric::Dd {
 /// ln B(a, b) in double-double (see [`ln_gamma_dd`]).
 pub(crate) fn ln_beta_dd(a: f64, b: f64) -> crate::numeric::Dd {
     use crate::numeric::Dd;
+    if a >= 16.0 && b >= 16.0 && a.max(b) <= 1e15 {
+        // Stirling-combined form: the direct difference's
+        // (z - 1/2) ln z terms reach 3.5e16 at z = 1e15,
+        // whose DD spacing alone put beta_pdf(0.5, 1e15,
+        // 1e15) 7.3e-16 relative off (proof31). With
+        // p = a/(a+b), q = b/(a+b):
+        // ln B = (a-1/2) ln p + (b-1/2) ln q
+        // - (1/2) ln(a+b) + (1/2) ln(2 pi)
+        // + corr(a) + corr(b) - corr(a+b).
+        let (a_dd, b_dd) = (Dd::from(a), Dd::from(b));
+        let s = a_dd.add(b_dd);
+        let half = Dd::from(0.5);
+        let half_ln_two_pi = Dd {
+            hi: 0.918_938_533_204_672_8,
+            lo: -3.878_294_158_067_241_4e-17,
+        };
+        return a_dd
+            .sub(half)
+            .mul(a_dd.div(s).ln())
+            .add(b_dd.sub(half).mul(b_dd.div(s).ln()))
+            .sub(s.ln().div_f64(2.0))
+            .add(half_ln_two_pi)
+            .add(stirling_corr_dd(a_dd))
+            .add(stirling_corr_dd(b_dd))
+            .sub(stirling_corr_dd(s));
+    }
     ln_gamma_dd(Dd::from(a))
         .add(ln_gamma_dd(Dd::from(b)))
         .sub(ln_gamma_dd(Dd::from(a).add(Dd::from(b))))
@@ -509,6 +535,189 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
     None
 }
 
+/// Stirling correction `1/(12z) - 1/(360 z^3) + ...` of
+/// ln Gamma(z) in double-double.
+fn stirling_corr_dd(z: crate::numeric::Dd) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    let inv = Dd::from(1.0).div(z);
+    let inv2 = inv.mul(inv);
+    inv.mul(
+        Dd::from(1.0 / 12.0).add(inv2.mul(Dd::from(-1.0 / 360.0).add(inv2.mul(
+            Dd::from(1.0 / 1260.0).add(inv2.mul(Dd::from(-1.0 / 1680.0).add(
+                inv2.mul(Dd::from(1.0 / 1188.0).add(inv2.mul(Dd::from(-691.0 / 360_360.0)))),
+            ))),
+        )))),
+    )
+}
+
+/// Integral of `exp(log_density(u))` over the standardised
+/// tail `u <= z` (or `u >= z` when `upper`), by composite
+/// 32-point Gauss-Legendre panels in double-double. The
+/// range extends 12 standard deviations past z (omitted
+/// mass below 1e-32 relative at the centre, far less in
+/// the tails where the density decays at rate ~|z|), and
+/// panels narrow as |z| grows so the exponential slope
+/// across a panel stays bounded. This replaces the
+/// Wilson-Hilferty / Edgeworth asymptotics at large
+/// shapes, whose truncation put gamma P(2e7, a-1e4)
+/// 5.4e-9 relative off, its z = +-9 tails ~6e-6, and
+/// beta CDFs at shape 1e8 2.2e-8 (proof31).
+fn standardized_tail_integral<F: Fn(crate::numeric::Dd) -> crate::numeric::Dd>(
+    z: crate::numeric::Dd,
+    upper: bool,
+    log_density: F,
+) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    const NODES: [(f64, f64); 32] = [
+        (-0.99726386184948157, 0.0070186100094692984),
+        (-0.98561151154526838, 0.016274394730905965),
+        (-0.96476225558750639, 0.025392065309262427),
+        (-0.93490607593773967, 0.034273862913021626),
+        (-0.8963211557660522, 0.042835898022226426),
+        (-0.84936761373256997, 0.050998059262376244),
+        (-0.79448379596794239, 0.058684093478535704),
+        (-0.73218211874028971, 0.065822222776361752),
+        (-0.66304426693021523, 0.072345794108848449),
+        (-0.5877157572407623, 0.078193895787070311),
+        (-0.50689990893222936, 0.083311924226946846),
+        (-0.42135127613063533, 0.087652093004403908),
+        (-0.33186860228212767, 0.091173878695763863),
+        (-0.23928736225213706, 0.093844399080804566),
+        (-0.14447196158279649, 0.095638720079274833),
+        (-0.04830766568773831, 0.096540088514727812),
+        (0.04830766568773831, 0.096540088514727812),
+        (0.14447196158279649, 0.095638720079274833),
+        (0.23928736225213706, 0.093844399080804566),
+        (0.33186860228212767, 0.091173878695763863),
+        (0.42135127613063533, 0.087652093004403908),
+        (0.50689990893222936, 0.083311924226946846),
+        (0.5877157572407623, 0.078193895787070311),
+        (0.66304426693021523, 0.072345794108848449),
+        (0.73218211874028971, 0.065822222776361752),
+        (0.79448379596794239, 0.058684093478535704),
+        (0.84936761373256997, 0.050998059262376244),
+        (0.8963211557660522, 0.042835898022226426),
+        (0.93490607593773967, 0.034273862913021626),
+        (0.96476225558750639, 0.025392065309262427),
+        (0.98561151154526838, 0.016274394730905965),
+        (0.99726386184948157, 0.0070186100094692984),
+    ];
+    let width = 0.5f64;
+    let panels = (12.0 / width).ceil() as usize;
+    let h = Dd::from(12.0 / panels as f64);
+    let start = if upper { z } else { z.sub(Dd::from(12.0)) };
+    let mut total = Dd::from(0.0);
+    for panel in 0..panels {
+        let mid = start.add(h.mul_f64(panel as f64 + 0.5));
+        let mut sum = Dd::from(0.0);
+        for (node, weight) in NODES {
+            let u = mid.add(h.mul_f64(0.5 * node));
+            sum = sum.add(log_density(u).exp_dd().mul_f64(weight));
+        }
+        total = total.add(sum.mul(h).div_f64(2.0));
+    }
+    total
+}
+
+/// Regularized gamma P/Q at large shape by standardised
+/// integration: with `t = a + sqrt(a) u` the log density
+/// collapses (Stirling) to
+/// `(a-1) ln(1 + u/sqrt(a)) - sqrt(a) u - (1/2) ln(2 pi)
+/// - corr(a)`, whose cancelling terms are O(sqrt(a) |u|)
+/// and DD absorbs them to a = 1e15. Past |z| = 40 the
+/// tail rate a*I(x/a) exceeds 790, so it underflows f64.
+fn gamma_large_pq(a: f64, x: f64, upper: bool) -> Option<f64> {
+    use crate::numeric::Dd;
+    let s = Dd::from(a).sqrt();
+    let z = Dd::from(x).sub(Dd::from(a)).div(s);
+    if z.hi >= 40.0 {
+        return Some(if upper { 0.0 } else { 1.0 });
+    }
+    if z.hi <= -40.0 {
+        return Some(if upper { 1.0 } else { 0.0 });
+    }
+    let half_ln_two_pi = Dd {
+        hi: 0.918_938_533_204_672_8,
+        lo: -3.878_294_158_067_241_4e-17,
+    };
+    let corr = stirling_corr_dd(Dd::from(a));
+    let a_minus_1 = Dd::from(a).sub(Dd::from(1.0));
+    let log_density = |u: Dd| {
+        a_minus_1
+            .mul(Dd::from(1.0).add(u.div(s)).ln())
+            .sub(s.mul(u))
+            .sub(half_ln_two_pi)
+            .sub(corr)
+    };
+    // Integrate whichever tail is small; the other side
+    // is 1 minus it (no cancellation that matters there).
+    let upper_tail = z.hi > 0.0;
+    let tail = standardized_tail_integral(z, upper_tail, log_density);
+    let value = if upper == upper_tail {
+        tail.value()
+    } else {
+        Dd::from(1.0).sub(tail).value()
+    };
+    fin(value.clamp(0.0, 1.0))
+}
+
+/// Beta CDF at large shapes by standardised integration:
+/// with mean m, sd, and `t = m + sd u` the log density
+/// collapses (Stirling) to
+/// `(a-1) ln(1 + sd u/m) + (b-1) ln(1 - sd u/q)
+/// - (1/2) ln(2 pi) - (1/2) ln(1 + 1/(a+b))
+/// - (corr(a) + corr(b) - corr(a+b))`.
+/// The Edgeworth expansion this replaces used variance
+/// m q/(a+b) for m q/(a+b+1) and truncated at the
+/// kurtosis term (proof31).
+fn beta_large_cdf(x: f64, y: f64, a: f64, b: f64) -> Option<f64> {
+    use crate::numeric::Dd;
+    let (a_dd, b_dd) = (Dd::from(a), Dd::from(b));
+    let s = a_dd.add(b_dd);
+    let m = a_dd.div(s);
+    let q = b_dd.div(s);
+    let sd = m.mul(q).div(s.add(Dd::from(1.0))).sqrt();
+    // x - m from whichever side is accurate near m ~ 1.
+    let dx = if m.hi <= 0.5 {
+        Dd::from(x).sub(m)
+    } else {
+        q.sub(Dd::from(y))
+    };
+    let z = dx.div(sd);
+    if z.hi >= 40.0 {
+        return Some(1.0);
+    }
+    if z.hi <= -40.0 {
+        return Some(0.0);
+    }
+    let half_ln_two_pi = Dd {
+        hi: 0.918_938_533_204_672_8,
+        lo: -3.878_294_158_067_241_4e-17,
+    };
+    let corr = stirling_corr_dd(a_dd)
+        .add(stirling_corr_dd(b_dd))
+        .sub(stirling_corr_dd(s));
+    let const_term = half_ln_two_pi
+        .add(Dd::from(1.0).add(Dd::from(1.0).div(s)).ln().div_f64(2.0))
+        .add(corr);
+    let (sd_over_m, sd_over_q) = (sd.div(m), sd.div(q));
+    let (a_minus_1, b_minus_1) = (a_dd.sub(Dd::from(1.0)), b_dd.sub(Dd::from(1.0)));
+    let log_density = |u: Dd| {
+        a_minus_1
+            .mul(Dd::from(1.0).add(sd_over_m.mul(u)).ln())
+            .add(b_minus_1.mul(Dd::from(1.0).sub(sd_over_q.mul(u)).ln()))
+            .sub(const_term)
+    };
+    let upper = z.hi > 0.0;
+    let tail = standardized_tail_integral(z, upper, log_density);
+    let value = if upper {
+        Dd::from(1.0).sub(tail).value()
+    } else {
+        tail.value()
+    };
+    fin(value.clamp(0.0, 1.0))
+}
+
 /// ln Gamma(1 + t) for small t by its Taylor series
 /// (-gamma t + zeta(2) t^2/2 - zeta(3) t^3/3 + ...): the
 /// Lanczos lgamma carries ~1e-15 absolute error near 1,
@@ -526,6 +735,49 @@ fn ln_gamma_1p_small(t: f64) -> Option<f64> {
     } else {
         lgamma(1.0 + t).ok()
     }
+}
+
+/// [`ln_gamma_1p_small`] in double-double, for the
+/// small-shape incomplete-beta front factor past the
+/// BigFloat band (proof31).
+fn ln_gamma_1p_small_dd(t: f64) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
+    if t >= 0.01 {
+        return ln_gamma_dd(Dd::from(1.0).add(Dd::from(t)));
+    }
+    let gamma = Dd {
+        hi: 0.577_215_664_901_532_9,
+        lo: -4.942_915_152e-18,
+    };
+    let z2 = Dd {
+        hi: 1.644_934_066_848_226_4,
+        lo: 3.040_672_35e-17,
+    };
+    let z3 = Dd {
+        hi: 1.202_056_903_159_594_2,
+        lo: 4.875_891_01e-17,
+    };
+    let z4 = Dd {
+        hi: 1.082_323_233_711_138_1,
+        lo: 4.748_512_043e-17,
+    };
+    let z5 = Dd {
+        hi: 1.036_927_755_143_37,
+        lo: -6.276_789_02e-17,
+    };
+    let t = Dd::from(t);
+    t.mul(
+        gamma.neg().add(
+            t.mul(
+                z2.div_f64(2.0).add(
+                    t.mul(
+                        z3.div_f64(-3.0)
+                            .add(t.mul(z4.div_f64(4.0).add(t.mul(z5.div_f64(-5.0))))),
+                    ),
+                ),
+            ),
+        ),
+    )
 }
 
 /// Regularized incomplete beta I_x(a, b) in [0, 1] — the beta
@@ -580,6 +832,13 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
             0.5
         });
     }
+    if a.min(b) >= 1e8 && a.max(b) <= 1e15 {
+        // Standardised integration (proof31): the
+        // Edgeworth expansion below was 2.2e-8 relative
+        // off at a = b = 1e8 (its variance omitted the
+        // +1 in a+b+1) and 2e-12 in the 1e13 tail.
+        return beta_large_cdf(x, y, a, b);
+    }
     if a.min(b) >= 1e8 {
         // Both shapes huge: near the mean the continued
         // fraction needs O(sqrt(a)) terms (a = b = 1e12
@@ -595,7 +854,8 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
         let ss = as_ + bs;
         let (mean, q) = (as_ / ss, bs / ss);
         let var = ScaledFloat::from_f64(mean * q)
-            .div(ScaledFloat::from_f64(a).add(ScaledFloat::from_f64(b)));
+            .div(ScaledFloat::from_f64(a).add(ScaledFloat::from_f64(b)))
+            .mul_f64(1.0 / (1.0 + (1.0 / m) / ss));
         let sd = var.sqrt().to_f64()?;
         if !(sd > 0.0) {
             return None;
@@ -718,13 +978,16 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
     // double-double absorbs the ~a ln a cancelling
     // terms up to shapes of 1e12. Huge shapes keep the
     // scaled Stirling form.
-    // Both shapes >= 32: with a small shape the
-    // ln_front_minus expansions below are the accurate
-    // route (their -lgamma(b + 1) + b ln a combination
-    // avoids the ~19-magnitude cancellation the direct
-    // DD front still carries at b ~ 5e-9, proof30
-    // regression on proof19's disparate-df case).
-    let dd_front = !big_front && a.min(b) >= 32.0 && a <= 1e12 && b <= 1e12;
+    // With a small shape and the other past 1e6, the
+    // small-shape expansion below runs in DD too
+    // (proof31: its f64 form put I at the mean
+    // 2.4e-15..3.9e-15 relative off for (2, 2e6) and
+    // (2, 2e9)); the expansion's -lgamma(b + 1) + b ln a
+    // combination avoids the ~19-magnitude cancellation
+    // the direct DD front still carries at b ~ 5e-9
+    // (proof30 regression on proof19's disparate-df
+    // case), so it is kept, just evaluated in DD.
+    let dd_front = !big_front && a <= 1e12 && b <= 1e12 && (a.min(b) >= 32.0 || a.max(b) > 1e6);
     let ln_front_dd = |shape: f64| -> crate::numeric::Dd {
         use crate::numeric::Dd;
         let ln_x_dd = if y < 0.5 {
@@ -737,6 +1000,24 @@ pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> 
         } else {
             Dd::from(y).ln()
         };
+        let other = if shape == a { b } else { a };
+        if shape <= 1e3 && other > 1e6 {
+            // Small-shape expansion (see ln_front_minus)
+            // in DD.
+            let sh = Dd::from(shape);
+            let ot = Dd::from(other);
+            return ln_gamma_1p_small_dd(shape)
+                .neg()
+                .add(sh.mul(ot.ln()))
+                .add(sh.mul(sh.sub(Dd::from(1.0))).div(ot.mul_f64(2.0)))
+                .sub(
+                    sh.mul(sh.sub(Dd::from(1.0)))
+                        .mul(sh.mul_f64(2.0).sub(Dd::from(1.0)))
+                        .div(ot.mul(ot).mul_f64(12.0)),
+                )
+                .add(Dd::from(a).mul(ln_x_dd))
+                .add(Dd::from(b).mul(ln_y_dd));
+        }
         ln_beta_dd(a, b)
             .neg()
             .add(Dd::from(a).mul(ln_x_dd))
@@ -985,6 +1266,13 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
     if x == 0.0 {
         return Some(0.0);
     }
+    if a >= 1e7 && a <= 1e15 {
+        // Standardised integration (proof31): the
+        // Wilson-Hilferty approximation below was 5.4e-9
+        // relative off at a = 2e7 and ~6e-6 in the
+        // z = +-9 tails at a = 1e7.
+        return gamma_large_pq(a, x, false);
+    }
     if a >= 1e7 {
         // Wilson-Hilferty cube-root normal approximation.
         // The series/continued-fraction routes need O(sqrt(a))
@@ -1084,6 +1372,9 @@ pub fn regularized_gamma_q(a: f64, x: f64) -> Option<f64> {
     }
     if x == 0.0 {
         return Some(1.0);
+    }
+    if a >= 1e7 && a <= 1e15 {
+        return gamma_large_pq(a, x, true);
     }
     if a >= 1e7 {
         // Same Wilson-Hilferty path as P (mirrored, so no
@@ -1612,8 +1903,11 @@ pub fn beta_pdf(x: f64, a: f64, b: f64) -> Option<f64> {
     // off, proof28; past the old 1e6 band the Stirling
     // form was 1.6e-15 off at (5e6, 5e6), proof30);
     // 1-x is formed in DD so (b-1) ln(1-x) keeps full
-    // precision at small x.
-    if a <= 1e12 && b <= 1e12 {
+    // precision at small x. Band extended to 1e15
+    // (proof31: the Stirling/KL form past 1e12 was
+    // 1.6e-15..6.1e-15 relative off; DD's ~106 bits
+    // absorb the ~a ln a terms at 1e15).
+    if a <= 1e15 && b <= 1e15 {
         use crate::numeric::Dd;
         let ln = Dd::from(a)
             .sub(Dd::from(1.0))
@@ -1732,9 +2026,51 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
     // 1.9e-14 relative off, and below the switch the
     // lgamma form cancels likewise; proof30 extends
     // the band past 1e6, where the Stirling form was
-    // 6.8e-16 off at shape 5e6).
-    if shape <= 1e12 {
+    // 6.8e-16 off at shape 5e6; proof31 extends it to
+    // 1e15, past which the Stirling form was 5.7e-16
+    // off and chi_square_pdf 2.0e-15).
+    if shape <= 1e15 {
         use crate::numeric::Dd;
+        if shape >= 16.0 {
+            // Stirling-combined form in DD (see ln_beta_dd:
+            // the direct form's (shape-1/2) ln shape term
+            // reaches 3.5e16 at shape = 1e15). With
+            // z = x/(shape scale):
+            // ln f = -ln scale - ln z - (1/2) ln(2 pi shape)
+            // + shape (ln z - z + 1) - corr(shape).
+            let ln_z = Dd::from(x)
+                .ln()
+                .sub(Dd::from(shape).ln())
+                .sub(Dd::from(scale).ln());
+            if ln_z.hi.abs() < 700.0 {
+                let z = ln_z.exp_dd();
+                let d = z.sub(Dd::from(1.0));
+                // ln z - z + 1, series near z = 1.
+                let bracket = if d.hi.abs() < 0.01 {
+                    d.mul(d)
+                        .neg()
+                        .mul(Dd::from(0.5).add(d.mul(Dd::from(-1.0 / 3.0).add(d.mul(
+                            Dd::from(0.25).add(d.mul(
+                                Dd::from(-0.2).add(d.mul(Dd::from(1.0 / 6.0).add(d.div_f64(-7.0)))),
+                            )),
+                        )))))
+                } else {
+                    ln_z.sub(d)
+                };
+                let half_ln_two_pi = Dd {
+                    hi: 0.918_938_533_204_672_8,
+                    lo: -3.878_294_158_067_241_4e-17,
+                };
+                let ln = Dd::from(scale)
+                    .ln()
+                    .neg()
+                    .sub(ln_z)
+                    .sub(half_ln_two_pi.add(Dd::from(shape).ln().div_f64(2.0)))
+                    .add(Dd::from(shape).mul(bracket))
+                    .sub(stirling_corr_dd(Dd::from(shape)));
+                return fin(ln.exp());
+            }
+        }
         let ln = Dd::from(shape)
             .sub(Dd::from(1.0))
             .mul(Dd::from(x).ln())
@@ -1946,7 +2282,7 @@ pub fn student_t_pdf(t: f64, df: f64) -> Option<f64> {
     if !(positive(df) && t.is_finite()) {
         return None;
     }
-    if df <= 1e12 && (t * t / df).is_finite() {
+    if df <= 1e15 && (t * t / df).is_finite() {
         // Log density in double-double: the f64 form's
         // ln1p(t^2/df) rounding is amplified by df/2
         // (1.8e-15 relative off at df = 1e5, t = 3,
@@ -2077,8 +2413,10 @@ pub fn f_pdf(x: f64, d1: f64, d2: f64) -> Option<f64> {
     // Moderate df: log density in double-double with y
     // and 1-y formed there (proof28: f_pdf(10, 2, 500)
     // was 6.2e-15 relative off through the f64 ln_beta
-    // form).
-    if a <= 1e6 && b <= 1e6 {
+    // form; proof31 extends the band to 1e15, the
+    // Stirling/KL form past 1e6 being 6.5e-16 off at
+    // df = 1e13).
+    if a <= 1e15 && b <= 1e15 {
         use crate::numeric::Dd;
         let d1x = Dd::from(d1).mul(Dd::from(x));
         let den = d1x.add(Dd::from(d2));

@@ -1223,62 +1223,68 @@ pub fn normal_cdf(z: f64) -> f64 {
 /// z is a computed quantity (lognormal ln x) whose f64
 /// rounding the tail would amplify (proof28).
 fn normal_cdf_dd(z: crate::numeric::Dd) -> f64 {
+    normal_cdf_dd_value(z).value().clamp(0.0, 1.0)
+}
+
+/// [`normal_cdf_dd`] returning the double-double value,
+/// for integrands (bivariate normal CDF, proof31) whose
+/// Simpson tolerance sits below f64 integrand rounding.
+pub(crate) fn normal_cdf_dd_value(z: crate::numeric::Dd) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
     if z.hi == f64::INFINITY {
-        return 1.0;
+        return Dd::from(1.0);
     }
     if z.hi == f64::NEG_INFINITY {
-        return 0.0;
+        return Dd::from(0.0);
     }
     // x = z/sqrt(2) in double-double: the f64 quotient's
     // rounding is amplified by d ln erfc/dx ~ -2x in the
     // tail (normal_cdf(-10) was 9.2e-15 relative off,
     // proof28).
-    use crate::numeric::Dd;
     let x = z.div(Dd::from(2.0).sqrt());
-    let cdf = if x.hi >= 0.0 {
-        1.0 - 0.5 * erfc_nonneg_dd(x)
+    if x.hi >= 0.0 {
+        Dd::from(1.0).sub(erfc_nonneg_dd(x).div_f64(2.0))
     } else {
-        0.5 * erfc_nonneg_dd(x.neg())
-    };
-    cdf.clamp(0.0, 1.0)
+        erfc_nonneg_dd(x.neg()).div_f64(2.0)
+    }
 }
 
-/// `erfc(x)` for x >= 0: Taylor series for erf below 1.5,
-/// continued fraction for the regularized upper incomplete
-/// gamma `Q(1/2, x^2)` above it (same algorithm as the
-/// engine's erf/erfc, which keeps full relative accuracy
-/// far into the tail).
-fn erfc_nonneg_dd(xd: crate::numeric::Dd) -> f64 {
+/// `erfc(x)` for x >= 0 in double-double: Taylor series
+/// for erf below 1.5, continued fraction for the
+/// regularized upper incomplete gamma `Q(1/2, x^2)`
+/// above it (same algorithm as the engine's erf/erfc,
+/// which keeps full relative accuracy far into the tail).
+fn erfc_nonneg_dd(xd: crate::numeric::Dd) -> crate::numeric::Dd {
+    use crate::numeric::Dd;
     let x = xd.value();
     if x <= 1.5 {
-        // erf Taylor series with Neumaier compensation.
-        let mut term = x;
-        let mut sum = x;
-        let mut compensation = 0.0f64;
+        // erf Taylor series in DD (the f64 Neumaier form
+        // floored the BVN integrand at f64 rounding,
+        // proof31).
+        let x2 = xd.mul(xd);
+        let mut term = xd;
+        let mut sum = xd;
         for n in 1..=100u32 {
-            term *= -x * x / n as f64;
-            let add = term / (2 * n + 1) as f64;
-            let total = sum + add;
-            if sum.abs() >= add.abs() {
-                compensation += (sum - total) + add;
-            } else {
-                compensation += (add - total) + sum;
-            }
-            sum = total;
-            if add.abs() <= sum.abs() * 1e-18 {
+            term = term.mul(x2).div_f64(-(n as f64));
+            let add = term.div_f64((2 * n + 1) as f64);
+            sum = sum.add(add);
+            if add.hi.abs() <= sum.hi.abs() * 1e-33 {
                 break;
             }
         }
-        return 1.0 - (2.0 / std::f64::consts::PI.sqrt()) * (sum + compensation);
+        let two_over_sqrt_pi = Dd {
+            hi: 1.128_379_167_095_512_6,
+            lo: 1.533_545_961e-17,
+        };
+        return Dd::from(1.0).sub(two_over_sqrt_pi.mul(sum));
     }
     if x > 30.0 {
-        return 0.0;
+        return Dd::from(0.0);
     }
     // Lentz continued fraction in double-double
     // (proof28: the f64 form with a delta-1 < 1e-16 stop
     // put normal_cdf(-10) 9.2e-15 relative off; x^2, the
     // coefficients and sqrt(pi) are all exact/DD here).
-    use crate::numeric::Dd;
     let big_x = xd.mul(xd);
     const TINY: f64 = 1e-300;
     let mut b = big_x.add(Dd::from(0.5));
@@ -1308,13 +1314,8 @@ fn erfc_nonneg_dd(xd: crate::numeric::Dd) -> f64 {
         hi: std::f64::consts::PI,
         lo: 1.224_646_799_147_353_2e-16,
     };
-    let coeff = xd.div(pi_dd.sqrt()).mul(h).value();
-    // exp(-x^2) with the DD residual: exp(-hi) * (1 - lo).
-    if big_x.hi > 600.0 {
-        (-big_x.hi + 700.0).exp() * coeff * (-700.0f64).exp() * (1.0 - big_x.lo)
-    } else {
-        (-big_x.hi).exp() * coeff * (1.0 - big_x.lo)
-    }
+    let coeff = xd.div(pi_dd.sqrt()).mul(h);
+    big_x.neg().exp_dd().mul(coeff)
 }
 
 /// Trial count past which the binomial helpers switch from
@@ -2717,12 +2718,31 @@ pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
         let x_dd = d1f.div(den);
         let y_dd = Dd::from(d2).div(den);
         if x_dd.hi > 0.0 && y_dd.hi > 0.0 {
-            let (x, y, dx) = if y_dd.hi < 0.5 {
+            let (x, y) = if y_dd.hi < 0.5 {
                 let y = y_dd.value();
-                (1.0 - y, y, x_dd.sub(Dd::from(1.0).sub(Dd::from(y))))
+                (1.0 - y, y)
             } else {
                 let x = x_dd.value();
-                (x, 1.0 - x, x_dd.sub(Dd::from(x)))
+                (x, 1.0 - x)
+            };
+            // The correction gap is against the point the
+            // kernel effectively evaluates. At large shapes
+            // both sides, the standardised-integration
+            // kernel reads x alone, so the gap is against
+            // the f64 x point: against the exact complement
+            // 1 - y instead, half an ulp of x times a beta
+            // density of ~7e5 at df = 1e12 put the CDF
+            // 3.9e-11 off (proof31). With a small shape the
+            // kernel reads y (the accurate complement), so
+            // the gap stays against exact 1 - y there:
+            // against x it double-counted the correction
+            // at d1 = 1e8, d2 = 1e-8 (proof19).
+            let dx = if (d1 / 2.0).min(d2 / 2.0) >= 1e8 {
+                x_dd.sub(Dd::from(x))
+            } else if y_dd.hi < 0.5 {
+                x_dd.sub(Dd::from(1.0).sub(Dd::from(y)))
+            } else {
+                x_dd.sub(Dd::from(x))
             };
             let value = regularized_beta_xy(x, y, d1 / 2.0, d2 / 2.0)?;
             if dx.hi != 0.0 || dx.lo != 0.0 {
