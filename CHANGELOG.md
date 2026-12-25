@@ -6,6 +6,45 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 13:11 EST: correctness fixes
+
+- Core: Windows-normalized parent and UNC paths in a
+  planted `.trashinfo` no longer bind restore — a
+  component of only dots/spaces with at least two dots
+  (`..%20/…`) resolves as the parent directory under
+  Win32 trailing-dot/space stripping, and a path opening
+  with two separators (`//host/share/…`) is a UNC
+  remote-host form; both are now refused instead of
+  listing as restore targets. Ordinary dotted names
+  (`..hidden/`, `my folder./`) still list.
+- Browser: conflicting or invalid `Content-Length` is
+  rejected instead of resolved first-wins or ignored —
+  duplicates that disagree (`5` + `44`, or `5, 44`),
+  non-digit values (`+5`, `-1`, `5x`), and overflowing
+  digit strings no longer frame the response, so a
+  smuggled second response cannot be delivered (and
+  cached) as this response's body. Identical duplicates
+  still deduplicate per RFC 9112.
+- Mail (#912): an escaped separator outside any
+  quoted-string or comment (`Maya \, Chen <…>`) is data,
+  not list syntax, so the broken entry is refused whole
+  instead of fabricating a fragment mailbox
+  (`Chen <maya@example.com>`, or a nameless attacker
+  address) that the field never contained; neighbours
+  survive, groups included.
+- Notes: stale sync-id mappings for purged notes are
+  pruned before a merge plan applies, so a pull that
+  resurrects a purged note's sync id records one mapping
+  instead of two — previously the duplicate made the
+  sync-state sidecar unsaveable and every later sync
+  re-pulled another copy.
+- Shell: mobile data follows airplane suppression —
+  turning cellular data on under airplane mode is
+  refused instead of stored, persisted, and resurrected
+  when airplane mode ends, and a hand-edited state file
+  holding both no longer loads; explicit off under
+  airplane mode stays allowed.
+
 ### Chief cycle 2026-12-25 12:41 EST: correctness fixes
 
 - Core: Windows-normalized icon escapes no longer classify
