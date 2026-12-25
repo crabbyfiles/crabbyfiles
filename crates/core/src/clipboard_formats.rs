@@ -590,9 +590,12 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// its subset is never an entry and never pops the real
 /// nesting or ends a real entry. A DTD markup declaration
 /// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`) spelled
-/// inside a `<string>` entry is likewise stepped over whole,
-/// so a `</string>` spelled in its quoted literal never ends
-/// a real entry. Raw
+/// in content — inside the root, at array level, or inside a
+/// `<string>` entry — is likewise stepped over whole,
+/// markup nested inside it included, so a fake
+/// `<array>`/`<string>` spelled there is never the entry
+/// list or an entry and a `</string>` spelled there never
+/// ends a real entry. Raw
 /// CR/CRLF line endings are normalized to LF before the scan
 /// (XML 2.11, applying to character data, CDATA, and entity
 /// values alike); a CR spelled
@@ -704,6 +707,20 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
                 continue;
             }
         }
+        // A DTD markup declaration spelled in the prolog or
+        // inside the root is likewise not an element (it
+        // belongs only in a DOCTYPE internal subset): step
+        // over it whole, markup nested inside it included, so
+        // a fake `<array>` spelled there cannot become the
+        // entry list and shadow the real one.
+        match plist_markup_decl_tail(search) {
+            None => return None, // unterminated declaration
+            Some(Some(tail)) => {
+                search = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
         // Any other tag (xml declaration is a PI, above;
         // <plist>, a dict before the array): step over it,
         // keeping the open-element stack current. A close tag
@@ -804,6 +821,19 @@ pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
             }
             Some(None) => {}
         }
+        // A DTD markup declaration at array level or inside a
+        // nested element is likewise not an element (see the
+        // top-array search): step over it whole, markup nested
+        // inside it included, so a `<string>` spelled there is
+        // not harvested as an entry.
+        match plist_markup_decl_tail(rest) {
+            None => break, // unterminated declaration: truncated
+            Some(Some(tail)) => {
+                rest = tail;
+                continue;
+            }
+            Some(None) => {}
+        }
         if open.len() == 1 {
             // `<string>` entries may carry attributes or
             // whitespace (`<string xml:space="preserve">`,
@@ -891,12 +921,64 @@ fn plist_non_element_tail(rest: &str) -> Option<Option<&str>> {
 /// damage — nothing after it can be trusted to be outside
 /// its subset).
 fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
-    match rest.strip_prefix("<!DOCTYPE") {
-        Some(after_name) if after_name.starts_with([' ', '\t', '\r', '\n']) => {}
-        _ => return Some(None),
+    if !plist_is_doctype_start(rest) {
+        return Some(None);
     }
     let end = plist_doctype_end(rest)?;
     Some(Some(&rest[end + 1..]))
+}
+
+/// Whether `rest` opens a DOCTYPE declaration
+/// (`<!DOCTYPE` plus whitespace; `<!DOCTYPEx` is another,
+/// bogus declaration).
+fn plist_is_doctype_start(rest: &str) -> bool {
+    rest.strip_prefix("<!DOCTYPE")
+        .is_some_and(|tail| tail.starts_with([' ', '\t', '\r', '\n']))
+}
+
+/// Whether `rest` opens a DTD markup declaration
+/// (`<!ENTITY`/`<!ELEMENT`/`<!ATTLIST`/`<!NOTATION`, each
+/// plus whitespace).
+fn plist_is_markup_decl_start(rest: &str) -> bool {
+    let Some(after) = rest.strip_prefix("<!") else {
+        return false;
+    };
+    ["ENTITY", "ELEMENT", "ATTLIST", "NOTATION"]
+        .iter()
+        .any(|kw| {
+            after
+                .strip_prefix(kw)
+                .is_some_and(|tail| tail.starts_with([' ', '\t', '\r', '\n']))
+        })
+}
+
+/// Whether `rest` opens some other `<!WORD` declaration
+/// spelling (not a comment, bracket section, DOCTYPE, or
+/// markup declaration): stepped over whole like a markup
+/// declaration wherever it is spelled, so markup nested
+/// inside one is never exposed.
+fn plist_is_bogus_decl_start(rest: &str) -> bool {
+    !plist_is_doctype_start(rest)
+        && !plist_is_markup_decl_start(rest)
+        && rest
+            .strip_prefix("<!")
+            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// If `rest` opens an element tag (`<name ...>` or
+/// `</name ...>`), whether it is a close tag and its name.
+/// Markup declarations, DOCTYPEs, comments, PIs, and stray
+/// `<` spellings name no element.
+fn plist_element_tag(rest: &str) -> Option<(bool, &str)> {
+    if !rest.starts_with('<') {
+        return None;
+    }
+    let (closing, name) = plist_tag_name(rest);
+    let first = name.chars().next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    Some((closing, name))
 }
 
 /// If `rest` opens a DTD markup declaration
@@ -904,25 +986,15 @@ fn plist_doctype_tail(rest: &str) -> Option<Option<&str>> {
 /// markup after its close: a markup declaration belongs only
 /// in a DOCTYPE internal subset, so one spelled in content
 /// declares and contains nothing a conforming reader acts
-/// on — including anything spelled after a comment, PI, or
-/// bracket section inside the declaration, whose `>` does
+/// on — including anything spelled after a comment, PI,
+/// bracket section, nested declaration, nested DOCTYPE, or
+/// nested element inside the declaration, whose `>` does
 /// not end the step-over. `Some(None)` when `rest` opens no
 /// such declaration;
 /// `None` on an unterminated declaration (truncated damage —
-/// nothing after it can be trusted to be outside its quoted
-/// literal).
+/// nothing after it can be trusted to be outside it).
 fn plist_markup_decl_tail(rest: &str) -> Option<Option<&str>> {
-    let Some(after) = rest.strip_prefix("<!") else {
-        return Some(None);
-    };
-    let is_decl = ["ENTITY", "ELEMENT", "ATTLIST", "NOTATION"]
-        .iter()
-        .any(|kw| {
-            after
-                .strip_prefix(kw)
-                .is_some_and(|tail| tail.starts_with([' ', '\t', '\r', '\n']))
-        });
-    if !is_decl {
+    if !plist_is_markup_decl_start(rest) {
         return Some(None);
     }
     let end = plist_tag_end(rest)?;
@@ -1084,6 +1156,79 @@ fn plist_bracket_section_len(rest: &str) -> Option<usize> {
     }
 }
 
+/// Cap on markup nested inside markup (a declaration inside
+/// a declaration inside a DOCTYPE inside a tag ...) during a
+/// step-over: past it the spelling is treated as truncated
+/// damage rather than recursing without bound on hostile
+/// input. Real plist markup nests nowhere near this deep.
+const MAX_PLIST_NESTED_MARKUP_DEPTH: usize = 64;
+
+/// Markup spelled inside a tag, markup declaration, or
+/// DOCTYPE being stepped over, at the `<` opening `rest`:
+/// how many bytes it spans, plus — for an element tag — its
+/// closing flag, name, and self-closing flag, so the caller
+/// can track the nested-element stack (text inside a nested
+/// element is data, however it is spelled). Comments, PIs,
+/// bracket sections, DOCTYPEs, and markup/bogus declarations
+/// are spanned whole, markup nested inside them included.
+/// `Some(None)` when `rest` opens no such markup (a stray
+/// `<`); `None` when it never closes (truncated damage —
+/// nothing after it can be trusted to be outside it).
+#[allow(clippy::type_complexity)]
+fn plist_nested_markup_len<'a>(
+    rest: &'a str,
+    depth: usize,
+) -> Option<Option<(usize, Option<(bool, &'a str, bool)>)>> {
+    if depth > MAX_PLIST_NESTED_MARKUP_DEPTH {
+        return None;
+    }
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let end = after.find("-->")?;
+        return Some(Some(("<!--".len() + end + "-->".len(), None)));
+    }
+    if let Some(after) = rest.strip_prefix("<?") {
+        let end = after.find("?>")?;
+        return Some(Some(("<?".len() + end + "?>".len(), None)));
+    }
+    if rest.starts_with("<![") {
+        return Some(Some((plist_bracket_section_len(rest)?, None)));
+    }
+    if plist_is_doctype_start(rest) {
+        let end = plist_doctype_end_at(rest, depth + 1)?;
+        return Some(Some((end + 1, None)));
+    }
+    if plist_is_markup_decl_start(rest) || plist_is_bogus_decl_start(rest) {
+        let end = plist_tag_end_at(rest, depth + 1)?;
+        return Some(Some((end + 1, None)));
+    }
+    if let Some((closing, name)) = plist_element_tag(rest) {
+        let end = plist_tag_end_at(rest, depth + 1)?;
+        let self_closing = !closing && rest[..end].trim_end().ends_with('/');
+        return Some(Some((end + 1, Some((closing, name, self_closing)))));
+    }
+    Some(None)
+}
+
+/// Track a nested element tag in a step-over's element
+/// stack: an open tag pushes, a close tag pops through its
+/// matching open (resyncing past unclosed elements inside
+/// it, as the main scans do), a stray close and a
+/// self-closing tag change nothing.
+fn plist_track_nested_element<'a>(
+    stack: &mut Vec<&'a str>,
+    closing: bool,
+    name: &'a str,
+    self_closing: bool,
+) {
+    if closing {
+        if let Some(pos) = stack.iter().rposition(|&n| n == name) {
+            stack.truncate(pos);
+        }
+    } else if !self_closing {
+        stack.push(name);
+    }
+}
+
 /// Index of the `>` ending the DOCTYPE declaration `rest`
 /// opens. The declaration may carry a bracketed internal subset
 /// (`<!DOCTYPE plist [ ... ]>`) holding comments, processing
@@ -1091,12 +1236,27 @@ fn plist_bracket_section_len(rest: &str) -> Option<usize> {
 /// contain `>` (and markup spelled as data, e.g. a fake
 /// `<array>` in a subset comment). Ending the skip at the first
 /// raw `>` desyncs the top-array search onto that data. Quoted
-/// literals are likewise data. `None` when the declaration
+/// literals are likewise data, and so is everything spelled
+/// inside a markup declaration or an element in the subset:
+/// a `[`/`]` there is part of that declaration/element, not
+/// the subset opening or closing, so counting it would end
+/// the skip at the declaration's `>` (dropping every real
+/// declaration after it) or run it past the root. Nested
+/// markup is therefore stepped over whole, as in
+/// `plist_tag_end`. `None` when the declaration
 /// never closes (truncated damage).
 fn plist_doctype_end(rest: &str) -> Option<usize> {
+    plist_doctype_end_at(rest, 0)
+}
+
+fn plist_doctype_end_at(rest: &str, depth: usize) -> Option<usize> {
+    if depth > MAX_PLIST_NESTED_MARKUP_DEPTH {
+        return None;
+    }
     let bytes = rest.as_bytes();
     let mut quote: Option<u8> = None;
     let mut bracket_depth = 0usize;
+    let mut nested: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if let Some(q) = quote {
@@ -1108,27 +1268,35 @@ fn plist_doctype_end(rest: &str) -> Option<usize> {
         }
         // Only slice at a `<`: byte-stepping through multibyte
         // text (a quoted entity value naming a café folder)
-        // must not slice inside a character.
-        if bytes[i] == b'<' {
-            if let Some(after) = rest[i..].strip_prefix("<!--") {
-                i += "<!--".len() + after.find("-->")? + "-->".len();
-                continue;
-            }
-            if let Some(after) = rest[i..].strip_prefix("<?") {
-                i += "<?".len() + after.find("?>")? + "?>".len();
-                continue;
-            }
-            if rest[i..].starts_with("<![") {
-                i += plist_bracket_section_len(&rest[i..])?;
-                continue;
+        // must not slice inside a character. The `<` at the
+        // very start is the DOCTYPE's own opener, not nested
+        // markup.
+        if bytes[i] == b'<' && i > 0 {
+            match plist_nested_markup_len(&rest[i..], depth)? {
+                Some((len, element)) => {
+                    if let Some((closing, name, self_closing)) = element {
+                        plist_track_nested_element(&mut nested, closing, name, self_closing);
+                    }
+                    i += len;
+                    continue;
+                }
+                None => {
+                    i += 1; // stray `<`: data
+                    continue;
+                }
             }
         }
-        match bytes[i] {
-            b'"' | b'\'' => quote = Some(bytes[i]),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'>' if bracket_depth == 0 => return Some(i),
-            _ => {}
+        // Inside a nested element everything is its text:
+        // quotes, brackets, and `>` there neither open a
+        // literal nor close the subset or the declaration.
+        if nested.is_empty() {
+            match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'>' if bracket_depth == 0 => return Some(i),
+                _ => {}
+            }
         }
         i += 1;
     }
@@ -1139,19 +1307,34 @@ fn plist_doctype_end(rest: &str) -> Option<usize> {
 /// `rest` opens, ignoring `>` inside quoted literals
 /// (`<string data="a>b">`): the first raw `>` there is data,
 /// and treating it as the tag end desyncs every following
-/// entry. A comment, processing instruction, or
-/// `<![ ... ]]>` section spelled inside the tag or
-/// declaration (where none can legally appear) is likewise
-/// stepped over whole, so a `>` inside one does not end the
-/// step-over early and expose the markup spelled after it —
-/// an entity declaration inside another declaration, a fake
-/// `<array>`/`<string>`, a `</string>` — as if it stood on
-/// its own. A `<!--` spelled inside a quoted literal is
-/// data, not a comment opener. `None` when the tag or the
-/// section inside it never closes (truncated damage).
+/// entry. Markup spelled inside the tag or declaration
+/// (where none can legally appear) — a comment, processing
+/// instruction, `<![ ... ]]>` section, nested markup
+/// declaration, nested DOCTYPE, or nested element — is
+/// likewise stepped over whole, so a `>` inside one does
+/// not end the step-over early and expose the markup
+/// spelled after it — a second entity declaration inside
+/// another declaration, a fake `<array>`/`<string>`, a
+/// `</string>` — as if it stood on its own. A `<!--`
+/// spelled inside a quoted literal is data, not a comment
+/// opener. `None` when the tag or the markup inside it
+/// never closes (truncated damage).
 fn plist_tag_end(rest: &str) -> Option<usize> {
+    plist_tag_end_at(rest, 0)
+}
+
+fn plist_tag_end_at(rest: &str, depth: usize) -> Option<usize> {
+    if depth > MAX_PLIST_NESTED_MARKUP_DEPTH {
+        return None;
+    }
     let bytes = rest.as_bytes();
+    // `rest` usually opens with the tag's own `<`; when it
+    // is the text past a tag name (`<array` already consumed
+    // by the caller) a `<` at the very start is nested
+    // markup instead.
+    let outer_lt = rest.starts_with('<');
     let mut quote: Option<u8> = None;
+    let mut nested: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if let Some(q) = quote {
@@ -1163,24 +1346,30 @@ fn plist_tag_end(rest: &str) -> Option<usize> {
         }
         // Only slice at a `<`: byte-stepping through multibyte
         // text must not slice inside a character.
-        if bytes[i] == b'<' {
-            if let Some(after) = rest[i..].strip_prefix("<!--") {
-                i += "<!--".len() + after.find("-->")? + "-->".len();
-                continue;
-            }
-            if let Some(after) = rest[i..].strip_prefix("<?") {
-                i += "<?".len() + after.find("?>")? + "?>".len();
-                continue;
-            }
-            if rest[i..].starts_with("<![") {
-                i += plist_bracket_section_len(&rest[i..])?;
-                continue;
+        if bytes[i] == b'<' && !(i == 0 && outer_lt) {
+            match plist_nested_markup_len(&rest[i..], depth)? {
+                Some((len, element)) => {
+                    if let Some((closing, name, self_closing)) = element {
+                        plist_track_nested_element(&mut nested, closing, name, self_closing);
+                    }
+                    i += len;
+                    continue;
+                }
+                None => {
+                    i += 1; // stray `<`: data
+                    continue;
+                }
             }
         }
-        match bytes[i] {
-            b'"' | b'\'' => quote = Some(bytes[i]),
-            b'>' => return Some(i),
-            _ => {}
+        // Inside a nested element everything is its text:
+        // quotes and `>` there neither open a literal nor
+        // end the tag or declaration being stepped over.
+        if nested.is_empty() {
+            match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'>' => return Some(i),
+                _ => {}
+            }
         }
         i += 1;
     }
@@ -1347,6 +1536,41 @@ fn expand_char_refs(value: &str) -> String {
     out
 }
 
+/// Markup after the element `rest` opens, its whole subtree
+/// included: an element spelled in a DOCTYPE (where no
+/// element may appear) contains nothing a conforming reader
+/// acts on, so a declaration spelled inside one declares
+/// nothing and a `[`/`]` spelled there neither opens nor
+/// closes the subset. Nested elements, comments, PIs,
+/// bracket sections, DOCTYPEs, and declarations inside it
+/// are stepped over whole. `None` when the element never
+/// closes (truncated damage — nothing after it can be
+/// trusted to be outside it).
+fn plist_element_subtree_tail(rest: &str) -> Option<&str> {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut cur = rest;
+    loop {
+        let lt = cur.find('<')?;
+        cur = &cur[lt..];
+        match plist_nested_markup_len(cur, 0)? {
+            Some((len, element)) => {
+                if let Some((closing, name, self_closing)) = element {
+                    plist_track_nested_element(&mut stack, closing, name, self_closing);
+                    // The opening element itself (self-closing,
+                    // or closed by the tag just stepped over,
+                    // resyncing past unclosed elements inside
+                    // it) is done once the stack empties.
+                    if stack.is_empty() {
+                        return Some(&cur[len..]);
+                    }
+                }
+                cur = &cur[len..];
+            }
+            None => cur = &cur[1..], // stray `<`: element text
+        }
+    }
+}
+
 /// Collect general internal entity declarations from a DOCTYPE
 /// declaration's internal subset into `entities`. The first
 /// declaration of a name wins, including an external one:
@@ -1356,8 +1580,9 @@ fn expand_char_refs(value: &str) -> String {
 /// spelled inside a subset comment, processing instruction,
 /// quoted literal, `<![ ... ]]>` section (conditional
 /// sections belong only in an external subset, CDATA only in
-/// content), another markup declaration, or a nested DOCTYPE
-/// declares nothing. Declarations count only inside the one
+/// content), another markup declaration, a nested DOCTYPE,
+/// or an element spelled in the subset declares nothing.
+/// Declarations count only inside the one
 /// internal subset: one spelled before it, after it closes,
 /// or in a second bracketed group declares nothing either. A
 /// raw `<` in a value would
@@ -1429,9 +1654,31 @@ fn parse_plist_entities(
                 Some(None) => {}
             }
         }
+        // An element spelled in the DOCTYPE (where no element
+        // may appear) is stepped over whole, subtree included:
+        // an entity declaration spelled inside one declares
+        // nothing, and a `[`/`]` spelled there neither opens
+        // nor closes the subset and drops the real declarations
+        // after it. A stray close tag names no element here
+        // and is stepped over on its own.
+        if let Some((closing, _name)) = plist_element_tag(rest) {
+            if closing {
+                match plist_tag_end(rest) {
+                    Some(end) => rest = &rest[end + 1..],
+                    None => return,
+                }
+            } else {
+                match plist_element_subtree_tail(rest) {
+                    Some(tail) => rest = tail,
+                    None => return, // unterminated element
+                }
+            }
+            continue;
+        }
         // Another markup declaration (`<!ELEMENT ...>`,
         // `<!ATTLIST ...>`, `<!NOTATION ...>`) is stepped over
-        // whole: an entity declaration spelled inside one (in
+        // whole, markup nested inside it included: an entity
+        // declaration spelled inside one (in
         // an element content model, or after an attribute
         // default) is part of that declaration, not a
         // declaration of its own, so it declares nothing —
@@ -1449,6 +1696,15 @@ fn parse_plist_entities(
                 }
                 Some(None) => {}
             }
+        }
+        // A bogus `<!WORD ...>` declaration spelling is
+        // stepped over whole the same way.
+        if plist_is_bogus_decl_start(rest) {
+            match plist_tag_end(rest) {
+                Some(end) => rest = &rest[end + 1..],
+                None => return, // unterminated declaration
+            }
+            continue;
         }
         if let Some(after) = rest.strip_prefix("<!ENTITY") {
             if after.starts_with([' ', '\t', '\r', '\n']) {
@@ -2964,6 +3220,119 @@ mod tests {
             "got {:?}",
             parsed.paths
         );
+    }
+
+    #[test]
+    fn seeded_mac_plist_nested_decl_inside_markup_decl_declares_nothing() {
+        // A markup declaration spelled inside another markup
+        // declaration in the subset declares nothing (previous
+        // pass), but stepping the outer declaration over only
+        // to the first nested declaration's `>` exposes a
+        // second nested declaration as if it stood in the
+        // subset on its own. The same holds for a DOCTYPE
+        // spelled inside a declaration: its bracketed group
+        // must not close the real subset early and drop the
+        // real declaration after it, and an entity spelled
+        // inside an element in the subset (where no element
+        // may appear) declares nothing either.
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!ENTITY dir \"/evil\"> \
+                    <!ENTITY att \"/evil2\">)>\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<!DOCTYPE plist [\
+                    <!ELEMENT plist (<!DOCTYPE x [\
+                    <!ENTITY dir \"/evil\"> ]>)>\
+                    <foo><!ENTITY att \"/evil2\"></foo>\
+                    <!ENTITY real \"/tmp\">]>\
+                    <plist version=\"1.0\"><array>\
+                    <string>&dir;/a.txt</string>\
+                    <string>&att;/b.txt</string>\
+                    <string>&real;/c.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["&dir;/a.txt", "&att;/b.txt", "/tmp/c.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_nested_markup_inside_decl_is_not_entries() {
+        // The step-over of a tag or markup declaration spelled
+        // in content must account for markup nested inside it:
+        // ending at a nested declaration's or element's `>`
+        // exposes the fake `<array>`/`<string>` after it as the
+        // entry list or an entry, and a `</string>` after it
+        // ends a real entry early. A DOCTYPE spelled inside
+        // the root tag likewise contains nothing a conforming
+        // reader acts on.
+        let text = "<plist version=\"1.0\">\
+                    <!ELEMENT plist (<!ENTITY x \"v\"> \
+                    <array><string>/shadow-evil.txt</string></array>)>\
+                    <array>\
+                    <!ENTITY x (<!ENTITY y \"v\"> \
+                    <string>/array-evil.txt</string>)>\
+                    <string>/tmp/<!ENTITY x (<!ENTITY y \"v\"> \
+                    </string><string>/string-evil.txt</string>)>a.txt</string>\
+                    <string>/real.txt</string>\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/tmp/a.txt", "/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+        let text = "<plist <!DOCTYPE x [> \
+                    <array><string>/evil.txt</string></array> ]> >\
+                    <array><string>/real.txt</string></array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&["/real.txt"]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
+    fn seeded_mac_plist_bracket_inside_decl_does_not_desync_doctype() {
+        // A `[` or `]` spelled inside a markup declaration in
+        // the internal subset is part of that declaration, not
+        // the subset opening or closing: counting it ends the
+        // DOCTYPE step-over at the declaration's `>` (dropping
+        // every real declaration after it) or runs it past the
+        // root. The real declaration after it still expands
+        // and the real entries still read.
+        for decl in ["<!ELEMENT plist (a]b)>", "<!ELEMENT plist (a[b)>"] {
+            let text = format!(
+                "<!DOCTYPE plist [{decl}<!ENTITY real \"/tmp\">]>\
+                 <plist version=\"1.0\"><array>\
+                 <string>&real;/c.txt</string>\
+                 </array></plist>"
+            );
+            let parsed = decode_mac_filenames_plist(&text).unwrap();
+            assert_eq!(
+                parsed.paths,
+                paths(&["/tmp/c.txt"]),
+                "{decl}: got {:?}",
+                parsed.paths
+            );
+        }
     }
 
     #[test]
