@@ -705,12 +705,18 @@ pub fn summary(plan: &PacingPlan) -> String {
         .map(|f| f.max_latency_ms.min(10_000))
         .max()
         .unwrap_or(0);
+    // Frame-shape consistency (proof34): honest frames
+    // are monotonic in at_ms, latency cannot exceed
+    // at_ms (the oldest byte is at >= 0), and an
+    // ImmediateEcho frame carries exactly one event.
     let forged_frames = frames.iter().any(|f| {
         f.events == 0
             || f.bytes > frame_byte_cap
             || f.events > MAX_EVENTS
             || f.max_latency_ms > 10_000
-    });
+            || f.max_latency_ms > f.at_ms
+            || (f.reason == FlushReason::ImmediateEcho && f.events != 1)
+    }) || frames.windows(2).any(|w| w[1].at_ms < w[0].at_ms);
     format!(
         "pacing plan: {} event(s), {} byte(s) -> {} frame(s) ({} immediate), worst latency {} ms, coalescing {} permille{}",
         events,

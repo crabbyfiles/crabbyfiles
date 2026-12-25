@@ -946,11 +946,14 @@ pub fn summary(report: &ParseReport, term: &str) -> String {
         "terminfo {}: {} cap(s), {} colour(s), {}/{} feature(s) provable, {} issue(s), fallback {}",
         // A forged entry's primary name is untrusted text.
         crate::capabilities::sanitize_terminal_text(entry.primary_name()),
-        entry.caps.len(),
+        // Cap forged counts to the parser caps
+        // (proof34): caps at MAX_CAPS, issues at the
+        // 64 + truncation-note bound.
+        entry.caps.len().min(MAX_CAPS),
         entry.colors(),
         supported,
         verdicts.len(),
-        report.issues.len(),
+        report.issues.len().min(65),
         chain.join(" > ")
     )
 }

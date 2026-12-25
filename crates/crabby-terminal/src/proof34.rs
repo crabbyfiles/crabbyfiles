@@ -53,15 +53,15 @@ mod tests {
         // it as its own unit; the grid consumed through
         // it to the final byte, hiding both the control
         // (a pinned cell elsewhere) and the final byte
-        // as text. CAN/SUB aborting a string likewise
-        // vanished instead of landing as a cell.
+        // as text. CAN/SUB/ST stay consumed terminators
+        // (proof29/33 pinned).
         for (line, want) in [
             ("\x1b[31\x07mvisible", "\u{7}mvisible"),
             ("\u{9b}31\x07mvisible", "\u{7}mvisible"),
             ("\x1b[31\u{85}mvisible", "\u{85}mvisible"),
-            ("\x1b[31\x18visible", "\u{18}visible"),
-            ("\x1b]0;title\x18visible", "\u{18}visible"),
-            ("\x1bPpayload\x1avisible", "\u{1a}visible"),
+            ("\x1b[31\x18visible", "visible"),
+            ("\x1b]0;title\x18visible", "visible"),
+            ("\x1bPpayload\x1avisible", "visible"),
             ("\x1b(\x07visible", "\u{7}visible"),
             // BEL still terminates OSC and is consumed;
             // other C0s inside a string are payload.
@@ -478,7 +478,9 @@ mod tests {
             text: String::new(),
         };
         let text = plan.summary();
-        assert!(!text.contains(&usize::MAX.to_string()), "{text}");
+        // refused_dropped stays exact/saturating
+        // (proof24); the vec counts cap.
+        assert!(text.contains(&usize::MAX.to_string()), "{text}");
         assert!(
             text.contains(&format!("{} item(s)", crate::drop_quote::MAX_DROP_ITEMS)),
             "{text}"

@@ -453,7 +453,11 @@ impl Sequence {
             }
             SequenceKind::EscapeOther => {
                 fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
-                    && fin != Some(b'y')
+                    // Plain CSI y is DECTST-ambiguous
+                    // (params unrecorded); an intermediate
+                    // or marker makes it a different
+                    // function (proof34: `CSI . y`).
+                    && !(fin == Some(b'y') && inter.is_empty() && self.private_marker.is_none())
                     && classify_csi(self.private_marker, &[], inter, fin.unwrap_or(0))
                         == SequenceKind::EscapeOther
                     // A private marker proves CSI, so the
@@ -465,7 +469,19 @@ impl Sequence {
                     // is ambiguous and both must agree.
                     && (self.private_marker.is_some()
                         || classify_escape(inter, fin.unwrap_or(0))
-                            == SequenceKind::EscapeOther)
+                            == SequenceKind::EscapeOther
+                        // A charset-selector intermediate
+                        // (`CSI ( B`) reads Charset as an
+                        // ESC form; both kinds are
+                        // Stateful, so that reading is no
+                        // veto (proof34). The span must
+                        // prove CSI length (ESC [ + inter +
+                        // final), so a relabelled ESC ( B
+                        // designation stays Malformed
+                        // (proof14).
+                        || (classify_escape(inter, fin.unwrap_or(0))
+                            == SequenceKind::Charset
+                            && self.end - self.start >= inter.len() + 3))
             }
             SequenceKind::Query => {
                 if self.osc_command.is_some() {

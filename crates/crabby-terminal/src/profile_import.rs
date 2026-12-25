@@ -913,7 +913,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         ));
         return report;
     }
-    let mut section = String::new();
+    let mut section: Vec<String> = Vec::new();
     let mut program: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
     let mut cwd: Option<String> = None;
@@ -952,24 +952,35 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
             if let Some(close) = line.find(']') {
                 let rest = line[close + 1..].trim();
                 if rest.is_empty() || rest.starts_with('#') {
-                    section = line[1..close].trim().to_string();
+                    // Quoted section segments are the
+                    // same keys (proof34): ["terminal".shell]
+                    section = toml_key_segments(line[1..close].trim())
+                        .unwrap_or_else(|| vec![line[1..close].trim().to_string()]);
                     continue;
                 }
             }
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((key, value)) = split_key_value(line) else {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
+        // Canonical full key (proof34): quoted segments
+        // are the same key as bare ones, so "program"
+        // imports and a quoted duplicate refuses.
+        let mut full_key = section.clone();
+        full_key.extend(toml_key_segments(key).unwrap_or_else(|| vec![key.to_string()]));
         // Duplicate keys are a TOML error, not last-wins: an
         // invalid duplicate must not erase a valid program,
         // nor a valid one launder an invalid first line.
-        let slot = match (section.as_str(), key) {
-            ("shell", "program") | ("terminal.shell", "program") => Some("program"),
-            ("shell", "args") | ("terminal.shell", "args") => Some("args"),
-            ("", "shell.program") | ("", "terminal.shell.program") => Some("program"),
-            ("", "shell.args") | ("", "terminal.shell.args") => Some("args"),
-            ("", "working_directory") | ("general", "working_directory") => Some("cwd"),
+        let slot = match full_key
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["shell", "program"] | ["terminal", "shell", "program"] => Some("program"),
+            ["shell", "args"] | ["terminal", "shell", "args"] => Some("args"),
+            ["working_directory"] | ["general", "working_directory"] => Some("cwd"),
             _ => None,
         };
         if let Some(slot) = slot {
@@ -1024,8 +1035,13 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
             }
             continue;
         }
-        match (section.as_str(), key) {
-            ("", "shell") | ("", "terminal.shell") | ("terminal", "shell") => {
+        match full_key
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["shell"] | ["terminal", "shell"] => {
                 // Inline table: shell = { program = "pwsh", args = ["-l"] }
                 if seen_program || seen_args {
                     duplicate = true;
@@ -1101,8 +1117,156 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
     validate_report(report)
 }
 
+/// Split `key = value` at the first `=` outside quotes
+/// (a quoted key may itself contain `=`).
+fn split_key_value(entry: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in entry.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '=' => return Some((&entry[..at], &entry[at + 1..])),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// Canonical TOML key segments (proof34): bare and
+/// quoted segments are the same key, a quoted segment
+/// containing `.` is one segment, and `"note".b` is the
+/// dotted pair `note.b`. `None` on a malformed key.
+fn toml_key_segments(raw: &str) -> Option<Vec<String>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut rest = raw;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let first = rest.chars().next()?;
+        if first == '"' || first == '\'' {
+            // Find the closing quote (escapes only in
+            // basic strings), then decode the segment.
+            let mut escaped = false;
+            let mut close = None;
+            for (at, c) in rest.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if first == '"' && c == '\\' {
+                    escaped = true;
+                } else if c == first {
+                    close = Some(at + c.len_utf8());
+                    break;
+                }
+            }
+            let close = close?;
+            segments.push(toml_string(&rest[..close])?);
+            rest = &rest[close..];
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return None;
+            }
+            segments.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(segments);
+        }
+        rest = rest.strip_prefix('.')?;
+    }
+}
+
+/// Whether `key` duplicates or extends / is extended
+/// by a seen key, segment-wise (proof33/34).
+fn key_conflicts(seen: &[Vec<String>], key: &[String]) -> bool {
+    seen.iter().any(|k| {
+        k.len() <= key.len() && key[..k.len()] == k[..]
+            || key.len() <= k.len() && k[..key.len()] == key[..]
+    })
+}
+
 fn toml_string(value: &str) -> Option<String> {
     let v = value.trim();
+    // Triple-quoted forms (proof34): valid TOML the
+    // single-quote scanner refused as "not a string".
+    for (open, basic) in [("\"\"\"", true), ("'''", false)] {
+        if let Some(rest) = v.strip_prefix(open) {
+            let close = rest.find(open)?;
+            let inner = &rest[..close];
+            let tail = rest[close + open.len()..].trim();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                return None;
+            }
+            // A newline right after the opening delimiter
+            // is trimmed by TOML.
+            let inner = inner.strip_prefix('\n').unwrap_or(inner);
+            if !basic {
+                if inner
+                    .chars()
+                    .any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n'))
+                {
+                    return None;
+                }
+                return Some(inner.to_string());
+            }
+            // Basic triple: same escape set as basic,
+            // quotes may appear singly/doubly.
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next()? {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'b' => out.push('\u{8}'),
+                        'e' => out.push('\u{1b}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        kind @ ('x' | 'u' | 'U') => {
+                            let digits = match kind {
+                                'x' => 2,
+                                'u' => 4,
+                                _ => 8,
+                            };
+                            let mut value: u32 = 0;
+                            for _ in 0..digits {
+                                value = value * 16 + chars.next()?.to_digit(16)?;
+                            }
+                            out.push(char::from_u32(value)?);
+                        }
+                        _ => return None,
+                    }
+                } else if (c as u32) < 0x20 && !matches!(c, '\t' | '\n') {
+                    return None;
+                } else {
+                    out.push(c);
+                }
+            }
+            return Some(out);
+        }
+    }
     let quote = v.chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
@@ -1329,7 +1493,7 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
     }
     entries.push(cur);
     let mut found: Option<String> = None;
-    let mut seen_keys: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<Vec<String>> = Vec::new();
     for entry in entries {
         let entry = entry.trim();
         if entry.is_empty() {
@@ -1341,18 +1505,10 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
             }
             return Err("malformed");
         }
-        let (raw_key, value) = entry.split_once('=').ok_or("malformed")?;
-        // Bare or quoted key, exactly this key.
-        let raw_key = raw_key.trim();
-        let entry_key = raw_key
-            .strip_prefix('"')
-            .and_then(|k| k.strip_suffix('"'))
-            .or_else(|| {
-                raw_key
-                    .strip_prefix('\'')
-                    .and_then(|k| k.strip_suffix('\''))
-            })
-            .unwrap_or(raw_key);
+        let (raw_key, value) = split_key_value(entry).ok_or("malformed")?;
+        // Canonical segments (proof34): "note.b" is one
+        // key, "note".b is dotted.
+        let entry_key = toml_key_segments(raw_key.trim()).ok_or("malformed")?;
         // Duplicate keys refuse for every key, not only
         // the queried one (proof32): a duplicate is a
         // TOML error alacritty itself cannot load. A
@@ -1360,17 +1516,10 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
         // defined key after its dotted children) is the
         // same error (proof33); sibling dotted keys
         // (note.b / note.c) stay valid.
-        if seen_keys.iter().any(|k| {
-            k == entry_key
-                || k.strip_prefix(entry_key)
-                    .is_some_and(|rest| rest.starts_with('.'))
-                || entry_key
-                    .strip_prefix(k.as_str())
-                    .is_some_and(|rest| rest.starts_with('.'))
-        }) {
+        if key_conflicts(&seen_keys, &entry_key) {
             return Err("duplicate");
         }
-        seen_keys.push(entry_key.to_string());
+        seen_keys.push(entry_key.clone());
         // Every value must be a TOML value (proof33):
         // unknown keys accepted garbage scalars, nested
         // duplicate keys and empty array slots, minting
@@ -1378,7 +1527,7 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
         if !valid_toml_value(value.trim(), 0) {
             return Err("malformed");
         }
-        if entry_key != key {
+        if entry_key.len() != 1 || entry_key[0] != key {
             continue;
         }
         found = Some(value.trim().to_string());
@@ -1444,15 +1593,11 @@ fn valid_toml_value(value: &str, depth: usize) -> bool {
     if depth > 16 || value.is_empty() {
         return false;
     }
-    if let Some(rest) = value.strip_prefix("\"\"\"") {
-        return rest
-            .strip_suffix("\"\"\"")
-            .is_some_and(|inner| !inner.contains("\"\"\""));
-    }
-    if let Some(rest) = value.strip_prefix("'''") {
-        return rest
-            .strip_suffix("'''")
-            .is_some_and(|inner| !inner.contains("'''"));
+    if value.starts_with("\"\"\"") || value.starts_with("'''") {
+        // Same parser as program strings (proof34):
+        // invalid escapes in a triple-quoted unknown
+        // value refuse, not shape-pass.
+        return toml_string(value).is_some();
     }
     match value.chars().next() {
         Some('"' | '\'') => toml_string(value).is_some(),
@@ -1487,38 +1632,22 @@ fn valid_toml_value(value: &str, depth: usize) -> bool {
             let Some(entries) = split_toml_top_level(inner) else {
                 return false;
             };
-            let mut seen_keys: Vec<String> = Vec::new();
+            let mut seen_keys: Vec<Vec<String>> = Vec::new();
             entries.iter().all(|entry| {
                 let entry = entry.trim();
                 if entry.is_empty() {
                     return false;
                 }
-                let Some((raw_key, entry_value)) = entry.split_once('=') else {
+                let Some((raw_key, entry_value)) = split_key_value(entry) else {
                     return false;
                 };
-                let raw_key = raw_key.trim();
-                let entry_key = raw_key
-                    .strip_prefix('"')
-                    .and_then(|k| k.strip_suffix('"'))
-                    .or_else(|| {
-                        raw_key
-                            .strip_prefix('\'')
-                            .and_then(|k| k.strip_suffix('\''))
-                    })
-                    .unwrap_or(raw_key);
-                if entry_key.is_empty()
-                    || seen_keys.iter().any(|k| {
-                        k == entry_key
-                            || k.strip_prefix(entry_key)
-                                .is_some_and(|rest| rest.starts_with('.'))
-                            || entry_key
-                                .strip_prefix(k.as_str())
-                                .is_some_and(|rest| rest.starts_with('.'))
-                    })
-                {
+                let Some(entry_key) = toml_key_segments(raw_key.trim()) else {
+                    return false;
+                };
+                if key_conflicts(&seen_keys, &entry_key) {
                     return false;
                 }
-                seen_keys.push(entry_key.to_string());
+                seen_keys.push(entry_key);
                 valid_toml_value(entry_value.trim(), depth + 1)
             })
         }

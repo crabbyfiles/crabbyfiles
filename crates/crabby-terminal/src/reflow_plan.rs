@@ -455,18 +455,30 @@ fn hard_wrap_capped(text: &str, cols: usize, amb: Ambiguous, max_rows: usize) ->
 
 /// Estimate-only summary for agent/audit: counts, never text.
 pub fn summary(plan: &ReflowPlan) -> String {
+    // Cap forged geometry/counters to the planner
+    // domain and fold inconsistency into truncated
+    // (proof34).
+    let forged = plan.rows.len() > MAX_PLANNED_ROWS
+        || !(1..=MAX_DIM).contains(&plan.new_cols)
+        || plan.new_rows > MAX_DIM
+        || plan.screen_start > plan.rows.len()
+        || plan.anchors.len() > MAX_ANCHORS
+        || plan.logical_lines > MAX_ROWS
+        || plan.dropped_rows > MAX_ROWS
+        || plan.cursor.row > MAX_PLANNED_ROWS
+        || plan.cursor.col >= MAX_DIM;
     format!(
         "reflow plan: {} logical line(s) -> {} row(s) at {} col(s), screen_start={}, scrollback={}, cursor=({},{}) anchors={} dropped={} truncated={}",
-        plan.logical_lines,
-        plan.rows.len(),
-        plan.new_cols,
-        plan.screen_start,
+        plan.logical_lines.min(MAX_ROWS),
+        plan.rows.len().min(MAX_PLANNED_ROWS),
+        plan.new_cols.clamp(1, MAX_DIM),
+        plan.screen_start.min(plan.rows.len()),
         plan.scrollback_rows(),
-        plan.cursor.row,
-        plan.cursor.col,
-        plan.anchors.len(),
-        plan.dropped_rows,
-        plan.truncated
+        plan.cursor.row.min(MAX_PLANNED_ROWS),
+        plan.cursor.col.min(MAX_DIM - 1),
+        plan.anchors.len().min(MAX_ANCHORS),
+        plan.dropped_rows.min(MAX_ROWS),
+        plan.truncated || forged
     )
 }
 

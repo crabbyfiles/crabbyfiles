@@ -580,32 +580,53 @@ pub fn quantize_dithered(color: Rgb, depth: ColorDepth, x: usize, y: usize) -> Q
 }
 
 /// Mean/max distance over a batch, for a quality report.
+/// Largest redmean distance between two RGB colours:
+/// the producer domain for `Quantized::distance`.
+const MAX_COLOR_DISTANCE: u32 = 650_250;
+
 pub fn batch_error(results: &[Quantized]) -> (f64, u32) {
     if results.is_empty() {
         return (0.0, 0);
     }
-    let total: u64 = results.iter().map(|q| q.distance as u64).sum();
-    let max = results.iter().map(|q| q.distance).max().unwrap_or(0);
+    // Forged distances cap to the colour-pair maximum
+    // (proof34) instead of averaging u32::MAX as fact.
+    let capped = |q: &Quantized| q.distance.min(MAX_COLOR_DISTANCE);
+    let total: u64 = results.iter().map(|q| capped(q) as u64).sum();
+    let max = results.iter().map(capped).max().unwrap_or(0);
     (total as f64 / results.len() as f64, max)
 }
 
 /// Content-free summary of one quantization.
 pub fn summary(q: &Quantized) -> String {
-    match q.index {
+    // Revalidate the forged shape (proof34): an index
+    // past the depth's palette, a shown colour that is
+    // not that palette entry, exact beside a nonzero
+    // distance, and a mono shown colour off the
+    // black/white poles are not producer states.
+    let index = q.index.filter(|&index| {
+        matches!(q.depth, ColorDepth::Ansi16 | ColorDepth::Xterm256)
+            && (index as usize) < q.depth.palette_size()
+            && palette_rgb(index) == q.shown
+    });
+    let distance = q.distance.min(MAX_COLOR_DISTANCE);
+    let exact = q.exact
+        && distance == 0
+        && (q.depth != ColorDepth::Mono || matches!(q.shown, Rgb::BLACK | Rgb::WHITE));
+    match index {
         Some(index) => format!(
             "quantize: depth={}, palette index {}, shown {}, distance {}, exact={}",
             q.depth.name(),
             index,
             q.shown.to_hex(),
-            q.distance,
-            q.exact
+            distance,
+            exact
         ),
         None => format!(
             "quantize: depth={}, shown {}, distance {}, exact={}",
             q.depth.name(),
             q.shown.to_hex(),
-            q.distance,
-            q.exact
+            distance,
+            exact
         ),
     }
 }

@@ -400,8 +400,17 @@ impl BidiReport {
         {
             return false;
         }
-        for finding in &self.findings {
+        for (i, finding) in self.findings.iter().enumerate() {
             if finding.char_index >= self.chars {
+                return false;
+            }
+            // Findings are pushed once per occurrence;
+            // MixedDirection once, at index 0 (proof34).
+            // An exact duplicate or a misplaced
+            // MixedDirection is not producible.
+            if self.findings[..i].contains(finding)
+                || (finding.kind == FindingKind::MixedDirection && finding.char_index != 0)
+            {
                 return false;
             }
             if finding.kind == FindingKind::MixedDirection

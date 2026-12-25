@@ -199,7 +199,11 @@ impl Announcer {
                 // still coalesces (proof33), like expiry
                 // and polite spacing already tolerate a
                 // stepped-back clock.
-                && age_ms(now_ms, self.queue[idx].created_ms).abs()
+                // Signed age (proof34): a future-dated
+                // pending entry (clock stepped back past
+                // the window, inside expiry) is the same
+                // event repeating, not a second one.
+                && age_ms(now_ms, self.queue[idx].created_ms)
                     < COALESCE_WINDOW_MS as i128
             {
                 // Queue position tracks last activity
