@@ -2707,9 +2707,16 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let wifi_desc = match &snap.radio_live {
-                Some(live) => format!("Radio now: {live}; toggling asks first"),
-                None => "Applied via nmcli/rfkill when present, else stored; asks first".into(),
+            let wifi_desc = if s.airplane_mode {
+                // Effective state, matching the Quick tile:
+                // stored-on under airplane mode still reads
+                // off, and turning it on exits airplane mode.
+                "Off (airplane mode); turning on exits airplane mode; asks first".into()
+            } else {
+                match &snap.radio_live {
+                    Some(live) => format!("Radio now: {live}; toggling asks first"),
+                    None => "Applied via nmcli/rfkill when present, else stored; asks first".into(),
+                }
             };
             vec![
                 info(
@@ -2734,7 +2741,12 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                         snap.dns.join(", ")
                     },
                 ),
-                toggle("network.wifi", "Wi-Fi", &wifi_desc, s.wifi),
+                toggle(
+                    "network.wifi",
+                    "Wi-Fi",
+                    &wifi_desc,
+                    s.wifi && !s.airplane_mode,
+                ),
                 toggle(
                     "network.airplane",
                     "Airplane mode",
@@ -3961,8 +3973,15 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("System sounds {}", on_off(s.system_sounds)),
             )
         }
-        ("network.wifi", Action::Toggle) => {
-            s.wifi = !s.wifi;
+        ("network.wifi" | "network.wifi_radio", Action::Toggle) => {
+            // Toggle the *effective* state, not the stored
+            // preference: an imported/hand-edited file can hold
+            // airplane mode with Wi-Fi stored on (the health
+            // check flags it), where every surface shows Wi-Fi
+            // off and promises turning it on exits airplane
+            // mode. Flipping the stored bit there turned Wi-Fi
+            // off and left airplane mode on.
+            s.wifi = !(s.wifi && !s.airplane_mode);
             if s.wifi {
                 s.airplane_mode = false;
             }
@@ -4031,13 +4050,6 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 Effect::Bluetooth,
                 format!("Bluetooth {}", on_off(s.bluetooth_enabled)),
             )
-        }
-        ("network.wifi_radio", Action::Toggle) => {
-            s.wifi = !s.wifi;
-            if s.wifi {
-                s.airplane_mode = false;
-            }
-            (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
         }
         ("network.airplane_radio", Action::Toggle) => {
             s.airplane_mode = !s.airplane_mode;
@@ -4508,14 +4520,28 @@ pub fn confirmation_for(
             "Reset all",
             true,
         ),
+        // Direction follows the effective state (see apply):
+        // under airplane mode Wi-Fi is off even when stored
+        // on, so the prompt must offer turning it on (which
+        // exits airplane mode), not off.
         ("network.wifi", Action::Toggle) => c(
-            if s.wifi { "Turn Wi-Fi off?" } else { "Turn Wi-Fi on?" },
-            if s.wifi {
+            if s.wifi && !s.airplane_mode {
+                "Turn Wi-Fi off?"
+            } else {
+                "Turn Wi-Fi on?"
+            },
+            if s.wifi && !s.airplane_mode {
                 "You will disconnect from Wi-Fi networks. The radio is switched via nmcli/rfkill when available; otherwise the preference is only stored.".into()
+            } else if s.airplane_mode {
+                "Turning Wi-Fi on exits airplane mode. The Wi-Fi radio will be switched on via nmcli/rfkill when available; otherwise the preference is only stored.".into()
             } else {
                 "The Wi-Fi radio will be switched on via nmcli/rfkill when available; otherwise the preference is only stored.".into()
             },
-            if s.wifi { "Turn off" } else { "Turn on" },
+            if s.wifi && !s.airplane_mode {
+                "Turn off"
+            } else {
+                "Turn on"
+            },
             false,
         ),
         ("network.airplane", Action::Toggle) => c(
