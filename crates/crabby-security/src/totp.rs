@@ -1039,17 +1039,34 @@ impl TotpAccount {
         // closed with a distinct error so the operator
         // re-enrolls instead of waiting out years.
         let current = counter_at(unix_secs, self.period_secs);
-        if persisted
-            .is_some_and(|last| last > current.saturating_add(window).saturating_add(10_000))
-        {
+        // Bound in time, not steps, with the clamped window:
+        // 10_000 steps at a legacy 3600s period is ~416 days
+        // of Replay, and a raw window=u64::MAX disabled the
+        // check entirely. Allowance: ~3.5 days past now.
+        let clamped_window = window
+            .min(MAX_VERIFY_WINDOW)
+            .min(300 / self.period_secs.max(1));
+        let future_steps = (300_000 / self.period_secs.max(1)).max(clamped_window + 1);
+        if persisted.is_some_and(|last| last > current.saturating_add(future_steps)) {
             return Err(TotpError::ReplayState(
                 "replay state is dated far in the future (clock rollback?); refusing to verify — re-enroll the entry".into(),
             ));
         }
-        // Merge, never rewind: another process (or an earlier
-        // run) may have accepted a later counter than this
-        // in-memory account knows about.
-        self.restore_last_accepted_counter(persisted)?;
+        // Merge by maximum, never rewind: another process may
+        // have accepted later than memory knows, and memory
+        // may be ahead of disk (in-memory verify, or an
+        // AcceptedNotPersisted). Memory-ahead merges and is
+        // persisted before another guess is evaluated, so
+        // the account stays usable and replay stays refused.
+        match (self.last_accepted_counter, persisted) {
+            (Some(memory), Some(disk)) if memory > disk => {
+                persist_acceptance(path, &self.encode_replay_state())?;
+            }
+            (Some(_), None) => {
+                persist_acceptance(path, &self.encode_replay_state())?;
+            }
+            _ => self.restore_last_accepted_counter(persisted)?,
+        }
         let outcome = self.verify(code, unix_secs, window);
         if let VerifyOutcome::Accepted { .. } = outcome {
             persist_acceptance(path, &self.encode_replay_state())?;
@@ -2159,5 +2176,47 @@ mod security3_tests {
         assert!(base32_decode("GEZ").is_err());
         // Non-canonical trailing bits.
         assert!(base32_decode("MZ").is_err());
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn verify_persistent_merges_memory_ahead_of_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security5-totp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("replay.state");
+        let mut account = TotpAccount::new(
+            "Example Bank",
+            "user",
+            b"12345678901234567890123456789012".to_vec(),
+            TotpAlgorithm::Sha256,
+            8,
+            30,
+        )
+        .unwrap();
+        account.initialize_replay_state(&path).unwrap();
+        // In-memory accept first: memory is ahead of disk.
+        let code = account.code_at(59).unwrap();
+        assert!(matches!(
+            account.verify(&code, 59, 1),
+            VerifyOutcome::Accepted { .. }
+        ));
+        // Persistent verify must merge (persist memory) and
+        // refuse the replay, not error the account unusable.
+        assert!(matches!(
+            account.verify_persistent(&path, &code, 59, 1).unwrap(),
+            VerifyOutcome::Replay { .. }
+        ));
+        let next = account.code_at(90).unwrap();
+        assert!(matches!(
+            account.verify_persistent(&path, &next, 90, 1).unwrap(),
+            VerifyOutcome::Accepted { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

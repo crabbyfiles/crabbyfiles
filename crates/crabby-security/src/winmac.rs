@@ -92,9 +92,11 @@ fn exact_state_line(text: &str, phrase: &str) -> bool {
 }
 
 fn truthy(v: Option<&str>) -> Option<bool> {
-    match v?.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
+    // Format-List emits exactly True/False; "1"/"yes"/"on" is
+    // not Defender output and must not verify a component.
+    match v?.trim() {
+        "True" => Some(true),
+        "False" => Some(false),
         _ => None,
     }
 }
@@ -294,9 +296,14 @@ fn defender_updated_epoch_days(raw: &str) -> Option<i64> {
     let token = raw.trim().split([' ', 'T']).next()?;
     let (y, m, d) = if token.contains('-') {
         let mut parts = token.split('-');
-        let y: i64 = parts.next()?.parse().ok()?;
-        let m: u32 = parts.next()?.parse().ok()?;
-        let d: u32 = parts.next()?.parse().ok()?;
+        let (ys, ms, ds) = (parts.next()?, parts.next()?, parts.next()?);
+        // Canonical ISO widths only: 2026-2-3 is not tool output.
+        if ys.len() != 4 || ms.len() != 2 || ds.len() != 2 {
+            return None;
+        }
+        let y: i64 = ys.parse().ok()?;
+        let m: u32 = ms.parse().ok()?;
+        let d: u32 = ds.parse().ok()?;
         if parts.next().is_some() {
             return None;
         }
@@ -613,6 +620,26 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
         };
         if field.is_some() {
             volume.conflict = true;
+            // A duplicate explicitly-bad value must not be
+            // downgraded to Unknown by keeping only the first:
+            // bad evidence wins the slot (conflict still bars
+            // Protected).
+            let v = value.trim();
+            let bad = [
+                "Fully Decrypted",
+                "Encryption in Progress",
+                "Decryption in Progress",
+                "Used Space Only Encrypted",
+                "Not Fully Encrypted",
+                "Protection Off",
+                "Protection Unknown",
+                "None",
+            ]
+            .iter()
+            .any(|b| v.eq_ignore_ascii_case(b));
+            if bad {
+                *field = Some(v.to_string());
+            }
         } else {
             *field = Some(value.trim().to_string());
         }
@@ -853,7 +880,16 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'"') {
                 i += 1;
             }
-            record(date_at(bytes, i));
+            // PowerShell 5.1 ConvertTo-Json emits DateTime as
+            // \/Date(<unix-ms>)\/; accept that exact shape too.
+            let rest = &line[i..];
+            let ms_epoch = rest
+                .strip_prefix("\\/date(")
+                .and_then(|r| r.split_once(')'))
+                .and_then(|(ms, _)| ms.parse::<i64>().ok())
+                .map(|ms| ms.div_euclid(1000))
+                .filter(|epoch| (946_684_800..4_102_444_800).contains(epoch));
+            record(date_at(bytes, i).or(ms_epoch));
             cursor = (i + 10).min(bytes.len()).max(key_at + 1);
             if cursor >= bytes.len() {
                 break;
@@ -1053,9 +1089,22 @@ pub fn check_from_fdesetup(text: &str) -> Check {
         "not yet encrypted",
         "encryption is incomplete",
         "encrypting",
+        "has not completed",
+        "not completed",
+        "not fully encrypted",
+        "encryption incomplete",
+        "will be enabled",
+        "pending",
     ]
     .iter()
     .any(|phrase| lower.contains(phrase));
+    // Any other non-empty line beside the exact state line is
+    // unrecognized evidence: it caps Protected at Unknown
+    // rather than being ignored by a denylist.
+    let extra_lines = lower.lines().any(|line| {
+        let line = line.trim().trim_end_matches('.').trim();
+        !line.is_empty() && line != "filevault is on" && line != "filevault is off"
+    });
     let on = exact_state_line(&lower, "filevault is on");
     let off = exact_state_line(&lower, "filevault is off");
     if on && off {
@@ -1077,6 +1126,16 @@ pub fn check_from_fdesetup(text: &str) -> Check {
             "FileVault is on but encryption is incomplete, deferred, paused, or still in progress, so the disk is not yet fully protected.",
             "fdesetup status: FileVault is On, encryption incomplete",
             Some("Keep the Mac plugged in and let FileVault finish, then re-check.".into()),
+        )
+    } else if on && extra_lines {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            Status::Unknown,
+            "FileVault reports On with additional unrecognized status lines, so full encryption is not verified.",
+            "fdesetup status",
+            Some("Check System Settings > Privacy & Security > FileVault.".into()),
         )
     } else if on {
         Check::new(
@@ -1128,13 +1187,15 @@ pub fn check_from_csrutil(text: &str) -> Check {
     let lower = bounded(text).to_ascii_lowercase();
     let enabled = exact_state_line(&lower, "system integrity protection status: enabled");
     let disabled = exact_state_line(&lower, "system integrity protection status: disabled");
-    let custom = exact_state_line(
+    let custom_enabled = exact_state_line(
         &lower,
         "system integrity protection status: enabled (custom configuration)",
-    ) || exact_state_line(
+    );
+    let custom_disabled = exact_state_line(
         &lower,
         "system integrity protection status: disabled (custom configuration)",
     );
+    let custom = custom_enabled || custom_disabled;
     // Per-feature lines under a custom configuration
     // ("Kext Signing: disabled") mean some protection is off
     // individually even beside an enabled headline.
@@ -1154,7 +1215,7 @@ pub fn check_from_csrutil(text: &str) -> Check {
             "csrutil status",
             None,
         )
-    } else if disabled && !custom {
+    } else if disabled || custom_disabled {
         Check::new(
             "sip",
             Category::Account,
@@ -1490,7 +1551,7 @@ pub(crate) fn probe_updates_windows() -> Check {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-HotFix | Select-Object HotFixID,InstalledOn | ConvertTo-Json",
+            "Get-HotFix | Select-Object HotFixID,@{n='InstalledOn';e={if ($_.InstalledOn) {$_.InstalledOn.ToString('yyyy-MM-dd')}}} | ConvertTo-Json",
         ],
     ) {
         Ok(text) => check_from_hotfix(&text, crate::now_unix()),
@@ -2281,5 +2342,57 @@ mod security4_tests {
         let text = text.replace("Banana", "XTS-AES 256");
         let c = check_from_bitlocker_status(&text);
         assert_eq!(c.status, Status::Protected, "{}", c.detail);
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn filevault_extra_lines_and_sip_custom_disabled() {
+        assert_ne!(
+            check_from_fdesetup("FileVault is On.\nEncryption has not completed.\n").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_fdesetup("FileVault is On.\n").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_csrutil(
+                "System Integrity Protection status: disabled (custom configuration)."
+            )
+            .status,
+            Status::AtRisk
+        );
+    }
+
+    #[test]
+    fn bitlocker_duplicate_bad_is_attention() {
+        let text = "Volume C:\nConversion Status: Fully Encrypted\nConversion Status: Fully Decrypted\nProtection Status: Protection On\nPercentage Encrypted: 100%\nEncryption Method: XTS-AES 256\n";
+        assert_eq!(check_from_bitlocker_status(text).status, Status::Attention);
+    }
+
+    #[test]
+    fn hotfix_powershell_date_shape() {
+        // 2026-12-14T00:00:00Z in unix milliseconds.
+        let text = r#"[{"HotFixID":"KB1","InstalledOn":"\/Date(1797206400000)\/"}]"#;
+        assert_eq!(latest_hotfix_epoch(text), Some(1_797_206_400));
+    }
+
+    #[test]
+    fn defender_noncanonical_boolean_not_protected() {
+        let good = "AMServiceEnabled : True\nAntivirusEnabled : True\nRealTimeProtectionEnabled : True\nBehaviorMonitorEnabled : True\nIoavProtectionEnabled : True\nNISEnabled : True\nAntispywareEnabled : True\nIsTamperProtected : True\nAntivirusSignatureAge : 1\nAntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM\nQuickScanAge : 3\n";
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        assert_eq!(
+            check_from_defender_status_at(good, now).status,
+            Status::Protected
+        );
+        let bad = good.replace("AntivirusEnabled : True", "AntivirusEnabled : 1");
+        assert_ne!(
+            check_from_defender_status_at(&bad, now).status,
+            Status::Protected
+        );
     }
 }

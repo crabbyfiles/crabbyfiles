@@ -169,7 +169,12 @@ fn wipe(s: &mut String) {
         }
     }
     s.clear();
-    let mut v = std::mem::take(s).into_bytes();
+    // Wipe spare capacity but retain the allocation, so the
+    // next typing session does not reallocate (leaving secret
+    // prefixes in freed blocks) from zero capacity.
+    // SAFETY: bytes are valid UTF-8 (empty after clear); we
+    // only overwrite spare capacity beyond the length.
+    let v = unsafe { s.as_mut_vec() };
     for slot in v.spare_capacity_mut() {
         // SAFETY: valid, uniquely borrowed memory.
         unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
@@ -187,8 +192,11 @@ fn backspace_wiping(s: &mut String) {
                 std::ptr::write_volatile(b, 0);
             }
         }
+        // Truncate, not pop: the zeroed bytes are individual
+        // NULs, so pop() would leave multibyte residue behind
+        // as live NUL characters in the secret.
+        s.truncate(start);
     }
-    s.pop();
 }
 
 impl TotpEntryForm {
@@ -196,8 +204,8 @@ impl TotpEntryForm {
         Self {
             mode,
             entry_id: String::new(),
-            password: String::new(),
-            code: String::new(),
+            password: String::with_capacity(MAX_PASSWORD_BYTES),
+            code: String::with_capacity(MAX_CODE_DIGITS),
             focus: TotpFormField::EntryId,
             message: None,
             secret_typed_unix: None,
@@ -693,5 +701,18 @@ mod security3_tests {
         form.clear_secrets();
         assert!(form.password_is_empty() && form.code_is_empty());
         assert_eq!(form.secret_typed_unix, None);
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn backspace_multibyte_leaves_nothing() {
+        let mut s = String::with_capacity(64);
+        s.push('é');
+        backspace_wiping(&mut s);
+        assert!(s.is_empty(), "{s:?}");
     }
 }

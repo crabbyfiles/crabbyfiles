@@ -1844,6 +1844,7 @@ impl UnlockedVault {
     /// Add an entry, assigning its id. Returns the id.
     pub fn add(&mut self, mut entry: VaultEntry, now_unix: u64) -> VaultResult<u64> {
         entry.validate()?;
+        validate_totp_identity(&entry)?;
         self.check_no_duplicate(&entry, None)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(VaultError::Validation("vault entry cap reached".into()));
@@ -1869,6 +1870,7 @@ impl UnlockedVault {
     }
     pub fn update(&mut self, entry: VaultEntry, now_unix: u64) -> VaultResult<()> {
         entry.validate()?;
+        validate_totp_identity(&entry)?;
         if !self.entries.iter().any(|e| e.id == entry.id) {
             return Err(VaultError::Validation(format!("no entry {}", entry.id)));
         }
@@ -2893,6 +2895,62 @@ fn uniform_below(rng: &mut dyn RandomSource, n: usize) -> VaultResult<usize> {
     Err(VaultError::NoRandomness)
 }
 
+/// An entry carrying a TOTP secret must have an identity
+/// enrollment can actually bind (issuer/account <= 256
+/// bytes); refusing at add/update beats sealing an entry
+/// that can never enroll. Existing vaults still unlock:
+/// this is not part of payload validation.
+fn validate_totp_identity(entry: &VaultEntry) -> VaultResult<()> {
+    if entry
+        .totp_secret_base32
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && (entry.title.len() > 256 || entry.username.len() > 256)
+    {
+        return Err(VaultError::Validation(
+            "title/username over 256 bytes cannot enroll TOTP; shorten the identity".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Exact entropy of the guarantee-one-per-class + shuffle
+/// distribution (the naive length*log2(alphabet) overstates
+/// it: length-10 all-class is ~63.7 bits, not 64.4).
+fn exact_generator_entropy(classes: &[Vec<u8>], length: usize) -> f64 {
+    let k = classes.len();
+    let alphabet: usize = classes.iter().map(|c| c.len()).sum();
+    if k == 0 || alphabet <= 1 || length < k {
+        return 0.0;
+    }
+    let fills = length - k;
+    // log2(L!/(L-k)!) + (L-k)log2(A) + sum log2(si) - E[sum log2(ni)]
+    let mut entropy = fills as f64 * (alphabet as f64).log2()
+        + (0..k).map(|i| ((length - i) as f64).log2()).sum::<f64>()
+        + classes.iter().map(|c| (c.len() as f64).log2()).sum::<f64>();
+    for class in classes {
+        // ni = 1 + Binomial(fills, si/A); E[log2 ni] by pmf walk.
+        let p = class.len() as f64 / alphabet as f64;
+        if p >= 1.0 {
+            // Single class: ni == length with certainty.
+            entropy -= (length as f64).log2();
+            continue;
+        }
+        let mut pmf = (1.0 - p).powi(fills as i32);
+        let mut expect = 0.0;
+        for m in 0..=fills {
+            if m > 0 {
+                expect += pmf * ((1 + m) as f64).log2();
+            }
+            if m < fills {
+                pmf *= (fills - m) as f64 / (m + 1) as f64 * p / (1.0 - p);
+            }
+        }
+        entropy -= expect;
+    }
+    entropy
+}
+
 /// Minimum entropy a generated password must carry. Below
 /// this (a short digits-only PIN is the usual shape) the
 /// generator refuses instead of emitting a credential that
@@ -2924,7 +2982,7 @@ pub fn generate_password(
         )));
     }
     let alphabet: Vec<u8> = classes.concat();
-    let entropy_bits = opts.length as f64 * (alphabet.len() as f64).log2();
+    let entropy_bits = exact_generator_entropy(&classes, opts.length);
     if entropy_bits < MIN_GENERATED_ENTROPY_BITS {
         return Err(VaultError::Validation(format!(
             "generated password would have only ~{entropy_bits:.0} bits of entropy; \
@@ -2966,9 +3024,8 @@ pub fn generate_password(
     })
 }
 
-/// Approximate entropy of a generated password:
-/// `length * log2(alphabet size)`. Slightly optimistic because of
-/// the per-class guarantee; labeled approximate wherever shown.
+/// Exact entropy of a generated password under the
+/// guarantee-one-per-class + shuffle distribution.
 pub fn generator_entropy_bits(opts: &GeneratorOptions) -> f64 {
     let cls = classes(opts);
     let alphabet_len: usize = cls.iter().map(|c| c.len()).sum();
@@ -2978,7 +3035,7 @@ pub fn generator_entropy_bits(opts: &GeneratorOptions) -> f64 {
     if alphabet_len <= 1 || opts.length > 256 || opts.length < cls.len().max(8) {
         return 0.0;
     }
-    let entropy_bits = opts.length as f64 * (alphabet_len as f64).log2();
+    let entropy_bits = exact_generator_entropy(&cls, opts.length);
     if entropy_bits < MIN_GENERATED_ENTROPY_BITS {
         return 0.0;
     }
@@ -3249,6 +3306,16 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
             suggestions: vec!["Use varied characters or a longer passphrase."],
         };
     }
+    // A run of 4+ identical characters caps the score at
+    // weak however long/class-rich the rest is
+    // ("aaaaaaaaaaA1!" is not Fair).
+    if chars
+        .windows(4)
+        .any(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
+    {
+        points = points.min(1);
+        suggestions.push("Avoid long runs of the same character.");
+    }
     if repeated || sequential {
         points -= 1;
         suggestions.push("Avoid repeated or sequential characters (aaa, abcd).");
@@ -3306,7 +3373,7 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
     // `fields`/`cur`, so every refusal wipes both before
     // dropping them instead of leaving the secret in freed heap.
     let mut fields = Vec::new();
-    let mut cur = String::with_capacity(line.len());
+    let mut cur = String::with_capacity(line.len().min(MAX_FIELD_LEN + 1));
     let mut chars = line.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
@@ -3333,7 +3400,7 @@ fn split_csv_line(line: &str) -> Option<Vec<String>> {
             ',' if !in_quotes => {
                 fields.push(std::mem::replace(
                     &mut cur,
-                    String::with_capacity(line.len()),
+                    String::with_capacity(line.len().min(MAX_FIELD_LEN + 1)),
                 ));
                 field_started = false;
                 quoted_closed = false;
@@ -3570,11 +3637,12 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             report.skipped_rows += 1;
             continue;
         }
-        // A second row for the same title+username+url is an
+        // A second row for the same title+username (the vault
+        // duplicate identity) is an
         // ambiguous twin (which password is current?); skip
         // and count it instead of importing both silently.
         let mut identity_src = Vec::new();
-        for part in [&entry.title, &entry.username, &entry.url] {
+        for part in [&entry.title, &entry.username] {
             let mut lowered = part.to_lowercase();
             identity_src.extend_from_slice(lowered.as_bytes());
             wipe_string(&mut lowered);
@@ -4980,8 +5048,15 @@ mod tests {
             ..GeneratorOptions::default()
         };
         assert_eq!(generator_entropy_bits(&short_all), 0.0);
-        let ok = GeneratorOptions {
+        // Exact entropy: length-10 all-class is ~63.7 bits,
+        // under the floor despite the naive 64.4 estimate.
+        let ten = GeneratorOptions {
             length: 10,
+            ..GeneratorOptions::default()
+        };
+        assert_eq!(generator_entropy_bits(&ten), 0.0);
+        let ok = GeneratorOptions {
+            length: 11,
             ..GeneratorOptions::default()
         };
         assert!(generator_entropy_bits(&ok) >= MIN_GENERATED_ENTROPY_BITS);
@@ -5339,5 +5414,38 @@ mod security3_tests {
         assert!(deserialize_entries(&bytes).is_ok());
         assert!(deserialize_entries(&bytes[..bytes.len() - 1]).is_err());
         assert!(deserialize_entries(&bytes[..bytes.len() / 2]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn strength_run_cap_and_csv_identity_and_capacity() {
+        for pw in ["aaaaaaaaaaA1!", "1111111111aA!", "ZZZZZZZZZZa1!"] {
+            assert!(estimate_strength(pw).score <= 1, "{pw}");
+        }
+        let report = import_csv(
+            "name,username,password,url\nBank,user,pw1,https://a.example\nBank,user,pw2,https://b.example\n",
+            1000,
+        )
+        .unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.skipped_rows, 1);
+        let long = format!("{},{}", ",".repeat(64), "x".repeat(200_000));
+        if let Some(fields) = split_csv_line(&long) {
+            assert!(fields.iter().all(|f| f.capacity() <= MAX_FIELD_LEN + 1));
+        }
+    }
+
+    #[test]
+    fn totp_identity_length_refused_on_add() {
+        let mut vault =
+            UnlockedVault::create(b"correct horse battery staple 42!", &mut OsRandom, 1000)
+                .unwrap();
+        let mut entry = VaultEntry::new_login(&"x".repeat(257), "user", "pw", 1000);
+        entry.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        assert!(vault.add(entry, 1000).is_err());
     }
 }

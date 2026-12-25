@@ -52,22 +52,30 @@ impl Locale {
     }
 
     pub fn from_env() -> Locale {
-        for var in ["CRABBY_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        // App override: an unknown tag must not block fallback
+        // to the system locale vars.
+        if let Ok(value) = std::env::var("CRABBY_LOCALE") {
+            let value = value.trim();
+            let primary = value
+                .split(['-', '_', '.', '@'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(primary.as_str(), "en" | "es" | "fr" | "de") {
+                return Locale::from_tag(value);
+            }
+        }
+        // POSIX precedence: the first non-empty of
+        // LC_ALL/LC_MESSAGES/LANG decides. C/POSIX (and any
+        // unsupported language) at that level means English —
+        // it must not fall through to a lower-precedence var.
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(var) {
                 let value = value.trim();
                 if value.is_empty() {
                     continue;
                 }
-                // An unknown tag in an override var must not
-                // block fallback to the system locale vars.
-                let primary = value
-                    .split(['-', '_', '.', '@'])
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if matches!(primary.as_str(), "en" | "es" | "fr" | "de") {
-                    return Locale::from_tag(value);
-                }
+                return Locale::from_tag(value);
             }
         }
         Locale::En

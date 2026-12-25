@@ -647,12 +647,17 @@ fn unlock_entry(
         .filter(|s| !s.trim().is_empty())
     {
         let normalize = |s: &str| {
-            s.trim()
-                .trim_end_matches('=')
-                .chars()
-                .filter(|c| !matches!(c, ' ' | '-' | '\t'))
-                .map(|c| c.to_ascii_uppercase())
-                .collect::<String>()
+            // Reserved once: collect() would reallocate,
+            // leaving secret prefixes in freed heap.
+            let mut out = String::with_capacity(s.len());
+            out.extend(
+                s.trim()
+                    .trim_end_matches('=')
+                    .chars()
+                    .filter(|c| !matches!(c, ' ' | '-' | '\t'))
+                    .map(|c| c.to_ascii_uppercase()),
+            );
+            out
         };
         let mut mine = normalize(secret);
         let duplicate = unlocked.entries().iter().any(|other| {

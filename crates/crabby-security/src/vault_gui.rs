@@ -453,7 +453,12 @@ fn wipe(s: &mut String) {
         }
     }
     s.clear();
-    let mut v = std::mem::take(s).into_bytes();
+    // Wipe spare capacity but retain the allocation, so the
+    // next typing session does not reallocate (leaving secret
+    // prefixes in freed blocks) from zero capacity.
+    // SAFETY: bytes are valid UTF-8 (empty after clear); we
+    // only overwrite spare capacity beyond the length.
+    let v = unsafe { s.as_mut_vec() };
     for slot in v.spare_capacity_mut() {
         // SAFETY: valid, uniquely borrowed memory.
         unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
@@ -485,8 +490,11 @@ fn backspace_wiping(s: &mut String) {
                 std::ptr::write_volatile(b, 0);
             }
         }
+        // Truncate, not pop: the zeroed bytes are individual
+        // NULs, so pop() would leave multibyte residue behind
+        // as live NUL characters in the secret.
+        s.truncate(start);
     }
-    s.pop();
 }
 
 fn masked(s: &str) -> String {
@@ -589,11 +597,11 @@ impl VaultForm {
         Self {
             mode,
             focus: VaultFormField::Password,
-            password: String::new(),
-            confirm: String::new(),
+            password: String::with_capacity(MAX_PASSWORD_BYTES),
+            confirm: String::with_capacity(MAX_PASSWORD_BYTES),
             title: String::new(),
             username: String::new(),
-            secret: String::new(),
+            secret: String::with_capacity(MAX_SECRET_BYTES),
             unlocked: None,
             vault_lock: None,
             unlocked_dir: None,
@@ -2952,5 +2960,25 @@ mod security3_tests {
         assert_eq!(fresh.lock(), VaultFormMessage::Locked);
         assert_eq!(fresh.mode(), VaultFormMode::Create);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn backspace_multibyte_leaves_nothing() {
+        let mut s = String::with_capacity(64);
+        s.push('é');
+        backspace_wiping(&mut s);
+        assert!(s.is_empty(), "{s:?}");
+        s.push('🔐');
+        backspace_wiping(&mut s);
+        assert!(s.is_empty(), "{s:?}");
+        // Wipe retains allocation for the next session.
+        let cap = s.capacity();
+        wipe(&mut s);
+        assert_eq!(s.capacity(), cap);
     }
 }
