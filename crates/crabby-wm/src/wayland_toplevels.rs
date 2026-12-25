@@ -162,6 +162,7 @@ impl ToplevelSnapshot {
         let mut active: Vec<String> = self
             .toplevels
             .iter()
+            .take(MAX_TOPLEVELS)
             .filter(|t| t.activated)
             .take(8)
             .map(|t| {
@@ -172,7 +173,12 @@ impl ToplevelSnapshot {
                 }
             })
             .collect();
-        let activated = self.toplevels.iter().filter(|t| t.activated).count();
+        let activated = self
+            .toplevels
+            .iter()
+            .take(MAX_TOPLEVELS)
+            .filter(|t| t.activated)
+            .count();
         if activated > active.len() {
             active.push(format!("+{} more", activated - active.len()));
         }
@@ -434,7 +440,12 @@ fn valid_server_handle(handle: u32) -> bool {
 /// and bounded; a forged snapshot must not smuggle control/
 /// bidi payload into descriptions/logs or selector matching.
 fn clean_snapshot_text(text: &str, max: usize) -> bool {
-    text.chars().count() <= max && sanitize_display_text(text, max) == text
+    // Byte cap first (a char is at most 4 bytes), then a
+    // bounded char count: never walk a forged megabyte
+    // string to learn it is over the cap.
+    text.len() <= max.saturating_mul(4)
+        && text.chars().take(max.saturating_add(1)).count() <= max
+        && sanitize_display_text(text, max) == text
 }
 
 fn valid_client_object(id: u32) -> bool {
@@ -471,6 +482,11 @@ pub fn plan_control(
     snap: &ToplevelSnapshot,
 ) -> Result<PlannedWaylandRequest, String> {
     check_control_gate(req, gate, confirmed)?;
+    // Forged-snapshot caps first, before any per-element
+    // work: an oversized list is refused by length alone.
+    if snap.toplevels.len() > MAX_TOPLEVELS || snap.outputs.len() > MAX_OUTPUTS {
+        return Err("snapshot exceeds toplevel/output caps".into());
+    }
     // A snapshot is plain data: never aim a toplevel opcode at
     // a forged handle (wl_display, a bound object, ...), and
     // never resolve an ambiguous duplicate-handle snapshot.
@@ -486,15 +502,15 @@ pub fn plan_control(
             if !clean_snapshot_text(&top.app_id, 128) || !clean_snapshot_text(&top.title, 256) {
                 return Err("snapshot contains an unclean app_id/title".into());
             }
+            if top.outputs.len() > MAX_OUTPUTS {
+                return Err("snapshot toplevel exceeds the output cap".into());
+            }
             let mut outs = std::collections::BTreeSet::new();
             for output in &top.outputs {
                 if !valid_client_object(*output) || !outs.insert(*output) {
                     return Err("snapshot contains an invalid/duplicate output reference".into());
                 }
             }
-        }
-        if snap.toplevels.len() > MAX_TOPLEVELS || snap.outputs.len() > MAX_OUTPUTS {
-            return Err("snapshot exceeds toplevel/output caps".into());
         }
         if let Some(seat) = snap.seat {
             if !valid_client_object(seat) {
@@ -822,17 +838,20 @@ pub fn plan_workspace(
             return Err("snapshot exceeds workspace/group caps".into());
         }
         let mut seen = std::collections::BTreeSet::new();
+        let mut workspace_handles = std::collections::BTreeSet::new();
         for ws in &snap.workspaces {
             if !valid_server_handle(ws.handle) || !seen.insert(ws.handle) {
                 return Err("snapshot contains an invalid or duplicate workspace handle".into());
             }
-            if !clean_snapshot_text(&ws.name, 128)
+            workspace_handles.insert(ws.handle);
+            // Length caps before any string scan.
+            if ws.coordinates.len() > MAX_COORDINATES
+                || ws.capabilities.as_ref().is_some_and(|caps| caps.len() > 8)
+                || !clean_snapshot_text(&ws.name, 128)
                 || ws
                     .id
                     .as_deref()
                     .is_some_and(|id| id.is_empty() || !clean_snapshot_text(id, 128))
-                || ws.coordinates.len() > MAX_COORDINATES
-                || ws.capabilities.as_ref().is_some_and(|caps| caps.len() > 8)
             {
                 return Err("snapshot contains an unclean/oversized workspace".into());
             }
@@ -841,11 +860,23 @@ pub fn plan_workspace(
             if !valid_server_handle(group.handle) || !seen.insert(group.handle) {
                 return Err("snapshot contains an invalid or duplicate group handle".into());
             }
+            // Reference-list caps before walking them, and
+            // set lookup instead of a workspace scan per ref
+            // (quadratic on a forged snapshot).
+            if group.workspaces.len() > MAX_WORKSPACES
+                || group.outputs.len() > MAX_OUTPUTS
+                || group
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.len() > 8)
+            {
+                return Err("snapshot group exceeds workspace/output/capability caps".into());
+            }
             // Group references must name snapshot workspaces /
             // valid bound outputs, without duplicates.
             let mut refs = std::collections::BTreeSet::new();
             for ws in &group.workspaces {
-                if !snap.workspaces.iter().any(|w| w.handle == *ws) || !refs.insert(*ws) {
+                if !workspace_handles.contains(ws) || !refs.insert(*ws) {
                     return Err("snapshot group references an unknown workspace".into());
                 }
             }
@@ -854,13 +885,6 @@ pub fn plan_workspace(
                 if !valid_client_object(*output) || !outs.insert(*output) {
                     return Err("snapshot group has an invalid output reference".into());
                 }
-            }
-            if group
-                .capabilities
-                .as_ref()
-                .is_some_and(|caps| caps.len() > 8)
-            {
-                return Err("snapshot group capabilities are oversized".into());
             }
         }
         // A workspace in two groups is ambiguous state.
@@ -2181,17 +2205,26 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
     // Bound the snapshot like plan_control does: a forged
     // oversized list must not make sync quadratic/unbounded.
     let toplevels = &snap.toplevels[..snap.toplevels.len().min(MAX_TOPLEVELS)];
-    let display_title = |top: &WaylandToplevel| -> String {
-        if top.title.is_empty() {
-            if top.app_id.is_empty() {
-                "(untitled)".to_string()
+    // Cap + sanitise app_id/title clones once, up front:
+    // a forged snapshot's megabyte strings are never
+    // cloned or hashed whole, and matching against model
+    // windows (whose app/title are stored sanitised and
+    // capped) compares like with like.
+    let capped: Vec<(String, String)> = toplevels
+        .iter()
+        .map(|top| {
+            let app = sanitize_display_text(&top.app_id, 128);
+            let title = sanitize_display_text(&top.title, 256);
+            let title = if !title.is_empty() {
+                title
+            } else if !app.is_empty() {
+                app.clone()
             } else {
-                top.app_id.clone()
-            }
-        } else {
-            top.title.clone()
-        }
-    };
+                "(untitled)".to_string()
+            };
+            (app, title)
+        })
+        .collect();
     // Previous assignments keyed by (app, title), kept only
     // where the key is unique among previous windows AND
     // unique among snapshot toplevels: with twins on
@@ -2207,13 +2240,12 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
                 .or_default() += 1;
         }
     }
-    let snapshot_titles: Vec<String> = toplevels.iter().map(&display_title).collect();
     let mut snapshot_counts: std::collections::HashMap<(&str, &str), usize> =
         std::collections::HashMap::new();
-    for (top, title) in toplevels.iter().zip(&snapshot_titles) {
-        if !top.app_id.is_empty() {
+    for (app, title) in &capped {
+        if !app.is_empty() {
             *snapshot_counts
-                .entry((top.app_id.as_str(), title.as_str()))
+                .entry((app.as_str(), title.as_str()))
                 .or_default() += 1;
         }
     }
@@ -2246,23 +2278,22 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         let _ = wm.close_window(id);
     }
     let mut seen_handles = std::collections::BTreeSet::new();
-    for (top, title) in toplevels
+    for (top, (app, title)) in toplevels
         .iter()
-        .zip(&snapshot_titles)
+        .zip(&capped)
         .filter(|(t, _)| seen_handles.insert(t.handle))
     {
-        let title = title.clone();
-        let (workspace, mon) = if top.app_id.is_empty() {
+        let (workspace, mon) = if app.is_empty() {
             (current_ws, monitor)
         } else {
             previous
-                .remove(&(top.app_id.clone(), title.clone()))
+                .remove(&(app.clone(), title.clone()))
                 .unwrap_or((current_ws, monitor))
         };
         wm.upsert_external_window(ExternalWindow {
             id: u64::from(top.handle),
-            title,
-            app: top.app_id.clone(),
+            title: title.clone(),
+            app: app.clone(),
             workspace,
             monitor: mon,
             rect: None,
@@ -2357,26 +2388,33 @@ pub fn sync_workspaces_into(wm: &mut Wm, snap: &WorkspaceSnapshot) {
     if snap.workspaces.is_empty() {
         return; // an empty readout creates/renames nothing
     }
-    let want = snap.workspaces.len().clamp(1, crate::model::MAX_WORKSPACES);
+    // Cap every scan at the model workspace cap before
+    // walking a forged snapshot: names/active flags past
+    // it name workspaces that cannot exist in the model.
+    let workspaces = &snap.workspaces[..snap.workspaces.len().min(crate::model::MAX_WORKSPACES)];
+    let want = workspaces.len().clamp(1, crate::model::MAX_WORKSPACES);
     while wm.workspaces.len() < want {
         let n = wm.workspaces.len() + 1;
         if wm.create_workspace(&n.to_string()).is_err() {
             break;
         }
     }
-    for (i, ws) in snap.workspaces.iter().enumerate() {
+    for (i, ws) in workspaces.iter().enumerate() {
         if let Some(model_ws) = wm.workspaces.get(i) {
             let id = model_ws.id;
-            if !ws.name.trim().is_empty() {
-                let _ = wm.rename_workspace(id, &ws.name);
+            // Cap the name clone before the trim scan.
+            let name: String = ws.name.chars().take(256).collect();
+            if !name.trim().is_empty() {
+                let _ = wm.rename_workspace(id, &name);
             }
         }
     }
-    if let Some(active) = snap.workspaces.iter().position(|w| w.active && !w.hidden) {
+    if let Some(active) = workspaces.iter().position(|w| w.active && !w.hidden) {
         // An active index past the model cap names a workspace
         // that cannot exist here; aliasing it to the last one
         // switches to a workspace the compositor did not show
-        // (proof21). Only an in-cap active index switches.
+        // (proof21). Only an in-cap active index switches;
+        // the capped slice above already excludes past-cap.
         if active >= wm.workspaces.len() {
             return;
         }
@@ -2486,9 +2524,12 @@ impl WaylandWm {
     /// whether any change committed; a quiet timeout is
     /// `Ok(false)`, a disconnect/protocol error is `Err`.
     pub fn poll(&mut self, timeout: Duration) -> Result<bool, String> {
-        let deadline = Instant::now()
-            .checked_add(timeout.min(Duration::from_secs(3600)))
-            .ok_or("Wayland timeout is implausibly large")?;
+        let deadline = match Instant::now().checked_add(timeout.min(Duration::from_secs(3600))) {
+            Some(deadline) => deadline,
+            None => {
+                return self.fail("Wayland timeout is implausibly large".into());
+            }
+        };
         let mut changed = false;
         let mut messages = 0usize;
         loop {
@@ -2509,9 +2550,53 @@ impl WaylandWm {
             if messages >= MAX_MESSAGES_PER_POLL {
                 return Ok(changed);
             }
-            if changed && !self.has_buffered_message()? {
-                return Ok(true);
+            if changed {
+                // A malformed buffered header is a protocol
+                // error: poison, never serve the stale
+                // snapshot the change just produced.
+                match self.has_buffered_message() {
+                    Ok(false) => return Ok(true),
+                    Ok(true) => {}
+                    Err(err) => return self.fail(err),
+                }
             }
+        }
+    }
+
+    /// Poison the tracker and return the error: after a
+    /// transport/protocol failure the committed snapshot
+    /// is stale and must not keep being served as live.
+    /// (Gate/selector validation errors in `control` /
+    /// `workspace_control` do not poison: nothing was sent
+    /// and the readout is still the compositor's state.)
+    fn fail<T>(&mut self, err: String) -> Result<T, String> {
+        self.tracker.kill(err.clone());
+        Err(err)
+    }
+
+    /// Fold in every complete message already buffered
+    /// (leftovers of a previous read chunk) before
+    /// planning, so a queued close/state change is not
+    /// planned against. Events still in the socket buffer
+    /// are not read here — there is no nonblocking read
+    /// in this client; `poll` remains the way to wait.
+    fn drain_buffered(&mut self) -> Result<(), String> {
+        let mut messages = 0usize;
+        loop {
+            let next = match self.buffered_message() {
+                Ok(next) => next,
+                Err(err) => return self.fail(err),
+            };
+            let Some((id, opcode, body)) = next else {
+                return Ok(());
+            };
+            messages += 1;
+            if messages > MAX_MESSAGES_PER_POLL {
+                return self
+                    .fail("compositor flooded the connection with queued events; refusing".into());
+            }
+            // feed() poisons on error itself.
+            self.tracker.feed(id, opcode, &body)?;
         }
     }
 
@@ -2525,9 +2610,12 @@ impl WaylandWm {
         gate: &WaylandGate,
         confirmed: bool,
     ) -> Result<String, String> {
+        self.drain_buffered()?;
         let snap = self.toplevels()?;
         let planned = plan_control(req, gate, confirmed, &snap)?;
-        self.send(planned.handle, planned.opcode, &planned.body())?;
+        if let Err(err) = self.send(planned.handle, planned.opcode, &planned.body()) {
+            return self.fail(err);
+        }
         self.roundtrip()?;
         Ok(planned.description)
     }
@@ -2541,15 +2629,22 @@ impl WaylandWm {
         gate: &WaylandGate,
         confirmed: bool,
     ) -> Result<String, String> {
+        self.drain_buffered()?;
         let snap = self.workspaces()?;
         let planned = plan_workspace(req, gate, confirmed, &snap)?;
-        let manager = self
-            .tracker
-            .workspace_manager_id
-            .ok_or("no ext-workspace manager bound")?;
-        self.send(planned.handle, planned.opcode, &planned.body())?;
+        let manager = match self.tracker.workspace_manager_id {
+            Some(manager) => manager,
+            // Snapshot succeeded but no manager is bound:
+            // inconsistent state, not a validation refusal.
+            None => return self.fail("no ext-workspace manager bound".into()),
+        };
+        if let Err(err) = self.send(planned.handle, planned.opcode, &planned.body()) {
+            return self.fail(err);
+        }
         // ext_workspace_manager_v1.commit = opcode 0.
-        self.send(manager, 0, &[])?;
+        if let Err(err) = self.send(manager, 0, &[]) {
+            return self.fail(err);
+        }
         self.roundtrip()?;
         Ok(planned.description)
     }
@@ -2560,28 +2655,44 @@ impl WaylandWm {
         if self.next_roundtrip_id >= SERVER_ID_MIN {
             self.next_roundtrip_id = ROUNDTRIP_ID_MIN;
         }
-        self.send(ID_DISPLAY, 0, &sync_id.to_ne_bytes())?;
-        let deadline = Instant::now()
-            .checked_add(self.timeout.min(Duration::from_secs(3600)))
-            .ok_or("Wayland timeout is implausibly large")?;
+        if let Err(err) = self.send(ID_DISPLAY, 0, &sync_id.to_ne_bytes()) {
+            return self.fail(err);
+        }
+        let deadline = match Instant::now().checked_add(self.timeout.min(Duration::from_secs(3600)))
+        {
+            Some(deadline) => deadline,
+            None => {
+                return self.fail("Wayland timeout is implausibly large".into());
+            }
+        };
         let mut messages = 0usize;
         loop {
             let next = match self.next_message(deadline) {
                 Ok(next) => next,
-                Err(err) => {
-                    self.tracker.kill(err.clone());
-                    return Err(err);
+                Err(err) => return self.fail(err),
+            };
+            let (id, opcode, body) = match next {
+                Some(message) => message,
+                // Timeout: the request may or may not have
+                // landed; the snapshot is stale either way.
+                None => {
+                    return self.fail(
+                        "timed out waiting for the compositor to acknowledge the request".into(),
+                    );
                 }
             };
-            let (id, opcode, body) =
-                next.ok_or("timed out waiting for the compositor to acknowledge the request")?;
             messages += 1;
             if messages > MAX_MESSAGES_PER_PHASE {
-                return Err("compositor flooded the connection after a request; refusing".into());
+                return self
+                    .fail("compositor flooded the connection after a request; refusing".into());
             }
             if id == sync_id && opcode == 0 {
+                if body.len() != 4 {
+                    return self.fail("malformed wl_callback.done in roundtrip".into());
+                }
                 return Ok(());
             }
+            // feed() poisons on error itself.
             self.tracker.feed(id, opcode, &body)?;
         }
     }
@@ -3274,10 +3385,10 @@ mod tests {
                 let (_, _, sync_body) = read_msg(&mut stream, &mut buf);
                 let sync_id = u32::from_ne_bytes(sync_body[0..4].try_into().unwrap());
                 for (name, interface, version) in [
-                    (7, TOPLEVEL_MANAGER_INTERFACE, 3),
-                    (2, SEAT_INTERFACE, 7),
-                    (3, OUTPUT_INTERFACE, 4),
-                    (9, WORKSPACE_MANAGER_INTERFACE, 1),
+                    (7u32, TOPLEVEL_MANAGER_INTERFACE, 3u32),
+                    (2u32, SEAT_INTERFACE, 7u32),
+                    (3u32, OUTPUT_INTERFACE, 4u32),
+                    (9u32, WORKSPACE_MANAGER_INTERFACE, 1u32),
                 ] {
                     write_msg(
                         &mut stream,
@@ -4309,5 +4420,235 @@ mod wm3_tests {
         let mut wm = Wm::new();
         sync_into(&mut wm, &snap);
         assert_eq!(wm.focused, None);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    const H1: u32 = SERVER_ID_MIN + 10;
+
+    fn top(handle: u32) -> WaylandToplevel {
+        WaylandToplevel {
+            handle,
+            app_id: "org.example.App".into(),
+            title: "App".into(),
+            maximized: false,
+            minimized: false,
+            activated: false,
+            fullscreen: false,
+            outputs: vec![],
+        }
+    }
+
+    #[test]
+    fn plan_caps_checked_before_per_element_work() {
+        // Oversized list of invalid handles: the cap error
+        // wins, proving length is checked before elements.
+        let snap = ToplevelSnapshot {
+            toplevels: (0..=MAX_TOPLEVELS).map(|_| top(1)).collect(),
+            outputs: vec![],
+            seat: Some(5),
+        };
+        let gate = WaylandGate::parse("focus").unwrap();
+        let err = plan_control(
+            &WaylandControlRequest::Activate(ToplevelSelector::Index(0)),
+            &gate,
+            false,
+            &snap,
+        )
+        .unwrap_err();
+        assert!(err.contains("caps"), "{err}");
+        // Oversized group reference list likewise.
+        let ws = WaylandWorkspace {
+            handle: SERVER_ID_MIN + 21,
+            id: None,
+            name: "Code".into(),
+            coordinates: vec![],
+            active: true,
+            urgent: false,
+            hidden: false,
+            capabilities: None,
+            group: None,
+        };
+        let snap = WorkspaceSnapshot {
+            groups: vec![WaylandWorkspaceGroup {
+                handle: SERVER_ID_MIN + 20,
+                capabilities: None,
+                outputs: vec![],
+                workspaces: vec![SERVER_ID_MIN + 99; MAX_WORKSPACES + 1],
+            }],
+            workspaces: vec![ws],
+        };
+        let gate = WaylandGate::parse("workspace").unwrap();
+        let err = plan_workspace(
+            &WaylandWorkspaceRequest::Activate(WorkspaceSelector::Index(0)),
+            &gate,
+            false,
+            &snap,
+        )
+        .unwrap_err();
+        assert!(err.contains("caps"), "{err}");
+    }
+
+    #[test]
+    fn sync_caps_title_app_clones_and_workspace_scan() {
+        let mut t = top(H1);
+        t.title = "T".repeat(100_000);
+        t.app_id = "A".repeat(100_000);
+        let snap = ToplevelSnapshot {
+            toplevels: vec![t],
+            outputs: vec![],
+            seat: None,
+        };
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &snap);
+        let imported = wm.window(u64::from(H1)).unwrap();
+        assert!(imported.title.chars().count() <= 257);
+        assert!(imported.app.chars().count() <= 129);
+
+        // Flooded workspace snapshot: only the model cap is
+        // walked; an active flag past it switches nothing.
+        let workspaces: Vec<WaylandWorkspace> = (0..5000)
+            .map(|i| WaylandWorkspace {
+                handle: SERVER_ID_MIN + 100 + i as u32,
+                id: None,
+                name: format!("Ws{i}"),
+                coordinates: vec![],
+                active: i == 4999,
+                urgent: false,
+                hidden: false,
+                capabilities: None,
+                group: None,
+            })
+            .collect();
+        let snap = WorkspaceSnapshot {
+            groups: vec![],
+            workspaces,
+        };
+        let mut wm = Wm::new();
+        let before = wm.primary_monitor().unwrap().workspace;
+        sync_workspaces_into(&mut wm, &snap);
+        assert!(wm.workspaces.len() <= crate::model::MAX_WORKSPACES);
+        assert_eq!(wm.primary_monitor().unwrap().workspace, before);
+    }
+
+    #[cfg(unix)]
+    fn live() -> WaylandTracker {
+        let mut t = WaylandTracker::new();
+        for (name, interface, version) in [
+            (7u32, TOPLEVEL_MANAGER_INTERFACE, 3u32),
+            (2u32, SEAT_INTERFACE, 7u32),
+            (3u32, OUTPUT_INTERFACE, 4u32),
+            (9u32, WORKSPACE_MANAGER_INTERFACE, 1u32),
+        ] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&name.to_ne_bytes());
+            push_string(&mut body, interface);
+            body.extend_from_slice(&version.to_ne_bytes());
+            t.feed(ID_REGISTRY, 0, &body).unwrap();
+        }
+        t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).unwrap();
+        t.feed(4, 0, &H1.to_ne_bytes()).unwrap();
+        let mut body = Vec::new();
+        push_string(&mut body, "org.example.App");
+        t.feed(H1, 1, &body).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_ne_bytes());
+        body.extend_from_slice(&STATE_ACTIVATED.to_ne_bytes());
+        t.feed(H1, 4, &body).unwrap();
+        t.feed(H1, 5, &[]).unwrap();
+        t.feed(ID_SYNC2, 0, &0u32.to_ne_bytes()).unwrap();
+        assert_eq!(t.toplevel_snapshot().unwrap().toplevels.len(), 1);
+        t
+    }
+
+    #[cfg(unix)]
+    fn wire(id: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let size = 8 + body.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_ne_bytes());
+        out.extend_from_slice(&(((size as u32) << 16) | opcode as u32).to_ne_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[cfg(unix)]
+    fn conn(stream: UnixStream, buf: Vec<u8>, timeout: Duration) -> WaylandWm {
+        WaylandWm {
+            stream,
+            buf,
+            tracker: live(),
+            timeout,
+            next_roundtrip_id: ROUNDTRIP_ID_MIN,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_malformed_buffered_header_poisons_snapshot() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut title = Vec::new();
+        push_string(&mut title, "New title");
+        let mut buf = wire(H1, 0, &title);
+        buf.extend(wire(H1, 5, &[])); // done -> Updated
+        buf.extend_from_slice(&H1.to_ne_bytes());
+        buf.extend_from_slice(&(4u32 << 16).to_ne_bytes()); // implausible size
+        let mut conn = conn(stream, buf, Duration::from_secs(1));
+        assert!(conn.poll(Duration::from_secs(1)).is_err());
+        assert!(conn.toplevels().is_err(), "stale snapshot still served");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_drains_queued_close_before_planning() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        // Queued toplevel-closed (opcode 6) already buffered:
+        // planning must see the empty list, not activate a
+        // dead handle.
+        let buf = wire(H1, 6, &[]);
+        let mut conn = conn(stream, buf, Duration::from_millis(100));
+        let gate = WaylandGate::parse("focus").unwrap();
+        let err = conn
+            .control(
+                &WaylandControlRequest::Activate(ToplevelSelector::Index(0)),
+                &gate,
+                false,
+            )
+            .unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        // Validation refusal does not poison the readout.
+        assert_eq!(conn.toplevels().unwrap().toplevels.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_roundtrip_timeout_and_disconnect_poison() {
+        // Silent peer: roundtrip timeout poisons.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut conn = conn(stream, Vec::new(), Duration::from_millis(50));
+        let gate = WaylandGate::parse("focus").unwrap();
+        assert!(conn
+            .control(
+                &WaylandControlRequest::Activate(ToplevelSelector::Index(0)),
+                &gate,
+                false,
+            )
+            .is_err());
+        assert!(conn.toplevels().is_err(), "stale snapshot still served");
+
+        // Dropped peer: send/roundtrip failure poisons.
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let mut conn = self::conn(stream, Vec::new(), Duration::from_millis(500));
+        assert!(conn
+            .control(
+                &WaylandControlRequest::Activate(ToplevelSelector::Index(0)),
+                &gate,
+                false,
+            )
+            .is_err());
+        assert!(conn.toplevels().is_err(), "stale snapshot still served");
     }
 }

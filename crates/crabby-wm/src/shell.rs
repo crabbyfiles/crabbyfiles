@@ -642,9 +642,62 @@ fn duplicate_count(ids: &[u64]) -> usize {
     // Hash set: forged/restored models can carry tens of
     // thousands of ids, and a linear scan per id made the
     // health check quadratic on exactly the hostile state
-    // it exists to inspect.
+    // it exists to inspect. The scan itself is capped and
+    // the set is never pre-sized from an uncapped length.
+    let ids = &ids[..ids.len().min(MAX_SHELL_SCAN)];
     let mut seen = std::collections::HashSet::with_capacity(ids.len());
     ids.iter().filter(|id| !seen.insert(**id)).count()
+}
+
+/// Emit a count that is a true lower bound over the scanned
+/// prefix (duplicates, bad geometry, ...): a positive count
+/// is real even when the model was truncated, so it is
+/// reported and marked partial.
+fn partial_count_diag(
+    out: &mut Vec<Diagnostic>,
+    severity: DiagnosticSeverity,
+    code: &'static str,
+    count: usize,
+    partial: bool,
+    message: String,
+) {
+    if count > 0 {
+        out.push(diag(
+            severity,
+            code,
+            if partial {
+                format!("{message} (partial count: scan truncated)")
+            } else {
+                message
+            },
+        ));
+    }
+}
+
+/// Emit a reference count (orphans, dangling refs, missing
+/// entries): when the referenced set was truncated, a
+/// reference past the prefix is indistinguishable from a
+/// dangling one, so report it as unknown under
+/// `unknown_code` instead of asserting a false count.
+#[allow(clippy::too_many_arguments)]
+fn ref_count_diag(
+    out: &mut Vec<Diagnostic>,
+    severity: DiagnosticSeverity,
+    code: &'static str,
+    unknown_code: &'static str,
+    count: usize,
+    unknown: bool,
+    message: String,
+    unknown_message: String,
+) {
+    if count == 0 {
+        return;
+    }
+    if unknown {
+        out.push(diag(severity, unknown_code, unknown_message));
+    } else {
+        out.push(diag(severity, code, message));
+    }
 }
 
 /// Validate WM state the way a shell health check would:
@@ -663,11 +716,16 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
     let monitors = &wm.monitors[..wm.monitors.len().min(MAX_SHELL_SCAN)];
     let mru = &wm.mru[..wm.mru.len().min(MAX_SHELL_SCAN)];
     let z_order = &wm.z_order[..wm.z_order.len().min(MAX_SHELL_SCAN)];
-    if windows.len() < wm.windows.len()
-        || workspaces.len() < wm.workspaces.len()
-        || monitors.len() < wm.monitors.len()
-        || mru.len() < wm.mru.len()
-        || z_order.len() < wm.z_order.len()
+    let windows_truncated = windows.len() < wm.windows.len();
+    let workspaces_truncated = workspaces.len() < wm.workspaces.len();
+    let monitors_truncated = monitors.len() < wm.monitors.len();
+    let mru_truncated = mru.len() < wm.mru.len();
+    let z_truncated = z_order.len() < wm.z_order.len();
+    if windows_truncated
+        || workspaces_truncated
+        || monitors_truncated
+        || mru_truncated
+        || z_truncated
     {
         out.push(diag(
             DiagnosticSeverity::Error,
@@ -712,19 +770,30 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
     let win_ids: Vec<u64> = windows.iter().map(|w| w.id).collect();
     let ws_ids: Vec<u64> = workspaces.iter().map(|w| w.id).collect();
     let mon_ids: Vec<u64> = monitors.iter().map(|m| m.id).collect();
-    for (ids, code, what) in [
-        (&win_ids, "duplicate-window-id", "window"),
-        (&ws_ids, "duplicate-workspace-id", "workspace"),
-        (&mon_ids, "duplicate-monitor-id", "monitor"),
+    for (ids, code, what, partial) in [
+        (&win_ids, "duplicate-window-id", "window", windows_truncated),
+        (
+            &ws_ids,
+            "duplicate-workspace-id",
+            "workspace",
+            workspaces_truncated,
+        ),
+        (
+            &mon_ids,
+            "duplicate-monitor-id",
+            "monitor",
+            monitors_truncated,
+        ),
     ] {
         let dupes = duplicate_count(ids);
-        if dupes > 0 {
-            out.push(diag(
-                DiagnosticSeverity::Error,
-                code,
-                format!("{dupes} duplicate {what} id(s)"),
-            ));
-        }
+        partial_count_diag(
+            &mut out,
+            DiagnosticSeverity::Error,
+            code,
+            dupes,
+            partial,
+            format!("{dupes} duplicate {what} id(s)"),
+        );
     }
     let all_ids: Vec<u64> = win_ids
         .iter()
@@ -736,13 +805,14 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         - duplicate_count(&win_ids)
         - duplicate_count(&ws_ids)
         - duplicate_count(&mon_ids);
-    if cross > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Error,
-            "duplicate-id-across-kinds",
-            format!("{cross} id(s) shared between windows, workspaces or monitors"),
-        ));
-    }
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Error,
+        "duplicate-id-across-kinds",
+        cross,
+        windows_truncated || workspaces_truncated || monitors_truncated,
+        format!("{cross} id(s) shared between windows, workspaces or monitors"),
+    );
 
     let ws_set: std::collections::HashSet<u64> = ws_ids.iter().copied().collect();
     let mon_set: std::collections::HashSet<u64> = mon_ids.iter().copied().collect();
@@ -750,35 +820,50 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         .iter()
         .filter(|w| !ws_set.contains(&w.workspace))
         .count();
-    if orphan_ws > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Error,
-            "orphan-window-workspace",
-            format!("{orphan_ws} window(s) reference a missing workspace"),
-        ));
-    }
+    ref_count_diag(
+        &mut out,
+        DiagnosticSeverity::Error,
+        "orphan-window-workspace",
+        "orphan-window-workspace-unknown",
+        orphan_ws,
+        workspaces_truncated,
+        format!("{orphan_ws} window(s) reference a missing workspace"),
+        format!(
+            "{orphan_ws} scanned window(s) reference a workspace outside the scanned prefix; whether it is missing is unknown"
+        ),
+    );
     let orphan_mon = windows
         .iter()
         .filter(|w| !mon_set.contains(&w.monitor))
         .count();
-    if orphan_mon > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Error,
-            "orphan-window-monitor",
-            format!("{orphan_mon} window(s) reference a missing monitor"),
-        ));
-    }
+    ref_count_diag(
+        &mut out,
+        DiagnosticSeverity::Error,
+        "orphan-window-monitor",
+        "orphan-window-monitor-unknown",
+        orphan_mon,
+        monitors_truncated,
+        format!("{orphan_mon} window(s) reference a missing monitor"),
+        format!(
+            "{orphan_mon} scanned window(s) reference a monitor outside the scanned prefix; whether it is missing is unknown"
+        ),
+    );
     let mon_missing_ws = monitors
         .iter()
         .filter(|m| !ws_set.contains(&m.workspace))
         .count();
-    if mon_missing_ws > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Error,
-            "monitor-workspace-missing",
-            format!("{mon_missing_ws} monitor(s) show a missing workspace"),
-        ));
-    }
+    ref_count_diag(
+        &mut out,
+        DiagnosticSeverity::Error,
+        "monitor-workspace-missing",
+        "monitor-workspace-missing-unknown",
+        mon_missing_ws,
+        workspaces_truncated,
+        format!("{mon_missing_ws} monitor(s) show a missing workspace"),
+        format!(
+            "{mon_missing_ws} scanned monitor(s) show a workspace outside the scanned prefix; whether it is missing is unknown"
+        ),
+    );
     let shown: Vec<u64> = monitors.iter().map(|m| m.workspace).collect();
     if duplicate_count(&shown) > 0 {
         out.push(diag(
@@ -788,23 +873,45 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         ));
     }
     let primaries = monitors.iter().filter(|m| m.primary).count();
-    if !monitors.is_empty() && primaries == 0 {
+    if !monitors.is_empty() && primaries == 0 && !monitors_truncated {
         out.push(diag(
             DiagnosticSeverity::Warning,
             "no-primary-monitor",
             "No monitor is marked primary".into(),
         ));
     }
-    if primaries > 1 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "multiple-primary-monitors",
-            format!("{primaries} monitors are marked primary"),
-        ));
-    }
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "multiple-primary-monitors",
+        if primaries > 1 { primaries } else { 0 },
+        monitors_truncated,
+        format!("{primaries} monitors are marked primary"),
+    );
 
+    // Visibility within the scanned prefix only: the
+    // model's is_visible scans every monitor, and a monitor
+    // past the prefix must read as unknown, not invisible.
+    let mon_by_id: std::collections::HashMap<u64, &crate::model::Monitor> =
+        monitors.iter().map(|m| (m.id, m)).collect();
+    let visible_in_prefix = |w: &crate::model::Window| -> Option<bool> {
+        if w.state == WindowState::Minimized {
+            return Some(false);
+        }
+        match mon_by_id.get(&w.monitor) {
+            Some(m) => Some(w.sticky || m.workspace == w.workspace),
+            None if monitors_truncated => None,
+            None => Some(false),
+        }
+    };
     match wm.focused {
         Some(id) => match windows.iter().find(|w| w.id == id) {
+            None if windows_truncated => out.push(diag(
+                DiagnosticSeverity::Warning,
+                "focused-window-unknown",
+                "Focus points outside the scanned window prefix; whether that window exists is unknown"
+                    .into(),
+            )),
             None => out.push(diag(
                 DiagnosticSeverity::Error,
                 "focused-window-missing",
@@ -817,7 +924,7 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
                         "focused-window-minimized",
                         "The focused window is minimized".into(),
                     ));
-                } else if !wm.is_visible(w) {
+                } else if visible_in_prefix(w) == Some(false) {
                     out.push(diag(
                         DiagnosticSeverity::Warning,
                         "focused-window-not-visible",
@@ -834,7 +941,10 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             }
         },
         None => {
-            if windows.iter().any(|w| wm.is_visible(w)) {
+            if windows
+                .iter()
+                .any(|w| visible_in_prefix(w) == Some(true))
+            {
                 out.push(diag(
                     DiagnosticSeverity::Info,
                     "no-focused-window",
@@ -844,90 +954,115 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         }
     }
 
-    for (list, dangling_code, dupe_code, missing_code, what) in [
+    let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
+    for (
+        list,
+        list_truncated,
+        dangling_code,
+        dangling_unknown,
+        dupe_code,
+        missing_code,
+        missing_unknown,
+        what,
+    ) in [
         (
-            &wm.mru,
+            mru,
+            mru_truncated,
             "mru-dangling-ref",
+            "mru-dangling-ref-unknown",
             "mru-duplicate-ref",
             "mru-missing-window",
+            "mru-missing-window-unknown",
             "MRU list",
         ),
         (
-            &wm.z_order,
+            z_order,
+            z_truncated,
             "z-order-dangling-ref",
+            "z-order-dangling-ref-unknown",
             "z-order-duplicate-ref",
             "z-order-missing-window",
+            "z-order-missing-window-unknown",
             "z-order",
         ),
     ] {
-        let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
         let list_set: std::collections::HashSet<u64> = list.iter().copied().collect();
         let dangling = list.iter().filter(|id| !win_set.contains(id)).count();
-        if dangling > 0 {
-            out.push(diag(
-                DiagnosticSeverity::Warning,
-                dangling_code,
-                format!("{what} references {dangling} missing window(s)"),
-            ));
-        }
+        ref_count_diag(
+            &mut out,
+            DiagnosticSeverity::Warning,
+            dangling_code,
+            dangling_unknown,
+            dangling,
+            windows_truncated,
+            format!("{what} references {dangling} missing window(s)"),
+            format!(
+                "{what} references {dangling} window(s) outside the scanned prefix; whether they are missing is unknown"
+            ),
+        );
         let dupes = duplicate_count(list);
-        if dupes > 0 {
-            out.push(diag(
-                DiagnosticSeverity::Warning,
-                dupe_code,
-                format!("{what} contains {dupes} duplicate entr(ies)"),
-            ));
-        }
+        partial_count_diag(
+            &mut out,
+            DiagnosticSeverity::Warning,
+            dupe_code,
+            dupes,
+            list_truncated,
+            format!("{what} contains {dupes} duplicate entr(ies)"),
+        );
         let missing = win_ids.iter().filter(|id| !list_set.contains(id)).count();
-        if missing > 0 {
-            out.push(diag(
-                DiagnosticSeverity::Warning,
-                missing_code,
-                format!("{missing} window(s) are missing from the {what}"),
-            ));
-        }
+        ref_count_diag(
+            &mut out,
+            DiagnosticSeverity::Warning,
+            missing_code,
+            missing_unknown,
+            missing,
+            list_truncated,
+            format!("{missing} window(s) are missing from the {what}"),
+            format!(
+                "{missing} scanned window(s) are absent from the scanned {what} prefix; whether they are missing from the whole list is unknown"
+            ),
+        );
     }
 
-    let bad_window_geo = wm
-        .windows
+    let bad_window_geo = windows
         .iter()
         .filter(|w| !w.rect.is_plausible() || !w.restore_rect.is_plausible())
         .count();
-    if bad_window_geo > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "invalid-window-geometry",
-            format!("{bad_window_geo} window(s) have implausible geometry"),
-        ));
-    }
-    let bad_min = wm
-        .windows
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "invalid-window-geometry",
+        bad_window_geo,
+        windows_truncated,
+        format!("{bad_window_geo} window(s) have implausible geometry"),
+    );
+    let bad_min = windows
         .iter()
         .filter(|w| {
             w.min_w < 0 || w.min_h < 0 || w.min_w > MAX_COORDINATE || w.min_h > MAX_COORDINATE
         })
         .count();
-    if bad_min > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "invalid-window-min-size",
-            format!("{bad_min} window(s) have an implausible minimum size"),
-        ));
-    }
-    let bad_monitor_geo = wm
-        .monitors
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "invalid-window-min-size",
+        bad_min,
+        windows_truncated,
+        format!("{bad_min} window(s) have an implausible minimum size"),
+    );
+    let bad_monitor_geo = monitors
         .iter()
         .filter(|m| !m.rect.is_plausible() || !m.work_area.is_plausible())
         .count();
-    if bad_monitor_geo > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "invalid-monitor-geometry",
-            format!("{bad_monitor_geo} monitor(s) have implausible geometry"),
-        ));
-    }
-    let work_outside = wm
-        .monitors
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "invalid-monitor-geometry",
+        bad_monitor_geo,
+        monitors_truncated,
+        format!("{bad_monitor_geo} monitor(s) have implausible geometry"),
+    );
+    let work_outside = monitors
         .iter()
         .filter(|m| {
             m.rect.is_plausible()
@@ -938,28 +1073,32 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
                     || m.work_area.bottom() > m.rect.bottom())
         })
         .count();
-    if work_outside > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "work-area-outside-monitor",
-            format!("{work_outside} monitor work area(s) extend outside the monitor"),
-        ));
-    }
-    let bad_scale = wm
-        .monitors
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "work-area-outside-monitor",
+        work_outside,
+        monitors_truncated,
+        format!("{work_outside} monitor work area(s) extend outside the monitor"),
+    );
+    let bad_scale = monitors
         .iter()
         .filter(|m| !(250..=4000).contains(&m.scale_milli))
         .count();
-    if bad_scale > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "invalid-monitor-scale",
-            format!("{bad_scale} monitor(s) have an implausible scale factor"),
-        ));
-    }
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "invalid-monitor-scale",
+        bad_scale,
+        monitors_truncated,
+        format!("{bad_scale} monitor(s) have an implausible scale factor"),
+    );
     let cfg = wm.layout_cfg;
-    if !(0..=256).contains(&cfg.gap)
-        || !(0..=256).contains(&cfg.outer_gap)
+    // Gap bounds match persist's restore/save range (64):
+    // a larger gap would be clamped on restore, so it is
+    // out of range here too, not silently healthy.
+    if !(0..=64).contains(&cfg.gap)
+        || !(0..=64).contains(&cfg.outer_gap)
         || !(100..=900).contains(&cfg.master_ratio_milli)
         || !(1..=8).contains(&cfg.master_count)
     {
@@ -969,21 +1108,20 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             "Layout gaps, master ratio or master count are out of range and will be clamped".into(),
         ));
     }
-    let bad_prev = wm
-        .windows
+    let bad_prev = windows
         .iter()
         .filter(|w| w.prev_state == WindowState::Minimized)
         .count();
-    if bad_prev > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Warning,
-            "invalid-prev-state",
-            format!("{bad_prev} window(s) would restore into the minimized state"),
-        ));
-    }
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Warning,
+        "invalid-prev-state",
+        bad_prev,
+        windows_truncated,
+        format!("{bad_prev} window(s) would restore into the minimized state"),
+    );
 
-    if wm
-        .workspaces
+    if workspaces
         .iter()
         .any(|ws| sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS).is_empty())
     {
@@ -993,14 +1131,22 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             "A workspace has an empty or invisible name".into(),
         ));
     }
+    if monitors
+        .iter()
+        .any(|m| sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS).is_empty())
+    {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "empty-monitor-name",
+            "A monitor has an empty or invisible name".into(),
+        ));
+    }
     let unsanitised = windows.iter().any(|w| {
         !is_clean_label(&w.title, MAX_TITLE_CHARS) || !is_clean_label(&w.app, MAX_APP_CHARS)
-    }) || wm
-        .workspaces
+    }) || workspaces
         .iter()
         .any(|ws| !is_clean_label(&ws.name, MAX_WORKSPACE_NAME_CHARS))
-        || wm
-            .monitors
+        || monitors
             .iter()
             .any(|m| !is_clean_label(&m.name, MAX_MONITOR_NAME_CHARS));
     if unsanitised {
@@ -1010,26 +1156,27 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             "A window, workspace or monitor label needed sanitising before display".into(),
         ));
     }
-    let untitled = wm
-        .windows
+    let untitled = windows
         .iter()
         .filter(|w| sanitize_display_text(&w.title, MAX_TITLE_CHARS).is_empty())
         .count();
-    if untitled > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Info,
-            "untitled-windows",
-            format!("{untitled} window(s) have no title"),
-        ));
-    }
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Info,
+        "untitled-windows",
+        untitled,
+        windows_truncated,
+        format!("{untitled} window(s) have no title"),
+    );
     let urgent = windows.iter().filter(|w| w.urgent).count();
-    if urgent > 0 {
-        out.push(diag(
-            DiagnosticSeverity::Info,
-            "urgent-windows",
-            format!("{urgent} window(s) demand attention"),
-        ));
-    }
+    partial_count_diag(
+        &mut out,
+        DiagnosticSeverity::Info,
+        "urgent-windows",
+        urgent,
+        windows_truncated,
+        format!("{urgent} window(s) demand attention"),
+    );
     out
 }
 
@@ -1376,5 +1523,81 @@ mod wm3_tests {
             "bounded reads took {:?}",
             started.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+    #[test]
+    fn wm4_diagnose_truncated_refs_unknown_not_false_dangling() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        wm.windows.clear();
+        wm.mru.clear();
+        wm.z_order.clear();
+        wm.focused = None;
+        // More windows than the scan cap; MRU/z-order lead
+        // with a window past the scanned prefix, which must
+        // read as unknown, never as a dangling reference.
+        for i in 0..(MAX_SHELL_SCAN as u64 + 10) {
+            let mut w = base.clone();
+            w.id = 3_000_000 + i;
+            wm.windows.push(w);
+        }
+        let past_prefix = 3_000_000 + MAX_SHELL_SCAN as u64 + 5;
+        wm.mru.push(past_prefix);
+        wm.z_order.push(past_prefix);
+        wm.focused = Some(past_prefix);
+        let diags = diagnose(&wm);
+        for code in [
+            "mru-dangling-ref",
+            "z-order-dangling-ref",
+            "focused-window-missing",
+            "orphan-window-workspace",
+            "orphan-window-monitor",
+        ] {
+            assert!(
+                !diags.iter().any(|d| d.code == code),
+                "false {code}: {diags:?}"
+            );
+        }
+        for code in [
+            "model-too-large",
+            "mru-dangling-ref-unknown",
+            "z-order-dangling-ref-unknown",
+            "focused-window-unknown",
+        ] {
+            assert!(diags.iter().any(|d| d.code == code), "missing {code}");
+        }
+        // A genuinely dangling ref in a complete model is
+        // still reported as dangling.
+        let mut wm = crate::model::demo_wm();
+        wm.mru.push(999_999);
+        let diags = diagnose(&wm);
+        assert!(diags.iter().any(|d| d.code == "mru-dangling-ref"));
+        assert!(!diags.iter().any(|d| d.code == "mru-dangling-ref-unknown"));
+    }
+    #[test]
+    fn wm4_empty_monitor_name_and_gap_limit_match_persist() {
+        let mut wm = crate::model::demo_wm();
+        wm.monitors[0].name = "\u{200b}".into();
+        let diags = diagnose(&wm);
+        assert!(
+            diags.iter().any(|d| d.code == "empty-monitor-name"),
+            "{diags:?}"
+        );
+        // Gap 64 is persist's restore limit; 65+ is invalid
+        // here too (was silently healthy up to 256).
+        let mut wm = crate::model::demo_wm();
+        wm.layout_cfg.gap = 64;
+        wm.layout_cfg.outer_gap = 64;
+        assert!(!diagnose(&wm)
+            .iter()
+            .any(|d| d.code == "invalid-layout-config"));
+        wm.layout_cfg.gap = 65;
+        assert!(diagnose(&wm)
+            .iter()
+            .any(|d| d.code == "invalid-layout-config"));
     }
 }

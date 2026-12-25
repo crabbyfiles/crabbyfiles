@@ -983,10 +983,26 @@ impl Wm {
             .cloned()
             .ok_or("no remaining monitor shows an existing workspace")?;
         let gone = self.monitors.remove(pos);
-        if gone.primary {
-            if let Some(first) = self.monitors.first_mut() {
-                first.primary = true;
+        // Exactly one primary afterwards: promoting the
+        // first remaining monitor unconditionally created a
+        // second primary when a forged/restored model
+        // already had another one. Keep the first surviving
+        // primary, clear any extras, and only promote (the
+        // migration target) when none survives.
+        if self.monitors.iter().any(|m| m.primary) {
+            let mut kept = false;
+            for m in &mut self.monitors {
+                if m.primary {
+                    if kept {
+                        m.primary = false;
+                    }
+                    kept = true;
+                }
             }
+        } else if let Some(target) = self.monitors.iter_mut().find(|m| m.id == target.id) {
+            target.primary = true;
+        } else if let Some(first) = self.monitors.first_mut() {
+            first.primary = true;
         }
         let gap = self.layout_cfg.gap;
         for w in &mut self.windows {
@@ -1159,10 +1175,14 @@ impl Wm {
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
-        let Some(mon) = self.monitors.iter().find(|m| m.id == monitor) else {
+        // First record wins for a duplicated monitor id
+        // (forged/restored model): only that record is the
+        // switch target; later duplicates are other
+        // monitors, not extra copies to move in lockstep.
+        let Some(target_pos) = self.monitors.iter().position(|m| m.id == monitor) else {
             return Err(format!("no monitor {monitor}"));
         };
-        let previous = mon.workspace;
+        let previous = self.monitors[target_pos].workspace;
         if previous == workspace {
             return Ok(());
         }
@@ -1174,16 +1194,19 @@ impl Wm {
         // to `previous` (duplicate then unavoidable: fewer
         // workspaces than monitors).
         let shown: HashSet<u64> = self.monitors.iter().map(|m| m.workspace).collect();
+        // Dedupe: a duplicated workspace record must not
+        // hand the same free workspace to two monitors.
+        let mut free_seen: HashSet<u64> = HashSet::new();
         let free: Vec<u64> = self
             .workspaces
             .iter()
             .map(|w| w.id)
-            .filter(|id| !shown.contains(id))
+            .filter(|id| !shown.contains(id) && free_seen.insert(*id))
             .collect();
         let mut next_free = 0usize;
         let mut swapped = false;
-        for m in &mut self.monitors {
-            if m.id == monitor {
+        for (pos, m) in self.monitors.iter_mut().enumerate() {
+            if pos == target_pos {
                 m.workspace = workspace;
             } else if m.workspace == workspace {
                 if !swapped {
@@ -3257,5 +3280,66 @@ mod wm3_tests {
         }
         assert_eq!(wm.retile(ws), MAX_TILES);
         assert_eq!(wm.retile(999_999), 0);
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[test]
+    fn wm4_remove_primary_never_creates_duplicate_primaries() {
+        // Forged model with two primaries: removing one
+        // leaves exactly the other, not a promoted third.
+        let mut wm = demo_wm();
+        assert_eq!(wm.monitors.len(), 2);
+        wm.monitors[1].primary = true;
+        let first = wm.monitors[0].id;
+        let second = wm.monitors[1].id;
+        wm.remove_monitor(first).unwrap();
+        assert_eq!(wm.monitors.iter().filter(|m| m.primary).count(), 1);
+        assert_eq!(wm.primary_monitor().unwrap().id, second);
+        // Removing the sole primary promotes exactly one.
+        let mut wm = demo_wm();
+        let first = wm.monitors[0].id;
+        assert!(wm.monitors[0].primary && !wm.monitors[1].primary);
+        wm.remove_monitor(first).unwrap();
+        assert_eq!(wm.monitors.iter().filter(|m| m.primary).count(), 1);
+        // Removing a non-primary from a duplicate-primary
+        // model also normalises to one.
+        let mut wm = demo_wm();
+        let third = wm.add_monitor(
+            "Third display (model)",
+            Geo::new(3840, 0, 1920, 1080),
+            Geo::new(3840, 0, 1920, 1040),
+            1000,
+            false,
+            wm.workspaces[2].id,
+        );
+        assert_ne!(third, 0);
+        wm.monitors[1].primary = true;
+        wm.remove_monitor(third).unwrap();
+        assert_eq!(wm.monitors.iter().filter(|m| m.primary).count(), 1);
+    }
+
+    #[test]
+    fn wm4_switch_workspace_duplicate_monitor_id_moves_only_first() {
+        let mut wm = demo_wm();
+        let primary = wm.monitors[0].id;
+        let ws1 = wm.workspaces[0].id;
+        let ws2 = wm.workspaces[1].id;
+        let ws3 = wm.workspaces[2].id;
+        // Forged duplicate of the primary monitor record,
+        // showing ws3. Switching `primary` to ws2 must move
+        // only the first record; the duplicate keeps ws3
+        // and the second monitor swaps to ws1.
+        let mut dup = wm.monitors[0].clone();
+        dup.workspace = ws3;
+        dup.primary = false;
+        wm.monitors.push(dup);
+        wm.switch_workspace(primary, ws2).unwrap();
+        assert_eq!(wm.monitors[0].workspace, ws2);
+        assert_eq!(wm.monitors[1].workspace, ws1);
+        assert_eq!(wm.monitors[2].workspace, ws3, "duplicate moved in lockstep");
     }
 }

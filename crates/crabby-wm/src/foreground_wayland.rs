@@ -1046,9 +1046,17 @@ impl WaylandForeground {
     /// watch cadence rather than trusting the last identity.
     pub fn poll(&mut self, timeout: Duration) -> Result<bool, String> {
         let before = self.tracker.identity();
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or("timeout too large")?;
+        let deadline = match Instant::now().checked_add(timeout) {
+            Some(deadline) => deadline,
+            None => {
+                // Every error path out of poll poisons:
+                // the last identity must not keep serving
+                // as if the readout were live.
+                let err = "timeout too large".to_string();
+                self.tracker.kill(err.clone());
+                return Err(err);
+            }
+        };
         let mut messages = 0usize;
         loop {
             let next = match self.next_message(deadline) {
@@ -1072,8 +1080,18 @@ impl WaylandForeground {
             // anything already buffered so one burst (focus
             // leaving A, arriving at B) publishes B, not a
             // transient `none` between the two.
-            if self.tracker.identity() != before && !self.has_buffered_message()? {
-                return Ok(true);
+            if self.tracker.identity() != before {
+                match self.has_buffered_message() {
+                    Ok(false) => return Ok(true),
+                    Ok(true) => {}
+                    Err(err) => {
+                        // Malformed buffered header after a
+                        // change: poison, publish none, never
+                        // the identity just produced.
+                        self.tracker.kill(err.clone());
+                        return Err(err);
+                    }
+                }
             }
         }
     }
@@ -2304,5 +2322,77 @@ mod wm3_tests {
         push_string(&mut body, "Firefox");
         body.extend_from_slice(&[1, 2, 3, 4]);
         assert!(feed(&mut t, (H1, 0, body)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    const H1: u32 = SERVER_ID_MIN + 10;
+
+    #[cfg(unix)]
+    fn live() -> ForegroundTracker {
+        let mut t = ForegroundTracker::new();
+        let mut global = Vec::new();
+        global.extend_from_slice(&7u32.to_ne_bytes());
+        push_string(&mut global, MANAGER_INTERFACE);
+        global.extend_from_slice(&3u32.to_ne_bytes());
+        t.feed(ID_REGISTRY, 0, &global).unwrap();
+        t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).unwrap();
+        t.feed(ID_MANAGER, 0, &H1.to_ne_bytes()).unwrap();
+        let mut body = Vec::new();
+        push_string(&mut body, "crabby-paint");
+        t.feed(H1, 1, &body).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_ne_bytes());
+        body.extend_from_slice(&STATE_ACTIVATED.to_ne_bytes());
+        t.feed(H1, 4, &body).unwrap();
+        t.feed(H1, 5, &[]).unwrap();
+        t.feed(ID_SYNC2, 0, &0u32.to_ne_bytes()).unwrap();
+        assert_eq!(t.identity().as_deref(), Some("crabby-paint"));
+        t
+    }
+
+    #[cfg(unix)]
+    fn wire(id: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let size = 8 + body.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_ne_bytes());
+        out.extend_from_slice(&(((size as u32) << 16) | opcode as u32).to_ne_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_error_paths_poison_identity() {
+        // Absurd timeout: error, and identity no longer served.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut conn = WaylandForeground {
+            stream,
+            buf: Vec::new(),
+            tracker: live(),
+        };
+        assert!(conn.poll(Duration::MAX).is_err());
+        assert_eq!(conn.identity(), None);
+
+        // Change commits, then a malformed buffered header:
+        // has_buffered_message errors and must poison.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut buf = wire(H1, 4, &0u32.to_ne_bytes()); // state: none
+        buf.extend(wire(H1, 5, &[])); // done: identity -> none
+        buf.extend_from_slice(&H1.to_ne_bytes());
+        buf.extend_from_slice(&(4u32 << 16).to_ne_bytes()); // implausible size
+        let mut conn = WaylandForeground {
+            stream,
+            buf,
+            tracker: live(),
+        };
+        assert!(conn.poll(Duration::from_secs(1)).is_err());
+        assert_eq!(conn.identity(), None);
+        assert!(conn.poll(Duration::from_millis(10)).is_err());
+        assert_eq!(conn.identity(), None);
     }
 }

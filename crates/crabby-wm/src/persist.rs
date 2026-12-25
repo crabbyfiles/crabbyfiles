@@ -983,6 +983,143 @@ pub(crate) fn refuse_symlinked_ancestors(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Effective uid where readable without libc (/proc on
+/// Linux). `None` elsewhere: owner checks are skipped
+/// there and the mode checks still apply.
+#[cfg(unix)]
+fn effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|l| {
+        l.strip_prefix("Uid:")
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u32>().ok())
+    })
+}
+
+/// Pure parent-trust rule (Unix): the directory must be
+/// owned by the effective user or root, and must not be
+/// world-writable unless sticky (the sticky bit is
+/// what makes a shared directory like /tmp safe: others
+/// cannot delete or rename our files there). Anyone who
+/// can write the parent can replace the session file, so
+/// an untrusted parent makes the file itself untrusted
+/// however tight its own mode is.
+#[cfg(unix)]
+fn parent_mode_trusted(mode: u32, uid: u32, euid: Option<u32>) -> bool {
+    let owner_ok = euid.map(|e| uid == e || uid == 0).unwrap_or(true);
+    let writable_by_others = mode & 0o002 != 0;
+    let sticky = mode & 0o1000 != 0;
+    owner_ok && (!writable_by_others || sticky)
+}
+
+/// Refuse an untrusted parent directory. The directory is
+/// canonicalised first, so a bare relative session path
+/// checks the real current directory (`.`) and `..`
+/// components cannot smuggle in an unchecked parent.
+/// Callers refuse symlinked ancestors before this, so
+/// canonicalisation cannot launder a symlinked parent
+/// into a trusted target. A missing parent is not an
+/// error here: load then reports the missing file, and
+/// save creates the directory (0700) and re-checks.
+fn check_parent_trust(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let canon = match std::fs::canonicalize(parent) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let md = std::fs::metadata(&canon)?;
+        if !md.is_dir() || !parent_mode_trusted(md.mode(), md.uid(), effective_uid()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "session parent directory is not trusted (owner or world-writable non-sticky); refusing",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+/// `create_dir_all` with 0700 for every directory actually
+/// created (Unix): a session directory other users can
+/// write or traverse is a replacement/traversal risk, and
+/// the default umask mode was neither. Existing
+/// directories are left alone (their trust is checked
+/// separately); a directory that appears concurrently is
+/// accepted only if it is a real directory, not a symlink.
+fn create_dirs_private(parent: &Path) -> std::io::Result<()> {
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cur: Option<&Path> = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(dir);
+                cur = dir.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for dir in missing.iter().rev() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let md = std::fs::symlink_metadata(dir)?;
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "session parent appeared as a non-directory; refusing",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an existing save destination that is a symlink,
+/// not a regular file, or (Unix) hardlinked: rename would
+/// replace the name, but a planted non-regular/hardlinked
+/// destination signals someone else is steering this path,
+/// and replacing a hardlinked name must never be how the
+/// other name's file silently diverges.
+fn refuse_bad_destination(path: &Path) -> std::io::Result<()> {
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "session destination exists and is not a regular file; refusing",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.nlink() != 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "session destination is hardlinked; refusing",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn splitmix(mut state: u64) -> u64 {
     state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = state;
@@ -1135,18 +1272,25 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
         ));
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    // A bare relative path's parent is the current
+    // directory: trust-check it (canonicalised) exactly
+    // like an explicit parent instead of skipping it.
+    let parent_dir: &Path = parent.unwrap_or_else(|| Path::new("."));
     if let Some(parent) = parent {
         // Refuse a symlinked ancestor anywhere above the
         // session file, not just the immediate parent, and
-        // re-check after create_dir_all. Residual TOCTOU: an
+        // re-check after creating it. Residual TOCTOU: an
         // ancestor could still be swapped between check and
         // rename by someone with write access above it; the
         // create-new temp + rename at least never follows a
-        // symlinked final file.
+        // symlinked final file, and the parent-trust check
+        // refuses parents others can write (non-sticky).
         refuse_symlinked_ancestors(parent)?;
-        std::fs::create_dir_all(parent)?;
+        create_dirs_private(parent)?;
         refuse_symlinked_ancestors(parent)?;
     }
+    check_parent_trust(parent_dir)?;
+    refuse_bad_destination(path)?;
     // Short, unpredictable create-new temp (0600 on Unix):
     // a predictable `session.tmp` let a pre-planted symlink
     // redirect the write, and embedding the full file name
@@ -1195,10 +1339,8 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
                 // Durability: fsync the parent so the rename
                 // itself survives a crash, not just the bytes.
                 #[cfg(unix)]
-                if let Some(parent) = parent {
-                    if let Ok(dir) = std::fs::File::open(parent) {
-                        let _ = dir.sync_all();
-                    }
+                if let Ok(dir) = std::fs::File::open(parent_dir) {
+                    let _ = dir.sync_all();
                 }
                 return Ok(());
             }
@@ -1227,9 +1369,19 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
             },
         )
     };
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if refuse_symlinked_ancestors(parent).is_err() {
-            return corrupt();
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            if refuse_symlinked_ancestors(parent).is_err() || check_parent_trust(parent).is_err() {
+                return corrupt();
+            }
+        }
+        // Bare relative path: the parent is the current
+        // directory; canonicalise and trust-check it rather
+        // than loading from an unchecked directory.
+        None => {
+            if check_parent_trust(Path::new(".")).is_err() {
+                return corrupt();
+            }
         }
     }
     // Final component: symlink refusal on every platform,
@@ -1270,15 +1422,10 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
                 // Owner check where the effective uid is
                 // readable without libc (/proc on Linux);
                 // elsewhere the mode check still applies.
-                if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-                    if let Some(euid) = status.lines().find_map(|l| {
-                        l.strip_prefix("Uid:")
-                            .and_then(|rest| rest.split_whitespace().nth(1))
-                            .and_then(|v| v.parse::<u32>().ok())
-                    }) {
-                        if md.uid() != euid {
-                            return corrupt();
-                        }
+                // Root-owned is trusted like our own.
+                if let Some(euid) = effective_uid() {
+                    if md.uid() != euid && md.uid() != 0 {
+                        return corrupt();
                     }
                 }
             }
@@ -2138,6 +2285,92 @@ mod wm3_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let (_wm, report) = load_wm(&path);
         assert!(!report.is_clean(), "group/other-writable session loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wm4_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-wm4-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn wm4_parent_trust_rule() {
+        // Own/root-owned, not world-writable: trusted.
+        assert!(parent_mode_trusted(0o40755, 1000, Some(1000)));
+        assert!(parent_mode_trusted(0o40755, 0, Some(1000)));
+        // Foreign owner: untrusted however tight the mode.
+        assert!(!parent_mode_trusted(0o40755, 1001, Some(1000)));
+        // Group/world-writable non-sticky: untrusted.
+        assert!(parent_mode_trusted(0o40775, 1000, Some(1000))); // group-writable tolerated (umask 002)
+        assert!(!parent_mode_trusted(0o40777, 1000, Some(1000)));
+        // Sticky shared directory (/tmp shape): trusted.
+        assert!(parent_mode_trusted(0o41777, 0, Some(1000)));
+        // Unknown euid: mode rule still applies.
+        assert!(parent_mode_trusted(0o40755, 1001, None));
+        assert!(!parent_mode_trusted(0o40777, 1001, None));
+    }
+    #[test]
+    fn wm4_save_refuses_hardlinked_and_nonregular_destination() {
+        let dir = tmpdir("dest");
+        let path = dir.join("session.txt");
+        std::fs::write(&path, "previous-good").unwrap();
+        let other = dir.join("other.txt");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(save_wm(&crate::model::demo_wm(), &path).is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "previous-good");
+        std::fs::remove_file(&other).unwrap();
+        // A directory as destination refuses, untouched.
+        let dest_dir = dir.join("dest-dir");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        assert!(save_wm(&crate::model::demo_wm(), &dest_dir).is_err());
+        assert!(dest_dir.is_dir());
+        // Symlinked destination refuses (rename must not
+        // replace the link name over a planted target).
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(save_wm(&crate::model::demo_wm(), &link).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous-good");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn wm4_untrusted_parent_refused_sticky_parent_ok_created_dirs_0700() {
+        let dir = tmpdir("parent");
+        let path = dir.join("session.txt");
+        save_wm(&crate::model::demo_wm(), &path).unwrap();
+        // Group/world-writable non-sticky parent: neither
+        // save nor load trusts the file inside it.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(save_wm(&crate::model::demo_wm(), &path).is_err());
+        let (_wm, report) = load_wm(&path);
+        assert!(!report.is_clean(), "loaded from untrusted parent");
+        // Sticky makes the shared parent acceptable again.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        save_wm(&crate::model::demo_wm(), &path).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(report.is_clean(), "{report:?}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Directories save creates are 0700, nested included.
+        let nested = dir.join("a").join("b");
+        save_wm(&crate::model::demo_wm(), &nested.join("session.txt")).unwrap();
+        for created in [dir.join("a"), nested] {
+            assert_eq!(
+                std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{created:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

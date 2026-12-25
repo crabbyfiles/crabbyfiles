@@ -37,7 +37,10 @@
 //! close needs separate permission plus per-call
 //! confirmation). The GUI lists real Wayland toplevels when
 //! the compositor offers the global and labels the source;
-//! it does not drive control itself. GNOME/Mutter offers
+//! it does not drive control itself, and its window
+//! actions act on model windows only. `--render` renders
+//! the demo desktop only — it never probes the host or
+//! embeds real windows in the PNG. GNOME/Mutter offers
 //! neither Wayland global, so those readouts honestly error
 //! there.
 //! `rules` adds declarative window rules (app/title pattern
