@@ -64,6 +64,7 @@
 //! - [`proof26`]: hostile/false-ready depth round 26.
 //! - [`proof27`]: hostile/false-ready depth round 27.
 //! - [`proof28`]: hostile/false-ready depth round 28.
+//! - [`proof29`]: hostile/false-ready depth round 29.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -112,6 +113,7 @@ pub mod proof25;
 pub mod proof26;
 pub mod proof27;
 pub mod proof28;
+pub mod proof29;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
@@ -258,6 +260,121 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// GIF bytes after the 0x3B trailer (proof29): audit
+/// errors and the animation preflight already refuses,
+/// but the render still decoder ignored appended data.
+/// Walk blocks/sub-blocks only; anything the walk cannot
+/// account for is left to the decoder's own verdict.
+fn gif_trailing_bytes(data: &[u8]) -> bool {
+    if data.len() < 13 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        return false;
+    }
+    let packed = data[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        pos += 3 * (1usize << ((packed & 0x07) + 1));
+    }
+    let sub_blocks = |mut pos: usize| -> Option<usize> {
+        loop {
+            let n = *data.get(pos)? as usize;
+            pos += 1;
+            if n == 0 {
+                return Some(pos);
+            }
+            pos = pos.checked_add(n)?;
+            if pos > data.len() {
+                return None;
+            }
+        }
+    };
+    while pos < data.len() {
+        match data[pos] {
+            0x3B => return pos + 1 != data.len(),
+            0x21 => {
+                // Extension: label, then sub-blocks.
+                let Some(next) = sub_blocks(pos + 2) else {
+                    return false;
+                };
+                pos = next;
+            }
+            0x2C => {
+                // Image descriptor, optional local colour
+                // table, LZW minimum code size, sub-blocks.
+                let Some(&ipacked) = data.get(pos + 9) else {
+                    return false;
+                };
+                let mut at = pos + 10;
+                if ipacked & 0x80 != 0 {
+                    at += 3 * (1usize << ((ipacked & 0x07) + 1));
+                }
+                let Some(next) = sub_blocks(at + 1) else {
+                    return false;
+                };
+                pos = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// BMP bytes after the pixel array (proof29): audit
+/// errors on unaccounted trailing payload and every
+/// own-decoder format refuses it, but the render decoder
+/// ignored it. Only the uncompressed form audit accounts
+/// exactly is judged here; a declared V5 profile extent
+/// covering the trailing range accounts for it, exactly
+/// as in audit. Anything else is the decoder's verdict.
+fn bmp_trailing_bytes(data: &[u8]) -> bool {
+    if data.len() < 54 || !data.starts_with(b"BM") {
+        return false;
+    }
+    let le32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let le16 = |at: usize| u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
+    let dib = le32(14);
+    if !matches!(dib, 40 | 52 | 56 | 108 | 124) || data.len() < 14 + dib as usize {
+        return false;
+    }
+    let width = le32(18) as i32;
+    let height = le32(22) as i32;
+    let bpp = le16(28);
+    if width <= 0
+        || height == 0
+        || height == i32::MIN
+        || le16(26) != 1
+        || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
+        || le32(30) != 0
+    {
+        return false;
+    }
+    let pixel_offset = le32(10) as u64;
+    let stride = ((width as u64 * bpp as u64).div_ceil(32)) * 4;
+    let Some(pixel_end) = stride
+        .checked_mul(height.unsigned_abs() as u64)
+        .and_then(|need| pixel_offset.checked_add(need))
+    else {
+        return false;
+    };
+    if pixel_end >= data.len() as u64 {
+        return false;
+    }
+    if dib == 124 {
+        // Declared V5 profile range accounting for the
+        // trailing bytes, mirroring audit's extent check.
+        let profile_at = 14 + le32(14 + 112) as u64;
+        let profile_len = le32(14 + 116) as u64;
+        if profile_len > 0
+            && profile_at >= 14 + dib as u64
+            && profile_at + profile_len <= data.len() as u64
+            && pixel_end >= profile_at
+            && data.len() as u64 <= profile_at + profile_len
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
     if let Some(kind) = unsupported_bmff_brand(data) {
         return Err(format!(
@@ -308,6 +425,10 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
         }
     } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
+    } else if page == 0 && gif_trailing_bytes(data) {
+        Err("GIF: trailing bytes after the trailer".into())
+    } else if page == 0 && bmp_trailing_bytes(data) {
+        Err("BMP: trailing bytes after the pixel array".into())
     } else if page == 0 {
         // TGA has no magic: only claim it after every magic
         // format has declined, so nothing else is misread.
