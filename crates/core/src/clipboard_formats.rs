@@ -2103,6 +2103,42 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mac_plist_char_ref_angle_bracket_entity_expands() {
+        // A `<` spelled as a character reference in an entity
+        // value is character data when the entity is referenced,
+        // not markup — that is exactly how XML itself declares
+        // `&lt;` (`<!ENTITY lt "&#60;">`). Refusing every entity
+        // whose char-ref-expanded replacement contains `<` drops
+        // that spelling while the equivalent `&lt;` spelling in a
+        // value expands fine, leaving the reference literal in
+        // the pasted path. A raw `<` in a value is markup when
+        // included, so that entity stays unexpanded.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <!DOCTYPE plist [\n\
+                    <!ENTITY tag \"&#60;tag&#62;\">\n\
+                    <!ENTITY markup \"<b>\">\n\
+                    ]>\n\
+                    <plist version=\"1.0\"><array>\n\
+                    <string>/tmp/&tag;.txt</string>\n\
+                    <string>/tmp/a&lt;b.txt</string>\n\
+                    <string>&markup;/x.txt</string>\n\
+                    <string>/after.txt</string>\n\
+                    </array></plist>";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(
+            parsed.paths,
+            paths(&[
+                "/tmp/<tag>.txt",
+                "/tmp/a<b.txt",
+                "&markup;/x.txt",
+                "/after.txt"
+            ]),
+            "got {:?}",
+            parsed.paths
+        );
+    }
+
+    #[test]
     fn mac_plist_entity_expansion_is_bounded() {
         // Nested entities must not amplify a tiny payload into
         // unbounded work or memory (billion-laughs shape): an
