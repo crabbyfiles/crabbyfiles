@@ -373,6 +373,11 @@ pub fn plan_storage_pool(request: &PoolPlanRequest) -> Result<StoragePoolPlan, V
             have: members.len(),
             max: MAX_POOL_MEMBERS,
         });
+        // Bounded refusal (proof18): validating a hostile
+        // inventory member-by-member is quadratic work and
+        // unbounded refusal allocation — exactly what the
+        // cap exists to prevent.
+        return Err(refusals);
     }
 
     let mut seen: Vec<&str> = Vec::new();
@@ -707,6 +712,13 @@ pub fn plan_optimize(drives: &[OptimizeDriveInput]) -> Result<OptimizePlan, Vec<
             have: drives.len(),
             max: MAX_OPTIMIZE_DRIVES,
         });
+        // Bounded refusal (proof27, mirroring the pool
+        // planner's proof18 cap): past the cap, per-drive
+        // validation is quadratic duplicate scanning and
+        // unbounded refusal allocation — exactly what the
+        // cap exists to prevent. The cap refusal alone is
+        // the answer for an oversize inventory.
+        return Err(refusals);
     }
 
     let mut seen_mounts: Vec<String> = Vec::new();
@@ -1016,6 +1028,23 @@ pub fn plan_color_assignments(request: &ColorPlanRequest) -> Result<ColorPlan, V
             have: request.assignments.len(),
             max: MAX_COLOR_ASSIGNMENTS,
         });
+    }
+    if refusals.iter().any(|r| {
+        matches!(
+            r,
+            ColorRefusal::TooManyDisplays { .. }
+                | ColorRefusal::TooManyProfiles { .. }
+                | ColorRefusal::TooManyAssignments { .. }
+        )
+    }) {
+        // Bounded refusal (proof27, mirroring the pool
+        // planner's proof18 cap): any oversize dimension
+        // stops per-item validation, whose duplicate and
+        // lookup scans are quadratic in a hostile inventory
+        // and whose refusals would be unbounded. Only the
+        // cap refusals (plus NoAssignments) are reported;
+        // in-cap requests keep every per-item refusal below.
+        return Err(refusals);
     }
 
     let mut seen_displays: Vec<&str> = Vec::new();
@@ -1813,5 +1842,125 @@ mod tests {
             profile_id: "srgb".into(),
         };
         assert!(refusal.to_string().contains("srgb"));
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_pool_plan_refusals_bounded_for_hostile_inventory() {
+        let members: Vec<PoolMember> = (0..10_000)
+            .map(|i| PoolMember {
+                id: format!("disk{i}"),
+                size_bytes: 1_000_000,
+                media: MemberMedia::Ssd,
+                is_system: true,
+                is_boot: false,
+                has_data: false,
+            })
+            .collect();
+        let request = PoolPlanRequest {
+            members,
+            resiliency: PoolResiliency::Simple,
+            acknowledge_data_erasure: true,
+        };
+        let refusals = plan_storage_pool(&request).unwrap_err();
+        assert!(
+            refusals.len() <= MAX_POOL_MEMBERS + 1,
+            "{} refusals for hostile inventory",
+            refusals.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_oversize_optimize_inventory_refusals_bounded() {
+        // Past the cap, per-drive processing must stop: a hostile
+        // inventory must not manufacture unbounded refusals (or
+        // quadratic duplicate scans).
+        let drives: Vec<OptimizeDriveInput> = (0..10_000)
+            .map(|_| OptimizeDriveInput {
+                mount: String::new(),
+                filesystem: " ".into(),
+                media: MemberMedia::Ssd,
+                size_bytes: 0,
+                free_bytes: 0,
+            })
+            .collect();
+        let refusals = plan_optimize(&drives).unwrap_err();
+        assert_eq!(
+            refusals.len(),
+            1,
+            "{} refusals for hostile inventory",
+            refusals.len()
+        );
+        assert!(matches!(refusals[0], OptimizeRefusal::TooManyDrives { .. }));
+    }
+
+    #[test]
+    fn proof27_oversize_color_inventory_refusals_bounded() {
+        // Each dimension oversize on its own: only the cap
+        // refusals (plus NoAssignments) may be reported.
+        let displays: Vec<DisplayInput> = (0..10_000)
+            .map(|_| DisplayInput {
+                id: String::new(),
+                name: String::new(),
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays,
+            profiles: Vec::new(),
+            assignments: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile displays",
+            refusals.len()
+        );
+
+        let profiles: Vec<IccProfileInput> = (0..10_000)
+            .map(|_| IccProfileInput {
+                id: String::new(),
+                path: "/x.icc".into(),
+                size_bytes: 4096,
+                valid_header: true,
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays: Vec::new(),
+            profiles,
+            assignments: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile profiles",
+            refusals.len()
+        );
+
+        let assignments: Vec<ColorAssignmentInput> = (0..10_000)
+            .map(|i| ColorAssignmentInput {
+                display_id: format!("DP-{i}"),
+                profile_id: "srgb".into(),
+            })
+            .collect();
+        let refusals = plan_color_assignments(&ColorPlanRequest {
+            displays: Vec::new(),
+            profiles: Vec::new(),
+            assignments,
+        })
+        .unwrap_err();
+        assert!(
+            refusals.len() <= 4,
+            "{} refusals for hostile assignments",
+            refusals.len()
+        );
     }
 }
