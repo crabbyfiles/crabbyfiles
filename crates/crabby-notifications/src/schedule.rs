@@ -923,3 +923,31 @@ mod proof141_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod resume_extreme_tests {
+    use super::*;
+
+    #[test]
+    fn extreme_unix_and_offset_clamp_and_saturate() {
+        // Offset clamps to the fixed-offset range both ways;
+        // extreme instants saturate instead of overflowing.
+        assert_eq!(
+            weekday_minute_from_unix(0, i32::MAX),
+            weekday_minute_from_unix(0, 840)
+        );
+        assert_eq!(
+            weekday_minute_from_unix(0, i32::MIN),
+            weekday_minute_from_unix(0, -840)
+        );
+        for (unix, offset) in [
+            (i64::MAX, i32::MAX),
+            (i64::MAX, i32::MIN),
+            (i64::MIN, i32::MAX),
+            (i64::MIN, i32::MIN),
+        ] {
+            let (weekday, minute) = weekday_minute_from_unix(unix, offset);
+            assert!(weekday < 7 && minute < MINUTES_PER_DAY, "{unix} {offset}");
+        }
+    }
+}

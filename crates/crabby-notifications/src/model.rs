@@ -756,6 +756,29 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// Canonical app identity for verbs that create or address a
+/// permission row (`post`, `set_app_digest`, `set_app_sound`,
+/// agent `set_app_permission`): surrounding whitespace is
+/// trimmed (a normal caller slip), but anything sanitizing
+/// would change beyond that trim — invisible/bidi/control
+/// characters, or truncation past 128 chars — is rejected
+/// instead of silently collapsing onto another app's row
+/// (`"mail\u{200b}"` must not become `mail`, and two long ids
+/// sharing a 127-char prefix must not collide on the
+/// truncated form). Internal spaces survive: they sanitize
+/// to themselves, so they are already canonical.
+pub(crate) fn canonical_app_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let cleaned = sanitize_text(trimmed, 128, false);
+    if cleaned.is_empty() {
+        return Err("app id is empty".into());
+    }
+    if cleaned != trimmed {
+        return Err("app id is not canonical (invisible/control characters or too long)".into());
+    }
+    Ok(cleaned)
+}
+
 pub(crate) fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
     let mut out: Vec<NotificationAction> = Vec::new();
     // Bound scan work: only the first few candidates can ever
@@ -1198,14 +1221,18 @@ impl Center {
     }
 
     /// Post a notification. Returns an error only for invalid
-    /// input (empty title/app); permission and focus outcomes
+    /// input (empty title/app, non-canonical app id — see
+    /// `canonical_app_id`); permission and focus outcomes
     /// are reported in [`PostOutcome::delivery`], never errors.
     pub fn post(&mut self, new: NewNotification, now_unix: i64) -> Result<PostOutcome, String> {
         let now_unix = clamp_timestamp(now_unix);
-        let app_id = sanitize_text(&new.app_id, 128, false);
+        // Reject non-canonical ids rather than sanitizing them
+        // onto another app's permission row (see
+        // `canonical_app_id`); no row/item is created.
+        let app_id = canonical_app_id(&new.app_id)?;
         let app_name = sanitize_text(&new.app_name, 60, false);
         let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
-        if app_id.is_empty() || app_name.is_empty() {
+        if app_name.is_empty() {
             return Err("notification needs an app id and name".into());
         }
         if title.is_empty() {
@@ -1432,7 +1459,11 @@ impl Center {
     /// silenced items queue for the summary, bannered items
     /// (including a replacement that escalates out of silence)
     /// leave it. Transient items never queue: their content
-    /// must not linger anywhere, digest included.
+    /// must not linger anywhere, digest included. Neither do
+    /// `keep_history = false` apps: closed-is-gone includes
+    /// the title-only digest copy, which would otherwise
+    /// re-banner (and persist) a title the user opted out of
+    /// retaining.
     fn sync_digest(&mut self, id: u64, delivery: &Delivery, transient: bool, now_unix: i64) {
         if transient || delivery.is_banner() {
             self.digest.remove(id);
@@ -1443,7 +1474,9 @@ impl Center {
         // opt-out was set.
         let opted_out = self.items.iter().find(|n| n.id == id).is_some_and(|n| {
             n.app_id == DIGEST_APP_ID
-                || self.permission(&n.app_id).is_some_and(|p| !p.digest)
+                || self
+                    .permission(&n.app_id)
+                    .is_some_and(|p| !p.digest || !p.keep_history)
                 // Unknown app on a full table was silenced by
                 // exhaustion, not by focus: its titles must not
                 // reappear through the digest summary banner.
@@ -1511,13 +1544,18 @@ impl Center {
         app_name: &str,
         enabled: bool,
     ) -> Result<usize, String> {
-        let app_id = sanitize_text(app_id, 128, false);
-        if app_id.is_empty() {
-            return Err("app id is empty".into());
-        }
+        let app_id = canonical_app_id(app_id)?;
         if !self.can_store_permission(&app_id) {
             return Err("permission table is full".into());
         }
+        // Empty/whitespace display name falls back to the id:
+        // a nameless row is dropped by the store on reload,
+        // silently losing the opt-out.
+        let app_name = if sanitize_text(app_name, 60, false).is_empty() {
+            app_id.as_str()
+        } else {
+            app_name
+        };
         self.permission_mut(&app_id, app_name).digest = enabled;
         Ok(if enabled {
             0
@@ -1537,13 +1575,16 @@ impl Center {
         app_name: &str,
         enabled: bool,
     ) -> Result<(), String> {
-        let app_id = sanitize_text(app_id, 128, false);
-        if app_id.is_empty() {
-            return Err("app id is empty".into());
-        }
+        let app_id = canonical_app_id(app_id)?;
         if !self.can_store_permission(&app_id) {
             return Err("permission table is full".into());
         }
+        // Empty-name fallback as in `set_app_digest`.
+        let app_name = if sanitize_text(app_name, 60, false).is_empty() {
+            app_id.as_str()
+        } else {
+            app_name
+        };
         self.permission_mut(&app_id, app_name).sound = enabled;
         Ok(())
     }
@@ -1605,31 +1646,34 @@ impl Center {
             }
             self.permission_mut(DIGEST_APP_ID, DIGEST_APP_NAME);
         }
-        // Preflight the summary post: a non-critical summary
-        // cannot displace an all-critical full inbox, and
-        // draining first would lose the queued titles while
-        // reporting delivery. Keep the queue intact instead.
-        let summary_critical = self
+        // Preflight the summary post: the summary is capped
+        // at Normal (below), so it cannot displace an
+        // all-critical full inbox, and draining first would
+        // lose the queued titles while reporting delivery.
+        // Keep the queue intact instead, and report the real
+        // critical count in the suppressed summary.
+        let queued_critical = self
             .digest
             .entries()
             .iter()
-            .any(|e| e.urgency == Urgency::Critical);
+            .filter(|e| e.urgency == Urgency::Critical)
+            .count();
         // Simulate post's eviction: it must make room for the
-        // summary from non-critical items (critical only for a
-        // critical summary). An over-cap inbox (cap lowered)
-        // can need more evictions than exist.
+        // summary from non-critical items only. An over-cap
+        // inbox (cap lowered) can need more evictions than
+        // exist.
         let evictions_needed = (self.items.len() + 1).saturating_sub(self.item_cap());
         let evictable = self
             .items
             .iter()
-            .filter(|n| summary_critical || n.urgency != Urgency::Critical)
+            .filter(|n| n.urgency != Urgency::Critical)
             .count();
         if evictions_needed > evictable {
             return DigestOutcome::Suppressed {
                 summary: crate::digest::DigestSummary {
                     generated_unix: now_unix,
                     total: self.digest.len(),
-                    critical: 0,
+                    critical: queued_critical,
                     oldest_unix: self
                         .digest
                         .entries()
@@ -1652,18 +1696,21 @@ impl Center {
         let Some(summary) = self.digest.take_due(now_unix, true) else {
             return DigestOutcome::Empty;
         };
-        let urgency = if summary.critical > 0 {
-            Urgency::Critical
-        } else {
-            Urgency::Normal
-        };
+        // Cap the summary at Normal even when it counts
+        // critical entries: those were silenced by a
+        // banners-off/blocked-style permission (critical
+        // banners through DND on its own), and re-banner-ing
+        // their titles as a Critical summary would punch
+        // through the very DND/focus that silenced them and
+        // displace real critical items from a full inbox.
+        // The count stays honest in the summary body/report.
         let new = NewNotification::new(
             DIGEST_APP_ID,
             DIGEST_APP_NAME,
             summary.title(),
             summary.body(),
         )
-        .urgency(urgency)
+        .urgency(Urgency::Normal)
         .category("digest");
         match self.post(new, now_unix) {
             Ok(outcome) if outcome.id.is_some() => DigestOutcome::Delivered { summary, outcome },
@@ -1697,7 +1744,7 @@ impl Center {
                     || item.app_id == DIGEST_APP_ID
                     || self
                         .permission(&item.app_id)
-                        .is_some_and(|p| !p.digest || !p.allowed)
+                        .is_some_and(|p| !p.digest || !p.allowed || !p.keep_history)
                     || (self.permission(&item.app_id).is_none()
                         && self.permissions.len() >= MAX_PERMISSIONS)
                 {
@@ -2815,7 +2862,7 @@ mod tests {
     fn post_sanitizes_controls_bidi_and_bounds_fields() {
         let mut c = Center::default();
         let mut new = NewNotification::new(
-            "app\u{202e}evil",
+            "appevil",
             "App\nName",
             "Hi\u{202e} there\u{7}",
             "<b>bold</b>\nline2",
@@ -3373,5 +3420,49 @@ mod third_pass_tests {
         c.weekday = 7;
         c.minute_of_day = 2040;
         assert!(c.next_focus_transition().is_none());
+    }
+
+    #[test]
+    fn non_canonical_app_id_rejected_not_collapsed_onto_row() {
+        let mut c = Center::default();
+        // Invisible/bidi/control suffixes and truncation-length
+        // ids must not sanitize onto another app's row.
+        for bad in [
+            "mail\u{200b}".to_string(),
+            "mail\u{202e}".to_string(),
+            "ma\til".to_string(),
+            "a".repeat(129),
+            format!("{}b", "a".repeat(128)),
+        ] {
+            assert!(
+                c.post(NewNotification::new(&bad, "Mail", "Hi", ""), NOW)
+                    .is_err(),
+                "{bad:?}"
+            );
+            assert!(c.set_app_digest(&bad, "Mail", false).is_err(), "{bad:?}");
+            assert!(c.set_app_sound(&bad, "Mail", false).is_err(), "{bad:?}");
+        }
+        assert!(c.items().is_empty());
+        assert!(c.permission("mail").is_none(), "no collapsed row created");
+        assert!(c.permissions.is_empty());
+        // Surrounding whitespace trims (normal caller slip) and
+        // internal spaces are already canonical.
+        let out = c
+            .post(NewNotification::new(" mail ", "Mail", "Hi", ""), NOW)
+            .unwrap();
+        assert_eq!(c.get(out.id.unwrap()).unwrap().app_id, "mail");
+        assert!(c
+            .post(NewNotification::new("my app", "My App", "Hi", ""), NOW)
+            .is_ok());
+        // Empty display name falls back to the id so the row
+        // (and the opt-out) survives a store reload.
+        c.set_app_digest("chat", "  ", false).unwrap();
+        let row = c.permission("chat").unwrap();
+        assert_eq!(row.app_name, "chat");
+        assert!(!row.digest);
+        c.set_app_sound("news", "", false).unwrap();
+        let row = c.permission("news").unwrap();
+        assert_eq!(row.app_name, "news");
+        assert!(!row.sound);
     }
 }

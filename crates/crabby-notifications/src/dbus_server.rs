@@ -88,7 +88,7 @@ use crate::platform_bridge::{
     SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
 };
 use platform::dbus::{Message, MessageType, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const INTROSPECTION_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
@@ -253,11 +253,22 @@ impl IdentityVerdict {
 /// -> `firefox`, `/usr/bin/notify-send` -> `notify-send`.
 /// A trailing ` (deleted)` (Linux `/proc/<pid>/exe` for a
 /// replaced binary) and a `.exe` suffix are stripped.
+///
+/// This is the *labelling* slug (unverified app ids, proxy
+/// detection): it folds punctuation, so `python3.12` labels as
+/// `python3-12`. It is not, by itself, verification -- see
+/// [`exe_exact_slug`]. A basename carrying control/format
+/// characters or U+FFFD (the scar of a lossy non-UTF-8 decode)
+/// yields `None`: `firefox\u{fffd}` must not label, let alone
+/// verify, as `firefox`.
 pub fn exe_slug(exe_path: &str) -> Option<String> {
     let base = exe_path.rsplit('/').next().unwrap_or(exe_path);
     let base = base.strip_suffix(" (deleted)").unwrap_or(base);
     let base = base.strip_suffix(".exe").unwrap_or(base);
-    if base.trim().is_empty() {
+    if base.trim().is_empty()
+        || base.contains('\u{fffd}')
+        || sanitize_text(base, base.chars().count(), false) != base
+    {
         return None;
     }
     let slug = crate::platform_bridge::slugify_app_id(&crate::platform_bridge::bounded(base, 256));
@@ -266,6 +277,40 @@ pub fn exe_slug(exe_path: &str) -> Option<String> {
     } else {
         Some(slug)
     }
+}
+
+/// The basename an identity claim may verify against: the
+/// exact final component of a clean absolute path, lowercased,
+/// with only the documented ` (deleted)` / `.exe` suffixes
+/// stripped (`Firefox.exe` -> `firefox`). Anything slugifying
+/// would fold -- `firefox `, `.firefox`, `firefox!`,
+/// `fire_fox` claiming `fire-fox`, `fire--fox`, a basename
+/// long enough to truncate, a relative or non-canonical path
+/// (`firefox`, `//usr/bin/firefox`, `/usr/./bin/firefox`) --
+/// is not an exact basename and cannot verify, however close
+/// its slug lands to the claim. Distinct executable names
+/// must not become the same verified identity by folding.
+fn exe_exact_slug(exe_path: &str) -> Option<String> {
+    if !exe_path.starts_with('/')
+        || exe_path.contains("//")
+        || exe_path.ends_with('/')
+        || exe_path.split('/').any(|c| c == "." || c == "..")
+    {
+        return None;
+    }
+    let base = exe_path.rsplit('/').next()?;
+    let base = base.strip_suffix(" (deleted)").unwrap_or(base);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    if base.is_empty()
+        || base.len() > 128
+        || base.starts_with('-')
+        || base.ends_with('-')
+        || base.contains("--")
+        || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(base.to_ascii_lowercase())
 }
 
 /// Executables that post on behalf of other apps/scripts, so
@@ -343,22 +388,29 @@ pub fn classify_sender_identity(
     if credentials.pid == 0 {
         return IdentityVerdict::Unverified;
     }
-    let Some(exe) = credentials.exe_path.as_deref().and_then(exe_slug) else {
+    let Some(exe_path) = credentials.exe_path.as_deref() else {
         return IdentityVerdict::Unverified;
     };
+    let Some(loose) = exe_slug(exe_path) else {
+        return IdentityVerdict::Unverified;
+    };
+    // Verification binds to the exact basename; the folded
+    // slug only decides proxy-ness below.
+    let exe = exe_exact_slug(exe_path);
     // Verification must bind to the identity that will be
     // retained, not to any one of several claims: matching
     // app_name while retaining a desktop-entry app_id let a
     // sender inherit another app's permission row.
-    let bound = match desktop_entry.and_then(desktop_slugs) {
-        Some((full, last)) => exe == full || exe == last,
-        None => {
+    let bound = match (exe.as_deref(), desktop_entry.and_then(desktop_slugs)) {
+        (Some(exe), Some((full, last))) => exe == full || exe == last,
+        (Some(exe), None) => {
             exe == claimed_app_id && exe == crate::platform_bridge::slugify_app_id(claimed_app_name)
         }
+        (None, _) => false,
     };
     if bound {
         IdentityVerdict::Verified
-    } else if is_proxy_exe(&exe) {
+    } else if is_proxy_exe(&loose) {
         IdentityVerdict::Unverified
     } else {
         IdentityVerdict::Mismatch
@@ -380,7 +432,7 @@ fn apply_sender_identity(
     let verdict = classify_sender_identity(&new.app_id, &new.app_name, desktop_entry, credentials);
     let exe = credentials
         .and_then(|c| c.exe_path.as_deref())
-        .and_then(exe_slug)
+        .and_then(|path| exe_exact_slug(path).or_else(|| exe_slug(path)))
         .unwrap_or_else(|| "unknown".to_string());
     if verdict == IdentityVerdict::Verified {
         if let Some((full, _last)) = desktop_entry.and_then(desktop_slugs) {
@@ -441,6 +493,17 @@ struct OwnerRecord {
     category: Option<String>,
     group_key: Option<String>,
     transient: bool,
+    // Display name, sound name/decision, read and snooze
+    // state bind too. Read/snooze changing under the owner
+    // (user acted in the GUI, or a merge swapped in a handled
+    // copy) ends bus ownership fail-closed rather than
+    // letting the sender close/replace an item whose state
+    // is no longer the one it created.
+    app_name: String,
+    sound_name: Option<String>,
+    sound: crate::model::SoundDecision,
+    read: bool,
+    snoozed_until_unix: Option<i64>,
 }
 
 impl OwnerRecord {
@@ -462,6 +525,11 @@ impl OwnerRecord {
             category: item.category.clone(),
             group_key: item.group_key.clone(),
             transient: item.transient,
+            app_name: item.app_name.clone(),
+            sound_name: item.sound_name.clone(),
+            sound: item.sound.clone(),
+            read: item.read,
+            snoozed_until_unix: item.snoozed_until_unix,
         }
     }
 
@@ -482,12 +550,23 @@ impl OwnerRecord {
             && self.category == item.category
             && self.group_key == item.group_key
             && self.transient == item.transient
+            && self.app_name == item.app_name
+            && self.sound_name == item.sound_name
+            && self.sound == item.sound
+            && self.read == item.read
+            && self.snoozed_until_unix == item.snoozed_until_unix
     }
 }
 
 pub struct NotificationServer {
     pub center: Center,
-    pending_signals: Vec<OutgoingSignal>,
+    pending_signals: VecDeque<OutgoingSignal>,
+    /// Monotonic count of center mutations made through this
+    /// server's methods. `serve_once` compares it before/after
+    /// instead of diffing `event_log.len()`, which stops
+    /// changing once the bounded log is full (and conflates
+    /// log lines with state changes).
+    mutation_seq: u64,
     resident_ids: HashMap<u64, OwnerRecord>,
     /// Live notification id -> bus-authenticated unique sender
     /// name of the connection that created it. Session-scoped:
@@ -513,7 +592,8 @@ impl Default for NotificationServer {
     fn default() -> Self {
         NotificationServer {
             center: Center::default(),
-            pending_signals: Vec::new(),
+            pending_signals: VecDeque::new(),
+            mutation_seq: 0,
             resident_ids: HashMap::new(),
             owners: HashMap::new(),
             credentials: HashMap::new(),
@@ -547,7 +627,48 @@ impl NotificationServer {
     }
 
     pub fn drain_signals(&mut self) -> Vec<OutgoingSignal> {
-        std::mem::take(&mut self.pending_signals)
+        self.pending_signals.drain(..).collect()
+    }
+
+    /// The oldest queued signal, without removing it. Pair
+    /// with [`NotificationServer::pop_signal`] after a
+    /// successful send so a failed send drops nothing.
+    pub fn pending_signal(&self) -> Option<&OutgoingSignal> {
+        self.pending_signals.front()
+    }
+
+    /// Remove and return the oldest queued signal.
+    pub fn pop_signal(&mut self) -> Option<OutgoingSignal> {
+        self.pending_signals.pop_front()
+    }
+
+    /// Send queued signals in order through `send`, removing
+    /// each only after it succeeds. On the first failure the
+    /// failed signal and everything behind it stay queued for
+    /// a later retry; returns how many were sent.
+    pub fn flush_signals_with(
+        &mut self,
+        mut send: impl FnMut(&OutgoingSignal) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let mut sent = 0;
+        while let Some(signal) = self.pending_signals.front() {
+            send(signal)?;
+            self.pending_signals.pop_front();
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// Center mutations made through this server so far.
+    /// Callers persisting on change (including after a
+    /// `serve_once` error, where a mutation may already have
+    /// landed) compare this instead of log/queue lengths.
+    pub fn mutation_sequence(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    fn mark_mutated(&mut self) {
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
     }
 
     /// Cached credentials for a sender connection, if the
@@ -576,11 +697,10 @@ impl NotificationServer {
     }
 
     fn push_signal(&mut self, signal: OutgoingSignal) {
-        if self.pending_signals.len() >= MAX_PENDING_SIGNALS {
-            self.pending_signals
-                .drain(..self.pending_signals.len() - (MAX_PENDING_SIGNALS - 1));
+        while self.pending_signals.len() >= MAX_PENDING_SIGNALS {
+            self.pending_signals.pop_front();
         }
-        self.pending_signals.push(signal);
+        self.pending_signals.push_back(signal);
     }
 
     /// Bounded, redacted event log: callers pass ids/app slugs
@@ -662,6 +782,7 @@ impl NotificationServer {
         // Close first: a signal must never claim an action that
         // the center then refused.
         self.center.invoke_action(id, action_id, now_unix)?;
+        self.mark_mutated();
         self.push_signal(OutgoingSignal {
             member: "ActionInvoked",
             args: vec![
@@ -681,6 +802,7 @@ impl NotificationServer {
     pub fn dismiss(&mut self, id: u64, now_unix: i64) -> bool {
         let closed = self.center.dismiss(id, now_unix);
         if closed {
+            self.mark_mutated();
             self.queue_closed(id, &CloseReason::Dismissed);
             self.push_log(format!("notification {id} dismissed"));
         }
@@ -690,6 +812,9 @@ impl NotificationServer {
     /// Expire due notifications: reason 1 each. Returns count.
     pub fn expire_due(&mut self, now_unix: i64) -> usize {
         let ids = self.center.expire_due_ids(now_unix);
+        if !ids.is_empty() {
+            self.mark_mutated();
+        }
         for id in &ids {
             self.queue_closed(*id, &CloseReason::Expired);
             self.push_log(format!("notification {id} expired"));
@@ -887,6 +1012,9 @@ impl NotificationServer {
         let urgency = new.urgency;
         match self.center.post(new, now_unix) {
             Ok(outcome) => {
+                // Even a suppressed post (id 0) may have
+                // mutated permissions/history.
+                self.mark_mutated();
                 // Honour the recorded sound decision. Silent
                 // decisions (per-app off, focus, suppress-sound)
                 // never reach a player; bursts coalesce in the
@@ -1017,6 +1145,7 @@ impl NotificationServer {
                     // a silent no-op (same reply as an unknown
                     // id, so existence is not leaked).
                     if self.sender_owns(id, sender) && self.center.close_by_call(id, now_unix) {
+                        self.mark_mutated();
                         self.queue_closed(id, &CloseReason::ClosedByCall);
                         self.push_log(format!("notification {id} closed by app"));
                     }
@@ -1159,11 +1288,15 @@ pub mod transport {
         if exe_again != exe {
             return None;
         }
-        let exe = exe.to_string_lossy().into_owned();
+        // Non-UTF-8 executable paths are unknown identity,
+        // never lossy-decoded: `firefox\xff` must not become
+        // `firefox\u{fffd}` and slug-fold into a verified
+        // `firefox`.
+        let exe = exe.to_str()?;
         if exe.is_empty() || exe.len() > 4096 {
             None
         } else {
-            Some(exe)
+            Some(exe.to_string())
         }
     }
 
@@ -1222,7 +1355,13 @@ pub mod transport {
         let msg = conn
             .recv_message(timeout)
             .map_err(|e| format!("session bus read failed: {e}"))?;
-        let log_before = server.event_log.len();
+        // Mutation detection is sequence-based, not
+        // `event_log.len()`-based: the bounded log stops
+        // growing at its cap, so a length diff reports a
+        // mutating Notify as read-only exactly when the
+        // server is busiest, and the caller skips persisting.
+        let seq_before = server.mutation_sequence();
+        let mut reply_error: Option<String> = None;
         if let Some(msg) = msg {
             // Exact destination check: a call addressed to a
             // different unique connection is not ours, even
@@ -1258,46 +1397,62 @@ pub mod transport {
                 // FLAG_NO_REPLY_EXPECTED = 1.
                 if msg.flags & 1 == 0 {
                     let outgoing = match reply {
-                        Reply::Return(values) => Some(
-                            Message::method_return(
-                                conn.next_serial(),
-                                msg.serial,
-                                msg.fields.sender.as_deref(),
-                                &values,
-                            )
-                            .map_err(|e| e.to_string())?,
-                        ),
-                        Reply::Error { name, message } => Some(
-                            Message::error(
-                                conn.next_serial(),
-                                msg.serial,
-                                msg.fields.sender.as_deref(),
-                                name,
-                                &message,
-                            )
-                            .map_err(|e| e.to_string())?,
-                        ),
-                        Reply::None => None,
+                        Reply::Return(values) => Message::method_return(
+                            conn.next_serial(),
+                            msg.serial,
+                            msg.fields.sender.as_deref(),
+                            &values,
+                        )
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                        Reply::Error { name, message } => Message::error(
+                            conn.next_serial(),
+                            msg.serial,
+                            msg.fields.sender.as_deref(),
+                            name,
+                            &message,
+                        )
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                        Reply::None => Ok(None),
                     };
-                    if let Some(outgoing) = outgoing {
-                        conn.send(&outgoing)
-                            .map_err(|e| format!("reply send failed: {e}"))?;
+                    // A reply failure does not skip expiry or
+                    // signal flushing below, and drops no
+                    // queued signal; it is reported after.
+                    match outgoing {
+                        Ok(Some(outgoing)) => {
+                            if let Err(e) = conn.send(&outgoing) {
+                                reply_error = Some(format!("reply send failed: {e}"));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => reply_error = Some(e),
                     }
                 }
             }
         }
-        let expired = server.expire_due(now_unix);
-        let mutated = expired > 0 || server.event_log.len() != log_before;
-        for signal in server.drain_signals() {
+        server.expire_due(now_unix);
+        let mutated = server.mutation_sequence() != seq_before;
+        // Signals leave the queue only after a successful
+        // send: on failure the failed signal and its
+        // successors stay queued for the next iteration
+        // instead of being drained into the void. The error
+        // still propagates; callers that persist on mutation
+        // should check `mutation_sequence` even on `Err`,
+        // since the mutation above may already have landed.
+        server.flush_signals_with(|signal| {
             conn.send_signal(
                 DBUS_OBJECT_PATH,
                 DBUS_INTERFACE,
                 signal.member,
                 &signal.args,
             )
-            .map_err(|e| format!("signal send failed: {e}"))?;
+            .map_err(|e| format!("signal send failed: {e}"))
+        })?;
+        match reply_error {
+            Some(e) => Err(e),
+            None => Ok(mutated),
         }
-        Ok(mutated)
     }
 }
 
@@ -2234,5 +2389,176 @@ mod proof163_tests {
         let mut new = NewNotification::new("python3", "Bank", "t", "b");
         apply_sender_identity(&mut new, Some("python3"), Some(&creds("/usr/bin/python3")));
         assert!(new.app_name.contains("(unverified)"), "{}", new.app_name);
+    }
+}
+
+#[cfg(test)]
+mod mutation_signal_owner_exe_hardening_tests {
+    use super::tests::{call, notify_args};
+    use super::*;
+    use crate::model::SoundDecision;
+
+    fn creds(exe: &str) -> SenderCredentials {
+        SenderCredentials {
+            pid: 4242,
+            exe_path: Some(exe.into()),
+        }
+    }
+
+    #[test]
+    fn mutation_sequence_not_log_length() {
+        let mut server = NotificationServer::default();
+        // Read-only call: no mutation.
+        let seq = server.mutation_sequence();
+        server.handle_message(&call("GetCapabilities", vec![]), 1000);
+        assert_eq!(server.mutation_sequence(), seq);
+        // Fill the bounded log to its cap: length stops
+        // changing, the sequence must not.
+        for i in 0..(MAX_EVENT_LOG + 10) {
+            server.push_log(format!("filler {i}"));
+        }
+        assert_eq!(server.event_log.len(), MAX_EVENT_LOG);
+        let seq = server.mutation_sequence();
+        let log_len = server.event_log.len();
+        server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1000);
+        assert_eq!(server.event_log.len(), log_len, "log is capped");
+        assert_ne!(server.mutation_sequence(), seq, "mutation still counted");
+        // Close by owner and dismiss also count; a no-op close
+        // of an unknown id does not.
+        let seq = server.mutation_sequence();
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(999)]), 1001);
+        assert_eq!(server.mutation_sequence(), seq);
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1001);
+        assert_ne!(server.mutation_sequence(), seq);
+    }
+
+    #[test]
+    fn flush_signals_retains_failed_and_successors() {
+        let mut server = NotificationServer::default();
+        server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1000);
+        server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1001);
+        assert!(server.dismiss(1, 1002));
+        assert!(server.dismiss(2, 1003));
+        // First send succeeds, second fails: the failed signal
+        // stays queued, in order, for a retry.
+        let mut attempts = 0;
+        let result = server.flush_signals_with(|_| {
+            attempts += 1;
+            if attempts == 1 {
+                Ok(())
+            } else {
+                Err("bus gone".into())
+            }
+        });
+        assert!(result.is_err());
+        let pending = server.pending_signal().expect("failed signal retained");
+        assert_eq!(pending.member, "NotificationClosed");
+        assert_eq!(pending.args[0], Value::UInt32(2));
+        // Retry now succeeds and drains exactly the remainder.
+        let sent = server.flush_signals_with(|_| Ok(())).unwrap();
+        assert_eq!(sent, 1);
+        assert!(server.pending_signal().is_none());
+        assert!(server.drain_signals().is_empty());
+    }
+
+    #[test]
+    fn owner_record_binds_name_sound_read_snooze() {
+        let mut server = NotificationServer::default();
+        server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1000);
+        let item = server.center.get(1).unwrap().clone();
+        let record = OwnerRecord::of(":1.42", &item);
+        assert!(record.matches(&item));
+        let mut changed = item.clone();
+        changed.app_name = "Bank".into();
+        assert!(!record.matches(&changed), "app_name swap");
+        let mut changed = item.clone();
+        changed.sound_name = Some("bell".into());
+        assert!(!record.matches(&changed), "sound_name swap");
+        let mut changed = item.clone();
+        changed.sound = SoundDecision::Silent("sender asked for no sound".into());
+        assert!(!record.matches(&changed), "sound decision swap");
+        let mut changed = item.clone();
+        changed.read = true;
+        assert!(!record.matches(&changed), "read swap");
+        let mut changed = item.clone();
+        changed.snoozed_until_unix = Some(9999);
+        assert!(!record.matches(&changed), "snooze swap");
+
+        // End to end: once the user has read it, the creating
+        // connection's CloseNotification is a fail-closed no-op.
+        assert!(server.center.mark_read(1));
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1001);
+        assert!(server.center.get(1).is_some(), "read item closed by sender");
+    }
+
+    #[test]
+    fn exe_identity_requires_exact_basename() {
+        // Exact (case/.exe/(deleted) aside) still verifies.
+        for exe in [
+            "/usr/bin/firefox",
+            "/usr/bin/Firefox.exe",
+            "/opt/firefox (deleted)",
+        ] {
+            assert_eq!(
+                classify_sender_identity("firefox", "Firefox", None, Some(&creds(exe))),
+                IdentityVerdict::Verified,
+                "{exe}"
+            );
+        }
+        // Slug-folded lookalikes do not verify.
+        for exe in [
+            "/tmp/firefox ",
+            "/tmp/ firefox",
+            "/tmp/.firefox",
+            "/tmp/firefox.",
+            "/tmp/firefox!",
+            "/tmp/firefox\u{fffd}",
+            "/tmp/firefox\u{200b}",
+            "firefox",
+            "//usr/bin/firefox",
+            "/usr/./bin/firefox",
+            "/usr/../usr/bin/firefox",
+            "/usr/bin/firefox/",
+        ] {
+            assert_ne!(
+                classify_sender_identity("firefox", "Firefox", None, Some(&creds(exe))),
+                IdentityVerdict::Verified,
+                "{exe:?}"
+            );
+        }
+        // Underscore/double-dash folding must not cross identities.
+        assert_ne!(
+            classify_sender_identity("fire-fox", "Fire Fox", None, Some(&creds("/tmp/fire_fox"))),
+            IdentityVerdict::Verified
+        );
+        assert_ne!(
+            classify_sender_identity("fire-fox", "Fire Fox", None, Some(&creds("/tmp/fire--fox"))),
+            IdentityVerdict::Verified
+        );
+        // Over-long basename cannot truncate into the claim.
+        let long = format!("/tmp/{}x", "a".repeat(200));
+        assert_ne!(
+            classify_sender_identity(
+                &"a".repeat(128),
+                &"a".repeat(128),
+                None,
+                Some(&creds(&long))
+            ),
+            IdentityVerdict::Verified
+        );
+        // Proxy labelling still works for dotted interpreters,
+        // and the verdict stays unverified, not verified.
+        assert_eq!(exe_slug("/usr/bin/python3.12"), Some("python3-12".into()));
+        assert_eq!(
+            classify_sender_identity(
+                "firefox",
+                "Firefox",
+                None,
+                Some(&creds("/usr/bin/python3.12"))
+            ),
+            IdentityVerdict::Unverified
+        );
+        // Replacement-char basename does not even label.
+        assert_eq!(exe_slug("/tmp/firefox\u{fffd}"), None);
     }
 }

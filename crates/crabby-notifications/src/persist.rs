@@ -293,7 +293,23 @@ pub fn serialize(center: &Center) -> String {
         policy.effective_threshold(),
         policy.effective_max_age_secs()
     ));
-    for e in center.digest.entries().iter().take(MAX_DIGEST_ENTRIES) {
+    // `keep_history = false` titles must not persist in the
+    // digest queue either (closed-is-gone includes the
+    // title-only copy); `prune_digest_to_live` drops them on
+    // load/merge, and they are not written here in the first
+    // place. Entries for apps with no row (crafted/hand-grown
+    // center) keep the existing load-time prune as backstop.
+    for e in center
+        .digest
+        .entries()
+        .iter()
+        .filter(|e| {
+            center
+                .permission(&e.app_id)
+                .is_none_or(|perm| perm.keep_history)
+        })
+        .take(MAX_DIGEST_ENTRIES)
+    {
         out.push_str(&format!(
             "digest\t{}\t{}\t{}\t{}\t{}\t{}\n",
             e.notification_id,
@@ -2730,5 +2746,31 @@ mod third_pass_tests {
         save(&Center::default(), &long).unwrap();
         assert!(load(&long).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_history_off_digest_title_never_persists() {
+        use crate::model::FocusMode;
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(
+            NewNotification::new("mail", "Mail", "DigestSecretTitle", ""),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        // Opting out after queueing: the title must not be
+        // written to the store in a digest line, and a reload
+        // must not resurrect it into the queue. (The live
+        // inbox item itself still persists, as before.)
+        c.permission_mut("mail", "Mail").keep_history = false;
+        let text = serialize(&c);
+        assert!(
+            !text.lines().any(|l| l.starts_with("digest\t")),
+            "no digest line for keep_history=false app: {text}"
+        );
+        let back = deserialize(&text).unwrap();
+        assert!(back.digest.is_empty());
+        assert!(!back.permission("mail").unwrap().keep_history);
     }
 }

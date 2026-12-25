@@ -345,6 +345,12 @@ impl App {
             );
             self.prune_selection();
         }
+        // Expiry/wake/digest may have removed the item the
+        // dialog/selection/toast points at; prune here, not
+        // only inside a successful persist (session-only and
+        // failed-save ticks must not leave a dialog open on a
+        // gone notification).
+        self.prune_selection();
         if expired > 0
             || !woken.is_empty()
             || was_reload_failed
@@ -1053,7 +1059,7 @@ fn draw_inbox(
     if dy + 150.0 <= y + h {
         let dcard = Rect::new(x, dy, side_w, 150.0);
         chrome::card(p, dcard, pal, glass);
-        chrome::heading(text, p, app.locale.t("digest"), x + 16.0, dy + 30.0, pal);
+        chrome::heading(text, p, &app.locale.t("digest"), x + 16.0, dy + 30.0, pal);
         let status = app.center.digest_status(now);
         let queued_line = if !status.enabled {
             "Digest is off; silenced items wait in the inbox.".to_string()
@@ -1101,7 +1107,7 @@ fn draw_inbox(
             text,
             p,
             flush,
-            app.locale.t("show_digest_now"),
+            &app.locale.t("show_digest_now"),
             if status.queued > 0 {
                 Btn::Accent
             } else {
@@ -1607,7 +1613,7 @@ fn draw_apps(
     for (i, label) in cols.iter().enumerate() {
         text.draw_right(
             p,
-            label,
+            label.as_ref(),
             cols_x + (i as f32 + 1.0) * col_w - 14.0,
             list_y + 14.0,
             12.0,
@@ -2275,6 +2281,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         }
     }
     let mut seen_post_fields: Vec<&'static str> = Vec::new();
+    // Sub-fields alone must not silently become a --post
+    // (writing to the real store): --post itself is required,
+    // in any position, mirroring --sound-name/--sound-test.
+    let mut post_explicit = false;
     let mut count = 0usize;
     let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
@@ -2352,8 +2362,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--post" => {
                 flag(&inline, "--post")?;
-                dup(a.post.is_some(), "--post")?;
-                a.post = Some(PostArgs::default());
+                dup(post_explicit, "--post")?;
+                post_explicit = true;
+                a.post.get_or_insert_with(PostArgs::default);
             }
             "--digest" => {
                 dup(a.digest.is_some(), "--digest")?;
@@ -2608,6 +2619,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             other => return Err(format!("unknown argument {} (try --help)", echo(other))),
         }
+    }
+    if !seen_post_fields.is_empty() && !post_explicit {
+        return Err(format!("{} need --post", seen_post_fields.join("/")));
     }
     if a.help && count > 1 {
         return Err("--help cannot be combined with other arguments".into());
@@ -3025,7 +3039,17 @@ fn run_serve_dbus(
             }
         }
     });
-    let Some(store) = store.or_else(crabby_notifications::default_store_path) else {
+    let store = match store {
+        Some(s) => Some(s),
+        None => match crabby_notifications::default_store_path_checked() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                return 1;
+            }
+        },
+    };
+    let Some(store) = store else {
         eprintln!(
             "crabby-notifications: no shared store path (set --store, CRABBY_NOTIFICATIONS_STORE, or an absolute XDG_DATA_HOME/HOME)"
         );
@@ -3117,20 +3141,22 @@ fn run_serve_dbus(
                 server.retain_live();
             }
             // Flush queued signals promptly, not on next bus call.
-            for signal in server.drain_signals() {
-                if let Err(e) = conn.send_signal(
+            if let Err(e) = server.flush_signals_with(|signal| {
+                conn.send_signal(
                     "/org/freedesktop/Notifications",
                     "org.freedesktop.Notifications",
                     signal.member,
                     &signal.args,
-                ) {
-                    eprintln!("crabby-notifications: signal send failed: {e}");
-                    return 1;
-                }
+                )
+                .map_err(|e| e.to_string())
+            }) {
+                eprintln!("crabby-notifications: signal send failed: {e}");
+                return 1;
             }
         }
         let now = crabby_notifications::now_unix();
         server.center.set_clock(now, &clock);
+        let seq_before = server.mutation_sequence();
         match transport::serve_once(
             &mut server,
             &mut conn,
@@ -3175,6 +3201,158 @@ fn run_serve_dbus(
     1
 }
 
+/// Environment equivalents resolved once, early: the env
+/// render path participates in mode exclusivity exactly like
+/// `--render` (consulting it only after the headless modes
+/// dispatched let `--post` write to the real store while a
+/// render was requested), and invalid theme/render-state
+/// values error instead of silently falling back.
+struct ResolvedEnv {
+    theme: ThemeKind,
+    render: Option<String>,
+    render_state: Option<String>,
+}
+
+fn resolve_env(
+    args: &Args,
+    theme_env: Option<String>,
+    render_env: Option<String>,
+    render_state_env: Option<String>,
+) -> Result<ResolvedEnv, String> {
+    let env_render = render_env.filter(|v| !v.trim().is_empty());
+    if let Some(path) = &env_render {
+        if path.len() > 16_384 {
+            return Err("CRABBY_NOTIFICATIONS_RENDER value too long".into());
+        }
+    }
+    // CLI --render wins over the env path; exclusivity for
+    // the CLI form was already checked in parse_args. The
+    // env form must refuse the same combinations (demo is
+    // the one sanctioned pair, as with --render).
+    if args.render.is_none() && env_render.is_some() {
+        let conflicts: Vec<&str> = [
+            ("--serve-dbus", args.serve_dbus),
+            ("--post", args.post.is_some()),
+            ("--summary", args.summary),
+            ("--dump-a11y", args.dump_a11y),
+            (
+                "--digest",
+                args.digest.is_some()
+                    || args.digest_interval.is_some()
+                    || args.digest_threshold.is_some()
+                    || args.digest_max_age.is_some()
+                    || args.digest_opt.is_some(),
+            ),
+            ("--digest-daemon", args.digest_daemon),
+            ("--digest-once", args.digest_once),
+            ("--sound-off/--sound-on", args.sound_opt.is_some()),
+            ("--sound-test", args.sound_test.is_some()),
+            ("--sound-volume", args.sound_volume.is_some()),
+            ("--sound-device", args.sound_device.is_some()),
+        ]
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "CRABBY_NOTIFICATIONS_RENDER cannot be combined with {}; pick one mode",
+                conflicts.join(" and ")
+            ));
+        }
+    }
+    let render = args.render.clone().or(env_render);
+    // Render state only takes effect with a render: set
+    // without one it cannot apply, and an unknown value is
+    // an error either way, not a silent demo.
+    let render_state = match render_state_env.filter(|v| !v.trim().is_empty()) {
+        Some(state) if render.is_none() => {
+            return Err(format!(
+                "CRABBY_NOTIFICATIONS_RENDER_STATE {} needs --render or CRABBY_NOTIFICATIONS_RENDER",
+                echo_bounded(&state)
+            ));
+        }
+        Some(state) => {
+            let normalized = state.to_ascii_lowercase();
+            match normalized.as_str() {
+                "history" | "apps" | "dnd" => Some(normalized),
+                _ => {
+                    return Err(format!(
+                        "unknown CRABBY_NOTIFICATIONS_RENDER_STATE {} (history|apps|dnd)",
+                        echo_bounded(&state)
+                    ))
+                }
+            }
+        }
+        _ => None,
+    };
+    // Theme only takes effect on the GUI/render path; an
+    // invalid env value there errors instead of silently
+    // starting Light. CLI --theme overrides the env value.
+    let headless = args.serve_dbus
+        || args.post.is_some()
+        || args.summary
+        || args.dump_a11y
+        || args.digest.is_some()
+        || args.digest_interval.is_some()
+        || args.digest_threshold.is_some()
+        || args.digest_max_age.is_some()
+        || args.digest_opt.is_some()
+        || args.digest_daemon
+        || args.digest_once
+        || args.sound_opt.is_some()
+        || args.sound_test.is_some();
+    let theme = match args.theme {
+        Some(kind) => kind,
+        None if headless => ThemeKind::Light,
+        None => match theme_env.filter(|v| !v.trim().is_empty()) {
+            None => ThemeKind::Light,
+            Some(value) => {
+                if value.len() > 16 {
+                    return Err("unknown CRABBY_NOTIFICATIONS_THEME (light|dark|glass)".into());
+                }
+                chrome::theme_from_str(&value).ok_or_else(|| {
+                    format!(
+                        "unknown CRABBY_NOTIFICATIONS_THEME {} (light|dark|glass)",
+                        echo_bounded(&value)
+                    )
+                })?
+            }
+        },
+    };
+    Ok(ResolvedEnv {
+        theme,
+        render,
+        render_state,
+    })
+}
+
+/// Physical framebuffer geometry for a logical window size
+/// and scale factor: each dimension at most 16384 and the
+/// total at most 64M pixels, whatever the window/scale claim
+/// (non-finite/non-positive scale falls back to 1). Returns
+/// `(physical_w, physical_h, effective_scale)`; drawing with
+/// the effective scale keeps the logical mapping inside the
+/// clamped buffer instead of allocating/presenting an
+/// unbounded frame.
+fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    const MAX_DIM: f64 = 16384.0;
+    const MAX_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let (lw, lh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let cap = (MAX_DIM / lw)
+        .min(MAX_DIM / lh)
+        .min((MAX_PIXELS / (lw * lh)).sqrt());
+    let scale = scale.min(cap);
+    let pw = ((lw * scale) as u32).clamp(1, MAX_DIM as u32);
+    let ph = ((lh * scale) as u32).clamp(1, MAX_DIM as u32);
+    (pw, ph, scale as f32)
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let argv = match utf8_args(std::env::args_os().skip(1)) {
@@ -3195,6 +3373,21 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    // Consult env render/theme/render-state before any mode
+    // dispatches, so env render exclusivity and invalid env
+    // values fail before a headless mode can act.
+    let resolved = match resolve_env(
+        &args,
+        std::env::var("CRABBY_NOTIFICATIONS_THEME").ok(),
+        std::env::var("CRABBY_NOTIFICATIONS_RENDER").ok(),
+        std::env::var("CRABBY_NOTIFICATIONS_RENDER_STATE").ok(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
     let clock = match crabby_notifications::discover_local_clock(
         args.offset_min,
         args.tz_name.as_deref(),
@@ -3224,7 +3417,15 @@ fn main() {
                 .map(PathBuf::from)
                 .filter(|p| !p.as_os_str().is_empty())
         })
-        .or_else(crabby_notifications::default_store_path);
+        .or_else(
+            || match crabby_notifications::default_store_path_checked() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("crabby-notifications: {e}");
+                    std::process::exit(2);
+                }
+            },
+        );
     let require_store = |shared: &Option<PathBuf>| -> PathBuf {
         match shared {
             Some(p) => p.clone(),
@@ -3486,19 +3687,8 @@ fn main() {
         }
         return;
     }
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_NOTIFICATIONS_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
-    let render = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_NOTIFICATIONS_RENDER")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    });
+    let kind = resolved.theme;
+    let render = resolved.render.clone();
     let demo = args.demo || render.is_some();
     // GUI shares the default store with --post/--serve-dbus
     // unless demo/render (seeded, never persisted).
@@ -3533,12 +3723,7 @@ fn main() {
         app.toast = None;
     }
     if render.is_some() {
-        apply_render_state(
-            &mut app,
-            std::env::var("CRABBY_NOTIFICATIONS_RENDER_STATE")
-                .ok()
-                .as_deref(),
-        );
+        apply_render_state(&mut app, resolved.render_state.as_deref());
     }
     let text = Text::load();
 
@@ -3637,9 +3822,8 @@ fn main() {
         }
         app.tick();
         if dirty {
-            let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
+            let mut fb = Framebuffer::new(pw, ph);
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
             dirty = false;
@@ -4098,5 +4282,128 @@ mod third_pass_tests {
         assert!(write_render_png(link.to_str().unwrap(), b"x").is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod resume_main_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args(argv.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn post_subfields_require_explicit_post() {
+        // Sub-fields alone must not become a store-writing post.
+        for argv in [
+            vec!["--app-id", "mail", "--title", "Hi"],
+            vec!["--title", "Hi"],
+            vec!["--urgency", "critical"],
+            vec!["--summary", "--title", "Hi"],
+        ] {
+            let err = parse(&argv).err().expect("must refuse");
+            assert!(err.contains("need --post"), "{argv:?} {err}");
+        }
+        // --post in any position satisfies the requirement.
+        assert!(parse(&["--post", "--app-id", "mail", "--title", "Hi"]).is_ok());
+        assert!(parse(&["--app-id", "mail", "--post", "--title", "Hi"]).is_ok());
+        assert!(parse(&["--post", "--post"]).is_err());
+    }
+
+    #[test]
+    fn env_render_exclusivity_and_invalid_env_values() {
+        let render = || Some("out.png".to_string());
+        // Env render conflicts with headless modes exactly
+        // like --render; demo remains the sanctioned pair.
+        for argv in [
+            vec!["--post", "--app-id", "mail", "--title", "Hi"],
+            vec!["--summary"],
+            vec!["--serve-dbus"],
+            vec!["--dump-a11y"],
+            vec!["--digest", "status"],
+            vec!["--digest-daemon"],
+            vec!["--sound-test", "low"],
+            vec!["--sound-volume", "50"],
+        ] {
+            let args = parse(&argv).unwrap();
+            assert!(
+                resolve_env(&args, None, render(), None).is_err(),
+                "{argv:?}"
+            );
+        }
+        let args = parse(&["--demo"]).unwrap();
+        let resolved = resolve_env(&args, None, render(), Some("history".into())).unwrap();
+        assert_eq!(resolved.render.as_deref(), Some("out.png"));
+        assert_eq!(resolved.render_state.as_deref(), Some("history"));
+        // CLI --render wins over the env path.
+        let args = parse(&["--render", "cli.png"]).unwrap();
+        let resolved = resolve_env(&args, None, render(), None).unwrap();
+        assert_eq!(resolved.render.as_deref(), Some("cli.png"));
+        // Invalid render-state / theme error instead of a
+        // silent demo/Light fallback.
+        let args = parse(&["--demo"]).unwrap();
+        assert!(resolve_env(&args, None, render(), Some("bogus".into())).is_err());
+        assert!(resolve_env(&args, Some("bogus".into()), None, None).is_err());
+        assert!(resolve_env(&args, Some("dark".into()), None, None).is_ok());
+        // CLI theme overrides an invalid env theme; headless
+        // modes do not consult the theme at all.
+        let args = parse(&["--theme", "dark"]).unwrap();
+        assert!(resolve_env(&args, Some("bogus".into()), None, None).is_ok());
+        let args = parse(&["--summary"]).unwrap();
+        assert!(resolve_env(&args, Some("bogus".into()), None, None).is_ok());
+        // Empty env values are unset.
+        let args = parse(&[]).unwrap();
+        let resolved =
+            resolve_env(&args, Some("  ".into()), Some("  ".into()), Some("".into())).unwrap();
+        assert!(resolved.render.is_none() && resolved.render_state.is_none());
+        // Render state without a render cannot apply: error.
+        assert!(resolve_env(&args, None, None, Some("history".into())).is_err());
+    }
+
+    #[test]
+    fn dialog_pruned_when_item_expires_on_tick() {
+        // Session-only (no store): expiry on tick must close a
+        // details dialog pointing at the expired item.
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
+        let now = app.now();
+        let mut expiring = NewNotification::new("mail", "Mail", "Old", "b");
+        expiring.expires_in_secs = Some(60);
+        let id = app.center.post(expiring, now - 3600).unwrap().id.unwrap();
+        app.dialog = Dialog::Details(id);
+        app.selected = Some(id);
+        app.toast = Some(id);
+        app.tick();
+        assert!(app.dialog == Dialog::None);
+        assert_ne!(app.selected, Some(id));
+        assert_eq!(app.toast, None);
+        assert!(app.center.get(id).is_none());
+    }
+
+    #[test]
+    fn framebuffer_geometry_caps_dimensions_pixels_and_scale() {
+        assert_eq!(framebuffer_geometry(1180, 780, 1.0), (1180, 780, 1.0));
+        assert_eq!(framebuffer_geometry(1180, 780, 2.0), (2360, 1560, 2.0));
+        for (w, h, scale) in [
+            (u32::MAX, u32::MAX, 1.0),
+            (100_000, 100_000, 4.0),
+            (1180, 780, f32::INFINITY),
+            (1180, 780, f32::NAN),
+            (1180, 780, -2.0),
+            (0, 0, 0.0),
+        ] {
+            let (pw, ph, scale) = framebuffer_geometry(w, h, scale);
+            assert!((1..=16384).contains(&pw), "{w}x{h} -> {pw}x{ph}");
+            assert!((1..=16384).contains(&ph), "{w}x{h} -> {pw}x{ph}");
+            assert!(u64::from(pw) * u64::from(ph) <= 64 * 1024 * 1024);
+            assert!(scale.is_finite() && scale > 0.0);
+        }
     }
 }

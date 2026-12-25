@@ -336,48 +336,66 @@ pub fn strip_markup(body: &str) -> String {
 }
 
 pub fn slugify_app_id(app_name: &str) -> String {
-    // Non-ASCII names would otherwise all collapse to the same
-    // slug (sharing one permission row); suffix a stable hash
-    // of the bounded name when any non-ASCII alphanumeric is
-    // present so distinct apps stay distinct.
+    // A plain ASCII display name keeps its readable slug
+    // (`GNOME Calendar!` -> `gnome-calendar`, `Firefox` ->
+    // `firefox`): those ids are already persisted in permission
+    // rows. The slug alone is lossy, though, so whenever it
+    // would discard distinguishing input -- non-ASCII
+    // alphanumerics anywhere in the name, truncation past the
+    // 128-char id cap, or no ASCII slug at all for a non-blank
+    // name -- suffix a 64-bit hash of the *full, untrimmed*
+    // input. Hashing only a bounded prefix (or only 32 bits)
+    // let distinct apps that differ late, or by hash collision,
+    // share one permission row. The base is truncated to make
+    // room for `-<16 hex>` inside the same 128-char cap.
     let has_non_ascii = app_name
         .chars()
-        .take(512)
         .any(|c| c.is_alphanumeric() && !c.is_ascii());
     let mut slug = String::new();
-    // Bounded scan and output (app ids cap at 128 chars).
-    for ch in app_name.trim().chars().take(512) {
-        if slug.len() >= 128 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if !slug.ends_with('-') && !slug.is_empty() {
-            slug.push('-');
+    // Would-be slug length past the cap: a name whose slug is
+    // truncated must not collide with its own 128-char prefix.
+    let mut slug_len = 0usize;
+    let mut overflow = false;
+    for ch in app_name.trim().chars() {
+        let push = if ch.is_ascii_alphanumeric() {
+            Some(ch.to_ascii_lowercase())
+        } else if slug_len > 0 && !slug.ends_with('-') {
+            // `slug` stops growing at the cap, so its last char
+            // is only meaningful while `slug_len <= 128`; past
+            // that every further char is overflow anyway.
+            Some('-')
+        } else {
+            None
+        };
+        if let Some(c) = push {
+            slug_len += 1;
+            if slug_len > 128 {
+                overflow = true;
+            } else {
+                slug.push(c);
+            }
         }
     }
     let slug = slug.trim_matches('-').to_string();
-    if has_non_ascii {
+    if slug.is_empty() && app_name.trim().is_empty() {
+        return "unknown-app".into();
+    }
+    if has_non_ascii || overflow || slug.is_empty() {
+        // FNV-1a over every input byte plus the length, with a
+        // splitmix64 finalizer so names differing only in a
+        // late byte still avalanche across all 64 bits.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in app_name
-            .trim()
-            .chars()
-            .take(512)
-            .collect::<String>()
-            .bytes()
-        {
+        for b in app_name.bytes() {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        hash ^= app_name.len() as u64;
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        hash ^= hash >> 31;
         let base = if slug.is_empty() { "app" } else { &slug };
-        let base: String = base.chars().take(110).collect();
-        format!(
-            "{}-{:08x}",
-            base.trim_matches('-'),
-            (hash & 0xffff_ffff) as u32
-        )
-    } else if slug.is_empty() {
-        "unknown-app".into()
+        let base: String = base.chars().take(111).collect();
+        format!("{}-{:016x}", base.trim_matches('-'), hash)
     } else {
         slug
     }
@@ -436,7 +454,13 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
         // the raw address: %E2%80%AE must not smuggle a bidi
         // override into a socket path past the raw check.
         if s.chars().any(|c| {
-            c.is_control() || (c as u32 & 0xffff) >= 0xfffe
+            // Percent-decoded Unicode whitespace (NBSP, em
+            // space, ...) is refused like raw whitespace; a
+            // decoded plain space stays legal in a socket path
+            // (`%20`), tabs/newlines are already controls.
+            (c.is_whitespace() && c != ' ')
+                || c.is_control()
+                || (c as u32 & 0xffff) >= 0xfffe
                 || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
@@ -450,31 +474,53 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
         }
         Some(s)
     }
+    // Every `;`-part must be a well-formed
+    // `transport:key=value,...` address, not just the unix one
+    // we pick: a malformed sibling part (`garbage`, `tcp:host`,
+    // `tcp:host=%zz`, duplicate keys) means the address string
+    // as a whole is not the canonical grammar, and guessing
+    // which part the daemon meant is how a socket gets chosen
+    // that the address did not name. Well-formed non-unix
+    // parts are skipped (a later unix part may still serve).
+    fn valid_name(name: &str) -> bool {
+        // Transport and key names: lowercase ASCII, digits,
+        // `-`/`_`/`.`; no percent-escapes, so an encoded
+        // separator cannot smuggle a second key/transport in.
+        !name.is_empty()
+            && name.len() <= 64
+            && name.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+            && !name.starts_with(['-', '_', '.'])
+            && !name.ends_with(['-', '_', '.'])
+    }
     let mut found: Option<String> = None;
     for part in addr.split(';') {
         if part.is_empty() {
             return None;
         }
-        let Some(rest) = part.strip_prefix("unix:") else {
-            continue;
-        };
+        let (transport, rest) = part.split_once(':')?;
+        if !valid_name(transport) || rest.is_empty() {
+            return None;
+        }
+        let is_unix = transport == "unix";
         // Exactly one unix address, with exactly one of
         // path=/abstract= and no duplicate keys: two candidate
         // sockets is ambiguity, not a fallback list we guess.
-        if found.is_some() {
+        if is_unix && found.is_some() {
             return None;
         }
         let mut socket: Option<String> = None;
         let mut seen_keys: Vec<&str> = Vec::new();
         for kv in rest.split(',') {
             let (key, value) = kv.split_once('=')?;
-            if key.is_empty() || seen_keys.contains(&key) {
+            if !valid_name(key) || value.is_empty() || seen_keys.contains(&key) {
                 return None;
             }
             seen_keys.push(key);
-            match key {
-                "path" | "abstract" => {
-                    if socket.is_some() || value.is_empty() || value.len() > 1024 {
+            match (is_unix, key) {
+                (true, "path" | "abstract") => {
+                    if socket.is_some() || value.len() > 1024 {
                         return None;
                     }
                     let decoded = pct_decode(value)?;
@@ -500,22 +546,26 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
                     });
                 }
                 // guid carries no socket but has a canonical
-                // shape: exactly 32 hex digits, unescaped.
-                "guid" => {
+                // shape on every transport: exactly 32 hex
+                // digits, unescaped.
+                (_, "guid") => {
                     if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return None;
                     }
                 }
-                // Other keys carry no socket; their values
-                // still must be well-formed escapes.
+                // Other keys (and every non-unix value) carry no
+                // socket; their values still must be well-formed
+                // escapes with no decoded whitespace/format.
                 _ => {
                     pct_decode(value)?;
                 }
             }
         }
-        found = socket;
-        if found.is_none() {
-            return None;
+        if is_unix {
+            found = socket;
+            if found.is_none() {
+                return None;
+            }
         }
     }
     found
@@ -921,7 +971,6 @@ mod proof108_tests {
             parse_session_bus_address("unix:path=/tmp/a%F0%93%90%B0b").is_none(),
             "pct-decoded U+13430 accepted"
         );
-        for c in ['x'] {}
     }
 }
 
@@ -961,5 +1010,97 @@ mod proof177_tests {
         for i in 0..seed.len() {
             let _ = strip_markup(&seed[..i]);
         }
+    }
+}
+
+#[cfg(test)]
+mod slug_and_bus_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn slug_hash_covers_full_input_and_truncation() {
+        // Readable ASCII slugs are unchanged (persisted ids).
+        assert_eq!(slugify_app_id("GNOME Calendar!"), "gnome-calendar");
+        assert_eq!(slugify_app_id("org.mozilla.firefox"), "org-mozilla-firefox");
+        // Non-ASCII: 64-bit hash suffix (16 hex), total <= 128.
+        let a = slugify_app_id("邮件");
+        assert_eq!(a.len(), "app-".len() + 16, "{a}");
+        assert_ne!(a, slugify_app_id("银行"));
+        // Differing only after the old 512-char scan/hash bound.
+        let prefix = "a".repeat(600);
+        assert_ne!(
+            slugify_app_id(&format!("{prefix} 邮件")),
+            slugify_app_id(&format!("{prefix} 银行"))
+        );
+        // Long ASCII names sharing a 128-char slug prefix get a
+        // hash suffix instead of truncating into one identity.
+        let long_a = slugify_app_id(&format!("{}x", "a".repeat(200)));
+        let long_b = slugify_app_id(&format!("{}y", "a".repeat(200)));
+        assert_ne!(long_a, long_b);
+        assert!(long_a.len() <= 128, "{long_a}");
+        assert_ne!(long_a, "a".repeat(128));
+        // Exactly-at-cap canonical slug stays bare; one more
+        // slug char triggers the hash.
+        assert_eq!(slugify_app_id(&"a".repeat(128)), "a".repeat(128));
+        assert_ne!(slugify_app_id(&"a".repeat(129)), "a".repeat(128));
+        // Symbol/emoji-only names are distinct, blank is not.
+        assert_ne!(slugify_app_id("!!!"), slugify_app_id("???"));
+        assert_ne!(slugify_app_id("😀"), slugify_app_id("🚀"));
+        assert_eq!(slugify_app_id("  "), "unknown-app");
+        // Stable across calls.
+        assert_eq!(slugify_app_id("Mail 邮件"), slugify_app_id("Mail 邮件"));
+    }
+
+    #[test]
+    fn bus_parser_rejects_malformed_non_unix_parts() {
+        for bad in [
+            "garbage;unix:path=/run/bus",
+            "tcp:host;unix:path=/run/bus",
+            "tcp:;unix:path=/run/bus",
+            "tcp:=localhost;unix:path=/run/bus",
+            "tcp:host=;unix:path=/run/bus",
+            "tcp:host=%zz;unix:path=/run/bus",
+            "tcp:host=a,host=b;unix:path=/run/bus",
+            "tcp:host=a,;unix:path=/run/bus",
+            "TCP:host=localhost;unix:path=/run/bus",
+            "tcp%3Ahost=localhost;unix:path=/run/bus",
+            "unix:path=/run/bus;garbage",
+            "unix:path=/run/bus;tcp:port=abc,guid=xyz",
+            "unix:path=/run/bus,foo%3Dbar=x",
+            "unix:path=/run/bus,foo=",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        // Well-formed non-unix siblings still skip.
+        assert_eq!(
+            parse_session_bus_address(
+                "tcp:host=localhost,port=1234,family=ipv4;unix:path=/run/bus"
+            ),
+            Some("/run/bus".into())
+        );
+        assert_eq!(
+            parse_session_bus_address(
+                "nonce-tcp:host=localhost,noncefile=/run/nonce;unix:abstract=dbus-xyz"
+            ),
+            Some("@dbus-xyz".into())
+        );
+    }
+
+    #[test]
+    fn bus_parser_rejects_decoded_unicode_whitespace() {
+        for bad in [
+            "unix:path=/run/%C2%A0bus",      // NBSP
+            "unix:path=/run/%E2%80%83bus",   // em space
+            "unix:abstract=foo%E2%80%AFbar", // narrow NBSP
+            "unix:path=/run/bus,foo=a%C2%A0b",
+            "tcp:host=a%C2%A0b;unix:path=/run/bus",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        // Percent-encoded plain space in a path stays legal.
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/a%20b/bus"),
+            Some("/run/a b/bus".into())
+        );
     }
 }

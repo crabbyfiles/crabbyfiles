@@ -157,6 +157,21 @@ impl BannerQueue {
         }
     }
 
+    /// Expiry for a banner first shown at `shown_at` and
+    /// refreshed at `now`: refresh extends to `now + ttl` but
+    /// total visible lifetime is capped at 4x the TTL, so
+    /// repeats/re-offers cannot pin a banner forever. Only a
+    /// zero-TTL (critical) banner never expires.
+    fn capped_expiry(&self, urgency: Urgency, shown_at: i64, now: i64) -> Option<i64> {
+        let ttl = self.policy.ttl(urgency);
+        if ttl <= 0 {
+            None
+        } else {
+            let cap = shown_at.saturating_add(ttl.saturating_mul(4));
+            Some(now.saturating_add(ttl).min(cap))
+        }
+    }
+
     fn rate_limited(&self, app_id: &str, now: i64) -> bool {
         let since = now.saturating_sub(self.policy.rate_window_secs);
         self.recent_shows
@@ -180,27 +195,49 @@ impl BannerQueue {
         if n.id == 0 || n.id > MAX_NOTIFICATION_ID || app_id.is_empty() || title.is_empty() {
             return BannerOutcome::Dropped;
         }
-        let policy = self.policy;
         // Same live notification re-offered (replace/edit): update
         // its banner in place instead of stacking a second banner
         // with the same id dismiss-by-id cannot address singly.
-        for banner in self.visible.iter_mut() {
-            if banner.notification_id == n.id {
-                banner.app_id = app_id;
-                banner.title = title;
-                banner.urgency = n.urgency;
-                let ttl = policy.ttl(n.urgency);
-                banner.expires_at = (ttl > 0).then(|| now.saturating_add(ttl));
-                return BannerOutcome::Coalesced;
+        // Only the owning app may replace (mirroring Center):
+        // the same id from another app is a duplicate identity,
+        // refused rather than hijacking the banner. An update
+        // that would duplicate another banner's app+title
+        // coalesce identity is refused the same way, leaving
+        // both banners untouched.
+        let duplicate_identity =
+            |queue: &Self, except_id: u64| {
+                queue.visible.iter().any(|b| {
+                    b.notification_id != except_id && b.app_id == app_id && b.title == title
+                }) || queue.queue.iter().any(|q| {
+                    q.banner.notification_id != except_id
+                        && q.banner.app_id == app_id
+                        && q.banner.title == title
+                })
+            };
+        if let Some(pos) = self.visible.iter().position(|b| b.notification_id == n.id) {
+            if self.visible[pos].app_id != app_id || duplicate_identity(self, n.id) {
+                return BannerOutcome::Dropped;
             }
+            let shown_at = self.visible[pos].shown_at;
+            let expires_at = self.capped_expiry(n.urgency, shown_at, now);
+            let banner = &mut self.visible[pos];
+            banner.title = title;
+            banner.urgency = n.urgency;
+            banner.expires_at = expires_at;
+            // A refreshed visible banner is a fresh show for
+            // rate limiting, like a coalesced repeat.
+            self.record_show(&app_id, now);
+            return BannerOutcome::Coalesced;
         }
         if let Some(pos) = self
             .queue
             .iter()
             .position(|q| q.banner.notification_id == n.id)
         {
+            if self.queue[pos].banner.app_id != app_id || duplicate_identity(self, n.id) {
+                return BannerOutcome::Dropped;
+            }
             let queued = &mut self.queue[pos];
-            queued.banner.app_id = app_id;
             queued.banner.title = title;
             queued.banner.urgency = n.urgency;
             if n.urgency == Urgency::Critical && queued.ready_at > now {
@@ -209,28 +246,25 @@ impl BannerQueue {
             self.sort_queue();
             return BannerOutcome::Coalesced;
         }
-        for banner in self.visible.iter_mut() {
-            if banner.app_id == app_id && banner.title == title {
-                banner.count = banner.count.saturating_add(1);
-                banner.notification_id = n.id;
-                if n.urgency > banner.urgency {
-                    banner.urgency = n.urgency;
-                }
-                let ttl = policy.ttl(banner.urgency);
-                banner.expires_at = if ttl <= 0 {
-                    None
-                } else {
-                    // Coalescing refreshes expiry but cannot keep
-                    // a banner alive indefinitely: total visible
-                    // lifetime is capped at 4x the TTL.
-                    let cap = banner.shown_at.saturating_add(ttl.saturating_mul(4));
-                    Some(now.saturating_add(ttl).min(cap))
-                };
-                // Coalesced repeats count against the rate
-                // limit like fresh shows.
-                self.record_show(&app_id, now);
-                return BannerOutcome::Coalesced;
-            }
+        if let Some(pos) = self
+            .visible
+            .iter()
+            .position(|b| b.app_id == app_id && b.title == title)
+        {
+            let urgency = self.visible[pos].urgency.max(n.urgency);
+            let shown_at = self.visible[pos].shown_at;
+            // Coalescing refreshes expiry within the
+            // lifetime cap (see capped_expiry).
+            let expires_at = self.capped_expiry(urgency, shown_at, now);
+            let banner = &mut self.visible[pos];
+            banner.count = banner.count.saturating_add(1);
+            banner.notification_id = n.id;
+            banner.urgency = urgency;
+            banner.expires_at = expires_at;
+            // Coalesced repeats count against the rate
+            // limit like fresh shows.
+            self.record_show(&app_id, now);
+            return BannerOutcome::Coalesced;
         }
         if let Some(pos) = self
             .queue
@@ -306,7 +340,8 @@ impl BannerQueue {
     }
 
     /// Queue a banner under the cap. When full, a critical
-    /// banner evicts the oldest queued non-critical one;
+    /// banner evicts the latest lowest-urgency queued
+    /// non-critical one;
     /// anything else is dropped (`false`).
     fn enqueue(&mut self, banner: Banner, ready_at: i64, now: i64, priority: bool) -> bool {
         if self.queue.len() >= MAX_QUEUED_BANNERS {
@@ -316,14 +351,28 @@ impl BannerQueue {
             // Evict the latest lowest-urgency queued banner
             // (non-critical first); a priority (demoted) banner
             // may evict even a critical one rather than vanish.
-            let pos = self
-                .queue
-                .iter()
-                .enumerate()
-                .filter(|(_, q)| q.banner.urgency != Urgency::Critical)
-                .min_by_key(|(_, q)| q.banner.urgency)
-                .map(|(i, _)| i)
-                .or_else(|| priority.then(|| self.queue.len() - 1));
+            // Latest among the lowest urgency: min_by_key on
+            // urgency alone would evict the *earliest* of the
+            // lowest (the one that waited longest). A priority
+            // (demoted) banner facing an all-critical queue
+            // likewise evicts the latest-queued critical.
+            let latest_lowest = |critical: bool| {
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| (q.banner.urgency == Urgency::Critical) == critical)
+                    .min_by(|(ia, a), (ib, b)| {
+                        a.banner
+                            .urgency
+                            .cmp(&b.banner.urgency)
+                            .then(b.queued_at.cmp(&a.queued_at))
+                            .then(b.banner.shown_at.cmp(&a.banner.shown_at))
+                            .then(ib.cmp(ia))
+                    })
+                    .map(|(i, _)| i)
+            };
+            let pos =
+                latest_lowest(false).or_else(|| priority.then(|| latest_lowest(true)).flatten());
             let Some(pos) = pos else {
                 return false;
             };
@@ -397,11 +446,12 @@ impl BannerQueue {
         });
         self.recent_shows
             .retain(|(_, at)| *at > now.saturating_sub(self.policy.rate_window_secs));
-        // Queued banners go stale: one that waited over an
-        // hour past its ready time must not interrupt fresh.
-        self.queue.retain(|q| {
-            now <= q.ready_at.saturating_add(3600) || now <= q.queued_at.saturating_add(3600)
-        });
+        // Queued banners go stale one hour past their ready
+        // time (ready only: a cooldown that ends later keeps
+        // its hour, and an early-ready banner does not gain
+        // extra life from when it happened to queue).
+        self.queue
+            .retain(|q| now <= q.ready_at.saturating_add(3600));
         while self.visible.len() < self.policy.max_visible {
             // Re-check the rate limit at promotion: queued
             // banners that were under the limit at offer time
@@ -791,5 +841,156 @@ mod third_pass_tests {
             ),
             BannerOutcome::Dropped
         );
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::model::{NewNotification, Source};
+
+    fn notif(id: u64, app: &str, title: &str, urgency: Urgency) -> Notification {
+        let mut c = crate::model::Center::default();
+        let out = c
+            .post(
+                NewNotification::new(app, app, title, "b").urgency(urgency),
+                0,
+            )
+            .unwrap();
+        let mut n = c.get(out.id.unwrap()).unwrap().clone();
+        n.id = id;
+        let _ = Source::Local;
+        n
+    }
+
+    #[test]
+    fn same_id_reoffer_lifetime_capped_and_rate_recorded() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 3,
+            ttl_normal_secs: 10,
+            rate_limit: 2,
+            rate_window_secs: 600,
+            ..BannerPolicy::default()
+        });
+        assert_eq!(
+            q.offer(&notif(1, "mail", "One", Urgency::Normal), 0),
+            BannerOutcome::Shown
+        );
+        // Repeated same-id refreshes cannot pin it past 4x TTL.
+        for t in [5, 15, 25, 35] {
+            assert_eq!(
+                q.offer(&notif(1, "mail", "One", Urgency::Normal), t),
+                BannerOutcome::Coalesced
+            );
+        }
+        assert!(q.visible()[0].expires_at.unwrap() <= 40);
+        assert_eq!(q.visible()[0].count, 1, "re-offer is not a repeat");
+        q.tick(41);
+        assert!(q.visible().is_empty());
+
+        // Each refresh records a show: after one re-offer the
+        // app is at its limit of 2 and a fresh banner queues
+        // behind the cooldown.
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 3,
+            rate_limit: 2,
+            rate_window_secs: 600,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "mail", "One", Urgency::Normal), 0);
+        q.offer(&notif(1, "mail", "One (edited)", Urgency::Normal), 1);
+        assert_eq!(
+            q.offer(&notif(2, "mail", "Two", Urgency::Normal), 2),
+            BannerOutcome::RateLimited
+        );
+    }
+
+    #[test]
+    fn duplicate_identity_reoffer_refused_untouched() {
+        let mut q = BannerQueue::default();
+        q.offer(&notif(1, "mail", "One", Urgency::Normal), 0);
+        q.offer(&notif(2, "mail", "Two", Urgency::Normal), 0);
+        // Same id from another app: hijack refused.
+        assert_eq!(
+            q.offer(&notif(1, "chat", "One (edited)", Urgency::Critical), 1),
+            BannerOutcome::Dropped
+        );
+        // Same id/app retitled onto another banner's identity.
+        assert_eq!(
+            q.offer(&notif(1, "mail", "Two", Urgency::Normal), 1),
+            BannerOutcome::Dropped
+        );
+        assert_eq!(q.visible().len(), 2);
+        assert_eq!(q.visible()[0].title, "One");
+        assert_eq!(q.visible()[0].urgency, Urgency::Normal);
+        assert_eq!(q.visible()[1].title, "Two");
+        // Owning app retitle to a fresh identity still works.
+        assert_eq!(
+            q.offer(&notif(1, "mail", "One (edited)", Urgency::Normal), 2),
+            BannerOutcome::Coalesced
+        );
+        assert_eq!(q.visible()[0].title, "One (edited)");
+    }
+
+    #[test]
+    fn eviction_takes_latest_lowest_and_staleness_is_ready_only() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 1,
+            rate_limit: 1000,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "sys", "visible", Urgency::Critical), 0);
+        // Oldest low, then a later low, then normals to the cap.
+        q.offer(&notif(2, "a", "old low", Urgency::Low), 0);
+        q.offer(&notif(3, "a", "new low", Urgency::Low), 10);
+        for i in 0..(MAX_QUEUED_BANNERS as u64 - 2) {
+            q.offer(
+                &notif(100 + i, "b", &format!("queued {i}"), Urgency::Normal),
+                20,
+            );
+        }
+        assert_eq!(q.queued_count(), MAX_QUEUED_BANNERS);
+        // Critical evicts the latest lowest (id 3), not the
+        // longest-waiting low (id 2).
+        q.offer(&notif(9999, "sys", "critical", Urgency::Critical), 30);
+        let queued_ids: Vec<u64> = q.queue.iter().map(|x| x.banner.notification_id).collect();
+        assert!(queued_ids.contains(&2), "{queued_ids:?}");
+        assert!(!queued_ids.contains(&3), "{queued_ids:?}");
+        assert_eq!(q.queued_count(), MAX_QUEUED_BANNERS);
+
+        // Staleness is ready+3600 only: a banner queued at
+        // 10000 but ready at 0 (critical escalation under a
+        // backwards clock) is stale at 3601 despite its
+        // queued_at being far in the future.
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 1,
+            rate_limit: 1000,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "sys", "visible", Urgency::Critical), 0);
+        q.offer(&notif(2, "a", "waiting", Urgency::Normal), 10_000);
+        assert_eq!(
+            q.offer(&notif(3, "a", "waiting", Urgency::Critical), 0),
+            BannerOutcome::Coalesced
+        );
+        q.tick(3601);
+        assert_eq!(q.queued_count(), 0, "ready+3600 passed");
+        // And a rate-limited banner ready far ahead keeps its
+        // hour past ready, not past queued_at.
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 3,
+            rate_limit: 1,
+            rate_window_secs: 7200,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "spam", "One", Urgency::Normal), 0);
+        assert_eq!(
+            q.offer(&notif(2, "spam", "Two", Urgency::Normal), 0),
+            BannerOutcome::RateLimited
+        );
+        q.tick(3601);
+        assert_eq!(q.queued_count(), 1, "ready at 7200, not yet stale");
+        q.tick(7200);
+        assert!(q.visible().iter().any(|b| b.notification_id == 2));
     }
 }
