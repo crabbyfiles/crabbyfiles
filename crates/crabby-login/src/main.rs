@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, sidebar_token,
+    wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2098,7 +2098,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
         p.circle_border(
             Point::new(x + w / 2.0, y + h + 120.0),
             r,
-            stroke::SOFT,
+            1.4,
             pal.accent.with_alpha(alpha),
         );
     }
@@ -2154,7 +2154,7 @@ fn draw_caps_chip_label(
             radius_token(8.0),
             pal.warn.with_alpha(wash_alpha::WARN),
         );
-        p.border(chip, radius_token(8.0), stroke::SOFT, pal.warn);
+        p.border(chip, radius_token(8.0), 1.4, pal.warn);
         text.draw_center(
             p,
             label,
@@ -2165,12 +2165,7 @@ fn draw_caps_chip_label(
             true,
         );
     } else {
-        p.border(
-            chip,
-            radius_token(8.0),
-            stroke::HAIRLINE,
-            pal.border.with_alpha(150),
-        );
+        p.border(chip, radius_token(8.0), 1.0, pal.border.with_alpha(150));
         text.draw_center(
             p,
             label,
@@ -2217,7 +2212,11 @@ fn draw_clipped(
     chrome::draw_background(&mut p, w, h, app.kind, &pal);
     // Deep navy sidebar (shared sidebar token, every theme):
     // small 18px crab mark, no tile, mode + honest source.
-    let sidebar_w = if w >= 1100.0 { 264.0 } else { 0.0 };
+    let sidebar_w = if w >= 1100.0 {
+        sidebar_token(264.0)
+    } else {
+        0.0
+    };
     if sidebar_w > 0.0 {
         let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
         if glass {
@@ -2408,7 +2407,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
     p.circle_border(
         Point::new(dot.x() + 12.0, dot.y() + 12.0),
         9.0,
-        stroke::FINE,
+        1.2,
         Color::WHITE.with_alpha(160),
     );
     app.hits.push(dot, "accent-cycle");
@@ -2478,7 +2477,7 @@ fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, p
     );
     let card = Rect::new((w - 460.0) / 2.0, (h - 200.0) / 2.0, 460.0, 200.0);
     p.rounded_rect(card, radius_token(16.0), pal.paper);
-    p.border(card, radius_token(16.0), stroke::FINE, pal.border);
+    p.border(card, radius_token(16.0), 1.2, pal.border);
     chrome::crab_mark(
         p,
         Point::new(card.x() + 40.0, card.y() + 44.0),
@@ -2531,7 +2530,7 @@ fn draw_greeter_panel(
     p.border(
         chip,
         radius_token(11.0),
-        stroke::HAIRLINE,
+        1.0,
         pal.accent_ink.with_alpha(150),
     );
     text.draw_center(
@@ -2591,8 +2590,8 @@ fn draw_greeter_panel(
         // Layered avatar: soft halo, accent disc, white ring.
         p.circle(center, 40.0, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 34.0, pal.accent);
-        p.circle_border(center, 34.0, stroke::FOCUS, Color::WHITE.with_alpha(200));
-        p.circle_border(center, 40.0, stroke::FINE, pal.accent.with_alpha(120));
+        p.circle_border(center, 34.0, 2.0, Color::WHITE.with_alpha(200));
+        p.circle_border(center, 40.0, 1.2, pal.accent.with_alpha(120));
         text.draw_center(
             p,
             &clean(&user.initials(), 4),
@@ -2653,10 +2652,10 @@ fn draw_greeter_panel(
         EntryFeedback::WrongEntry { .. } | EntryFeedback::LockedOut { .. } => pal.danger,
         EntryFeedback::Ready => pal.accent_ink,
     };
-    p.border(field, radius_token(10.0), stroke::EMPHASIS, field_border);
+    p.border(field, radius_token(10.0), 1.8, field_border);
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
-    p.circle_border(Point::new(lx, ly - 5.0), 7.0, stroke::CHECK, pal.muted);
+    p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);
     p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
     p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
     let entry = &app.controller.entry;
@@ -2849,7 +2848,7 @@ fn draw_greeter_panel(
         let panel_h = (h - 146.0 - 378.0 - 12.0).clamp(60.0, 181.0);
         let panel = Rect::new(cx - 164.0, pad_y, 328.0, panel_h);
         p.rounded_rect(panel, radius_token(10.0), pal.chip);
-        p.border(panel, radius_token(10.0), stroke::HAIRLINE, pal.border);
+        p.border(panel, radius_token(10.0), 1.0, pal.border);
         let session_name = app
             .controller
             .current_session()
@@ -2943,7 +2942,7 @@ fn draw_greeter_panel(
     let signin = Rect::new(cx - signin_w / 2.0, y + h - 104.0, signin_w, 46.0);
     if remaining > 0 {
         p.rounded_rect(signin, radius_token(9.0), pal.chip);
-        p.border(signin, radius_token(9.0), stroke::FINE, pal.border);
+        p.border(signin, radius_token(9.0), 1.2, pal.border);
         text.draw_center(
             p,
             &format!("Try again in {}", format_countdown(remaining)),
@@ -3147,11 +3146,7 @@ fn draw_side_cards(
         p.border(
             row,
             radius_token(8.0),
-            if selected {
-                stroke::GLYPH
-            } else {
-                stroke::HAIRLINE
-            },
+            if selected { 1.6 } else { 1.0 },
             if selected { pal.accent_ink } else { pal.border },
         );
         // Monitor glyph: screen + stand.
@@ -3159,13 +3154,13 @@ fn draw_side_cards(
         p.border(
             Rect::new(mx, ry + 8.0, 26.0, 17.0),
             3.0,
-            stroke::EMPHASIS,
+            1.8,
             if selected { pal.accent_ink } else { pal.muted },
         );
         p.line(
             Point::new(mx + 13.0, ry + 25.0),
             Point::new(mx + 13.0, ry + 30.0),
-            stroke::FOCUS,
+            2.0,
             pal.muted,
         );
         text.draw_bold(
@@ -3224,17 +3219,17 @@ fn draw_side_cards(
         x + 16.0 + text.width("Language and keyboard", 13.5) + 30.0,
         by + 22.0,
     );
-    p.circle_border(g, 8.0, stroke::GLYPH, pal.muted);
+    p.circle_border(g, 8.0, 1.6, pal.muted);
     p.line(
         Point::new(g.x - 8.0, g.y),
         Point::new(g.x + 8.0, g.y),
-        stroke::FINE,
+        1.2,
         pal.muted,
     );
     p.line(
         Point::new(g.x, g.y - 8.0),
         Point::new(g.x, g.y + 8.0),
-        stroke::FINE,
+        1.2,
         pal.muted,
     );
 
@@ -3383,11 +3378,11 @@ fn draw_side_cards(
     p.fill_rect(Rect::new(x + 16.0, py - 12.0, w - 32.0, 1.0), pal.border);
     // Power glyph: ring + stem.
     let pc = Point::new(x + 26.0, py + 20.0);
-    p.circle_border(pc, 10.0, stroke::GLYPH_BOLD, pal.danger);
+    p.circle_border(pc, 10.0, 2.2, pal.danger);
     p.line(
         Point::new(pc.x, pc.y - 14.0),
         Point::new(pc.x, pc.y - 2.0),
-        stroke::GLYPH_HEAVY,
+        2.6,
         pal.danger,
     );
     text.draw_bold(p, "Power", x + 46.0, py + 25.0, 13.5, pal.ink);
@@ -3440,7 +3435,7 @@ fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -
         Color::BLACK.with_alpha(shadow_alpha::CARD),
     );
     p.rounded_rect(r, radius_token(14.0), pal.sidebar.with_alpha(255));
-    p.border(r, radius_token(14.0), stroke::GLYPH, pal.accent);
+    p.border(r, radius_token(14.0), 1.6, pal.accent);
     r
 }
 
@@ -3471,12 +3466,7 @@ fn dialog_button(
             radius_token(9.0),
             Color::WHITE.with_alpha(wash_alpha::CARD),
         );
-        p.border(
-            r,
-            radius_token(9.0),
-            stroke::HAIRLINE,
-            Color::WHITE.with_alpha(60),
-        );
+        p.border(r, radius_token(9.0), 1.0, Color::WHITE.with_alpha(60));
         text.draw_center(
             p,
             label,
@@ -3555,11 +3545,11 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     };
     // Power glyph in a ring.
     let pc = Point::new(r.x() + 52.0, r.y() + 54.0);
-    p.circle_border(pc, 17.0, stroke::DISPLAY, pal.accent);
+    p.circle_border(pc, 17.0, 3.0, pal.accent);
     p.line(
         Point::new(pc.x, pc.y - 23.0),
         Point::new(pc.x, pc.y - 4.0),
-        stroke::DISPLAY_BOLD,
+        4.0,
         pal.accent,
     );
     let title = if confirming {
@@ -5563,24 +5553,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::FINE, 1.2);
-        assert_eq!(stroke::SOFT, 1.4);
-        assert_eq!(stroke::GLYPH, 1.6);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::GLYPH_BOLD, 2.2);
-        assert_eq!(stroke::CHECK, 2.4);
-        assert_eq!(stroke::GLYPH_HEAVY, 2.6);
-        assert_eq!(stroke::DISPLAY, 3.0);
-        assert_eq!(stroke::DISPLAY_BOLD, 4.0);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
