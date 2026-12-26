@@ -757,12 +757,19 @@ impl App {
                 .into_iter()
                 .find(|(bid, _)| *bid == id)
                 .map(|(_, r)| r)?,
-            FocusTarget::Nav(i) => nav_rect(i, w),
+            FocusTarget::Nav(i) => {
+                if i >= 4 {
+                    return None;
+                }
+                nav_rect(i, w)
+            }
             FocusTarget::Address => address_rect(w),
             FocusTarget::Search => search_rect(w),
             FocusTarget::Place(i) => {
-                // No rect while the sidebar is collapsed (#1333).
-                if !sidebar_visible(w) {
+                // No rect while the sidebar is collapsed
+                // (#1333), or for a stale index past the
+                // current places list.
+                if !sidebar_visible(w) || i >= self.places.len() {
                     return None;
                 }
                 let side_top = toolbar_y() + TOOLBAR_H;
@@ -934,7 +941,12 @@ impl App {
             "toggle.hidden" if self.hidden_toggle_visible() => Some(FocusTarget::ToggleHidden),
             _ => {
                 if let Some(id) = action_id.strip_prefix("tab:") {
-                    id.parse::<u64>().ok().map(FocusTarget::Tab)
+                    // A closed/unknown tab id never resolves:
+                    // AT focus must not land on a ghost tab.
+                    id.parse::<u64>()
+                        .ok()
+                        .filter(|id| self.tabs.tabs().iter().any(|t| t.id == *id))
+                        .map(FocusTarget::Tab)
                 } else if let Some(id) = action_id.strip_prefix("top:") {
                     Self::top_buttons(self.win_w)
                         .into_iter()
@@ -1417,6 +1429,11 @@ impl App {
             return true;
         }
         if action_id == "preview:copy" {
+            // The copy button lives in the preview pane;
+            // never copy from a pane that is not on screen.
+            if !self.preview_visible(w) {
+                return false;
+            }
             self.copy_preview_text(window);
             return true;
         }
@@ -1429,45 +1446,50 @@ impl App {
             return true;
         }
         match action_id {
-            "dialog.confirm.confirm" => {
+            "dialog.confirm.confirm" if self.confirm_delete.is_some() => {
                 self.confirm_delete_key(Key::Enter);
                 return true;
             }
-            "dialog.confirm.cancel" => {
+            "dialog.confirm.cancel" if self.confirm_delete.is_some() => {
                 self.confirm_delete_key(Key::Escape);
                 return true;
             }
-            "dialog.archive-password.unlock" => {
+            "dialog.archive-password.unlock" if self.archive.prompt.is_some() => {
                 self.submit_archive_prompt();
                 return true;
             }
-            "dialog.archive-password.cancel" => {
+            "dialog.archive-password.cancel" if self.archive.prompt.is_some() => {
                 self.cancel_archive_prompt();
                 return true;
             }
             _ => {}
         }
         if let Some(path) = action_id.strip_prefix("row:") {
-            let entry = self
-                .tab_ref()
-                .entries
-                .iter()
-                .find(|e| e.path.display().to_string() == path)
-                .cloned();
-            return match entry {
-                Some(entry) => {
-                    if let Some(FocusTarget::Row(vi)) = self.focus_target_for(action_id) {
-                        self.select_click(vi, Modifiers::NONE);
-                        self.sync_kb_focus_row(vi);
-                    }
-                    self.open_entry(&entry);
-                    true
-                }
-                None => false,
+            // Only rows in the current listing may open: an
+            // entry filtered out by search/hidden state is
+            // not on screen and must not open invisibly
+            // (focus_target_for resolves visible rows only).
+            let Some(FocusTarget::Row(vi)) = self.focus_target_for(action_id) else {
+                return false;
             };
+            let Some(entry) = self.visible_entry(vi).cloned() else {
+                return false;
+            };
+            let _ = path;
+            self.select_click(vi, Modifiers::NONE);
+            self.sync_kb_focus_row(vi);
+            self.open_entry(&entry);
+            return true;
         }
         if let Some(full) = action_id.strip_prefix("archive-row:") {
             if let Some(session) = &mut self.archive.session {
+                // Only displayed rows toggle: a ghost path or
+                // an entry inside another virtual folder is
+                // not on screen and must not pollute the
+                // selection the extract actions consume.
+                if !session.rows.iter().any(|row| row.full == full) {
+                    return false;
+                }
                 if session.selected.contains(full) {
                     session.selected.remove(full);
                 } else {
@@ -1939,10 +1961,7 @@ impl App {
             .value(tab.current.display().to_string());
 
         let mut children = vec![tab_list, toolbar, sidebar, header, list];
-        if self.preview_open
-            && w > 920.0
-            && !matches!(self.view, ViewMode::Columns | ViewMode::Gallery)
-        {
+        if self.preview_visible(w) {
             let preview_rect = Rect::new(
                 w - features::PREVIEW_W,
                 side_top,
@@ -3280,4 +3299,183 @@ mod tests {
         let dump = format_a11y_dump(&node);
         assert!(dump.contains("MenuItem"), "{dump}");
     }
+    struct AtWindow {
+        clipboard: String,
+    }
+    impl Window for AtWindow {
+        fn next_event(&mut self, _timeout: std::time::Duration) -> Option<Event> {
+            None
+        }
+        fn present(&mut self, _fb: &[u32], _w: u32, _h: u32) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn size(&self) -> (u32, u32) {
+            (1180, 760)
+        }
+        fn set_clipboard_text(&mut self, text: String) {
+            self.clipboard = text;
+        }
+    }
+
+    #[test]
+    fn at_activate_refuses_invisible_rows_and_ghost_targets() {
+        // Same stale/invisible class as sort/place/nav: AT
+        // activation must only act on what the tree currently
+        // publishes. A row filtered out of the listing, an
+        // archive row not in the displayed rows, a closed
+        // tab id, and preview-copy while the pane is off
+        // screen must all refuse instead of acting invisibly.
+        let mut app = App::new();
+        app.wizard = None;
+        app.win_w = 1180.0;
+        app.view = ViewMode::List;
+        app.preview_open = false;
+        let mut window = AtWindow {
+            clipboard: String::new(),
+        };
+        // Filtered-out row: entry exists, visible does not
+        // include it (search/hidden filter state).
+        let entry = Entry {
+            name: "hidden-by-filter.txt".into(),
+            path: PathBuf::from("/tmp/crabby-at-hidden-by-filter.txt"),
+            is_dir: false,
+            is_symlink: false,
+            is_hidden: false,
+            size: 1,
+            modified_unix: 0,
+            kind: crabby_core::Kind::Other,
+            extension: "txt".into(),
+        };
+        let row_id = format!("row:{}", entry.path.display());
+        app.tab().entries = vec![entry];
+        app.tab().visible = Vec::new();
+        assert!(
+            !app.a11y_activate(&row_id, 1180.0, 760.0, &mut window),
+            "AT opened a row filtered out of the listing"
+        );
+        // Visible row still activates (select + open attempt
+        // is reported; the file does not exist so open is a
+        // status-only no-op in the sandbox).
+        app.tab().visible = vec![0];
+        assert!(app.a11y_activate(&row_id, 1180.0, 760.0, &mut window));
+        // Ghost tab id never resolves for AT focus.
+        assert_eq!(app.focus_target_for("tab:999999999"), None);
+        let real_tab = app.tabs.tabs()[0].id;
+        assert_eq!(
+            app.focus_target_for(&format!("tab:{real_tab}")),
+            Some(FocusTarget::Tab(real_tab))
+        );
+        // Preview copy refuses while the pane is closed, and
+        // in Columns single-pane where the pane never draws.
+        assert!(!app.a11y_activate("preview:copy", 1180.0, 760.0, &mut window));
+        app.preview_open = true;
+        app.view = ViewMode::Columns;
+        app.dual = false;
+        assert!(!app.a11y_activate("preview:copy", 1180.0, 760.0, &mut window));
+        assert_eq!(window.clipboard, "");
+        // Dialog actions refuse when no dialog is open.
+        assert!(!app.a11y_activate("dialog.confirm.confirm", 1180.0, 760.0, &mut window));
+        assert!(!app.a11y_activate(
+            "dialog.archive-password.unlock",
+            1180.0,
+            760.0,
+            &mut window
+        ));
+        // Stale Place/Nav indices have no focus rect.
+        assert_eq!(
+            app.focus_rect(FocusTarget::Place(999), 1180.0, 760.0),
+            None
+        );
+        assert_eq!(app.focus_rect(FocusTarget::Nav(9), 1180.0, 760.0), None);
+    }
+
+    #[test]
+    fn at_archive_row_only_toggles_displayed_rows() {
+        let mut app = App::new();
+        app.wizard = None;
+        app.win_w = 1180.0;
+        app.preview_open = false;
+        let mut window = AtWindow {
+            clipboard: String::new(),
+        };
+        let mk = |name: &str| crabby_core::archive::ArchiveEntry {
+            name: name.into(),
+            size: 1,
+            is_dir: false,
+            modified_unix: None,
+            mode: None,
+            encrypted: false,
+            decryptable: false,
+        };
+        app.open_archive_session(
+            PathBuf::from("/tmp/crabby-at-test.zip"),
+            "crabby-at-test.zip".into(),
+            "ZIP",
+            std::sync::Arc::from(&[][..]),
+            vec![mk("shown.txt"), mk("sub/nested.txt")],
+            None,
+            false,
+        );
+        // Ghost path: not in the archive at all.
+        assert!(!app.a11y_activate("archive-row:ghost.txt", 1180.0, 760.0, &mut window));
+        // Real entry but not a displayed row (inside sub/).
+        assert!(!app.a11y_activate(
+            "archive-row:sub/nested.txt",
+            1180.0,
+            760.0,
+            &mut window
+        ));
+        assert!(
+            app.archive
+                .session
+                .as_ref()
+                .unwrap()
+                .selected
+                .is_empty(),
+            "ghost archive rows polluted the selection"
+        );
+        // Displayed row toggles on and off.
+        assert!(app.a11y_activate("archive-row:shown.txt", 1180.0, 760.0, &mut window));
+        assert!(app
+            .archive
+            .session
+            .as_ref()
+            .unwrap()
+            .selected
+            .contains("shown.txt"));
+        assert!(app.a11y_activate("archive-row:shown.txt", 1180.0, 760.0, &mut window));
+        assert!(app
+            .archive
+            .session
+            .as_ref()
+            .unwrap()
+            .selected
+            .is_empty());
+    }
+
+    #[test]
+    fn preview_tree_node_follows_drawn_pane_in_dual_columns() {
+        // The pane draws in dual Columns/Gallery (only
+        // single-pane Columns/Gallery suppress it); the AT
+        // tree used to omit it there and preview:copy had no
+        // visibility gate at all.
+        fn has_action(node: &A11yNode, id: &str) -> bool {
+            node.action_id.as_deref() == Some(id) || node.children.iter().any(|c| has_action(c, id))
+        }
+        let mut app = App::new();
+        app.wizard = None;
+        app.win_w = 1180.0;
+        app.preview_open = true;
+        app.view = ViewMode::Columns;
+        app.dual = true;
+        assert!(
+            has_action(&app.build_a11y_tree(1180.0, 760.0), "preview:copy"),
+            "drawn preview pane missing from AT tree in dual Columns"
+        );
+        app.dual = false;
+        assert!(
+            !has_action(&app.build_a11y_tree(1180.0, 760.0), "preview:copy"),
+            "suppressed preview pane announced to AT in single Columns"
+        );
+    }
+
 }
