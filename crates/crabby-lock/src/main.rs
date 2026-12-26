@@ -29,7 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -1664,7 +1665,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // Accent keyline along the top edge.
     p.fill_rect(
         Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
-        pal.accent.with_alpha(170),
+        pal.accent.with_alpha(border_alpha::KEYLINE),
     );
     p.pop_clip();
 }
@@ -1694,7 +1695,12 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             true,
         );
     } else {
-        p.border(chip, radius_token(8.0), 1.0, pal.border.with_alpha(150));
+        p.border(
+            chip,
+            radius_token(8.0),
+            1.0,
+            pal.border.with_alpha(border_alpha::CHIP),
+        );
         text.draw_center(
             p,
             "caps",
@@ -1728,7 +1734,7 @@ fn draw_clipped(
     if app.a11y.high_contrast {
         pal.muted = pal.ink;
         pal.faint = pal.muted;
-        pal.border = pal.ink.with_alpha(160);
+        pal.border = pal.ink.with_alpha(border_alpha::STANDARD);
     }
     let glass = app.kind == ThemeKind::Glass;
     let l = layout_content(w, h);
@@ -1820,9 +1826,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     let media_label = if !app.policy.show_media_controls {
         "hidden by policy".to_string()
@@ -2128,7 +2134,12 @@ fn draw_lock_panel(
         radius_token(11.0),
         pal.accent.with_alpha(wash_alpha::TINT),
     );
-    p.border(chip, radius_token(11.0), 1.0, pal.accent.with_alpha(150));
+    p.border(
+        chip,
+        radius_token(11.0),
+        1.0,
+        pal.accent.with_alpha(border_alpha::CHIP),
+    );
     text.draw_center(
         p,
         chip_label,
@@ -2189,8 +2200,18 @@ fn draw_lock_panel(
         let center = Point::new(cx, yy(172.0));
         p.circle(center, 42.0 * sc, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 36.0 * sc, pal.accent);
-        p.circle_border(center, 36.0 * sc, 2.0, Color::WHITE.with_alpha(200));
-        p.circle_border(center, 42.0 * sc, 1.2, pal.accent.with_alpha(120));
+        p.circle_border(
+            center,
+            36.0 * sc,
+            2.0,
+            Color::WHITE.with_alpha(border_alpha::RING),
+        );
+        p.circle_border(
+            center,
+            42.0 * sc,
+            1.2,
+            pal.accent.with_alpha(border_alpha::RING_SOFT),
+        );
         text.draw_center(
             p,
             &user.initials(),
@@ -2223,8 +2244,8 @@ fn draw_lock_panel(
     p.shadow(
         field,
         radius_token(10.0),
-        elevation::FIELD.offset(),
-        elevation::FIELD.blur,
+        Point::new(0.0, 3.0),
+        8.0,
         Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     p.rounded_rect(field, radius_token(10.0), pal.paper);
@@ -3213,8 +3234,8 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     p.shadow(
         r,
         radius_token(14.0),
-        elevation::CARD_SM.offset(),
-        elevation::CARD_SM.blur,
+        Point::new(0.0, 6.0),
+        16.0,
         Color::BLACK.with_alpha(shadow_alpha::CARD),
     );
     p.rounded_rect(
@@ -3265,7 +3286,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(205),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let relock = Rect::new(r.x() + dw - 16.0 - 150.0, r.y() + dh - 58.0, 150.0, 42.0);
@@ -4807,6 +4828,17 @@ mod lock6_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(super::border_alpha::KEYLINE, 170);
+        assert_eq!(super::border_alpha::CHIP, 150);
+        assert_eq!(super::border_alpha::STANDARD, 160);
+        assert_eq!(super::ink_alpha::STRONG, 200);
+        assert_eq!(super::border_alpha::RING, 200);
+        assert_eq!(super::border_alpha::RING_SOFT, 120);
+        assert_eq!(super::ink_alpha::BODY, 205);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -4827,25 +4859,5 @@ mod lock6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::FIELD, 3.0, 8.0),
-            (elevation::CARD_SM, 6.0, 16.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
