@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief residuals 2026-12-26: Store detail containment, Quick Settings tall cards
+
+- Store: detail button rows no longer overflow the header
+  card. One `detail_geometry` now drives layout, paint, and
+  the semantic registry; the header holds identity plus the
+  four primary actions, the 25 secondary actions live in
+  their own actions card beside the facts panel, and columns
+  adapt to width. A layout test asserts every button stays
+  inside its card without overlapping at four sizes, with
+  and without an active download.
+- Quick Settings: tall Battery and Changes/audit cards no
+  longer sit mostly empty. Battery shows full-width
+  selectable power-profile rows on tall cards (compact
+  segmented strip kept on short cards, same hit ids), and
+  the audit card fills its height with up to 12 entries,
+  real-state stat tiles, and Plan/Confirm/Verify step rows.
+
 ### Browser: YouTube blank-page bundle (Boa Web APIs) 2026-12-26
 
 - Boa page execution now implements the Web API surface
