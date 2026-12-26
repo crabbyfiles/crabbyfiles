@@ -6,6 +6,17 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Mail UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill, navy sidebar card with coral
+  active folder pill, warm cream Light canvas, rounded
+  list/reading cards, status pill, small crab mark, whole
+  frame clipped to the window radius. Design tokens derive
+  from the shared theme (accent/density/radius) and are
+  cached per theme; active pill is AA for any accent.
+  Geometry/hit-testing unchanged. Headless screenshot proof
+  only; real Windows/macOS retest owed.
+
 ### Chief cycle 2026-12-26 01:11 EST: focus, panic, and bounds fixes
 
 - Files: top-button keyboard/AT focus now enumerates at the
