@@ -30,7 +30,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2261,7 +2261,12 @@ fn draw_clipped(
             "Power",
         ];
         for (i, label) in sections.iter().enumerate() {
-            let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, sidebar_w - 28.0, 36.0);
+            let row = Rect::new(
+                14.0,
+                96.0 + i as f32 * row_pitch::NAV_COMPACT,
+                sidebar_w - 28.0,
+                36.0,
+            );
             // No instant hover fill existed here; fade in the
             // same white wash the active row uses (without its
             // accent bar), gated like MouseMove damage.
@@ -3110,7 +3115,11 @@ fn draw_side_cards(
             );
         }
         app.hits.push(row, format!("user:{i}"));
-        ry += if h < breakpoint::SHORT_H { 40.0 } else { 50.0 };
+        ry += if h < breakpoint::SHORT_H {
+            row_pitch::USER_COMPACT
+        } else {
+            row_pitch::USER
+        };
     }
     if app.controller.users.len() > 3 {
         text.draw(
@@ -3226,7 +3235,11 @@ fn draw_side_cards(
             false,
         );
         app.hits.push(row, format!("session:{i}"));
-        ry += if h < breakpoint::SHORT_H { 36.0 } else { 40.0 };
+        ry += if h < breakpoint::SHORT_H {
+            row_pitch::SESSION_COMPACT
+        } else {
+            row_pitch::SESSION
+        };
     }
 
     if app.controller.sessions.len() > 3 {
@@ -5677,5 +5690,23 @@ mod panel_token_tests {
         assert_eq!(panel_size::STATE_COMPACT_W, 460.0);
         assert_eq!(panel_size::STATE_COMPACT_H, 200.0);
         assert_eq!(panel_size::PIN_PANEL_W, 328.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV_COMPACT, 44.0);
+        assert_eq!(row_pitch::USER, 50.0);
+        assert_eq!(row_pitch::USER_COMPACT, 40.0);
+        assert_eq!(row_pitch::SESSION, 40.0);
+        assert_eq!(row_pitch::SESSION_COMPACT, 36.0);
     }
 }
