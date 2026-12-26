@@ -143,6 +143,11 @@ fn clean_key_for_format(key: &str) -> String {
 }
 
 fn is_modifier_name(key: &str) -> bool {
+    // wm7: cap before allocating a lowercase copy of a forged
+    // megabyte key.
+    if key.len() > 16 {
+        return false;
+    }
     matches!(
         key.to_ascii_lowercase().as_str(),
         "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd" | "command"
