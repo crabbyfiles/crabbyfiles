@@ -73719,4 +73719,140 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "Thresholding InterColorProfile placement");
     }
+
+    #[test]
+    fn proof362_png_exif_ccitt_options_intercolor_profile() {
+        // T4Options and T6Options state the options
+        // for CCITT Group 3 and Group 4 encoding,
+        // which encode a bilevel image, so either
+        // tag states bilevel grayscale samples, as
+        // a stated thresholding conversion does,
+        // and InterColorProfile in the same IFD
+        // states that image's ICC profile, whose
+        // data colour space states its samples'
+        // colour model, so beside either option
+        // word the profile states GRAY, never RGB
+        // or CMYK. Either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let options = |tag: u16, value: u32| (tag, 4, value.to_le_bytes().to_vec());
+        let pair = |tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(0, &[options(tag, value), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(0x0124, 1, &gray), true, "pin: T4Options GRAY profile"),
+            (pair(0x0125, 2, &gray), true, "pin: T6Options GRAY profile"),
+            (
+                pair(0x0124, 0, &gray),
+                true,
+                "pin: T4Options zero GRAY profile",
+            ),
+            (
+                proof355_case(0, &[options(0x0124, 1)], &[]),
+                true,
+                "pin: T4Options alone",
+            ),
+            (
+                proof355_case(0, &[options(0x0125, 2)], &[]),
+                true,
+                "pin: T6Options alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no CCITT options",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no CCITT options",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no CCITT options",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(0x0124, 1, &rgb), false, "T4Options RGB profile"),
+            (pair(0x0124, 1, &cmyk), false, "T4Options CMYK profile"),
+            (pair(0x0125, 2, &rgb), false, "T6Options RGB profile"),
+            (pair(0x0125, 2, &cmyk), false, "T6Options CMYK profile"),
+        ];
+        proof351_run(&cases, "CCITT options InterColorProfile");
+    }
+
+    #[test]
+    fn proof362_png_exif_ccitt_options_intercolor_profile_placement() {
+        // The CCITT option words and
+        // InterColorProfile state one image's
+        // bilevel fax encoding and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while an option word in one IFD beside a
+        // profile in another states that other
+        // image's model and states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let options = |tag: u16, value: u32| (tag, 4, value.to_le_bytes().to_vec());
+        let pair = |place: u8, tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(place, &[], &[options(tag, value), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[options(0x0124, 1), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 T4Options GRAY profile",
+            ),
+            (pair(1, 0x0125, 2, &gray), true, "pin: IFD1 T6Options GRAY profile"),
+            (
+                pair(3, 0x0124, 1, &gray),
+                true,
+                "pin: SubIFD T4Options GRAY profile",
+            ),
+            (
+                proof355_case(1, &[options(0x0124, 1)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 T4Options beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[options(0x0124, 1)]),
+                true,
+                "pin: IFD1 T4Options beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[options(0x0125, 2)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 T6Options beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[options(0x0124, 1), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (pair(1, 0x0124, 1, &rgb), false, "IFD1 T4Options RGB profile"),
+            (
+                pair(1, 0x0125, 2, &cmyk),
+                false,
+                "IFD1 T6Options CMYK profile",
+            ),
+            (
+                pair(3, 0x0125, 2, &rgb),
+                false,
+                "SubIFD T6Options RGB profile",
+            ),
+            (
+                pair(3, 0x0124, 1, &cmyk),
+                false,
+                "SubIFD T4Options CMYK profile",
+            ),
+        ];
+        proof351_run(&cases, "CCITT options InterColorProfile placement");
+    }
 }
