@@ -24,8 +24,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
+    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
+    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -224,12 +225,17 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
+    let refresh_btn = Rect::new(
+        content_x + content_w - 84.0,
+        20.0,
+        84.0,
+        control_token(36.0),
+    );
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
@@ -806,7 +812,7 @@ fn draw_pin_button(
     let r = if pinned && labelled {
         // Roomy tile/row: labelled pill, unmistakable at a glance.
         let w = pinned_pill_w(text);
-        let r = Rect::new(right - w, top, w, 23.0);
+        let r = Rect::new(right - w, top, w, control_token(23.0));
         p.shadow(
             r,
             radius_token(11.5),
@@ -1136,7 +1142,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
             cy += 22.0;
         }
-        let r = Rect::new(16.0, cy, sidebar.width() - 32.0, 40.0);
+        let r = Rect::new(16.0, cy, sidebar.width() - 32.0, control_token(40.0));
         if r.bottom() > foot_base - 12.0 {
             break;
         }
@@ -1198,7 +1204,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
@@ -1446,7 +1452,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         );
     }
     if !cmd.is_empty() {
-        let cmd_r = Rect::new(card.x() + 32.0, card.y() + 152.0, card.width() - 64.0, 36.0);
+        let cmd_r = Rect::new(
+            card.x() + 32.0,
+            card.y() + 152.0,
+            card.width() - 64.0,
+            control_token(36.0),
+        );
         p.rounded_rect(
             cmd_r,
             radius_token(10.0),
@@ -1461,8 +1472,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
             Color::WHITE,
         );
     }
-    let cancel = Rect::new(card.right() - 252.0, card.bottom() - 58.0, 104.0, 38.0);
-    let confirm = Rect::new(card.right() - 136.0, card.bottom() - 58.0, 104.0, 38.0);
+    let cancel = Rect::new(
+        card.right() - 252.0,
+        card.bottom() - 58.0,
+        104.0,
+        control_token(38.0),
+    );
+    let confirm = Rect::new(
+        card.right() - 136.0,
+        card.bottom() - 58.0,
+        104.0,
+        control_token(38.0),
+    );
     p.rounded_rect(
         cancel,
         radius_token(19.0),
@@ -1493,7 +1514,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: f32, pal: &Pal) {
     // Search field (always focused: typing goes here).
     let field_w = (w - 3.0 * 108.0 - 190.0).clamp(260.0, 520.0);
-    let field = Rect::new(x, y, field_w, 40.0);
+    let field = Rect::new(x, y, field_w, control_token(40.0));
     p.rounded_rect(field, radius_token(10.0), pal.field);
     p.border(field, radius_token(10.0), stroke::GLYPH, pal.accent_ink);
     crabby_suite_ui::icons::draw_glyph(
@@ -1515,7 +1536,12 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     } else {
         let shown = text.fit(&app.query, 14.5, field.width() - 92.0);
         text.draw(p, &shown, field.x() + 42.0, y + 26.0, 14.5, pal.ink);
-        let clear = Rect::new(field.x() + field.width() - 38.0, y + 6.0, 30.0, 28.0);
+        let clear = Rect::new(
+            field.x() + field.width() - 38.0,
+            y + 6.0,
+            30.0,
+            control_token(28.0),
+        );
         chrome::button(
             text,
             p,
@@ -1534,7 +1560,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     let sx = x + w - switch_w;
     text.draw_right(p, label, sx - 14.0, y + 26.0, 13.0, pal.muted, true);
     for (i, style) in StartStyle::ALL.iter().enumerate() {
-        let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, 40.0);
+        let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, control_token(40.0));
         let active = *style == app.style;
         if active {
             p.rounded_rect(r, radius_token(8.0), pal.accent);
@@ -1576,7 +1602,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     if app.demo {
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 18.0;
-        let r = Rect::new(after_field, y + 8.0, cw, 24.0);
+        let r = Rect::new(after_field, y + 8.0, cw, control_token(24.0));
         p.rounded_rect(
             r,
             radius_token(12.0),
@@ -1658,7 +1684,7 @@ fn draw_section_nav(
         if cx + bw > x + w {
             break;
         }
-        let r = Rect::new(cx, y, bw, 34.0);
+        let r = Rect::new(cx, y, bw, control_token(34.0));
         let active = section == app.section && app.query.trim().is_empty();
         if active {
             p.shadow(
@@ -2068,7 +2094,7 @@ fn draw_windows_home(
             x + 12.0,
             rec_y + 12.0 + i as f32 * row_pitch::APP,
             left_w - 24.0,
-            46.0,
+            control_token(46.0),
         );
         if r.y() + 46.0 > y + h - 6.0 {
             break;
@@ -2097,7 +2123,7 @@ fn draw_windows_home(
                 x + 12.0,
                 disc_y + 12.0 + i as f32 * row_pitch::APP,
                 left_w - 24.0,
-                46.0,
+                control_token(46.0),
             );
             if r.y() + 46.0 > y + h - 2.0 {
                 break;
@@ -2113,7 +2139,7 @@ fn draw_windows_home(
     chrome::card(p, rpanel, pal, glass);
     chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
     let all: Vec<AppEntry> = app.derived().all.clone();
-    let row_h = row_pitch::ALL_APPS;
+    let row_h = control_token(row_pitch::ALL_APPS);
     let max_rows = ((h - 96.0) / row_h).floor().max(1.0) as usize;
     for (i, entry) in all.iter().take(max_rows).enumerate() {
         let r = Rect::new(
@@ -2182,7 +2208,7 @@ fn draw_linux_sidebar(
             text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
             cy += 22.0;
         }
-        let r = Rect::new(x + 8.0, cy, w - 16.0, 34.0);
+        let r = Rect::new(x + 8.0, cy, w - 16.0, control_token(34.0));
         if r.y() + 34.0 > y + h - 6.0 {
             break;
         }
@@ -2497,8 +2523,18 @@ fn draw_detail(
     let pin_label = if pinned { "Unpin" } else { "Pin to Start" };
     let launch_w = text.width("Launch", 13.5) + 68.0;
     let pin_w = text.width(pin_label, 13.0) + 60.0;
-    let launch_r = Rect::new(x + w - 16.0 - launch_w, y + 13.0, launch_w, 40.0);
-    let pin_r = Rect::new(launch_r.x() - 12.0 - pin_w, y + 13.0, pin_w, 40.0);
+    let launch_r = Rect::new(
+        x + w - 16.0 - launch_w,
+        y + 13.0,
+        launch_w,
+        control_token(40.0),
+    );
+    let pin_r = Rect::new(
+        launch_r.x() - 12.0 - pin_w,
+        y + 13.0,
+        pin_w,
+        control_token(40.0),
+    );
     let cmd = if entry.argv.is_empty() {
         "no launch target".to_string()
     } else if app.demo {
@@ -3665,5 +3701,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [23.0, 24.0, 28.0, 34.0, 35.0, 36.0, 38.0, 40.0, 44.0, 46.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
