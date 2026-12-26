@@ -1405,6 +1405,7 @@ pub enum SuppressionReason {
     FocusSilencedSound,
     FocusSilencedBadge,
     LockScreenHidden,
+    LockBadgesHidden,
 }
 
 impl SuppressionReason {
@@ -1418,6 +1419,7 @@ impl SuppressionReason {
             SuppressionReason::FocusSilencedSound => "focus mode silenced the sound",
             SuppressionReason::FocusSilencedBadge => "focus mode silenced the badge",
             SuppressionReason::LockScreenHidden => "hidden on the lock screen",
+            SuppressionReason::LockBadgesHidden => "badges are hidden on the lock screen",
         }
     }
 }
@@ -1554,6 +1556,15 @@ impl NotificationsSettings {
                     lock_visible = false;
                 }
             }
+        }
+
+        // Lock-screen badge visibility is its own setting:
+        // with show_badges off, a locked request must not
+        // update the badge (the lock notification itself
+        // still shows); unlocked badges are unaffected.
+        if request.locked && !self.lock_screen.show_badges && badge {
+            badge = false;
+            suppressed.push(SuppressionReason::LockBadgesHidden);
         }
 
         let show_banner = banner && !request.locked;
@@ -5159,5 +5170,53 @@ mod lock_badges_contradiction_tests {
         // The same file with badges off loads fine.
         let ok = text.replace("lock.show_badges=true", "lock.show_badges=false");
         assert!(NotificationsSettings::from_config_text(&ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod lock_badges_evaluate_tests {
+    use super::*;
+
+    fn locked_request() -> NotificationRequest {
+        NotificationRequest {
+            app_id: "org.example.mail".into(),
+            priority: Priority::Normal,
+            unread_count: 3,
+            locked: true,
+            now_unix: 1_700_000_000,
+            weekday: Weekday::Wednesday,
+            time: TimeOfDay::new(10, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn lock_badges_off_suppresses_badge_while_locked_only() {
+        let mut s = NotificationsSettings::default();
+        s.upsert_app(AppNotificationSettings::new("org.example.mail", "Mail"));
+        // Lock notifications on, badges on the lock screen off: a
+        // consistent state validate() accepts.
+        s.lock_screen.show_badges = false;
+        assert!(s.is_valid(), "{:?}", s.validate());
+
+        let d = s.evaluate(&locked_request());
+        assert!(d.show_on_lock_screen, "lock notification itself still shows");
+        assert!(
+            !d.update_badge && d.badge_label.is_none(),
+            "badge shown on lock screen despite show_badges=false: {d:?}"
+        );
+
+        // Unlocked, the lock-screen badge setting must not leak:
+        // the ordinary badge still updates.
+        let mut unlocked = locked_request();
+        unlocked.locked = false;
+        let d = s.evaluate(&unlocked);
+        assert!(d.update_badge);
+        assert_eq!(d.badge_label.as_deref(), Some("3"));
+
+        // And with lock badges on (the default), locked badges show.
+        s.lock_screen.show_badges = true;
+        let d = s.evaluate(&locked_request());
+        assert!(d.update_badge);
+        assert_eq!(d.badge_label.as_deref(), Some("3"));
     }
 }
