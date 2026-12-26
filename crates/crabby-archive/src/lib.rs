@@ -3554,6 +3554,115 @@ fn sevenzip_streams_walk(
             _ => None,
         }
     }
+    // Bounded folder-graph decode: size-preserving coders
+    // plus BCJ2 in the form whose four-stream decode is
+    // bounded without the range decoder -- a main stream
+    // with no E8/E9 consumes no call/jump operands, so
+    // with those streams empty the BCJ2 output is the
+    // main stream. Any other BCJ2 shape (branch bytes
+    // present, side streams carrying operands) and any
+    // non-size-preserving coder stays unverified.
+    fn graph_coder_counts(coder: &[u8]) -> Option<(usize, usize)> {
+        match coder {
+            [0x03, 0x03, 0x01, 0x1b] => Some((4, 1)),
+            [0x00]
+            | [0x03]
+            | [0x03, 0x03, 0x01, 0x03]
+            | [0x03, 0x03, 0x02, 0x05]
+            | [0x03, 0x03, 0x04, 0x01]
+            | [0x03, 0x03, 0x05, 0x01]
+            | [0x03, 0x03, 0x07, 0x01]
+            | [0x03, 0x03, 0x08, 0x01]
+            | [0x03, 0x03, 0x08, 0x05] => Some((1, 1)),
+            _ => None,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn graph_resolve_input(
+        coders: &[Vec<u8>],
+        props: &[Vec<u8>],
+        binds: &[(u64, u64)],
+        packed: &[&[u8]],
+        input: usize,
+        visited: &mut Vec<usize>,
+    ) -> Option<Vec<u8>> {
+        if let Some((_, output)) = binds.iter().find(|(bound, _)| *bound == input as u64) {
+            return graph_resolve_output(
+                coders,
+                props,
+                binds,
+                packed,
+                usize::try_from(*output).ok()?,
+                visited,
+            );
+        }
+        // Unbound inputs take the packed streams in order.
+        let total_in: usize = coders
+            .iter()
+            .map(|coder| graph_coder_counts(coder).map(|(ins, _)| ins))
+            .sum::<Option<usize>>()?;
+        if input >= total_in {
+            return None;
+        }
+        let packed_index = (0..input)
+            .filter(|candidate| !binds.iter().any(|(bound, _)| *bound == *candidate as u64))
+            .count();
+        let bytes = packed.get(packed_index)?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return None;
+        }
+        Some(bytes.to_vec())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn graph_resolve_output(
+        coders: &[Vec<u8>],
+        props: &[Vec<u8>],
+        binds: &[(u64, u64)],
+        packed: &[&[u8]],
+        output: usize,
+        visited: &mut Vec<usize>,
+    ) -> Option<Vec<u8>> {
+        let mut in_at = 0usize;
+        let mut out_at = 0usize;
+        for (index, coder) in coders.iter().enumerate() {
+            let (ins, outs) = graph_coder_counts(coder)?;
+            if (out_at..out_at + outs).contains(&output) {
+                if visited.contains(&index) {
+                    return None;
+                }
+                visited.push(index);
+                if coder.as_slice() == [0x03, 0x03, 0x01, 0x1b] {
+                    let mut inputs = Vec::new();
+                    for input in in_at..in_at + 4 {
+                        inputs.push(graph_resolve_input(
+                            coders, props, binds, packed, input, visited,
+                        )?);
+                    }
+                    let (main, call, jump) = (&inputs[0], &inputs[1], &inputs[2]);
+                    if main.iter().any(|&b| b == 0xe8 || b == 0xe9)
+                        || !call.is_empty()
+                        || !jump.is_empty()
+                    {
+                        return None;
+                    }
+                    return Some(main.clone());
+                }
+                let bytes = graph_resolve_input(coders, props, binds, packed, in_at, visited)?;
+                return decode_size_preserving(
+                    coder,
+                    props
+                        .get(index)
+                        .map(|props| props.as_slice())
+                        .unwrap_or(&[]),
+                    &bytes,
+                )
+                .map(|decoded| decoded.into_owned());
+            }
+            in_at += ins;
+            out_at += outs;
+        }
+        None
+    }
     const KNOWN_CODERS: &[&[u8]] = &[
         &[0x00],
         &[0x03, 0x01, 0x01],
@@ -3689,76 +3798,123 @@ fn sevenzip_streams_walk(
                     } else {
                         sub_count
                     };
-                    // A size-preserving coder chain decodes
-                    // in bind-pair order: the coder whose
-                    // input is the packed stream first, then
-                    // each coder fed by the previous output.
-                    // Every coder must be size-preserving
-                    // decodable and visited exactly once.
+                    // A size-preserving coder chain (or a
+                    // bounded BCJ2 folder, alone, fed by
+                    // size-preserving coders, or feeding
+                    // one) decodes through the bind graph:
+                    // the folder output is the one unbound
+                    // output stream, and every coder must
+                    // be visited exactly once.
+                    let packed_start = packed_index - count;
+                    let mut packed_streams: Vec<&[u8]> = Vec::new();
+                    let mut stream_at = folder_at;
+                    for size in folder_packed.iter().skip(packed_start).take(count) {
+                        match archive
+                            .get(stream_at as usize..stream_at.saturating_add(*size) as usize)
+                        {
+                            Some(bytes) => packed_streams.push(bytes),
+                            None => packed_streams.clear(),
+                        }
+                        stream_at = stream_at.saturating_add(*size);
+                    }
+                    let binds = folder_binds.get(folder).cloned().unwrap_or_default();
+                    let props = folder_coder_props.get(folder).cloned().unwrap_or_default();
+                    // BCJ2 shape judging on its resolved
+                    // inputs, where the graph bounds them:
+                    // branch bytes need a range stream of
+                    // at least the decoder's five-byte
+                    // initialisation, and call/jump bytes
+                    // with no branch to consume them are
+                    // leftover data.
+                    if let Some(bcj2) = coders
+                        .iter()
+                        .position(|id| id.as_slice() == [0x03, 0x03, 0x01, 0x1b])
+                    {
+                        let in_at: usize = coders[..bcj2]
+                            .iter()
+                            .map(|coder| graph_coder_counts(coder).map(|(ins, _)| ins))
+                            .sum::<Option<usize>>()
+                            .unwrap_or(usize::MAX);
+                        let mut inputs: Vec<Vec<u8>> = Vec::new();
+                        let mut resolved = in_at != usize::MAX;
+                        for input in in_at..in_at.saturating_add(4) {
+                            match graph_resolve_input(
+                                coders,
+                                &props,
+                                &binds,
+                                &packed_streams,
+                                input,
+                                &mut Vec::new(),
+                            ) {
+                                Some(bytes) => inputs.push(bytes),
+                                None => resolved = false,
+                            }
+                        }
+                        if resolved && inputs.len() == 4 {
+                            let (main, call, jump, range) =
+                                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]);
+                            let branch = main.iter().any(|&b| b == 0xe8 || b == 0xe9);
+                            if branch && range.len() < 5 {
+                                warnings.push(
+                                    "7z BCJ2 folder carries branch bytes but its range stream is shorter than the decoder initialisation"
+                                        .to_string(),
+                                );
+                            }
+                            if !branch && (!call.is_empty() || !jump.is_empty()) {
+                                warnings.push(
+                                    "7z BCJ2 call/jump stream carries bytes no branch consumes"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
                     let decoded = (|| {
-                        if count != 1 || coders.is_empty() {
+                        if coders.is_empty() || packed_streams.len() != count {
                             return None;
                         }
-                        let binds = folder_binds.get(folder)?;
-                        let mut order: Vec<usize> = Vec::new();
-                        let mut current = (0..coders.len())
-                            .find(|i| !binds.iter().any(|(input, _)| *input == *i as u64))?;
-                        loop {
-                            if order.contains(&current) {
-                                return None;
-                            }
-                            order.push(current);
-                            match binds.iter().find(|(_, output)| *output == current as u64) {
-                                Some((input, _)) => {
-                                    current = usize::try_from(*input).ok()?;
-                                    if current >= coders.len() {
-                                        return None;
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                        if order.len() != coders.len() {
+                        let total_out: usize = coders
+                            .iter()
+                            .map(|coder| graph_coder_counts(coder).map(|(_, outs)| outs))
+                            .sum::<Option<usize>>()?;
+                        let unbound: Vec<usize> = (0..total_out)
+                            .filter(|output| {
+                                !binds.iter().any(|(_, bound)| *bound == *output as u64)
+                            })
+                            .collect();
+                        if unbound.len() != 1 {
                             return None;
                         }
-                        // Only copy the packed bytes when
-                        // every coder in the chain is one
-                        // the size-preserving decoder knows.
-                        if !coders.iter().all(|id| {
-                            matches!(
-                                id.as_slice(),
-                                [0x00]
-                                    | [0x03]
-                                    | [0x03, 0x03, 0x01, 0x03]
-                                    | [0x03, 0x03, 0x02, 0x05]
-                                    | [0x03, 0x03, 0x04, 0x01]
-                                    | [0x03, 0x03, 0x05, 0x01]
-                                    | [0x03, 0x03, 0x07, 0x01]
-                                    | [0x03, 0x03, 0x08, 0x01]
-                                    | [0x03, 0x03, 0x08, 0x05]
-                            )
-                        }) {
+                        let mut visited = Vec::new();
+                        let bytes = graph_resolve_output(
+                            coders,
+                            &props,
+                            &binds,
+                            &packed_streams,
+                            unbound[0],
+                            &mut visited,
+                        )?;
+                        if visited.len() != coders.len() {
                             return None;
-                        }
-                        let mut bytes = archive
-                            .get(
-                                folder_at as usize..folder_at.saturating_add(packed_total) as usize,
-                            )?
-                            .to_vec();
-                        for coder_index in order {
-                            bytes = decode_size_preserving(
-                                &coders[coder_index],
-                                folder_coder_props
-                                    .get(folder)
-                                    .and_then(|props| props.get(coder_index))
-                                    .map(|props| props.as_slice())
-                                    .unwrap_or(&[]),
-                                &bytes,
-                            )?
-                            .into_owned();
                         }
                         Some(bytes)
                     })();
+                    // A bounded BCJ2 folder's unpack size
+                    // is its decoded size.
+                    if coders
+                        .iter()
+                        .any(|id| id.as_slice() == [0x03, 0x03, 0x01, 0x1b])
+                    {
+                        if let (Some(bytes), Some(&unpack)) =
+                            (decoded.as_deref(), folder_unpacks.get(folder))
+                        {
+                            if unpack != bytes.len() as u64 {
+                                warnings.push(format!(
+                                    "7z BCJ2 folder unpack size {unpack} does not equal its decoded size {} (bcj2 size lie)",
+                                    bytes.len()
+                                ));
+                            }
+                        }
+                    }
                     if let Some(bytes) = decoded.as_deref() {
                         {
                             if let Some(Some(crc)) = folder_crcs.get(folder) {
@@ -3786,7 +3942,7 @@ fn sevenzip_streams_walk(
                                             .copied()
                                             .unwrap_or(0)
                                     } else {
-                                        packed_total.saturating_sub(offset)
+                                        (bytes.len() as u64).saturating_sub(offset)
                                     };
                                     if let Some(Some(crc)) =
                                         substream_crcs.get(crc_index + item as usize)
@@ -5163,6 +5319,16 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut locator_offsets: Vec<(&'static str, u64, u64)> = Vec::new();
         let mut service_positions: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut seen_services: Vec<Vec<u8>> = Vec::new();
+        // Solid-set state: the main header's archive solid
+        // flag, whether this volume continues an earlier
+        // one, whether a data entry (or any file header)
+        // has been seen, and the solid set's dictionary
+        // size from its first compressed entry.
+        let mut archive_solid = false;
+        let mut continuation_volume = false;
+        let mut seen_data_entry = false;
+        let mut seen_file_header = false;
+        let mut solid_dict: Option<u64> = None;
         for _ in 0..100_000 {
             let block_start = at;
             let Some(stored_crc) = data
@@ -5684,14 +5850,19 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                 "RAR main archive flags {archive_flags:#x} set reserved bits"
                             ));
                         }
-                        if archive_flags & 0x02 != 0
-                            && (fields >= fields_end
-                                || vint(data, &mut fields, &mut noncanonical).is_none())
-                        {
-                            warnings.push(
-                                "RAR main header claims a volume number it does not carry"
-                                    .to_string(),
-                            );
+                        archive_solid = archive_flags & 0x04 != 0;
+                        if archive_flags & 0x02 != 0 {
+                            match if fields < fields_end {
+                                vint(data, &mut fields, &mut noncanonical)
+                            } else {
+                                None
+                            } {
+                                Some(volume) => continuation_volume = volume > 0,
+                                None => warnings.push(
+                                    "RAR main header claims a volume number it does not carry"
+                                        .to_string(),
+                                ),
+                            }
                         }
                         if fields != fields_end {
                             warnings.push(format!(
@@ -5947,6 +6118,76 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                             warnings
                                 .push("RAR service header names an unknown service".to_string());
                         }
+                        // ACL/STM/UOW/EA2 describe the file
+                        // header before them; before any
+                        // file they are orphan data no
+                        // listing names.
+                        if matches!(service, Some(b"ACL" | b"STM" | b"UOW" | b"EA2"))
+                            && !seen_file_header
+                        {
+                            warnings.push(
+                                "RAR file service header has no preceding file header (orphan service)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    // Solid-flag agreement across the set:
+                    // the archive flag declares the solid
+                    // set, the per-file flag (compression
+                    // info bit 6) marks files continuing
+                    // the dictionary. A solid file under a
+                    // non-solid main, a solid first data
+                    // entry (no predecessor dictionary,
+                    // unless this volume continues an
+                    // earlier one), a solid directory or
+                    // service, and a dictionary-size change
+                    // inside the set split readers on what
+                    // the dictionary holds. Omitting the
+                    // per-file flag inside a solid archive
+                    // is a writer spelling, not judged.
+                    let solid = compression & 0x40 != 0;
+                    let directory = file_flags & 0x01 != 0;
+                    if solid && header_type == 3 {
+                        warnings.push(
+                            "RAR solid flag on a service header (a service carries no dictionary stream)"
+                                .to_string(),
+                        );
+                    } else if solid && directory {
+                        warnings.push(
+                            "RAR solid flag on a directory header (a directory carries no dictionary stream)"
+                                .to_string(),
+                        );
+                    } else if header_type == 2 && !directory {
+                        if solid && !archive_solid {
+                            warnings.push(
+                                "RAR solid file header under a non-solid main header (solid set undeclared)"
+                                    .to_string(),
+                            );
+                        }
+                        if solid && !seen_data_entry && flags & 0x0008 == 0 && !continuation_volume
+                        {
+                            warnings.push(
+                                "RAR solid flag on the first data entry (no predecessor dictionary)"
+                                    .to_string(),
+                            );
+                        }
+                        // One solid set, one dictionary
+                        // size (stored entries record no
+                        // dictionary and are not judged).
+                        if archive_solid && method != 0 {
+                            let dict = (compression >> 10) & 0x0f;
+                            match solid_dict {
+                                None => solid_dict = Some(dict),
+                                Some(first) if first != dict => warnings.push(format!(
+                                    "RAR solid dictionary size changes inside the solid set ({first} then {dict})"
+                                )),
+                                _ => {}
+                            }
+                        }
+                        seen_data_entry = true;
+                    }
+                    if header_type == 2 {
+                        seen_file_header = true;
                     }
                     if name_len == 0 {
                         warnings.push("RAR file header name is empty".to_string());
@@ -6110,6 +6351,8 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut subblock_file_open = false;
         let mut seen_subblock_subtypes: Vec<u16> = Vec::new();
         let mut seen_services4: Vec<Vec<u8>> = Vec::new();
+        let mut archive_solid4 = false;
+        let mut seen_data_entry4 = false;
         for _ in 0..100_000 {
             if at + 7 > data.len() {
                 break;
@@ -6168,6 +6411,7 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                 if flags & 0x0080 != 0 {
                     warnings.push("RAR archive headers are encrypted".to_string());
                 }
+                archive_solid4 = flags & 0x0008 != 0;
                 claimed_av |= flags & 0x0020 != 0;
                 claimed_recovery |= flags & 0x0040 != 0;
                 claimed_comment |= flags & 0x0002 != 0;
@@ -6356,6 +6600,29 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                 }
                 if flags & 0xe000 == 0xe000 && pack_size > 0 {
                     warnings.push("RAR directory header carries packed data bytes".to_string());
+                }
+                // Solid-flag agreement, like RAR5:
+                // MHD_SOLID declares the set, LHD_SOLID
+                // marks files continuing the dictionary.
+                if flags & 0x0010 != 0 && flags & 0xe000 == 0xe000 {
+                    warnings.push(
+                        "RAR solid flag on a directory header (a directory carries no dictionary stream)"
+                            .to_string(),
+                    );
+                } else if flags & 0xe000 != 0xe000 {
+                    if flags & 0x0010 != 0 && !archive_solid4 {
+                        warnings.push(
+                            "RAR solid file header under a non-solid main header (solid set undeclared)"
+                                .to_string(),
+                        );
+                    }
+                    if flags & 0x0010 != 0 && !seen_data_entry4 && flags & 0x0001 == 0 {
+                        warnings.push(
+                            "RAR solid flag on the first data entry (no predecessor dictionary)"
+                                .to_string(),
+                        );
+                    }
+                    seen_data_entry4 = true;
                 }
                 if method == 0x30
                     && flags & 0x0100 == 0
@@ -6727,6 +6994,23 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     Some(b"RR") => saw_recovery = true,
                     Some(b"QO") | Some(b"ACL") | Some(b"STM") | Some(b"UOW") | Some(b"EA2") => {}
                     _ => warnings.push("RAR service header names an unknown service".to_string()),
+                }
+                // A service header is not a solid or
+                // directory file, and its stored
+                // ACL/STM/UOW contents carry the same
+                // shapes as the RAR5 service data.
+                if flags & 0x0010 != 0 || flags & 0xe000 == 0xe000 {
+                    warnings.push(
+                        "RAR service header carries solid/directory file flags (a service is not a file)"
+                            .to_string(),
+                    );
+                }
+                if data[f + 18] == 0x30 {
+                    if let Some(bytes) = data.get(at + size..at + size + pack_size as usize) {
+                        if let Some(bad) = service_contents_bad(service, bytes) {
+                            warnings.push(format!("RAR service data: {bad}"));
+                        }
+                    }
                 }
             }
             if header_type == 0x7b && size != 7 {
@@ -8479,6 +8763,25 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                 .to_string(),
                         );
                     }
+                    // Descriptor sectors present (primary,
+                    // any CD001 sector in the set, and the
+                    // terminator): the catalog and the
+                    // boot image load extents must not
+                    // overlap them or the system area
+                    // before sector 16, or firmware loads
+                    // metadata as the boot image.
+                    let mut descriptor_sectors: Vec<u64> = vec![16];
+                    for sector in 17..=terminator_at.unwrap_or(scan_end.saturating_sub(1)) {
+                        let desc_at = sector * SECTOR;
+                        if &data[desc_at + 1..desc_at + 6] == b"CD001" {
+                            descriptor_sectors.push(sector as u64);
+                        }
+                    }
+                    if catalog > 0 && (catalog < 16 || descriptor_sectors.contains(&catalog)) {
+                        warnings.push(format!(
+                            "ISO boot catalog extent {catalog} overlaps a volume descriptor or system-area sector"
+                        ));
+                    }
                     // Walk the catalog itself: validation
                     // entry (header id, platform, word
                     // checksum, 0x55/0xaa key bytes) and the
@@ -8516,6 +8819,41 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                             || load_lba.saturating_add(
                                                 (sector_count * 512).div_ceil(2048),
                                             ) > volume_blocks))
+                            };
+                            // A bootable entry's load extent
+                            // against the descriptor/catalog
+                            // sectors, and its sector count
+                            // against a floppy medium's fixed
+                            // capacity (1.2M/1.44M/2.88M in
+                            // 512-byte virtual sectors).
+                            let boot_load_overlaps = |entry: &[u8]| {
+                                if entry[0] != 0x88 {
+                                    return false;
+                                }
+                                let sector_count =
+                                    u16::from_le_bytes(entry[6..8].try_into().unwrap()) as u64;
+                                let load_lba =
+                                    u32::from_le_bytes(entry[8..12].try_into().unwrap()) as u64;
+                                if sector_count == 0 || load_lba == 0 {
+                                    return false;
+                                }
+                                let load_end =
+                                    load_lba.saturating_add((sector_count * 512).div_ceil(2048));
+                                load_lba < 16
+                                    || (load_lba..load_end).contains(&catalog)
+                                    || descriptor_sectors
+                                        .iter()
+                                        .any(|sector| (load_lba..load_end).contains(sector))
+                            };
+                            let boot_floppy_over = |entry: &[u8]| {
+                                let capacity = match entry[1] {
+                                    1 => 2400u64,
+                                    2 => 2880,
+                                    3 => 5760,
+                                    _ => return false,
+                                };
+                                u16::from_le_bytes(entry[6..8].try_into().unwrap()) as u64
+                                    > capacity
                             };
                             // The id string (bytes 4..28)
                             // is printable ASCII,
@@ -8560,6 +8898,18 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                             if boot_entry_bad(&cat[32..64]) {
                                 warnings.push(
                                     "ISO boot catalog initial entry is not the boot-indicator/media/system-type/sector-count/load-LBA shape"
+                                        .to_string(),
+                                );
+                            }
+                            if boot_load_overlaps(&cat[32..64]) {
+                                warnings.push(
+                                    "ISO boot image load extent overlaps a volume descriptor, system-area, or boot catalog sector"
+                                        .to_string(),
+                                );
+                            }
+                            if boot_floppy_over(&cat[32..64]) {
+                                warnings.push(
+                                    "ISO boot entry sector count exceeds its floppy emulation capacity"
                                         .to_string(),
                                 );
                             }
@@ -8681,6 +9031,18 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                     if boot_entry_bad(entry) {
                                         warnings.push(
                                             "ISO boot catalog section entry is not the boot-indicator/media/system-type/sector-count/load-LBA shape"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if boot_load_overlaps(entry) {
+                                        warnings.push(
+                                            "ISO boot image load extent overlaps a volume descriptor, system-area, or boot catalog sector"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if boot_floppy_over(entry) {
+                                        warnings.push(
+                                            "ISO boot entry sector count exceeds its floppy emulation capacity"
                                                 .to_string(),
                                         );
                                     }
@@ -9105,7 +9467,12 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                         | "bandcamp" | "mixcloud" | "deezer" | "pandora" | "tunein"
                         | "overcast" | "pocketcasts" | "nook" | "kobo" | "applebooks"
                         | "scribd" | "issuu" | "slideshare" | "prezi" | "canva" | "miro"
-                        | "microsoft-to-do" | "itunes" | "telprompt"
+                        | "microsoft-to-do" | "itunes" | "telprompt" | "logseq" | "bear" | "craft" | "things" | "fantastical"
+                        | "goodnotes" | "notability" | "mendeley" | "readwise" | "instapaper"
+                        | "pocket" | "feedly" | "inoreader" | "netnewswire" | "reeder" | "castro"
+                        | "downcast" | "antennapod" | "qobuz" | "boomplay" | "origin"
+                        | "ubisoftconnect" | "riotclient" | "itchio" | "zed" | "rstudio"
+                        | "jupyter" | "matlab" | "wolfram"
                 )
             })
         || (target.starts_with('%')
@@ -13858,6 +14225,26 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".ytd",
             ".rvt",
             ".gltf",
+            ".sai",
+            ".vsd",
+            ".graffle",
+            ".drawio",
+            ".excalidraw",
+            ".max",
+            ".c4d",
+            ".fbx",
+            ".usd",
+            ".abc",
+            ".aep",
+            ".prproj",
+            ".drp",
+            ".rpp",
+            ".ptx",
+            ".sesx",
+            ".nk",
+            ".hip",
+            ".ma",
+            ".mb",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);

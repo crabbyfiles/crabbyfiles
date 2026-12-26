@@ -27,7 +27,7 @@ pub struct SplitVolume {
 }
 
 #[rustfmt::skip]
-const ARCHIVE_EXTS: [&str; 139] = [
+const ARCHIVE_EXTS: [&str; 159] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso",
     "deb", "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2",
     "tbz", "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br",
@@ -41,6 +41,8 @@ const ARCHIVE_EXTS: [&str; 139] = [
     "mtz", "hwt", "lottie", "skp", "amf", "litematic", "mca", "ozip",
     "npz", "kepub", "xcf", "fla", "als", "logicx", "h5", "parquet",
     "blend", "psd", "djvu", "mpq", "sc2map", "ytd", "rvt", "gltf",
+    "sai", "vsd", "graffle", "drawio", "excalidraw", "max", "c4d", "fbx", "usd", "abc",
+    "aep", "prproj", "drp", "rpp", "ptx", "sesx", "nk", "hip", "ma", "mb",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
