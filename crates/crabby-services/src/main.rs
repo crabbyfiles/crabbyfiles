@@ -25,9 +25,9 @@ use crabby_services::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    wash_alpha, AccentChoice,
+    sidebar_token, wash_alpha, AccentChoice,
 };
-use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, stroke, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1100,16 +1100,18 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    // Deep navy sidebar (264) + content capped at 1720 and centred
+    // Deep navy sidebar (sidebar_token(264), 264 at 100%
+    // density) + content capped at 1720 and centred
     // on desktop widths; full-frame on laptop widths.
-    let sidebar = Rect::new(0.0, 0.0, 264.0, h);
+    let sidebar_w = sidebar_token(264.0);
+    let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let mut nav = [Rect::ZERO; 6];
     for i in 0..6 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, sidebar_w - 32.0, 48.0);
     }
-    let avail = (w - 264.0 - 48.0).max(320.0);
+    let avail = (w - sidebar_w - 48.0).max(320.0);
     let cw = avail.min(1720.0);
-    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = sidebar_w + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
@@ -1198,7 +1200,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     } else {
         p.rounded_rect(r, radius, t.content);
     }
-    p.border(r, radius, stroke::HAIRLINE, t.border);
+    p.border(r, radius, 1.0, t.border);
 }
 
 fn state_color(app: &App, state: ServiceState) -> Color {
@@ -1231,7 +1233,7 @@ fn action_icon(p: &mut Painter, action: Action, cx: f32, cy: f32, color: Color) 
                 let a = -0.6 + i as f32 / 10.0 * 4.6;
                 let pt = Point::new(cx + a.cos() * 6.0, cy + a.sin() * 6.0);
                 if let Some(prev) = prev {
-                    p.line(prev, pt, stroke::FOCUS, color);
+                    p.line(prev, pt, 2.0, color);
                 }
                 prev = Some(pt);
             }
@@ -1260,13 +1262,13 @@ fn action_icon(p: &mut Painter, action: Action, cx: f32, cy: f32, color: Color) 
             p.line(
                 Point::new(cx - 6.0, cy),
                 Point::new(cx - 2.0, cy + 5.0),
-                stroke::CHECK,
+                2.4,
                 color,
             );
             p.line(
                 Point::new(cx - 2.0, cy + 5.0),
                 Point::new(cx + 7.0, cy - 6.0),
-                stroke::CHECK,
+                2.4,
                 color,
             );
         }
@@ -1274,13 +1276,13 @@ fn action_icon(p: &mut Painter, action: Action, cx: f32, cy: f32, color: Color) 
             p.line(
                 Point::new(cx - 5.0, cy - 5.0),
                 Point::new(cx + 5.0, cy + 5.0),
-                stroke::CHECK,
+                2.4,
                 color,
             );
             p.line(
                 Point::new(cx + 5.0, cy - 5.0),
                 Point::new(cx - 5.0, cy + 5.0),
-                stroke::CHECK,
+                2.4,
                 color,
             );
         }
@@ -1373,12 +1375,7 @@ fn draw_clipped(
                 radius_token(11.0),
                 warn(app).with_alpha(wash_alpha::BADGE),
             );
-            p.border(
-                badge,
-                radius_token(11.0),
-                stroke::HAIRLINE,
-                warn(app).with_alpha(180),
-            );
+            p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
                 &mut p,
                 "DEMO DATA",
@@ -1396,17 +1393,17 @@ fn draw_clipped(
     // Search pill.
     let sr = l.search;
     p.rounded_rect(sr, radius_token(19.0), pal.card);
-    p.border(sr, radius_token(19.0), stroke::HAIRLINE, pal.line);
+    p.border(sr, radius_token(19.0), 1.0, pal.line);
     p.circle_border(
         Point::new(sr.x() + 20.0, sr.center().y - 2.0),
         6.0,
-        stroke::EMPHASIS,
+        1.8,
         t.text_faint,
     );
     p.line(
         Point::new(sr.x() + 24.5, sr.center().y + 2.5),
         Point::new(sr.x() + 29.0, sr.center().y + 7.0),
-        stroke::EMPHASIS,
+        1.8,
         t.text_faint,
     );
     if app.query.is_empty() {
@@ -1464,9 +1461,9 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
-    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, pal.line);
+    p.border(pill_r, radius_token(22.0), 1.0, pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
-    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
@@ -1603,7 +1600,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
     let card = Rect::new(l.content.center().x - 300.0, 300.0, 600.0, 220.0);
     p.rounded_rect(card, radius_token(18.0), pal.content.with_alpha(255));
-    p.border(card, radius_token(18.0), stroke::HAIRLINE, pal.line);
+    p.border(card, radius_token(18.0), 1.0, pal.line);
     suite::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1655,7 +1652,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: u
     let t = &app.theme;
     let pal = app_palette(t.kind);
     p.rounded_rect(l.status_bar, radius_token(18.0), pal.card);
-    p.border(l.status_bar, radius_token(18.0), stroke::HAIRLINE, pal.line);
+    p.border(l.status_bar, radius_token(18.0), 1.0, pal.line);
     let hint = if app.status.is_empty() {
         format!(
             "{shown} of {} services shown  \u{b7}  type to search  \u{b7}  Up/Down select  \u{b7}  F5 refresh  \u{b7}  actions always ask first",
@@ -1780,7 +1777,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     p.line(
         Point::new(l.table.x() + 12.0, l.table.y() + header_h()),
         Point::new(l.table.right() - 12.0, l.table.y() + header_h()),
-        stroke::HAIRLINE,
+        1.0,
         t.border,
     );
 
@@ -1993,7 +1990,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.line(
         Point::new(x, y),
         Point::new(l.detail.right() - 16.0, y),
-        stroke::HAIRLINE,
+        1.0,
         t.border,
     );
     y += 24.0;
@@ -2095,7 +2092,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.line(
             Point::new(x, y + 2.0),
             Point::new(l.detail.right() - 16.0, y + 2.0),
-            stroke::HAIRLINE,
+            1.0,
             t.border,
         );
         let note = if app.demo {
@@ -2134,13 +2131,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         };
         p.rounded_rect(r, radius_token(10.0), fill);
         if app.focus_action == Some(i) {
-            p.border(r, radius_token(10.0), stroke::STRONG, accent_fill(app));
+            p.border(r, radius_token(10.0), 2.5, accent_fill(app));
         }
         if !(destructive && available) {
             p.border(
                 r,
                 radius_token(10.0),
-                stroke::HAIRLINE,
+                1.0,
                 t.border.with_alpha(if available { 255 } else { 110 }),
             );
         }
@@ -2193,12 +2190,7 @@ fn draw_confirm_dialog(
         radius_token(16.0),
         app_palette(t.kind).content.with_alpha(255),
     );
-    p.border(
-        panel_r,
-        radius_token(16.0),
-        stroke::HAIRLINE,
-        t.border.with_alpha(255),
-    );
+    p.border(panel_r, radius_token(16.0), 1.0, t.border.with_alpha(255));
     let fits = dialog_fits(w, h) && confirm_text_fits(pending, w, &|s, size| text.width(s, size));
     if !fits {
         text.draw_center(
@@ -2235,7 +2227,7 @@ fn draw_confirm_dialog(
     p.line(
         Point::new(cx, cy - 4.0),
         Point::new(cx, cy + 4.0),
-        stroke::GLYPH_HEAVY,
+        2.6,
         app_palette(t.kind).ink,
     );
     p.circle(Point::new(cx, cy + 8.0), 1.6, app_palette(t.kind).ink);
@@ -2263,12 +2255,7 @@ fn draw_confirm_dialog(
         radius_token(8.0),
         app_palette(t.kind).bg_bottom.with_alpha(255),
     );
-    p.border(
-        cmd_r,
-        radius_token(8.0),
-        stroke::HAIRLINE,
-        t.border.with_alpha(255),
-    );
+    p.border(cmd_r, radius_token(8.0), 1.0, t.border.with_alpha(255));
     text.draw(
         p,
         &text.fit(&pending.command, 13.0, inner_w - 24.0),
@@ -2306,12 +2293,7 @@ fn draw_confirm_dialog(
             app_palette(t.kind).bg_bottom.with_alpha(255)
         },
     );
-    p.border(
-        cancel,
-        radius_token(10.0),
-        stroke::HAIRLINE,
-        t.border.with_alpha(255),
-    );
+    p.border(cancel, radius_token(10.0), 1.0, t.border.with_alpha(255));
     text.draw_center(
         p,
         "Cancel",
@@ -3572,20 +3554,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::CHECK, 2.4);
-        assert_eq!(stroke::STRONG, 2.5);
-        assert_eq!(stroke::GLYPH_HEAVY, 2.6);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
