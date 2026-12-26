@@ -20,7 +20,7 @@
 //! reduced transparency honoured. One owner, no fork, no
 //! dual palette.
 
-use foundation::Color;
+use foundation::{Color, Config};
 use ui::{ContrastMode, Preference, ThemeKind};
 
 use crate::a11y::SuiteA11y;
@@ -36,6 +36,172 @@ const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
 /// palette's `info` token (never a per-app palette).
 const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
 const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
+
+/// The user's accent choice (`appearance.accent` in the shared
+/// Crabby settings file): the three accent families every suite
+/// app's command pill cycles. Coral is the brand default.
+///
+/// The persisted spelling is not one grammar: Explorer and the
+/// installer write a canonical hex colour (`#EA580C` coral,
+/// `#0F766E` teal, `#0067C0` blue), shell Settings writes the
+/// legacy `personalization.accent` names (`orange` / `blue` /
+/// `green` / `purple`), and apps name the families directly
+/// (`coral` / `teal` / `navy`). [`AccentChoice::from_setting`]
+/// accepts all three so one loader picks the choice up however
+/// it was written; a custom hex classifies by hue into the
+/// nearest family (the exact colour stays Explorer/Paint's
+/// business — suite apps draw the family tokens, which are
+/// contrast-checked per theme).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccentChoice {
+    #[default]
+    Coral,
+    Teal,
+    Navy,
+}
+
+impl AccentChoice {
+    /// Exact family name (`coral` / `teal` / `navy`), the
+    /// spelling app QA env overrides use. No trim/case repair:
+    /// a near-miss is refused, never guessed.
+    pub fn from_name(value: &str) -> Option<Self> {
+        match value {
+            "coral" => Some(Self::Coral),
+            "teal" => Some(Self::Teal),
+            "navy" => Some(Self::Navy),
+            _ => None,
+        }
+    }
+
+    /// Canonical family name, inverse of [`Self::from_name`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Coral => "coral",
+            Self::Teal => "teal",
+            Self::Navy => "navy",
+        }
+    }
+
+    /// Next family in command-pill cycle order.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Coral => Self::Teal,
+            Self::Teal => Self::Navy,
+            Self::Navy => Self::Coral,
+        }
+    }
+
+    /// Resolve one persisted `appearance.accent` value: exact
+    /// family name, legacy shell name, or an opaque hex colour
+    /// classified by hue. Anything else (including a
+    /// translucent hex — alpha is refused, not made opaque)
+    /// returns `None` so the caller falls back to coral.
+    pub fn from_setting(value: &str) -> Option<Self> {
+        if let Some(choice) = Self::from_name(value) {
+            return Some(choice);
+        }
+        match value {
+            // Legacy shell `personalization.accent` ids, mapped
+            // to the family each hue belongs to.
+            "orange" => return Some(Self::Coral),
+            "green" => return Some(Self::Teal),
+            "blue" | "purple" => return Some(Self::Navy),
+            _ => {}
+        }
+        let color = Color::from_hex(value)?;
+        (color.a == 255).then(|| Self::from_color(color))
+    }
+
+    /// Classify an opaque colour into its accent family by
+    /// hue: warm hues (rose/orange/amber) are coral, green
+    /// through cyan is teal, blue through violet is navy.
+    /// Near-grey colours have no hue to classify and read as
+    /// the neutral navy family.
+    pub fn from_color(color: Color) -> Self {
+        let (r, g, b) = (color.r as i32, color.g as i32, color.b as i32);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        if delta < 24 {
+            return Self::Navy;
+        }
+        // Hue in degrees, integer-only.
+        let hue = if max == r {
+            (60 * (g - b)).rem_euclid(360 * delta) / delta
+        } else if max == g {
+            120 + 60 * (b - r) / delta
+        } else {
+            240 + 60 * (r - g) / delta
+        };
+        match hue {
+            70..190 => Self::Teal,
+            190..320 => Self::Navy,
+            _ => Self::Coral,
+        }
+    }
+
+    /// `(fill, ink)` accent tokens for this family from a
+    /// resolved [`AppPalette`]: coral is the palette accent
+    /// pair, teal is the secondary accent, navy fills with the
+    /// sidebar surface and inks with the palette ink (the
+    /// sidebar colour itself would vanish on the navy rail).
+    pub fn tokens(self, app: &AppPalette) -> (Color, Color) {
+        match self {
+            Self::Coral => (app.accent, app.accent_ink),
+            Self::Teal => (app.teal, app.teal),
+            Self::Navy => (app.sidebar, app.ink),
+        }
+    }
+}
+
+/// Accent from a parsed shared-settings config. A present but
+/// malformed `appearance.accent` blocks the legacy
+/// `personalization.accent` fallback (it is the current
+/// setting gone wrong, not an absent key a stale legacy value
+/// may resurrect over — same rule as density loading).
+pub fn accent_from_config(cfg: &Config) -> AccentChoice {
+    if cfg.contains("appearance.accent") {
+        cfg.get_string("appearance.accent")
+            .and_then(AccentChoice::from_setting)
+            .unwrap_or_default()
+    } else {
+        cfg.get_string("personalization.accent")
+            .and_then(AccentChoice::from_setting)
+            .unwrap_or_default()
+    }
+}
+
+/// Accent from shared-settings config text (pure; unit-tested).
+/// Unparseable text yields the coral default.
+pub fn accent_from_config_str(text: &str) -> AccentChoice {
+    Config::parse(text)
+        .map(|c| accent_from_config(&c))
+        .unwrap_or_default()
+}
+
+/// Resolve the accent from an optional QA env value plus
+/// config text: a valid `CRABBY_ACCENT` wins, an invalid one
+/// is ignored (density-loader rule; per-app env overrides stay
+/// strict in the apps themselves).
+fn resolve_accent(env: Option<&str>, config_text: &str) -> AccentChoice {
+    env.and_then(AccentChoice::from_setting)
+        .unwrap_or_else(|| accent_from_config_str(config_text))
+}
+
+/// Load the user's accent choice from the shared Crabby
+/// settings file (same capped read density/a11y load from, so
+/// a planted oversized file cannot hang startup), with the
+/// `CRABBY_ACCENT=coral|teal|navy` QA override applied last.
+/// Missing/corrupt file -> coral. Apps call this once at
+/// startup in place of a hard-coded coral default; a per-app
+/// `CRABBY_<APP>_ACCENT` override, when set, still wins over
+/// the returned value.
+pub fn load_shared_accent() -> AccentChoice {
+    resolve_accent(
+        std::env::var("CRABBY_ACCENT").ok().as_deref(),
+        &crate::density::read_shared_settings_text(),
+    )
+}
 
 /// App surface/ink tokens for one theme. Field names are the
 /// Rust spelling of the `color.*` token names in each doc line.
@@ -76,7 +242,7 @@ pub struct AppPalette {
     /// `color.accent.teal-soft` — translucent teal wash for
     /// selected/hover rows.
     pub teal_soft: Color,
-    /// `color.elevation.shadow` — floating-surface shadow colour (from
+    /// `color.shadow` — floating-surface shadow colour (from
     /// [`crate::chrome::palette`]).
     pub shadow: Color,
 }
@@ -146,6 +312,32 @@ pub fn app_palette(kind: ThemeKind) -> AppPalette {
     }
 }
 
+/// [`app_palette`] with the user's [`AccentChoice`] applied
+/// to the accent roles only (`accent` / `accent_ink` /
+/// `on_accent`); every other token — surfaces, ink, teal
+/// secondary, shadow — is the plain palette verbatim, and
+/// semantic status inks are never the accent's to move.
+/// Coral is the identity. `on_accent` is whichever of
+/// white/black reads AA on the fill (white on the deep
+/// light-theme teal and the navy sidebar, black on the
+/// bright dark/glass teal; test-enforced per theme).
+pub fn app_palette_with_accent(kind: ThemeKind, accent: AccentChoice) -> AppPalette {
+    let mut app = app_palette(kind);
+    if accent != AccentChoice::Coral {
+        let (fill, ink) = accent.tokens(&app);
+        app.accent = fill;
+        app.accent_ink = ink;
+        let solid = fill.blend_over(app.bg_bottom.with_alpha(255));
+        app.on_accent = if Color::WHITE.contrast_ratio(solid) >= Color::BLACK.contrast_ratio(solid)
+        {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+    }
+    app
+}
+
 /// The unified teal-glass palette as a [`Pal`] for `kind`,
 /// accessibility settings applied — the drop-in replacement
 /// for `a11y.palette(kind)` in a `Pal`-based app surface:
@@ -167,22 +359,47 @@ pub fn app_palette(kind: ThemeKind) -> AppPalette {
 /// just solid. Otherwise this is
 /// `Pal::from_app_palette(&app_palette(kind), &chrome::palette(kind))`.
 pub fn app_pal(a11y: &SuiteA11y, kind: ThemeKind) -> Pal {
+    app_pal_with_accent(a11y, kind, AccentChoice::Coral)
+}
+
+/// [`app_pal`] with the user's [`AccentChoice`] applied to
+/// the accent roles (`accent` / `accent_top` / `accent_ink` /
+/// `on_accent` / `focus`) — the pickup path for `Pal`-based
+/// apps, replacing each app's local accent-token fork. High
+/// contrast is preserved exactly as in [`app_pal`]: the AAA
+/// token set is returned untouched, never tinted by the
+/// accent. Coral is the identity ([`app_pal`] verbatim).
+pub fn app_pal_with_accent(a11y: &SuiteA11y, kind: ThemeKind, accent: AccentChoice) -> Pal {
     let resolved = a11y.palette(kind);
     let base = chrome::palette(kind);
     if resolved == base {
         // No accessibility override in play.
-        return Pal::from_app_palette(&app_palette(kind), &base);
+        return accented_pal(kind, &base, accent);
     }
     let settings = a11y.settings();
     if kind == ThemeKind::Glass
         && matches!(settings.reduced_transparency, Preference::On)
         && !matches!(settings.contrast, ContrastMode::Theme(_))
     {
-        return opaque_pal(Pal::from_app_palette(&app_palette(kind), &base));
+        return opaque_pal(accented_pal(kind, &base, accent));
     }
     // High contrast (or a system-resolved override this
     // bridge cannot see): the a11y token set wins verbatim.
     resolved
+}
+
+/// Bridge the accent-applied app palette into `Pal`, moving
+/// the pressed-step and focus roles with the accent (the
+/// bridge alone would leave them coral under a teal/navy
+/// accent).
+fn accented_pal(kind: ThemeKind, base: &Pal, accent: AccentChoice) -> Pal {
+    let app = app_palette_with_accent(kind, accent);
+    let mut pal = Pal::from_app_palette(&app, base);
+    if accent != AccentChoice::Coral {
+        pal.accent_top = app.accent.lerp(Color::BLACK, 0.12);
+        pal.focus = app.accent_ink;
+    }
+    pal
 }
 
 /// Composite every token but `shadow` over the palette's own
@@ -610,5 +827,177 @@ mod tests {
         );
         // Light/Dark have no translucency to reduce: bridge as-is.
         assert_eq!(app_pal(&a11y, ThemeKind::Light), bridged(ThemeKind::Light));
+    }
+
+    // ----- appearance.accent loader -----
+
+    #[test]
+    fn accent_names_cycle_and_refuse_near_misses() {
+        for (name, choice) in [
+            ("coral", AccentChoice::Coral),
+            ("teal", AccentChoice::Teal),
+            ("navy", AccentChoice::Navy),
+        ] {
+            assert_eq!(AccentChoice::from_name(name), Some(choice));
+            assert_eq!(choice.name(), name);
+        }
+        assert_eq!(AccentChoice::Coral.next(), AccentChoice::Teal);
+        assert_eq!(AccentChoice::Teal.next(), AccentChoice::Navy);
+        assert_eq!(AccentChoice::Navy.next(), AccentChoice::Coral);
+        assert_eq!(AccentChoice::default(), AccentChoice::Coral);
+        for bad in ["Coral", " coral", "coral ", "amber", ""] {
+            assert_eq!(AccentChoice::from_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn accent_setting_accepts_names_legacy_and_persisted_hex() {
+        // Family names and legacy shell ids.
+        assert_eq!(AccentChoice::from_setting("teal"), Some(AccentChoice::Teal));
+        assert_eq!(
+            AccentChoice::from_setting("orange"),
+            Some(AccentChoice::Coral)
+        );
+        assert_eq!(
+            AccentChoice::from_setting("green"),
+            Some(AccentChoice::Teal)
+        );
+        assert_eq!(AccentChoice::from_setting("blue"), Some(AccentChoice::Navy));
+        assert_eq!(
+            AccentChoice::from_setting("purple"),
+            Some(AccentChoice::Navy)
+        );
+        // The exact hexes Explorer/installer persist.
+        for (hex, choice) in [
+            ("#EA580C", AccentChoice::Coral), // orange default
+            ("#E11D48", AccentChoice::Coral), // rose
+            ("#D97706", AccentChoice::Coral), // amber
+            ("#0F766E", AccentChoice::Teal),
+            ("#16A34A", AccentChoice::Teal),  // green
+            ("#0067C0", AccentChoice::Navy),  // blue
+            ("#7C3AED", AccentChoice::Navy),  // violet
+            ("#475569", AccentChoice::Navy),  // slate
+            ("#808080", AccentChoice::Navy),  // grey: no hue
+            ("#e85d26", AccentChoice::Coral), // installer coral
+        ] {
+            assert_eq!(AccentChoice::from_setting(hex), Some(choice), "{hex}");
+        }
+        // Malformed / translucent values refuse, never repair.
+        for bad in ["junk", "#12345", "#EA580C80", "#EA58", "teal-ish"] {
+            assert_eq!(AccentChoice::from_setting(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn accent_config_precedence_and_malformed_blocks_legacy() {
+        let both = "[appearance]\naccent = \"#0F766E\"\n[personalization]\naccent = \"orange\"\n";
+        assert_eq!(accent_from_config_str(both), AccentChoice::Teal);
+        // Legacy-only file still drives suite apps.
+        let legacy = "[personalization]\naccent = \"blue\"\n";
+        assert_eq!(accent_from_config_str(legacy), AccentChoice::Navy);
+        // Present-but-malformed canonical blocks the legacy
+        // fallback instead of resurrecting it.
+        let malformed = "[appearance]\naccent = \"junk\"\n[personalization]\naccent = \"blue\"\n";
+        assert_eq!(accent_from_config_str(malformed), AccentChoice::Coral);
+        // Non-string canonical also blocks.
+        let wrong_type = "[appearance]\naccent = 42\n[personalization]\naccent = \"blue\"\n";
+        assert_eq!(accent_from_config_str(wrong_type), AccentChoice::Coral);
+        assert_eq!(accent_from_config_str(""), AccentChoice::Coral);
+        assert_eq!(accent_from_config_str("not toml {{{"), AccentChoice::Coral);
+        // QA env wins when valid, ignored when not.
+        assert_eq!(resolve_accent(Some("navy"), both), AccentChoice::Navy);
+        assert_eq!(resolve_accent(Some("junk"), both), AccentChoice::Teal);
+        assert_eq!(resolve_accent(None, both), AccentChoice::Teal);
+    }
+
+    #[test]
+    fn accent_applied_tokens_meet_contrast_all_themes() {
+        for kind in KINDS {
+            let plain = app_palette(kind);
+            assert_eq!(
+                app_palette_with_accent(kind, AccentChoice::Coral),
+                plain,
+                "{kind:?} coral identity"
+            );
+            for accent in [AccentChoice::Teal, AccentChoice::Navy] {
+                let app = app_palette_with_accent(kind, accent);
+                let (fill, ink) = accent.tokens(&plain);
+                assert_eq!(app.accent, fill, "{kind:?} {accent:?} fill");
+                assert_eq!(app.accent_ink, ink, "{kind:?} {accent:?} ink");
+                // Non-accent tokens verbatim.
+                assert_eq!(app.content, plain.content, "{kind:?} content");
+                assert_eq!(app.ink, plain.ink, "{kind:?} ink token");
+                assert_eq!(app.teal, plain.teal, "{kind:?} teal token");
+                assert!(
+                    contrast_ratio(app.on_accent, app.accent.blend_over(plain.bg_bottom)) >= 4.5,
+                    "{kind:?} {accent:?} on_accent = {:.2}",
+                    contrast_ratio(app.on_accent, app.accent.blend_over(plain.bg_bottom))
+                );
+                let content = over_bg(&plain, plain.content);
+                assert!(
+                    contrast_ratio(app.accent_ink, content) >= 3.0,
+                    "{kind:?} {accent:?} accent_ink on content = {:.2}",
+                    contrast_ratio(app.accent_ink, content)
+                );
+            }
+            // Navy ink is palette ink, never the rail colour.
+            let navy = app_palette_with_accent(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, plain.sidebar, "{kind:?} navy fill");
+            assert_eq!(navy.accent_ink, plain.ink, "{kind:?} navy ink");
+            assert_ne!(navy.accent_ink, plain.sidebar, "{kind:?} navy ink");
+        }
+    }
+
+    #[test]
+    fn app_pal_with_accent_moves_roles_and_preserves_hc() {
+        let a11y = SuiteA11y::default();
+        for kind in KINDS {
+            assert_eq!(
+                app_pal_with_accent(&a11y, kind, AccentChoice::Coral),
+                app_pal(&a11y, kind),
+                "{kind:?} coral identity"
+            );
+            let app = app_palette(kind);
+            let teal = app_pal_with_accent(&a11y, kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, app.teal, "{kind:?} teal fill");
+            assert_eq!(teal.accent_ink, app.teal, "{kind:?} teal ink");
+            assert_eq!(teal.focus, app.teal, "{kind:?} teal focus");
+            assert_eq!(
+                teal.on_accent,
+                app_palette_with_accent(kind, AccentChoice::Teal).on_accent,
+                "{kind:?} on_accent"
+            );
+            assert!(
+                contrast_ratio(teal.on_accent, teal.accent.blend_over(app.bg_bottom)) >= 4.5,
+                "{kind:?} on_accent on teal = {:.2}",
+                contrast_ratio(teal.on_accent, teal.accent.blend_over(app.bg_bottom))
+            );
+            assert!(
+                contrast_ratio(teal.on_accent, teal.accent_top) >= 4.5,
+                "{kind:?} on_accent on accent_top = {:.2}",
+                contrast_ratio(teal.on_accent, teal.accent_top)
+            );
+            // Semantic inks survive every accent.
+            let navy = app_pal_with_accent(&a11y, kind, AccentChoice::Navy);
+            assert_eq!(teal.good, navy.good, "{kind:?} good");
+            assert_eq!(teal.warn, navy.warn, "{kind:?} warn");
+            assert_eq!(teal.danger, navy.danger, "{kind:?} danger");
+        }
+        // High contrast untouched by any accent.
+        use ui::{AccessibilitySettings, HighContrastTheme, SystemPreferences};
+        let settings = AccessibilitySettings {
+            contrast: ContrastMode::Theme(HighContrastTheme::NightSky),
+            ..Default::default()
+        };
+        let hc = SuiteA11y::new(settings, SystemPreferences::default());
+        for kind in KINDS {
+            for accent in [AccentChoice::Teal, AccentChoice::Navy] {
+                assert_eq!(
+                    app_pal_with_accent(&hc, kind, accent),
+                    hc.palette(kind),
+                    "{kind:?} {accent:?} HC untouched"
+                );
+            }
+        }
     }
 }
