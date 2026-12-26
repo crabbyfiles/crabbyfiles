@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crabby_eventviewer::Event as LogEvent;
 use crabby_eventviewer::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{app_palette, AppPalette};
+use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -37,44 +37,10 @@ use ui::{Theme, ThemeKind};
 // Every surface/ink/accent resolves from the shared
 // `AppPalette` (`color.*`) plus suite `Pal` semantic tokens;
 // density/FramePacer/DamageSet are picked up, not forked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AccentChoice {
-    Coral,
-    Teal,
-    Navy,
-}
-impl AccentChoice {
-    fn next(self) -> Self {
-        match self {
-            AccentChoice::Coral => AccentChoice::Teal,
-            AccentChoice::Teal => AccentChoice::Navy,
-            AccentChoice::Navy => AccentChoice::Coral,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            AccentChoice::Coral => "coral",
-            AccentChoice::Teal => "teal",
-            AccentChoice::Navy => "navy",
-        }
-    }
-    fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "coral" => Some(AccentChoice::Coral),
-            "teal" => Some(AccentChoice::Teal),
-            "navy" => Some(AccentChoice::Navy),
-            _ => None,
-        }
-    }
-    /// (fill, ink) from shared tokens only.
-    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
-        match self {
-            AccentChoice::Coral => (pal.accent, pal.accent_ink),
-            AccentChoice::Teal => (pal.teal, pal.teal),
-            AccentChoice::Navy => (pal.sidebar, pal.sidebar),
-        }
-    }
-}
+// AccentChoice, load_shared_accent (shared
+// `appearance.accent`) and app_palette_with_accent are
+// shared crabby-suite-ui tokens, not a per-app copy;
+// the per-app CRABBY_<APP>_ACCENT env still wins.
 
 /// Render/demo forced UI state (reload is synchronous, so
 /// loading never claims async progress in the live app).
@@ -89,9 +55,9 @@ enum UiState {
 /// Map shared `AppPalette` onto engine `Theme` roles so the
 /// table/detail/dialog recolour from one token change.
 fn event_theme(kind: ThemeKind, accent: AccentChoice) -> Theme {
-    let pal = app_palette(kind);
+    let pal = app_palette_with_accent(kind, accent);
     let suite_pal = suite::palette(kind);
-    let (accent_fill, accent_ink) = accent.tokens(&pal);
+    let (accent_fill, accent_ink) = (pal.accent, pal.accent_ink);
     let mut t = suite::theme_for(kind);
     t.background = pal.bg_bottom;
     t.surface = pal.sidebar;
@@ -1391,8 +1357,8 @@ fn draw_clipped(
     scale: f32,
     clip: Option<Rect>,
 ) {
-    let pal = app_palette(app.theme.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(app.theme.kind, app.accent);
+    let accent_fill = pal.accent;
     let l = layout(w, h, app.sources.len());
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -1495,8 +1461,8 @@ fn draw_clipped(
 }
 
 fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let pal = app_palette(app.theme.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(app.theme.kind, app.accent);
+    let accent_fill = pal.accent;
     let pill_r = Rect::new(
         l.accent_btn.x() - 8.0,
         16.0,
@@ -1541,8 +1507,8 @@ fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// Empty/error/loading overlay card (render/demo forced;
 /// error Refresh is the real refresh click target in pill).
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let pal = app_palette(app.theme.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(app.theme.kind, app.accent);
+    let accent_fill = pal.accent;
     let card = Rect::new(l.content.center().x - 300.0, 260.0, 600.0, 220.0);
     panel(app, p, card, 18.0);
     suite::crab_mark(
@@ -1591,8 +1557,8 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let pal = app_palette(app.theme.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(app.theme.kind, app.accent);
+    let accent_fill = pal.accent;
     let white_a = Color::WHITE.with_alpha(175);
     text.draw(p, tr(app.locale, Msg::Sources), 28.0, 112.0, 12.0, white_a);
 
@@ -1772,8 +1738,8 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
 
     // Search field.
     let s = l.search;
-    let pal = app_palette(t.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(t.kind, app.accent);
+    let accent_fill = pal.accent;
     p.rounded_rect(s, 19.0, pal.card);
     p.border(s, 19.0, 1.0, pal.line);
     p.circle_border(
@@ -1841,8 +1807,8 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
 
 fn draw_analytics(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEvent]) {
     let t = &app.theme;
-    let pal = app_palette(t.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(t.kind, app.accent);
+    let accent_fill = pal.accent;
     let r = l.analytics;
     panel(app, p, r, t.radius_lg);
     let (_, summary, providers, hist) = app.analytics();
@@ -1974,8 +1940,8 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
             row_h() - 2.0,
         );
         let selected = app.selected == Some(e.id);
-        let pal = app_palette(t.kind);
-        let (accent_fill, _) = app.accent.tokens(&pal);
+        let pal = app_palette_with_accent(t.kind, app.accent);
+        let accent_fill = pal.accent;
         if selected {
             p.rounded_rect(r, 8.0, pal.teal_soft);
             p.rounded_rect(
@@ -2894,6 +2860,9 @@ fn main() {
         fail("--locale and CRABBY_EV_LOCALE both set; choose one", 2);
     }
     let mut app = App::new(theme_from(choice), &args);
+    // Shared appearance.accent seeds; per-app env wins below.
+    app.accent = load_shared_accent();
+    app.theme = event_theme(app.theme.kind, app.accent);
     if let Some(v) = std::env::var_os("CRABBY_EV_ACCENT") {
         // Validated above in every applicable mode.
         if let Some(a) = v.to_str().and_then(AccentChoice::from_name) {
