@@ -18,9 +18,9 @@
 //!   alpha scaling; the single owner replacing the per-app
 //!   `hover_fade` / `hover_fill` copies.
 //! * [`tokens`] — shared token-plus-offset helpers
-//!   ([`space_token`] / [`icon_token`] / [`sidebar_token`]
-//!   density-scaled, [`type_token`] nominal, [`elevation`]
-//!   shadow scale,
+//!   ([`space_token`] / [`icon_token`] / [`sidebar_token`] /
+//!   [`control_token`] density-scaled, [`type_token`] nominal,
+//!   [`elevation`] shadow scale,
 //!   [`shadow_alpha`] elevation
 //!   opacity scale, [`scrim_alpha`] / [`wash_alpha`] overlay
 //!   opacity scales, [`stroke`] stroke-width scale,
@@ -57,6 +57,9 @@
 //! `sidebar.width.*` is the density-scaled `sidebar_w` on
 //! [`Metrics`] (232 nominal; [`sidebar_token`] maps a
 //! nominal sidebar width onto it preserving its offset);
+//! `control.height.*` is [`control_token`] (chip/control/
+//! tab/row bands from [`density::Metrics`], nominal height
+//! plus scaled offset, current look only);
 //! `elevation.*` is the [`elevation`] shadow scale in
 //! [`tokens`] (nominal offset/blur pairs; the painter applies
 //! UI scale, colour/alpha stay per-surface);
@@ -132,11 +135,11 @@ pub use palette::{
 };
 pub use png::{adler32, crc32, encode_png_argb, encode_png_rgba, png_chunk};
 pub use tokens::{
-    breakpoint, breakpoint_token, content, content_token, dialog, dialog_token, elevation,
-    elevation_token, icon_token, icon_token_with, panel_size, panel_token, row_pitch,
-    row_pitch_token, row_pitch_token_with, scrim_alpha, shadow_alpha, sidebar_token,
-    sidebar_token_with, space_token, space_token_with, stroke, stroke_token, type_token,
-    type_token_with, wash_alpha, DialogSize, Elevation,
+    breakpoint, breakpoint_token, content, content_token, control_token, control_token_with,
+    dialog, dialog_token, elevation, elevation_token, icon_token, icon_token_with, panel_size,
+    panel_token, row_pitch, row_pitch_token, row_pitch_token_with, scrim_alpha, shadow_alpha,
+    sidebar_token, sidebar_token_with, space_token, space_token_with, stroke, stroke_token,
+    type_token, type_token_with, wash_alpha, DialogSize, Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -166,6 +169,8 @@ mod token_tests {
             radius_token_with,
             space_token,
             space_token_with,
+            control_token,
+            control_token_with,
             type_token,
             type_token_with,
             elevation_token,

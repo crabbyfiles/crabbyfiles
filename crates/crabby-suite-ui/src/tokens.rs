@@ -322,6 +322,48 @@ pub fn space_token_with(m: Metrics, nominal: f32) -> f32 {
     (token + (nominal - base) * (token / base)).max(0.0)
 }
 
+/// `control.height.*` token-plus-offset helper: resolve a
+/// nominal interactive-control height (button, field, tab,
+/// chip/pill, segment, toggle, nav/sidebar row) to a
+/// density-scaled token, preserving its offset from the
+/// band base. Bands are the shared component geometry in
+/// [`Metrics`]: chip 26 / control 36 / tab 38 / row 40 at
+/// 100% density; a nominal height resolves as the nearest
+/// band at or below it plus its offset, with the offset
+/// scaled by the same factor as the band (so the Metrics
+/// font floors for large text scale apply too).
+/// Pixel-identical at default density; honours the
+/// UI/text-scale sliders instead of freezing literals.
+/// Current look only — no new visual style: every nominal
+/// is a height the apps already drew. Status bars, square
+/// icon buttons/tiles, glyph/battery detail and card/panel
+/// heights stay literal at call sites — they are chrome or
+/// geometry, not control heights. Layout positions/pitches
+/// around controls stay literal too, so at non-default
+/// density controls grow/shrink in place (same caveat as
+/// [`space_token`]).
+pub fn control_token(nominal: f32) -> f32 {
+    control_token_with(metrics(), nominal)
+}
+
+/// [`control_token`] against explicit [`Metrics`] (see its
+/// docs for the band/offset semantics).
+pub fn control_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 40.0 {
+        (m.row_h, 40.0)
+    } else if nominal >= 38.0 {
+        (m.tab_h, 38.0)
+    } else if nominal >= 36.0 {
+        (m.control_h, 36.0)
+    } else {
+        (m.chip_h, 26.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// `type.*` token-plus-offset helper: name a nominal font
 /// size by its nearest shared [`type_scale`] token at or
 /// below it (MICRO 11 / CAPTION 12 / BODY_SM 13.5 / BODY 14
@@ -931,6 +973,51 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(space_token(18.0), 18.0 * 1.6);
+        set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn control_token_offset_preserves_nominal_and_scales() {
+        // Scale the band tokens of the default metrics
+        // directly (like the space test) for exact factors.
+        let at = |factor: f32| {
+            let mut m = UiDensity::default().metrics();
+            m.chip_h *= factor;
+            m.control_h *= factor;
+            m.tab_h *= factor;
+            m.row_h *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals,
+        // across every band and below the chip band.
+        for nominal in [
+            20.0, 22.0, 24.0, 26.0, 28.0, 32.0, 34.0, 36.0, 38.0, 40.0, 42.0, 44.0, 46.0, 48.0,
+        ] {
+            assert_eq!(control_token_with(at(1.0), nominal), nominal);
+            assert_eq!(control_token_with(at(2.0), nominal), nominal * 2.0);
+            assert_eq!(control_token_with(at(0.5), nominal), nominal / 2.0);
+            assert_eq!(control_token_with(at(0.0), nominal), 0.0);
+        }
+        // Exact band heights resolve to the shared tokens.
+        let m = UiDensity::default().metrics();
+        assert_eq!(control_token_with(m, 26.0), m.chip_h);
+        assert_eq!(control_token_with(m, 36.0), m.control_h);
+        assert_eq!(control_token_with(m, 38.0), m.tab_h);
+        assert_eq!(control_token_with(m, 40.0), m.row_h);
+        // Non-finite / zero / negative are zero height.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -36.0] {
+            assert_eq!(control_token_with(at(1.0), nominal), 0.0);
+        }
+        // The current-metrics wrapper reads the global
+        // density: UI scale 200% doubles a 36 control.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(control_token(36.0), 36.0);
+        set_current(UiDensity {
+            ui_scale_pct: 200,
+            ..Default::default()
+        });
+        assert_eq!(control_token(36.0), 72.0);
         set_current(UiDensity::default());
     }
 
