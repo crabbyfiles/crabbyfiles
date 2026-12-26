@@ -148,27 +148,12 @@ impl AgentApi {
         Ok(LockSnapshot {
             locked: controller.phase == LockPhase::Locked,
             unlocked_verified: controller.phase == LockPhase::UnlockedVerified,
-            selected_user: controller.current_user().map(|u| {
-                let label = shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS);
-                if label.trim().is_empty() {
-                    // Parity with the accessibility tree: an
-                    // empty/hostile-only name still identifies
-                    // the selected account by position.
-                    format!("User {}", controller.selected.saturating_add(1))
-                } else if controller.users.iter().enumerate().any(|(i, other)| {
-                    i != controller.selected
-                        && shell::sanitize_display_text(&other.display_name, shell::MAX_LABEL_CHARS)
-                            == label
-                }) {
-                    // Duplicate display names (lock4): lockout
-                    // fields in this snapshot belong to the
-                    // selected id, so the label must say which
-                    // same-named account that is (position,
-                    // never the id).
-                    format!("{label} (User {})", controller.selected.saturating_add(1))
-                } else {
-                    label
-                }
+            selected_user: controller.current_user().map(|_| {
+                shell::unique_user_label(
+                    &controller.users,
+                    controller.selected,
+                    shell::MAX_LABEL_CHARS,
+                )
             }),
             notification_count,
             // Respect the same policy gate as the tree: media
@@ -199,7 +184,7 @@ impl AgentApi {
                         | crate::model::NetworkKind::Tunnel
                 ),
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
-            failed_attempts: lockout.consecutive_failures,
+            failed_attempts: lockout.consecutive_failures(),
             // Directly-constructed policies are not trusted:
             // report the same clamped range persist enforces.
             auto_lock_idle_minutes: policy.idle_minutes.map(|m| m.clamp(1, 480)),
