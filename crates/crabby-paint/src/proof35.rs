@@ -206,15 +206,22 @@ mod tests {
         // A well-formed extension chunk with no main XMP
         // packet to extend is orphaned metadata.
         let guid = b"0123456789abcdef0123456789abcdef";
-        let orphan = jpeg(&[extended_xmp(guid, 4, 0, b"<x/>"), sof0(), sos_ok()]);
+        let orphan = jpeg(&[extended_xmp(guid, 10, 0, b"<rdf:RDF/>"), sof0(), sos_ok()]);
         assert!(
             list_jpeg_segments(&orphan).is_err(),
             "orphan extended XMP certified"
         );
-        // With a main packet first, the same chunk is honest.
+        // With a main packet first declaring the GUID
+        // (proof36), the same chunk is honest.
+        let main = b"<x:xmpmeta><rdf:RDF \
+            xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+            xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\">\
+            <rdf:Description rdf:about=\"\" \
+            xmpNote:HasExtendedXMP=\"0123456789abcdef0123456789abcdef\"/>\
+            </rdf:RDF></x:xmpmeta>";
         let ok = jpeg(&[
-            xmp_app1(b"<x:xmpmeta/>"),
-            extended_xmp(guid, 4, 0, b"<x/>"),
+            xmp_app1(main),
+            extended_xmp(guid, 10, 0, b"<rdf:RDF/>"),
             sof0(),
             sos_ok(),
         ]);

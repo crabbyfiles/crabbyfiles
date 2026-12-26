@@ -1558,6 +1558,11 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     // sPLT palette names seen (proof30): the chunk may
     // repeat under distinct names, never the same name.
     let mut splt_names: Vec<Vec<u8>> = Vec::new();
+    // Text entries seen (proof36): (keyword, language,
+    // value). One keyword per language names one value;
+    // a conflicting duplicate leaves first-wins and
+    // last-wins readers reporting different text.
+    let mut seen_text: Vec<(Vec<u8>, Vec<u8>, String)> = Vec::new();
     let mut idat_data: Vec<u8> = Vec::new();
     let mut idat_ended = false;
     for _ in 0..MAX_PNG_CHUNKS {
@@ -2099,6 +2104,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                         .ok_or("PNG zTXt payload does not inflate")?;
                     sanitize_text(&inflated)
                 };
+                let value = check_text_entry(&mut seen_text, &data[..nul], b"", value)?;
                 push_text(&mut meta, sanitize_text(&data[..nul]), value);
             }
             b"iTXt" => {
@@ -2167,6 +2173,8 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                         .map_err(|_| "PNG iTXt text is not valid UTF-8".to_string())?;
                     sanitize_utf8_text(raw)
                 };
+                let language = rest[2..lang_end].to_ascii_lowercase();
+                let value = check_text_entry(&mut seen_text, &data[..nul], &language, value)?;
                 push_text(&mut meta, sanitize_text(&data[..nul]), value);
             }
             b"IEND" => {
@@ -2238,6 +2246,27 @@ fn png_keyword_ok(keyword: &[u8]) -> bool {
         && keyword.last() != Some(&b' ')
         && keyword.iter().all(|&b| (32..=126).contains(&b) || b >= 161)
         && !keyword.windows(2).any(|w| w == b"  ")
+}
+
+/// Record one PNG text entry (proof36): the same
+/// keyword (and, for iTXt, language — compared
+/// case-insensitively, as BCP-47 tags are) may repeat
+/// only with the same value. Keywords themselves are
+/// case-sensitive and compared exactly.
+fn check_text_entry(
+    seen: &mut Vec<(Vec<u8>, Vec<u8>, String)>,
+    keyword: &[u8],
+    language: &[u8],
+    value: String,
+) -> Result<String, String> {
+    if seen
+        .iter()
+        .any(|(k, l, v)| k == keyword && l == language && *v != value)
+    {
+        return Err("PNG text keyword has conflicting duplicate values".into());
+    }
+    seen.push((keyword.to_vec(), language.to_vec(), value.clone()));
+    Ok(value)
 }
 
 fn push_text(meta: &mut PngMetadata, key: String, value: String) {

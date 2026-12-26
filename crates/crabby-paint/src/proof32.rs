@@ -421,7 +421,12 @@ mod tests {
         // mft1 exact size from header.
         let mft1 = |extra: usize| {
             let mut p = vec![3u8, 3, 2, 0];
-            p.extend_from_slice(&[0u8; 36]); // matrix
+            // Identity matrix (proof36: zero is not a
+            // real LUT transform).
+            for i in 0..9 {
+                let v: u32 = if i % 4 == 0 { 0x0001_0000 } else { 0 };
+                p.extend_from_slice(&v.to_be_bytes());
+            }
             p.extend_from_slice(&vec![0u8; 3 * 256 + 8 * 3 + 3 * 256 + extra]);
             elem(b"mft1", &p)
         };

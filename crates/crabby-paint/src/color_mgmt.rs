@@ -243,6 +243,19 @@ fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
     let exact = |want: usize| {
         element.len() >= want && element.len() < want + 4 && element[want..].iter().all(|&b| b == 0)
     };
+    // A 3x3 s15Fixed16 matrix is a real transform
+    // (proof36, like the mAB matrix in proof35): not
+    // all-zero (that collapses every colour to one
+    // point) and entries bounded — colour matrices live
+    // near unity, not at 100x.
+    let matrix_ok = |at: usize| -> bool {
+        let values: Vec<i32> = (0..9)
+            .filter_map(|i| u32_at(at + i * 4).map(|v| v as i32))
+            .collect();
+        values.len() == 9
+            && values.iter().any(|&v| v != 0)
+            && values.iter().all(|&v| v.unsigned_abs() <= 8 << 16)
+    };
     let xyz_ok = |at: usize| -> bool {
         // One XYZNumber: non-negative s15Fixed16
         // components, not all zero.
@@ -371,7 +384,7 @@ fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
             }
             true
         }
-        b"sf32" => exact(44),
+        b"sf32" => exact(44) && matrix_ok(8),
         b"sig " => exact(12) && element[8..12].iter().all(|&b| (0x20..=0x7e).contains(&b)),
         b"meas" => {
             // Observer, XYZ, geometry, flare (u16Fixed16
@@ -425,7 +438,9 @@ fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
                     .and_then(|v| v.checked_add(clut * 2))
                     .and_then(|v| v.checked_add(output * out_entries as usize * 2))
             };
-            want.is_some_and(|want| exact(want))
+            // The matrix at 12..48 is a real transform
+            // (proof36), not a zero/huge collapse.
+            want.is_some_and(|want| exact(want)) && matrix_ok(12)
         }
         b"mAB " | b"mBA " => {
             // Header: channels, reserved, offsets to B
@@ -555,7 +570,7 @@ fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
                             .collect();
                         if values.len() != 12
                             || values[..9].iter().all(|&v| v == 0)
-                            || values.iter().any(|&v| v.abs() > 8 << 16)
+                            || values.iter().any(|&v| v.unsigned_abs() > 8 << 16)
                         {
                             return false;
                         }
@@ -697,7 +712,12 @@ pub(crate) fn icc_test_element(ty: &[u8; 4]) -> Vec<u8> {
         }
         b"mft1" => {
             b.extend_from_slice(&[3, 3, 2, 0]);
-            b.extend_from_slice(&[0u8; 36]);
+            // Identity matrix (proof36: a zero matrix is
+            // not an honest LUT element).
+            for i in 0..9 {
+                let v: u32 = if i % 4 == 0 { 0x0001_0000 } else { 0 };
+                b.extend_from_slice(&v.to_be_bytes());
+            }
             b.extend_from_slice(&vec![0u8; 3 * 256 + 8 * 3 + 3 * 256]);
         }
         b"mAB " | b"mBA " => {
@@ -1634,26 +1654,201 @@ fn xmp_packet_ok(packet: &[u8]) -> bool {
     root_seen && stack.is_empty()
 }
 
-/// Extended-XMP completeness (proof35): chunks sharing
-/// one GUID/full-length must tile the extended packet
-/// exactly — a partial extension is not metadata.
-fn validate_extended_xmp(chunks: &Option<(Vec<u8>, u32, Vec<(u32, u32)>)>) -> Result<(), String> {
-    let Some((_, full, ranges)) = chunks else {
-        return Ok(());
+/// The main packet's `xmpNote:HasExtendedXMP` GUID
+/// (proof36): attribute- or element-form declarations
+/// must name one 32-hex GUID. A malformed or conflicting
+/// declaration is an error, not an absent one; a mere
+/// mention in character data declares nothing.
+fn xmp_declared_extended_guid(packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let text = std::str::from_utf8(packet).unwrap_or("");
+    let mut declared: Option<Vec<u8>> = None;
+    let mut rest = text;
+    while let Some(at) = rest.find("HasExtendedXMP") {
+        let before = &rest[..at];
+        let after = rest[at + "HasExtendedXMP".len()..].trim_start();
+        rest = &rest[at + "HasExtendedXMP".len()..];
+        // A closing tag declares nothing.
+        if let Some(lt) = before.rfind('<') {
+            let between = &before[lt + 1..];
+            if between.starts_with('/')
+                && between[1..]
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            {
+                continue;
+            }
+        }
+        let value = if let Some(eq) = after.strip_prefix('=') {
+            let eq = eq.trim_start();
+            let Some(&quote) = eq.as_bytes().first() else {
+                continue;
+            };
+            if quote != b'"' && quote != b'\'' {
+                continue;
+            }
+            let Some(end) = eq[1..].find(quote as char) else {
+                continue;
+            };
+            &eq[1..1 + end]
+        } else if let Some(body) = after.strip_prefix('>') {
+            let Some(end) = body.find('<') else {
+                continue;
+            };
+            body[..end].trim()
+        } else {
+            continue;
+        };
+        if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("JPEG XMP HasExtendedXMP GUID is not 32 hex chars".into());
+        }
+        let guid = value.to_ascii_lowercase().into_bytes();
+        match &declared {
+            None => declared = Some(guid),
+            Some(seen) if *seen != guid => {
+                return Err("JPEG XMP HasExtendedXMP declarations conflict".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(declared)
+}
+
+/// Extended-XMP completeness and agreement (proof35,
+/// proof36): chunks sharing one GUID/full-length must
+/// tile the extended packet exactly, the GUID must be
+/// the one the main packet declares (and a declaration
+/// must have its extension), and the reassembled
+/// packet is itself well-formed XMP — a partial,
+/// undeclared or garbage extension is not metadata.
+fn validate_extended_xmp(
+    chunks: &Option<(Vec<u8>, u32, Vec<(u32, Vec<u8>)>)>,
+    declared: &Option<Vec<u8>>,
+) -> Result<(), String> {
+    let Some((guid, full, ranges)) = chunks else {
+        return if declared.is_some() {
+            Err("JPEG XMP HasExtendedXMP declaration has no extended packet".into())
+        } else {
+            Ok(())
+        };
     };
-    let mut sorted = ranges.clone();
-    sorted.sort_unstable();
-    let mut at = 0u32;
-    for (offset, len) in sorted {
-        if offset != at {
+    match declared {
+        None => return Err("JPEG extended XMP is not declared by the main packet".into()),
+        Some(want) if !guid.eq_ignore_ascii_case(want) => {
+            return Err("JPEG extended XMP GUID does not match the main packet".into());
+        }
+        _ => {}
+    }
+    let mut sorted: Vec<&(u32, Vec<u8>)> = ranges.iter().collect();
+    sorted.sort_by_key(|(offset, _)| *offset);
+    let mut packet = Vec::new();
+    for (offset, data) in sorted {
+        if *offset as usize != packet.len() {
             return Err("JPEG extended XMP chunks do not tile the packet".into());
         }
-        at += len;
+        packet.extend_from_slice(data);
     }
-    if at != *full {
+    if packet.len() != *full as usize {
         return Err("JPEG extended XMP packet is incomplete".into());
     }
+    if !xmp_packet_ok(&packet) {
+        return Err("JPEG extended XMP packet is not well-formed XMP".into());
+    }
     Ok(())
+}
+
+/// Whether an EXIF TIFF block carries a thumbnail
+/// (proof36): a JPEGInterchangeFormat pair in IFD0 or
+/// a next-IFD, or strip/tile image data in a next-IFD
+/// (the thumbnail IFD). Callers run `parse_exif_tiff`
+/// first; reads stay checked regardless.
+fn exif_has_thumbnail(bytes: &[u8]) -> bool {
+    let little = match &bytes[..2.min(bytes.len())] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return false,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b = bytes.get(at..at.checked_add(2)?)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b = bytes.get(at..at.checked_add(4)?)?;
+        Some(if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    let mut ifd = u32_at(4).unwrap_or(0) as usize;
+    let mut first = true;
+    for _ in 0..65 {
+        if ifd == 0 {
+            return false;
+        }
+        let Some(count) = u16_at(ifd).map(|v| v as usize) else {
+            return false;
+        };
+        for i in 0..count {
+            let Some(tag) = u16_at(ifd + 2 + i * 12) else {
+                return false;
+            };
+            if tag == 0x0201 || (!first && matches!(tag, 0x0111 | 0x0144)) {
+                return true;
+            }
+        }
+        first = false;
+        let Some(next) = u32_at(ifd + 2 + count * 12) else {
+            return false;
+        };
+        ifd = next as usize;
+    }
+    false
+}
+
+/// Photoshop APP13 image-resource records (proof36):
+/// after the `Photoshop 3.0\0` header, whole `8BIM`
+/// records (id, Pascal name padded to an even field,
+/// size, data padded to even) tile the segment exactly.
+/// A header over truncated records is not Photoshop
+/// metadata a reader could use.
+fn photoshop_irb_ok(records: &[u8]) -> bool {
+    if records.is_empty() {
+        return false;
+    }
+    let mut at = 0usize;
+    while at < records.len() {
+        // Signature, resource id, name-length byte.
+        if records.get(at..at + 4) != Some(b"8BIM".as_slice()) || at + 7 > records.len() {
+            return false;
+        }
+        let name_len = records[at + 6] as usize;
+        let name_field = if name_len == 0 {
+            2
+        } else {
+            (1 + name_len + 1) & !1
+        };
+        let size_at = at + 6 + name_field;
+        let Some(size) = records
+            .get(size_at..size_at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        else {
+            return false;
+        };
+        let data_at = size_at + 4;
+        let padded = size + (size % 2);
+        if data_at
+            .checked_add(padded)
+            .is_none_or(|end| end > records.len())
+        {
+            return false;
+        }
+        at = data_at + padded;
+    }
+    at == records.len()
 }
 
 /// APP2 ICC completeness + payload (proof34): the set
@@ -1684,8 +1879,26 @@ fn validate_jpeg_icc(icc_chunks: &Option<(u8, Vec<(u8, Vec<u8>)>)>) -> Result<()
 }
 
 /// List JPEG segments up to SOS (scan data is not walked).
-/// Bounded and checked against truncation.
+/// Bounded and checked against truncation. Embedded
+/// thumbnails (EXIF, JFXX) recurse into this reader, so
+/// nesting depth is capped (proof36): a thumbnail
+/// inside a thumbnail inside ... is hostile framing,
+/// not an image.
 pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
+    thread_local! {
+        static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let depth = DEPTH.with(|d| d.get());
+    if depth >= 8 {
+        return Err("JPEG embedded thumbnails nest too deeply".into());
+    }
+    DEPTH.with(|d| d.set(depth + 1));
+    let result = list_jpeg_segments_inner(bytes);
+    DEPTH.with(|d| d.set(depth));
+    result
+}
+
+fn list_jpeg_segments_inner(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     if bytes.len() > MAX_METADATA_BYTES {
         return Err("JPEG too large to scan".into());
     }
@@ -1707,6 +1920,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     let mut seen_jfif = false;
     let mut jfif_thumbnail = false;
     let mut seen_jfxx = false;
+    // One thumbnail across carriers (proof36): JFIF,
+    // JFXX and EXIF thumbnails do not coexist.
+    let mut exif_thumbnail = false;
     // Progressive multi-scan state (proof31): scans seen,
     // initial DC components, initial AC coefficient masks,
     // and whether DRI was set since the last scan (tables
@@ -1736,9 +1952,11 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     // chunks seen). The reassembled payload must be a
     // profile parse_icc accepts.
     let mut icc_chunks: Option<(u8, Vec<(u8, Vec<u8>)>)> = None;
-    // Extended-XMP state (proof35): (GUID, full length,
-    // (offset, length) chunks) tiling one packet.
-    let mut extended_xmp: Option<(Vec<u8>, u32, Vec<(u32, u32)>)> = None;
+    // Extended-XMP state (proof35, proof36): (GUID,
+    // full length, (offset, data) chunks) tiling one
+    // packet, plus the GUID the main packet declares.
+    let mut extended_xmp: Option<(Vec<u8>, u32, Vec<(u32, Vec<u8>)>)> = None;
+    let mut xmp_declared_guid: Option<Vec<u8>> = None;
     let mut at = 2usize;
     loop {
         if segments.len() >= MAX_METADATA_ITEMS {
@@ -1760,7 +1978,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 return Err("trailing bytes after JPEG EOI".into());
             }
             validate_jpeg_icc(&icc_chunks)?;
-            validate_extended_xmp(&extended_xmp)?;
+            validate_extended_xmp(&extended_xmp, &xmp_declared_guid)?;
             if seen_sof
                 && sof_marker == 0xC2
                 && !jpeg_progressive_complete(&sof_ids, &dc_done, &ac_mask)
@@ -1981,7 +2199,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     return Err("JPEG SOS segment has no preceding frame".into());
                 }
                 validate_jpeg_icc(&icc_chunks)?;
-                validate_extended_xmp(&extended_xmp)?;
+                validate_extended_xmp(&extended_xmp, &xmp_declared_guid)?;
                 let components = payload[0] as usize;
                 // Sequential: one scan, every component.
                 // Progressive (proof31): many scans, each a
@@ -2132,14 +2350,17 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     if jfif_thumbnail {
                         return Err("JPEG has both JFIF and JFXX thumbnails".into());
                     }
+                    if exif_thumbnail {
+                        return Err("JPEG has both EXIF and JFXX thumbnails".into());
+                    }
                     seen_jfxx = true;
                     let thumb_ok = match payload.get(5) {
                         Some(0x10) => {
-                            let body = &payload[6..];
-                            body.len() >= 4
-                                && body.starts_with(&[0xff, 0xd8])
-                                && body.ends_with(&[0xff, 0xd9])
-                                && !body[..body.len() - 2].windows(2).any(|w| w == [0xff, 0xd9])
+                            // A whole embedded JPEG
+                            // (proof36), like the EXIF
+                            // thumbnail: SOI/EOI around
+                            // garbage is not a thumbnail.
+                            list_jpeg_segments(&payload[6..]).is_ok()
                         }
                         Some(0x11) => {
                             payload.len() >= 8
@@ -2186,6 +2407,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         return Err("JPEG JFIF header is inconsistent".into());
                     }
                     jfif_thumbnail = payload[12] > 0;
+                    if jfif_thumbnail && exif_thumbnail {
+                        return Err("JPEG has both EXIF and JFIF thumbnails".into());
+                    }
                 } else {
                     return Err("JPEG APP0 segment is not a JFIF/JFXX header".into());
                 }
@@ -2199,6 +2423,12 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     }
                     seen_exif_app1 = true;
                     parse_exif_tiff(tiff).map_err(|e| format!("JPEG Exif APP1 is invalid: {e}"))?;
+                    exif_thumbnail = exif_has_thumbnail(tiff);
+                    if exif_thumbnail && (jfif_thumbnail || seen_jfxx) {
+                        return Err(
+                            "JPEG has both an EXIF thumbnail and a JFIF/JFXX thumbnail".into()
+                        );
+                    }
                 } else if let Some(packet) = payload.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0")
                 {
                     if seen_xmp_app1 {
@@ -2212,6 +2442,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     if !xmp_packet_ok(packet) {
                         return Err("JPEG XMP APP1 packet is not well-formed XMP".into());
                     }
+                    xmp_declared_guid = xmp_declared_extended_guid(packet)?;
                 } else if let Some(rest) =
                     payload.strip_prefix(b"http://ns.adobe.com/xmp/extension/\0")
                 {
@@ -2243,13 +2474,13 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     match &mut extended_xmp {
                         None => {
                             extended_xmp =
-                                Some((guid.to_vec(), full, vec![(offset, data.len() as u32)]))
+                                Some((guid.to_vec(), full, vec![(offset, data.to_vec())]))
                         }
                         Some((seen_guid, seen_full, ranges)) => {
                             if seen_guid != guid || *seen_full != full {
                                 return Err("JPEG extended XMP chunks disagree".into());
                             }
-                            ranges.push((offset, data.len() as u32));
+                            ranges.push((offset, data.to_vec()));
                         }
                     }
                 } else {
@@ -2329,7 +2560,48 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     return Err("JPEG COM segment is not text".into());
                 }
             }
-            _ => {}
+            _ => {
+                // APP3-APP13/APP15 are vendor space
+                // (proof36): anonymous vendor blocks pass,
+                // but an empty APPn certifies nothing, a
+                // known block identifier in the wrong APPn
+                // is a block no reader dispatches to, and
+                // a claimed Photoshop APP13 carries whole
+                // 8BIM records.
+                if (0xE3..=0xEF).contains(&marker) {
+                    if payload.is_empty() {
+                        return Err("JPEG APPn segment is empty".into());
+                    }
+                    const KNOWN: &[(&[u8], u8)] = &[
+                        (b"JFIF\0", 0xE0),
+                        (b"JFXX\0", 0xE0),
+                        (b"Exif\0\0", 0xE1),
+                        (b"http://ns.adobe.com/xap/1.0/\0", 0xE1),
+                        (b"http://ns.adobe.com/xmp/extension/\0", 0xE1),
+                        (b"ICC_PROFILE\0", 0xE2),
+                        (b"MP Extension\0", 0xE2),
+                        (b"FPXR\0", 0xE2),
+                        (b"Photoshop 3.0\0", 0xED),
+                    ];
+                    let adobe_transform = payload.len() == 12
+                        && payload.starts_with(b"Adobe")
+                        && payload[5..7] == [0, 100];
+                    if adobe_transform
+                        || KNOWN
+                            .iter()
+                            .any(|(id, home)| *home != marker && payload.starts_with(id))
+                    {
+                        return Err("JPEG known APPn block is in the wrong APPn segment".into());
+                    }
+                    if marker == 0xED {
+                        if let Some(records) = payload.strip_prefix(b"Photoshop 3.0\0") {
+                            if !photoshop_irb_ok(records) {
+                                return Err("JPEG Photoshop APP13 records are not whole".into());
+                            }
+                        }
+                    }
+                }
+            }
         }
         segments.push(JpegSegment { marker, length });
         at = next;
@@ -2423,7 +2695,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                             return Err("trailing bytes after JPEG EOI".into());
                         }
                         validate_jpeg_icc(&icc_chunks)?;
-                        validate_extended_xmp(&extended_xmp)?;
+                        validate_extended_xmp(&extended_xmp, &xmp_declared_guid)?;
                         // EOI certifies a complete frame: a
                         // progressive file missing DC or AC
                         // coverage is truncated, not done

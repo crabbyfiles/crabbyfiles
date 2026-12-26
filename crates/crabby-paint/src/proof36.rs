@@ -398,13 +398,14 @@ mod tests {
         b.extend_from_slice(&id.to_be_bytes());
         // Pascal name, padded to an even field size; an
         // empty name is two zero bytes.
-        b.push(name.len() as u8);
-        b.extend_from_slice(name);
-        if (1 + name.len()) % 2 != 0 {
-            b.push(0);
-        }
         if name.is_empty() {
-            b.push(0);
+            b.extend_from_slice(&[0, 0]);
+        } else {
+            b.push(name.len() as u8);
+            b.extend_from_slice(name);
+            if (1 + name.len()) % 2 != 0 {
+                b.push(0);
+            }
         }
         b.extend_from_slice(&(data.len() as u32).to_be_bytes());
         b.extend_from_slice(data);
