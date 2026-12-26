@@ -71073,4 +71073,213 @@ mod proof223b_tests {
         ];
         proof344_run(pins, hostile, "YCbCr strip no-geometry sequence");
     }
+
+    // Place: 0 IFD0, 1 IFD1, 2 Exif IFD, 3 SubIFD,
+    // 4 GPS IFD, 5 absent, 6 Interoperability IFD.
+    fn proof351_case(place: u8, tag: u16, ty: u16, spp: Option<u16>, value: &[u8]) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let type_size = match ty {
+            3 => 2,
+            4 | 11 => 4,
+            _ => 1,
+        };
+        let value_at = match place {
+            0 => 8 + 2 + 12 * (1 + spp.is_some() as usize) + 4,
+            1 => 32,
+            6 => 62,
+            _ => 44,
+        };
+        let field = if value.len() <= 4 {
+            let mut f = [0u8; 4];
+            f[..value.len()].copy_from_slice(value);
+            f
+        } else {
+            (value_at as u32).to_le_bytes()
+        };
+        let stated = entry(tag, ty, (value.len() / type_size) as u32, field);
+        let lg = |v: u32| v.to_le_bytes();
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        match place {
+            0 => {
+                let mut entries = Vec::new();
+                if let Some(spp) = spp {
+                    let mut f = [0u8; 4];
+                    f[..2].copy_from_slice(&spp.to_le_bytes());
+                    entries.push(entry(0x0115, 3, 1, f));
+                }
+                entries.push(stated);
+                d.extend_from_slice(&ifd(&entries, 0));
+            }
+            1 => {
+                d.extend_from_slice(&ifd(&[], 14));
+                d.extend_from_slice(&ifd(&[stated], 0));
+            }
+            2 => {
+                d.extend_from_slice(&ifd(&[entry(0x8769, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&[stated], 0));
+            }
+            3 => {
+                d.extend_from_slice(&ifd(&[entry(0x014A, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&[stated], 0));
+            }
+            4 => {
+                d.extend_from_slice(&ifd(&[entry(0x8825, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&[stated], 0));
+            }
+            6 => {
+                d.extend_from_slice(&ifd(&[entry(0x8769, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&[entry(0xA005, 4, 1, lg(44))], 0));
+                d.extend_from_slice(&ifd(&[stated], 0));
+            }
+            _ => d.extend_from_slice(&ifd(&[], 0)),
+        }
+        if place != 5 && value.len() > 4 {
+            assert_eq!(d.len(), value_at);
+            d.extend_from_slice(value);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    fn proof351_run(cases: &[(Vec<u8>, bool, &'static str)], what: &str) {
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(value, want, _)| {
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some()
+                    != *want
+            })
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf {what} cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof351_png_exif_intercolor_profile_exact_form() {
+        // InterColorProfile (0x8773) states the
+        // image's ICC profile as UNDEFINED bytes, the
+        // count its whole length, so the stated
+        // bytes are a structurally exact ICC profile
+        // (as an iCCP profile states), never another
+        // type stating the same bytes or a count
+        // stating more or fewer bytes than the
+        // profile's own size field. Absent, and an
+        // unknown neighbouring tag, state as before.
+        let profile = p233_icc_profile();
+        let mut extended = profile.clone();
+        extended.extend_from_slice(&[0; 4]);
+        let mut size_bumped = profile.clone();
+        let size = u32::from_be_bytes(size_bumped[..4].try_into().unwrap()) + 4;
+        size_bumped[..4].copy_from_slice(&size.to_be_bytes());
+        let mut bad_acsp = profile.clone();
+        bad_acsp[36..40].copy_from_slice(b"xxxx");
+        let mut zeroed = vec![0u8; profile.len()];
+        zeroed[..4].copy_from_slice(&(profile.len() as u32).to_be_bytes());
+        zeroed[36..40].copy_from_slice(b"acsp");
+        let case = |ty: u16, value: &[u8]| proof351_case(0, 0x8773, ty, None, value);
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (case(7, &profile), true, "pin: exact InterColorProfile"),
+            (
+                proof351_case(0, 0x8773, 7, Some(3), &profile),
+                true,
+                "pin: exact InterColorProfile beside SamplesPerPixel",
+            ),
+            (
+                proof351_case(5, 0x8773, 7, None, &[]),
+                true,
+                "pin: InterColorProfile absent",
+            ),
+            (
+                proof351_case(0, 0x8774, 7, None, &[0; 64]),
+                true,
+                "pin: unknown neighbouring tag",
+            ),
+            (case(7, &[0; 64]), false, "InterColorProfile garbage"),
+            (
+                case(7, &[1, 2, 3, 4]),
+                false,
+                "InterColorProfile four bytes",
+            ),
+            (
+                case(7, &profile[..profile.len() - 4]),
+                false,
+                "InterColorProfile truncated",
+            ),
+            (
+                case(7, &extended),
+                false,
+                "InterColorProfile count past size",
+            ),
+            (
+                case(7, &size_bumped),
+                false,
+                "InterColorProfile size past count",
+            ),
+            (case(7, &bad_acsp), false, "InterColorProfile missing acsp"),
+            (case(7, &zeroed), false, "InterColorProfile zeroed header"),
+            (case(1, &profile), false, "InterColorProfile BYTE form"),
+            (case(3, &profile), false, "InterColorProfile SHORT form"),
+            (case(4, &profile), false, "InterColorProfile LONG form"),
+            (case(11, &profile), false, "InterColorProfile FLOAT form"),
+        ];
+        proof351_run(&cases, "InterColorProfile exact form");
+    }
+
+    #[test]
+    fn proof351_png_exif_intercolor_profile_placement() {
+        // InterColorProfile is a main-IFD tag: it
+        // states a main, thumbnail, or SubIFD image's
+        // profile in that image's IFD, never in the
+        // Exif, GPS, or Interoperability IFD, whose
+        // tags state the capture, position, and
+        // interoperability rule instead.
+        let profile = p233_icc_profile();
+        let case = |place: u8, value: &[u8]| proof351_case(place, 0x8773, 7, None, value);
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (case(0, &profile), true, "pin: InterColorProfile in IFD0"),
+            (case(1, &profile), true, "pin: InterColorProfile in IFD1"),
+            (case(3, &profile), true, "pin: InterColorProfile in SubIFD"),
+            (
+                proof351_case(5, 0x8773, 7, None, &[]),
+                true,
+                "pin: InterColorProfile absent",
+            ),
+            (case(2, &profile), false, "InterColorProfile in Exif IFD"),
+            (
+                case(2, &[0; 64]),
+                false,
+                "garbage InterColorProfile in Exif IFD",
+            ),
+            (case(4, &profile), false, "InterColorProfile in GPS IFD"),
+            (
+                case(6, &profile),
+                false,
+                "InterColorProfile in Interoperability IFD",
+            ),
+        ];
+        proof351_run(&cases, "InterColorProfile placement");
+    }
 }
