@@ -31,7 +31,8 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
 use crabby_lock::live::{
     discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
-    read_notifications, request_system_lock, session_bus, Connection, UnixChkpwdAuthenticator,
+    read_notifications, request_system_lock, session_bus, Connection, MprisPlayer,
+    UnixChkpwdAuthenticator,
 };
 use crabby_lock::model::{
     caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
@@ -41,6 +42,17 @@ use crabby_lock::model::{
     NotificationPrivacy, PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
+
+/// Enforced idle seconds -> policy minutes (lock7):
+/// checked conversion, clamped to the 1..=480 policy
+/// range; a forged huge/negative value can neither
+/// overflow, wrap, nor truncate into a smaller timeout.
+/// 0 stays the caller's "never" case (handled there);
+/// here it maps to the 1-minute floor if reached.
+fn enforced_idle_minutes(secs: i64) -> Option<u32> {
+    let mins = secs.checked_add(59).map(|v| v / 60).unwrap_or(i64::MAX);
+    Some(mins.clamp(1, 480) as u32)
+}
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -454,7 +466,7 @@ impl App {
                     idle_minutes: if enforced.idle_timeout_secs == 0 {
                         None
                     } else {
-                        Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                        enforced_idle_minutes(enforced.idle_timeout_secs)
                     },
                     lock_on_suspend: enforced.lock_on_sleep,
                     privacy: enforced.preview_mode.notification_privacy(),
@@ -500,7 +512,7 @@ impl App {
             app.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
                 None
             } else {
-                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                enforced_idle_minutes(enforced.idle_timeout_secs)
             };
             app.policy.lock_on_suspend = enforced.lock_on_sleep;
             app.policy.privacy = enforced.preview_mode.notification_privacy();
@@ -682,7 +694,7 @@ impl App {
             self.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
                 None
             } else {
-                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                enforced_idle_minutes(enforced.idle_timeout_secs)
             };
             self.policy.lock_on_suspend = enforced.lock_on_sleep;
             self.policy.privacy = enforced.preview_mode.notification_privacy();
@@ -817,7 +829,14 @@ impl App {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_control(conn, &bus, &session, method) {
+        match mpris_control(
+            conn,
+            &MprisPlayer {
+                bus_name: bus,
+                session,
+            },
+            method,
+        ) {
             Ok(()) => {
                 self.status = format!("Sent {method} to the MPRIS player.");
                 self.refresh_media();
@@ -854,7 +873,14 @@ impl App {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_set_volume(conn, &bus, &session, next) {
+        match mpris_set_volume(
+            conn,
+            &MprisPlayer {
+                bus_name: bus,
+                session,
+            },
+            next,
+        ) {
             Ok(()) => {
                 self.status = format!("MPRIS volume request sent ({next}%).");
                 self.refresh_media();
@@ -910,8 +936,11 @@ impl App {
                 return;
             }
         }
-        let count = text.chars().take(1024).count();
         let max = self.controller.entry.kind().max_len();
+        // Count only past capacity (lock7): an overlong
+        // paste is refused whole, never truncated at a
+        // fixed 1024 into a different credential.
+        let count = text.chars().take(max + 2).count();
         if count > 1 && self.controller.entry.len() + count > max {
             self.controller.entry_clear();
             self.status =
