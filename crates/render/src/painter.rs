@@ -1483,6 +1483,11 @@ impl<'a> Painter<'a> {
         // allocating this table per panel per frame was a
         // steady-state allocation in every Glass frame.
         let mut tap_ix = self.fb().take_tap_scratch();
+        // Separable blur column sums, retained like tap_ix.
+        let mut col_sums = self.fb().take_col_scratch();
+        col_sums.clear();
+        col_sums.resize(sw, [0; 3]);
+        let mut prev_tap_rows: Option<[usize; 3]> = None;
         tap_ix.clear();
         if fast_interior {
             tap_ix.extend((cx0..cx1).map(|x| {
@@ -1608,47 +1613,68 @@ impl<'a> Painter<'a> {
                         (v as f32 + (255.0 - v as f32) * sheen).round() as u8
                     }
                 };
+                // Separable 3x3 blur: col_sums[j] is the sum of
+                // the three tap rows at snapshot column j, so an
+                // interior pixel sums 3 column entries instead
+                // of 9 taps. Rows slide by one tap at a time;
+                // the diff update touches only rows entering /
+                // leaving the triple (with multiplicity, for
+                // clamped edges). Integer sums: bit-identical.
+                if prev_tap_rows != Some(tap_iy) {
+                    let mut remove: [Option<usize>; 3] = [None; 3];
+                    let mut add: [Option<usize>; 3] = tap_iy.map(Some);
+                    if let Some(prev) = prev_tap_rows {
+                        remove = prev.map(Some);
+                        for r in remove.iter_mut() {
+                            if let Some(pos) = add.iter().position(|a| a == r) {
+                                add[pos] = None;
+                                *r = None;
+                            }
+                        }
+                    } else {
+                        for c in col_sums.iter_mut() {
+                            *c = [0; 3];
+                        }
+                    }
+                    for row_off in remove.into_iter().flatten() {
+                        for (j, c) in col_sums.iter_mut().enumerate() {
+                            let px = snap[row_off + j];
+                            c[0] -= u32::from(px.r);
+                            c[1] -= u32::from(px.g);
+                            c[2] -= u32::from(px.b);
+                        }
+                    }
+                    for row_off in add.into_iter().flatten() {
+                        for (j, c) in col_sums.iter_mut().enumerate() {
+                            let px = snap[row_off + j];
+                            c[0] += u32::from(px.r);
+                            c[1] += u32::from(px.g);
+                            c[2] += u32::from(px.b);
+                        }
+                    }
+                    prev_tap_rows = Some(tap_iy);
+                }
                 let fb = self.fb();
                 let fw = fb.width() as usize;
                 if y >= 0 && (y as usize) < fb.height() as usize {
                     let row = y as usize * fw;
                     let pixels = fb.pixels_mut();
-                    // Adjacent columns often share the identical
-                    // tap triple (downsampled snapshot): reuse
-                    // the previous result instead of re-summing
-                    // 9 taps. Exact: same taps, same row sheen.
-                    let mut prev: Option<([usize; 3], u32)> = None;
                     for x in ix0..ix1 {
                         let ixs = tap_ix[(x - cx0) as usize];
-                        let argb = match prev {
-                            Some((p_ixs, argb)) if p_ixs == ixs => argb,
-                            _ => {
-                                let (mut rr, mut gg, mut bb) = (0u32, 0u32, 0u32);
-                                for iy in tap_iy {
-                                    for ix in ixs {
-                                        let c = snap[iy + ix];
-                                        rr += u32::from(c.r);
-                                        gg += u32::from(c.g);
-                                        bb += u32::from(c.b);
-                                    }
-                                }
-                                let argb = 0xff00_0000
-                                    | (u32::from(sheen_ch(
-                                        div255_round(tint_r + div9(rr) * tint_inv),
-                                        &lut,
-                                    )) << 16)
-                                    | (u32::from(sheen_ch(
-                                        div255_round(tint_g + div9(gg) * tint_inv),
-                                        &lut,
-                                    )) << 8)
-                                    | u32::from(sheen_ch(
-                                        div255_round(tint_b + div9(bb) * tint_inv),
-                                        &lut,
-                                    ));
-                                prev = Some((ixs, argb));
-                                argb
-                            }
-                        };
+                        let (a, b, c) = (col_sums[ixs[0]], col_sums[ixs[1]], col_sums[ixs[2]]);
+                        let argb = 0xff00_0000
+                            | (u32::from(sheen_ch(
+                                div255_round(tint_r + div9(a[0] + b[0] + c[0]) * tint_inv),
+                                &lut,
+                            )) << 16)
+                            | (u32::from(sheen_ch(
+                                div255_round(tint_g + div9(a[1] + b[1] + c[1]) * tint_inv),
+                                &lut,
+                            )) << 8)
+                            | u32::from(sheen_ch(
+                                div255_round(tint_b + div9(a[2] + b[2] + c[2]) * tint_inv),
+                                &lut,
+                            ));
                         if x >= 0 && (x as usize) < fw {
                             pixels[row + x as usize] = argb;
                         }
@@ -1658,6 +1684,7 @@ impl<'a> Painter<'a> {
         }
         self.fb().put_glass_scratch(snap);
         self.fb().put_tap_scratch(tap_ix);
+        self.fb().put_col_scratch(col_sums);
     }
 
     /// Soft drop shadow for a rounded rectangle: alpha falls off smoothly

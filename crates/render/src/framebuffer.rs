@@ -17,6 +17,8 @@ pub struct Framebuffer {
     /// column), retained for the same reason as
     /// `glass_scratch`: steady-state glass allocates nothing.
     tap_scratch: Vec<[usize; 3]>,
+    /// Reusable glass column-sum table (separable blur).
+    col_scratch: Vec<[u32; 3]>,
 }
 
 /// Hard pixel cap for a framebuffer (aligned with the image
@@ -78,6 +80,7 @@ impl Framebuffer {
             pixels: alloc_pixels(width, height),
             glass_scratch: Vec::new(),
             tap_scratch: Vec::new(),
+            col_scratch: Vec::new(),
         }
     }
 
@@ -126,16 +129,27 @@ impl Framebuffer {
     }
 
     /// Take the reusable glass tap-index table.
-    pub fn take_tap_scratch(&mut self) -> Vec<[usize; 3]> {
+    pub(crate) fn take_tap_scratch(&mut self) -> Vec<[usize; 3]> {
         std::mem::take(&mut self.tap_scratch)
     }
 
     /// Return the tap-index table for reuse (bounded by width).
-    pub fn put_tap_scratch(&mut self, scratch: Vec<[usize; 3]>) {
+    pub(crate) fn put_tap_scratch(&mut self, scratch: Vec<[usize; 3]>) {
         if scratch.capacity() <= self.width as usize + 2
             && scratch.capacity() > self.tap_scratch.capacity()
         {
             self.tap_scratch = scratch;
+        }
+    }
+
+    pub(crate) fn take_col_scratch(&mut self) -> Vec<[u32; 3]> {
+        std::mem::take(&mut self.col_scratch)
+    }
+    pub(crate) fn put_col_scratch(&mut self, scratch: Vec<[u32; 3]>) {
+        if scratch.capacity() <= self.width as usize + 2
+            && scratch.capacity() > self.col_scratch.capacity()
+        {
+            self.col_scratch = scratch;
         }
     }
 
@@ -182,6 +196,9 @@ impl Framebuffer {
         }
         if self.tap_scratch.capacity() > width as usize + 2 {
             self.tap_scratch = Vec::new();
+        }
+        if self.col_scratch.capacity() > width as usize + 2 {
+            self.col_scratch = Vec::new();
         }
     }
 

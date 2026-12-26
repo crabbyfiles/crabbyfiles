@@ -10,6 +10,20 @@
 //! over 5 batches plus the framebuffer checksum, so an
 //! optimization can prove pixel-identical output by comparing
 //! checksums before/after under identical conditions.
+//!
+//! Recorded 2026-12-26 (release, this VM, median of 5 batches,
+//! 20 iters/batch at 1280x800, 10 at 2560x1440; shared CPU so
+//! absolute ms are pessimistic, ratios are the signal).
+//! Checksums identical before/after for every scene.
+//!
+//! | scene | 1280x800 before | after | 2560x1440 before | after |
+//! |---|---|---|---|---|
+//! | gradient+glass | 33.191 | 26.400 | 92.455 | 76.451 |
+//! | 100-cards | 31.596 | 15.889 | 65.912 | 37.137 |
+//! | text-list-rows | 5.569 | 2.280 | 19.615 | 8.482 |
+//! | image-cover+thumbs | 42.956 | 21.853 | 158.351 | 82.258 |
+//! | corners+polygon | 15.768 | 2.057 | 70.729 | 4.616 |
+//! | alloc+fill/frame | 0.233 | 0.243 | 1.616 | 1.483 |
 
 use std::time::Instant;
 
