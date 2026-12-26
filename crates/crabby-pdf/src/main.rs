@@ -115,8 +115,6 @@
 //! CRABBY_PDF_LAYERS_CONFIG=<index|name> selects that layer
 //! configuration through the real selector path.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -136,9 +134,8 @@ use crabby_pdf::{
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, CRAB,
+    app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, Text, CRAB,
 };
-use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
@@ -273,79 +270,10 @@ fn status_h() -> f32 {
 }
 const SIDEBAR_W: f32 = 254.0;
 
-// ---------- text (same pattern as crabby-terminal) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
-}
-impl Text {
-    fn load() -> Self {
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Text {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("...", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push_str("...");
-        out
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let mut pen = x;
-        for ch in s.chars() {
-            let adv = font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
-            let ds = size * k;
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                cache.insert(key, font.rasterize(font.glyph_id(ch), ds));
-            }
-            let bmp = &cache[&key];
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn draw_centered(&self, p: &mut Painter, s: &str, rect: Rect, size: f32, color: Color) {
-        let w = self.width(s, size);
-        self.draw(
-            p,
-            s,
-            rect.x() + (rect.width() - w) / 2.0,
-            rect.center().y + size * 0.36,
-            size,
-            color,
-        );
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (imported above): load/width/fit/draw signatures match the
+// former local copy, and centered labels go through its
+// `draw_center` with the same rect-center geometry.
 
 // ---------- app state ----------
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3926,7 +3854,15 @@ fn button(
     // Dialog/sidebar surfaces: disabled ink from suite tokens
     // (the toolbar has its own chrome pill helper below).
     let color = if enabled { color } else { pal.disabled_ink };
-    text.draw_centered(p, label, rect, 13.0, color);
+    text.draw_center(
+        p,
+        label,
+        rect.center().x,
+        rect.center().y + 13.0 * 0.36,
+        13.0,
+        color,
+        false,
+    );
 }
 
 /// Toolbar pill on the dark teal-navy chrome (all themes):
@@ -3964,7 +3900,15 @@ fn chrome_button(
     } else {
         pp.chrome_ink
     };
-    text.draw_centered(p, label, rect, 13.0, ink);
+    text.draw_center(
+        p,
+        label,
+        rect.center().x,
+        rect.center().y + 13.0 * 0.36,
+        13.0,
+        ink,
+        false,
+    );
 }
 
 /// Pill button on sidebar/search card surfaces: teal-soft
@@ -3997,7 +3941,15 @@ fn pill_button(
     } else {
         pp.ink
     };
-    text.draw_centered(p, label, rect, 12.5, ink);
+    text.draw_center(
+        p,
+        label,
+        rect.center().x,
+        rect.center().y + 12.5 * 0.36,
+        12.5,
+        ink,
+        false,
+    );
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -4102,24 +4054,30 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             action == Action::Open,
         );
     }
-    text.draw_centered(
+    let page_label = page_label_rect();
+    text.draw_center(
         &mut p,
         &app.page_display_label(),
-        page_label_rect(),
+        page_label.center().x,
+        page_label.center().y + 13.0 * 0.36,
         13.0,
         pp.chrome_ink,
+        false,
     );
     let canvas = canvas_rect(w, h);
     let (pw0, ph0) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
     let eff = app
         .view
         .effective_scale(canvas.width(), canvas.height(), pw0, ph0, 56.0);
-    text.draw_centered(
+    let zoom_label = zoom_label_rect();
+    text.draw_center(
         &mut p,
         &format!("{}%", (eff * 100.0).round() as i32),
-        zoom_label_rect(),
+        zoom_label.center().x,
+        zoom_label.center().y + 13.0 * 0.36,
         13.0,
         pp.chrome_ink,
+        false,
     );
 
     draw_sidebar(app, text, &mut p, h);
@@ -4617,12 +4575,14 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         pill.height() / 2.0,
                         if current { pp.accent } else { pp.teal_soft },
                     );
-                    text.draw_centered(
+                    text.draw_center(
                         p,
                         &label,
-                        pill,
+                        pill.center().x,
+                        pill.center().y + 12.0 * 0.36,
                         12.0,
                         if current { pp.on_accent } else { pp.muted },
+                        false,
                     );
                 }
                 y += THUMB_STRIDE;
@@ -4929,7 +4889,15 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             ..Default::default()
                         },
                     );
-                    text.draw_centered(p, "Reset to document defaults", rect, 12.5, color);
+                    text.draw_center(
+                        p,
+                        "Reset to document defaults",
+                        rect.center().x,
+                        rect.center().y + 12.5 * 0.36,
+                        12.5,
+                        color,
+                        false,
+                    );
                 }
             }
         }
@@ -5147,12 +5115,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
                 let cy = disp.y() + rr.y * scale;
                 p.circle(Point::new(cx, cy), 10.0, CRAB);
                 p.circle_border(Point::new(cx, cy), 10.0, 2.0, Color::WHITE);
-                text.draw_centered(
+                let badge = Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0);
+                text.draw_center(
                     p,
                     "!",
-                    Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0),
+                    badge.center().x,
+                    badge.center().y + 13.0 * 0.36,
                     13.0,
                     Color::WHITE,
+                    false,
                 );
             }
         }
@@ -5284,7 +5255,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
         );
         p.rounded_rect(rect, 14.0, pp.chrome.with_alpha(228));
         p.border(rect, 14.0, 1.0, pp.teal.with_alpha(110));
-        text.draw_centered(p, hint, rect, 12.5, pp.chrome_ink);
+        text.draw_center(
+            p,
+            hint,
+            rect.center().x,
+            rect.center().y + 12.5 * 0.36,
+            12.5,
+            pp.chrome_ink,
+            false,
+        );
     }
 }
 
@@ -5444,12 +5423,15 @@ fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let minus = Rect::new(rect.right() - 222.0, y, 36.0, 32.0);
     let plus = Rect::new(rect.right() - 58.0, y, 36.0, 32.0);
     button(p, text, &t, minus, "-", true, false, app.hover);
-    text.draw_centered(
+    let copies_value = Rect::new(minus.right(), y, plus.x() - minus.right(), 32.0);
+    text.draw_center(
         p,
         &format!("{}", app.print.copies),
-        Rect::new(minus.right(), y, plus.x() - minus.right(), 32.0),
+        copies_value.center().x,
+        copies_value.center().y + 14.0 * 0.36,
         14.0,
         t.text,
+        false,
     );
     button(p, text, &t, plus, "+", true, false, app.hover);
     y += 44.0;
@@ -5523,7 +5505,15 @@ fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let print = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
     button(p, text, &t, cancel, "Cancel", true, false, app.hover);
     p.rounded_rect(print, control_radius(), pdf_palette(t.kind).accent);
-    text.draw_centered(p, "Print", print, 13.5, Color::WHITE);
+    text.draw_center(
+        p,
+        "Print",
+        print.center().x,
+        print.center().y + 13.5 * 0.36,
+        13.5,
+        Color::WHITE,
+        false,
+    );
 }
 
 fn draw_note_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, _id: u64) {
@@ -5549,7 +5539,15 @@ fn draw_note_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, _id
     button(p, text, &t, delete, "Delete", true, false, app.hover);
     button(p, text, &t, cancel, "Cancel", true, false, app.hover);
     p.rounded_rect(save, 7.0, CRAB);
-    text.draw_centered(p, "Save note", save, 13.5, Color::WHITE);
+    text.draw_center(
+        p,
+        "Save note",
+        save.center().x,
+        save.center().y + 13.5 * 0.36,
+        13.5,
+        Color::WHITE,
+        false,
+    );
 }
 
 fn draw_recent_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -5812,7 +5810,15 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.hover,
     );
     p.rounded_rect(export, control_radius(), pdf_palette(t.kind).accent);
-    text.draw_centered(p, "Export XFDF", export, 13.0, Color::WHITE);
+    text.draw_center(
+        p,
+        "Export XFDF",
+        export.center().x,
+        export.center().y + 13.0 * 0.36,
+        13.0,
+        Color::WHITE,
+        false,
+    );
 }
 
 fn forms_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
