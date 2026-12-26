@@ -2,6 +2,9 @@
 //! icon size, plus the `elevation.*` shadow scale and the
 //! `stroke.width.*` stroke scale and the
 //! `layout.content.max-width.*` content cap scale.
+//! icon size, plus the `elevation.*` shadow scale, the
+//! `stroke.width.*` stroke scale and the
+//! `layout.breakpoint.*` threshold scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -212,6 +215,67 @@ pub mod stroke {
 /// applies UI scale downstream). Non-finite or negative
 /// widths fail closed to a zero-width (invisible) stroke.
 pub fn stroke_token(nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal < 0.0 {
+        return 0.0;
+    }
+    nominal
+}
+
+/// `layout.breakpoint.*` scale: the exact window/content
+/// size thresholds at which the system apps already
+/// collapsed a sidebar, widened a panel, compacted rows
+/// or refused to render, named by role so a future
+/// reconciliation has one place to land. Values are
+/// nominal logical pixels and deliberately not
+/// density-scaled: the window size they compare against
+/// is already logical, and the density sliders do not
+/// move collapse points today (current look only).
+/// Render-QA size validation ranges, dialog/panel size
+/// caps and OS minimum-window hints are not layout
+/// breakpoints and stay literal at call sites.
+/// Near-duplicate and same-value role levels are
+/// preserved exactly rather than reconciled.
+pub mod breakpoint {
+    /// Compact-window width guard: below it the app draws
+    /// only a resize message (launcher/notifications).
+    pub const COMPACT_W: f32 = 720.0;
+    /// Compact-window height guard (launcher/notifications).
+    pub const COMPACT_H: f32 = 520.0;
+    /// Width at which the lock user-switcher shows the
+    /// full "(sample)" label.
+    pub const LABEL_W: f32 = 520.0;
+    /// Narrow width at which lock accessibility buttons
+    /// drop their extra label padding.
+    pub const NARROW_W: f32 = 640.0;
+    /// Short-window height at which login compacts its
+    /// user/session rows.
+    pub const SHORT_H: f32 = 720.0;
+    /// Minimum supported window width (security).
+    pub const MIN_W: f32 = 1000.0;
+    /// Minimum supported window height (security).
+    pub const MIN_H: f32 = 720.0;
+    /// Sidebar collapse width, compact variant (search).
+    pub const SIDEBAR_COMPACT_W: f32 = 980.0;
+    /// Sidebar collapse width: below it the navy sidebar
+    /// hides (launcher/lock/login/notifications).
+    pub const SIDEBAR_W: f32 = 1100.0;
+    /// Content width at which lock widens its left panel
+    /// to the fixed desktop measure.
+    pub const CONTENT_WIDE_W: f32 = 1200.0;
+    /// Width at which notifications widens its side
+    /// column.
+    pub const SIDE_PANEL_WIDE_W: f32 = 1400.0;
+    /// Width at which firewall widens its sidebar.
+    pub const SIDEBAR_WIDE_W: f32 = 1500.0;
+}
+
+/// `layout.breakpoint.*` helper for an off-scale
+/// threshold: name a nominal width/height, preserving it
+/// exactly. Non-finite or negative thresholds fail
+/// closed to zero (never collapses / always passes a
+/// minimum-size guard's width arm only if the caller
+/// compares that way — callers keep their comparison).
+pub fn breakpoint_token(nominal: f32) -> f32 {
     if !nominal.is_finite() || nominal < 0.0 {
         return 0.0;
     }
@@ -566,6 +630,36 @@ mod tests {
         assert_eq!(stroke_token(0.0), 0.0);
         for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
             assert_eq!(stroke_token(nominal), 0.0);
+        }
+    }
+
+    #[test]
+    fn breakpoint_scale_pinned() {
+        // Levels pin the exact thresholds the apps already
+        // compared against; nominal logical pixels, not
+        // density-scaled.
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
+        assert_eq!(breakpoint::COMPACT_H, 520.0);
+        assert_eq!(breakpoint::LABEL_W, 520.0);
+        assert_eq!(breakpoint::NARROW_W, 640.0);
+        assert_eq!(breakpoint::SHORT_H, 720.0);
+        assert_eq!(breakpoint::MIN_W, 1000.0);
+        assert_eq!(breakpoint::MIN_H, 720.0);
+        assert_eq!(breakpoint::SIDEBAR_COMPACT_W, 980.0);
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::CONTENT_WIDE_W, 1200.0);
+        assert_eq!(breakpoint::SIDE_PANEL_WIDE_W, 1400.0);
+        assert_eq!(breakpoint::SIDEBAR_WIDE_W, 1500.0);
+        // Collapse ordering the apps rely on.
+        assert!(breakpoint::SIDEBAR_COMPACT_W < breakpoint::SIDEBAR_W);
+        assert!(breakpoint::SIDEBAR_W < breakpoint::SIDEBAR_WIDE_W);
+        assert!(breakpoint::COMPACT_H < breakpoint::SHORT_H);
+        // Off-scale thresholds pass through nominally;
+        // invalid thresholds fail closed to zero.
+        assert_eq!(breakpoint_token(900.0), 900.0);
+        assert_eq!(breakpoint_token(0.0), 0.0);
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -720.0] {
+            assert_eq!(breakpoint_token(nominal), 0.0);
         }
     }
 
