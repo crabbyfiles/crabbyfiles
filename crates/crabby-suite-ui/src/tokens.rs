@@ -1,10 +1,10 @@
 //! Shared token-plus-offset helpers for spacing, type and
 //! icon size, plus the `elevation.*` shadow scale and the
 //! `stroke.width.*` stroke scale and the
-//! `layout.content.max-width.*` content cap scale.
-//! icon size, plus the `elevation.*` shadow scale, the
-//! `stroke.width.*` stroke scale and the
-//! `layout.breakpoint.*` threshold scale.
+//! `layout.content.max-width.*` content cap scale, the
+//! `layout.breakpoint.*` threshold scale, the
+//! `layout.dialog.size.*` dialog size scale and the
+//! `layout.panel.size.*` panel/card size scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -588,6 +588,128 @@ pub fn dialog_token(width: f32, height: f32) -> DialogSize {
     DialogSize::new(width, height)
 }
 
+/// `layout.panel.size.*` scale: the exact fixed panel /
+/// card dimensions the system apps already drew (stat and
+/// hero card heights, detail/side column widths and their
+/// clamp bounds, state-card size, panel height caps),
+/// named by role so a future reconciliation has one place
+/// to land. Values are nominal logical pixels and
+/// deliberately not density-scaled: these surfaces are
+/// fixed at every density today (current look only), and
+/// proportional columns keep their proportion with only
+/// their clamp bounds tokenised. Dialog card sizes,
+/// sidebar widths, control/row heights and panel-internal
+/// geometry (insets, baselines, button sizes) are not
+/// panel sizes and stay literal at call sites (dialog and
+/// sidebar have their own sequenced scales).
+/// Near-duplicate and same-value role levels are
+/// preserved exactly rather than reconciled. The module
+/// is `panel_size`, not `panel`, because several apps
+/// already own a local `panel` draw helper.
+pub mod panel_size {
+    /// Empty/error/loading state card width.
+    pub const STATE_W: f32 = 600.0;
+    /// Empty/error/loading state card height.
+    pub const STATE_H: f32 = 220.0;
+    /// Compact state card width (login).
+    pub const STATE_COMPACT_W: f32 = 460.0;
+    /// Compact state card height (login).
+    pub const STATE_COMPACT_H: f32 = 200.0;
+    /// Banner panel height (recovery).
+    pub const BANNER_H: f32 = 56.0;
+    /// Analytics strip panel height (event viewer).
+    pub const ANALYTICS_H: f32 = 64.0;
+    /// Detail strip height (launcher).
+    pub const DETAIL_STRIP_H: f32 = 66.0;
+    /// Sidebar note card height (event viewer).
+    pub const NOTE_H: f32 = 70.0;
+    /// Small stat card height (devmgr).
+    pub const STAT_H_SM: f32 = 84.0;
+    /// Small hero band height (launcher).
+    pub const HERO_H_SM: f32 = 84.0;
+    /// Small detail panel height (recovery).
+    pub const DETAIL_H_SM: f32 = 84.0;
+    /// Stat card height (services).
+    pub const STAT_H: f32 = 86.0;
+    /// Large stat card height (diskmgr).
+    pub const STAT_H_LG: f32 = 96.0;
+    /// Summary card height (recovery cards row).
+    pub const CARD_H: f32 = 104.0;
+    /// Inbox card height (notifications).
+    pub const INBOX_CARD_H: f32 = 108.0;
+    /// Profile card height (firewall).
+    pub const PROFILE_CARD_H: f32 = 118.0;
+    /// Summary card height (notifications).
+    pub const SUMMARY_H: f32 = 118.0;
+    /// Hero panel height (firewall).
+    pub const HERO_H: f32 = 132.0;
+    /// Engine card height (security scan).
+    pub const ENGINE_CARD_H: f32 = 132.0;
+    /// Detail panel height (event viewer).
+    pub const DETAIL_H: f32 = 148.0;
+    /// Do-not-disturb card height (notifications).
+    pub const DND_CARD_H: f32 = 150.0;
+    /// Score card height (security overview).
+    pub const SCORE_CARD_H: f32 = 150.0;
+    /// Generator card height (security vault).
+    pub const GENERATOR_CARD_H: f32 = 168.0;
+    /// Empty-state illustration card height (notifications).
+    pub const EMPTY_CARD_H: f32 = 180.0;
+    /// Vault card height (security).
+    pub const VAULT_CARD_H: f32 = 196.0;
+    /// Focus card height (notifications).
+    pub const FOCUS_CARD_H: f32 = 216.0;
+    /// TOTP/passkey card height (security vault).
+    pub const TOTP_CARD_H: f32 = 232.0;
+    /// Partition map bar height (diskmgr).
+    pub const MAP_BAR_H: f32 = 48.0;
+    /// Taskbar strip height (launcher).
+    pub const TASKBAR_H: f32 = 50.0;
+    /// Detail column width, lower clamp (devmgr).
+    pub const DETAIL_W_MIN: f32 = 308.0;
+    /// Detail column width, upper clamp (devmgr).
+    pub const DETAIL_W_MAX: f32 = 392.0;
+    /// Detail column width cap (services).
+    pub const DETAIL_W: f32 = 368.0;
+    /// Side column width (notifications).
+    pub const SIDE_W: f32 = 292.0;
+    /// Side column width, wide windows (notifications).
+    pub const SIDE_W_WIDE: f32 = 340.0;
+    /// Results list column width cap (search).
+    pub const LIST_W_MAX: f32 = 760.0;
+    /// Credential panel width (lock wide / login cap).
+    pub const CREDENTIAL_W: f32 = 560.0;
+    /// Credential panel width, lower clamp (lock).
+    pub const CREDENTIAL_W_MIN: f32 = 420.0;
+    /// Credential panel width, upper clamp (lock).
+    pub const CREDENTIAL_W_MAX: f32 = 540.0;
+    /// PIN pad panel width (lock/login).
+    pub const PIN_PANEL_W: f32 = 328.0;
+    /// App tile height, lower clamp (launcher).
+    pub const TILE_H_MIN: f32 = 72.0;
+    /// App tile height, upper clamp (launcher).
+    pub const TILE_H_MAX: f32 = 112.0;
+    /// Volumes panel height, lower clamp (diskmgr).
+    pub const VOLUMES_H_MIN: f32 = 104.0;
+    /// Volumes panel height, upper clamp (diskmgr).
+    pub const VOLUMES_H_MAX: f32 = 380.0;
+    /// Centred panel height cap (lock).
+    pub const PANEL_MAX_H: f32 = 980.0;
+    /// Content panel height cap (devmgr).
+    pub const CONTENT_MAX_H: f32 = 1080.0;
+}
+
+/// `layout.panel.size.*` helper for an off-scale panel /
+/// card dimension: name a nominal width/height,
+/// preserving it exactly. Non-finite or non-positive
+/// dimensions fail closed to zero.
+pub fn panel_token(nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    nominal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +1061,68 @@ mod tests {
             (500.0, -280.0),
         ] {
             assert_eq!(dialog_token(w, h), DialogSize::new(0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn panel_size_scale_pinned() {
+        // Levels pin the exact panel/card dimensions the
+        // apps already drew; nominal logical pixels, not
+        // density-scaled.
+        assert_eq!(panel_size::STATE_W, 600.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
+        assert_eq!(panel_size::STATE_COMPACT_W, 460.0);
+        assert_eq!(panel_size::STATE_COMPACT_H, 200.0);
+        assert_eq!(panel_size::BANNER_H, 56.0);
+        assert_eq!(panel_size::ANALYTICS_H, 64.0);
+        assert_eq!(panel_size::DETAIL_STRIP_H, 66.0);
+        assert_eq!(panel_size::NOTE_H, 70.0);
+        assert_eq!(panel_size::STAT_H_SM, 84.0);
+        assert_eq!(panel_size::HERO_H_SM, 84.0);
+        assert_eq!(panel_size::DETAIL_H_SM, 84.0);
+        assert_eq!(panel_size::STAT_H, 86.0);
+        assert_eq!(panel_size::STAT_H_LG, 96.0);
+        assert_eq!(panel_size::CARD_H, 104.0);
+        assert_eq!(panel_size::INBOX_CARD_H, 108.0);
+        assert_eq!(panel_size::PROFILE_CARD_H, 118.0);
+        assert_eq!(panel_size::SUMMARY_H, 118.0);
+        assert_eq!(panel_size::HERO_H, 132.0);
+        assert_eq!(panel_size::ENGINE_CARD_H, 132.0);
+        assert_eq!(panel_size::DETAIL_H, 148.0);
+        assert_eq!(panel_size::DND_CARD_H, 150.0);
+        assert_eq!(panel_size::SCORE_CARD_H, 150.0);
+        assert_eq!(panel_size::GENERATOR_CARD_H, 168.0);
+        assert_eq!(panel_size::EMPTY_CARD_H, 180.0);
+        assert_eq!(panel_size::VAULT_CARD_H, 196.0);
+        assert_eq!(panel_size::FOCUS_CARD_H, 216.0);
+        assert_eq!(panel_size::TOTP_CARD_H, 232.0);
+        assert_eq!(panel_size::MAP_BAR_H, 48.0);
+        assert_eq!(panel_size::TASKBAR_H, 50.0);
+        assert_eq!(panel_size::DETAIL_W_MIN, 308.0);
+        assert_eq!(panel_size::DETAIL_W_MAX, 392.0);
+        assert_eq!(panel_size::DETAIL_W, 368.0);
+        assert_eq!(panel_size::SIDE_W, 292.0);
+        assert_eq!(panel_size::SIDE_W_WIDE, 340.0);
+        assert_eq!(panel_size::LIST_W_MAX, 760.0);
+        assert_eq!(panel_size::CREDENTIAL_W, 560.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MIN, 420.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MAX, 540.0);
+        assert_eq!(panel_size::PIN_PANEL_W, 328.0);
+        assert_eq!(panel_size::TILE_H_MIN, 72.0);
+        assert_eq!(panel_size::TILE_H_MAX, 112.0);
+        assert_eq!(panel_size::VOLUMES_H_MIN, 104.0);
+        assert_eq!(panel_size::VOLUMES_H_MAX, 380.0);
+        assert_eq!(panel_size::PANEL_MAX_H, 980.0);
+        assert_eq!(panel_size::CONTENT_MAX_H, 1080.0);
+        // Clamp bounds the apps rely on stay ordered.
+        assert!(panel_size::DETAIL_W_MIN < panel_size::DETAIL_W_MAX);
+        assert!(panel_size::CREDENTIAL_W_MIN < panel_size::CREDENTIAL_W_MAX);
+        assert!(panel_size::SIDE_W < panel_size::SIDE_W_WIDE);
+        // Off-scale dimensions pass through nominally;
+        // invalid dimensions fail closed to zero.
+        assert_eq!(panel_token(144.0), 144.0);
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -84.0] {
+            assert_eq!(panel_token(nominal), 0.0);
         }
     }
 }

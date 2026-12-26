@@ -25,6 +25,7 @@
 //!   opacity scales, [`stroke`] stroke-width scale,
 //!   [`content`] content max-width scale, [`breakpoint`]
 //!   layout-threshold scale, [`dialog`] dialog
+//!   size scale, [`panel_size`] panel/card
 //!   size scale)
 //!   replacing the per-app copies, mirroring
 //!   [`radius_token`].
@@ -67,6 +68,10 @@
 //! `layout.dialog.size.*` is the [`dialog`] scale in
 //! [`tokens`] (nominal centred dialog card sizes; density
 //! does not scale them, the window-edge clamp adapts);
+//! `layout.panel.size.*` is the [`panel_size`] scale in
+//! [`tokens`] (nominal fixed panel/card dimensions and
+//! clamp bounds, not density-scaled; dialog/sidebar/
+//! control sizes keep their own scales);
 //! `motion.*` is [`motion`] (frame pacing only; transition
 //! durations live in `ui::animation`); `density.*` is
 //! [`UiDensity`] / [`Metrics`] in [`density`]. All of
@@ -120,9 +125,9 @@ pub use palette::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use tokens::{
     breakpoint, breakpoint_token, content, content_token, dialog, dialog_token, elevation,
-    elevation_token, icon_token, icon_token_with, scrim_alpha, shadow_alpha, space_token,
-    space_token_with, stroke, stroke_token, type_token, type_token_with, wash_alpha, DialogSize,
-    Elevation,
+    elevation_token, icon_token, icon_token_with, panel_size, panel_token, scrim_alpha,
+    shadow_alpha, space_token, space_token_with, stroke, stroke_token, type_token, type_token_with,
+    wash_alpha, DialogSize, Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -166,6 +171,8 @@ mod token_tests {
             breakpoint_token,
             dialog::STANDARD,
             dialog_token,
+            panel_size::STATE_W,
+            panel_token,
             shadow_alpha::CARD,
             scrim_alpha::MEDIUM,
             wash_alpha::TINT,
