@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, sidebar_token,
+    wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1174,7 +1174,11 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1500.0 { 236.0 } else { 204.0 };
+    let sidebar_w = if w >= 1500.0 {
+        sidebar_token(236.0)
+    } else {
+        sidebar_token(204.0)
+    };
     let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let sidebar_btns = [
         Rect::new(16.0, 132.0, sidebar_w - 32.0, 40.0),
@@ -1301,7 +1305,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     } else {
         p.rounded_rect(r, radius, tk.panel);
     }
-    p.border(r, radius, stroke::HAIRLINE, tk.border);
+    p.border(r, radius, 1.0, tk.border);
 }
 
 /// Vector shield icon (no emoji, no glyph font dependency).
@@ -1357,7 +1361,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u
     };
     p.rounded_rect(r, r.height() / 2.0, fill);
     if kind != 1 {
-        p.border(r, r.height() / 2.0, stroke::HAIRLINE, tk.border);
+        p.border(r, r.height() / 2.0, 1.0, tk.border);
     }
     if hover && kind == 0 {
         p.rounded_rect(r, r.height() / 2.0, tk.accent_soft);
@@ -1448,12 +1452,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         radius_token(14.0),
         Color::WHITE.with_alpha(wash_alpha::FAINT),
     );
-    p.border(
-        card,
-        radius_token(14.0),
-        stroke::HAIRLINE,
-        Color::WHITE.with_alpha(36),
-    );
+    p.border(card, radius_token(14.0), 1.0, Color::WHITE.with_alpha(36));
     text.draw(
         p,
         "BACKEND",
@@ -1510,7 +1509,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, pill, pill.height() / 2.0);
     // Accent dot (cycles coral/teal/navy/amber).
     p.circle(l.accent_btn.center(), 10.0, tk.accent);
-    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, tk.border);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, tk.border);
     for (i, (label, kind)) in [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -1668,13 +1667,13 @@ fn draw_clipped(
     p.circle_border(
         Point::new(s.x() + 22.0, s.center().y - 2.0),
         6.0,
-        stroke::EMPHASIS,
+        1.8,
         tk.faint,
     );
     p.line(
         Point::new(s.x() + 26.5, s.center().y + 2.5),
         Point::new(s.x() + 31.0, s.center().y + 7.0),
-        stroke::EMPHASIS,
+        1.8,
         tk.faint,
     );
     if app.query.is_empty() {
@@ -1760,12 +1759,7 @@ fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     // Shield medallion.
     p.circle(Point::new(r.x() + 72.0, r.center().y), 44.0, tk.accent_soft);
-    p.circle_border(
-        Point::new(r.x() + 72.0, r.center().y),
-        44.0,
-        stroke::RING,
-        tk.navy,
-    );
+    p.circle_border(Point::new(r.x() + 72.0, r.center().y), 44.0, 1.5, tk.navy);
     shield(
         p,
         r.x() + 72.0,
@@ -1838,7 +1832,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         32.0,
     );
     p.rounded_rect(seg, radius_token(16.0), tk.panel2);
-    p.border(seg, radius_token(16.0), stroke::HAIRLINE, tk.border);
+    p.border(seg, radius_token(16.0), 1.0, tk.border);
     for (i, (label, prof)) in [
         (bundle::t(app.locale, "all"), Profile::All),
         (bundle::t(app.locale, "home"), Profile::Home),
@@ -2014,7 +2008,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         p.border(
             row,
             radius_token(14.0),
-            stroke::HAIRLINE,
+            1.0,
             if selected { tk.accent } else { tk.border },
         );
         let base = y + row_h() / 2.0 + 3.0;
@@ -2414,12 +2408,7 @@ fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, act
     let base = tk.panel;
     p.rounded_rect(r, radius_token(9.0), if active { tk.accent } else { base });
     if !active {
-        p.border(
-            r,
-            radius_token(9.0),
-            stroke::HAIRLINE,
-            tk.border.with_alpha(255),
-        );
+        p.border(r, radius_token(9.0), 1.0, tk.border.with_alpha(255));
     }
     text.draw_center(
         p,
@@ -2456,12 +2445,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
         2.5,
         tk.accent,
     );
-    p.border(
-        d,
-        radius_token(16.0),
-        stroke::HAIRLINE,
-        tk.border.with_alpha(255),
-    );
+    p.border(d, radius_token(16.0), 1.0, tk.border.with_alpha(255));
 
     match dialog {
         Dialog::Confirm {
@@ -2504,12 +2488,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             let box_h = cmd_lines.len() as f32 * 20.0 + 20.0;
             let code = Rect::new(d.x() + 28.0, y, d.width() - 56.0, box_h);
             p.rounded_rect(code, radius_token(10.0), tk.bg_bottom.with_alpha(255));
-            p.border(
-                code,
-                radius_token(10.0),
-                stroke::HAIRLINE,
-                tk.border.with_alpha(255),
-            );
+            p.border(code, radius_token(10.0), 1.0, tk.border.with_alpha(255));
             for (i, line) in cmd_lines.iter().enumerate() {
                 text.draw(
                     p,
@@ -2629,11 +2608,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 p.border(
                     f,
                     radius_token(10.0),
-                    if form.focus == i {
-                        stroke::FOCUS
-                    } else {
-                        stroke::HAIRLINE
-                    },
+                    if form.focus == i { 2.0 } else { 1.0 },
                     if form.focus == i {
                         tk.accent
                     } else {
@@ -3993,17 +3968,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [204.0, 236.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
