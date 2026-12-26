@@ -6,6 +6,22 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Store UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, pill search),
+  navy sidebar card with coral active nav/category pills,
+  warm cream Light canvas (navy Dark, sea Glass), navy hero
+  card, rounded app/list/detail cards with shadows and teal
+  hover border, status pill, whole frame clipped to the
+  window radius. Colours resolve through the shared
+  `app_palette` single owner and the `app_pal` bridge (no
+  per-app copy); accessibility high-contrast/reduced-
+  transparency palettes still win verbatim. Geometry/
+  hit-testing unchanged. Perf: design + bridged palette
+  resolve once per frame (was rebuilt per button/row/dialog).
+  Bounded `CRABBY_STORE_RENDER_SIZE` QA. Headless screenshot
+  proof only; real Windows/macOS retest owed.
+
 ### Tasks UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, coral theme
