@@ -73,10 +73,13 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
     };
     // World-writable staging areas are never a home/runtime/
     // authority location for helpers (login5).
+    // Exact staged dir counts too (login6, Remy): HOME=/var/tmp
+    // slipped the prefix-only check and helpers would build
+    // config trees inside a world-writable dir.
     let staged = |v: &str| {
-        ["/tmp/", "/var/tmp/", "/dev/shm/"]
+        ["/tmp", "/var/tmp", "/dev/shm"]
             .iter()
-            .any(|p| v.starts_with(p))
+            .any(|p| v == *p || v.starts_with(&format!("{p}/")))
     };
     match key {
         // Local display only (`:0`, `:0.0`): a remote
@@ -102,14 +105,17 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
                 && value
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
-                && (!value.contains('/') || clean_abs(value))
+                && (!value.contains('/') || (clean_abs(value) && !staged(value)))
         }
-        "XDG_RUNTIME_DIR" | "HOME" => {
+        "XDG_RUNTIME_DIR" => {
+            clean_abs(value) && value != "/" && !staged(value) && value.matches('/').count() >= 2
+        }
+        // /root is a legitimate greeter home (login6).
+        "HOME" => {
             clean_abs(value)
                 && value != "/"
-                && value != "/tmp"
                 && !staged(value)
-                && value.matches('/').count() >= 2
+                && (value == "/root" || value.matches('/').count() >= 2)
         }
         "XAUTHORITY" => {
             clean_abs(value)
@@ -440,6 +446,8 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             // exactly like env.
             | "busybox"
             | "toybox"
+            | "coreutils"
+            | "uutils"
             | "timeout"
             | "setsid"
             | "nice"
@@ -1253,18 +1261,32 @@ impl<S: Read + Write> GreetdSession<S> {
         };
         step
     }
+    /// Any error clears the outstanding prompt (login6,
+    /// Remy): server state is unknown after a transport/
+    /// protocol failure, so a later answer must not pass
+    /// the kind check against a stale prompt and post a
+    /// secret into a dead/changed conversation.
+    fn finish(&mut self, r: Result<GreetdStep, String>) -> Result<GreetdStep, String> {
+        match r {
+            Ok(step) => Ok(self.track(step)),
+            Err(e) => {
+                self.pending_prompt = None;
+                Err(e)
+            }
+        }
+    }
     pub fn begin(&mut self, username: &str) -> Result<GreetdStep, String> {
         // Identity shape bound at the entry point (login5):
         // empty/control/oversize usernames never reach greetd.
         if !crate::discover::is_valid_username(username) {
             return Err("refusing to begin a greetd session for an invalid username".into());
         }
-        let step = self
+        let r = self
             .client
             .create_session(username)
             .map(step_from)
-            .map_err(|e| clean_error(&e))?;
-        Ok(self.track(step))
+            .map_err(|e| clean_error(&e));
+        self.finish(r)
     }
     fn require_prompt(&self, want: AuthMessageKind) -> Result<(), String> {
         // Wrong-kind answer refused before consuming the
@@ -1284,16 +1306,17 @@ impl<S: Read + Write> GreetdSession<S> {
         for c in entry.as_str().chars() {
             if !secret.push(c) {
                 entry.clear();
+                self.pending_prompt = None;
                 return Err("answer exceeds the greetd secret cap".into());
             }
         }
         entry.clear();
-        let step = self
+        let r = self
             .client
             .post_answer(AuthAnswer::Secret(secret))
             .map(step_from)
-            .map_err(|e| clean_error(&e))?;
-        Ok(self.track(step))
+            .map_err(|e| clean_error(&e));
+        self.finish(r)
     }
     /// Answer a visible prompt from the secure buffer. The
     /// secure buffer is wiped by `take_string`; the one
@@ -1302,12 +1325,12 @@ impl<S: Read + Write> GreetdSession<S> {
     pub fn answer_visible(&mut self, entry: &mut SecureEntry) -> Result<GreetdStep, String> {
         self.require_prompt(AuthMessageKind::Visible)?;
         let answer = entry.take_string();
-        let step = self
+        let r = self
             .client
             .post_answer(AuthAnswer::Visible(answer))
             .map(step_from)
-            .map_err(|e| clean_error(&e))?;
-        Ok(self.track(step))
+            .map_err(|e| clean_error(&e));
+        self.finish(r)
     }
     /// Acknowledge an info/error prompt.
     pub fn answer_none(&mut self) -> Result<GreetdStep, String> {
@@ -1317,12 +1340,12 @@ impl<S: Read + Write> GreetdSession<S> {
         ) {
             return Err("answer does not match the outstanding PAM prompt kind".into());
         }
-        let step = self
+        let r = self
             .client
             .post_answer(AuthAnswer::None)
             .map(step_from)
-            .map_err(|e| clean_error(&e))?;
-        Ok(self.track(step))
+            .map_err(|e| clean_error(&e));
+        self.finish(r)
     }
     pub fn start(&mut self, cmd: &[String], env: &[String]) -> Result<GreetdStep, String> {
         // Re-validate at the entry point (login5): arbitrary
@@ -1367,20 +1390,20 @@ impl<S: Read + Write> GreetdSession<S> {
                 return Err("refusing a non-allowlisted session environment entry".into());
             }
         }
-        let step = self
+        let r = self
             .client
             .start_session(cmd, env)
             .map(step_from)
-            .map_err(|e| clean_error(&e))?;
-        Ok(self.track(step))
+            .map_err(|e| clean_error(&e));
+        self.finish(r)
     }
     pub fn cancel(&mut self) -> Result<GreetdStep, String> {
-        let step = self
+        let r = self
             .client
             .cancel_session()
             .map(step_from)
-            .map_err(|e| clean_error(&e))?;
-        Ok(self.track(step))
+            .map_err(|e| clean_error(&e));
+        self.finish(r)
     }
 }
 
@@ -3049,5 +3072,77 @@ mod login5_tests {
                 &["LANG=en_US.UTF-8".into(), "LANG=de_DE.UTF-8".into()]
             )
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod login6_tests {
+    use super::*;
+    use crate::model::CredentialKind;
+    #[test]
+    fn login6_staged_exact_paths_refused() {
+        for key in ["HOME", "XDG_RUNTIME_DIR", "XAUTHORITY"] {
+            for v in ["/tmp", "/var/tmp", "/dev/shm", "/var/tmp/x", "/dev/shm/x"] {
+                assert!(!validated_helper_env(key, v), "{key}={v}");
+            }
+        }
+        assert!(!validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/var/tmp"
+        ));
+        assert!(!validated_helper_env("WAYLAND_DISPLAY", "/tmp/wayland-1"));
+        assert!(validated_helper_env("HOME", "/root"));
+        assert!(validated_helper_env("HOME", "/var/tmpfoo"));
+        assert!(validated_helper_env("WAYLAND_DISPLAY", "wayland-1"));
+        assert!(is_wrapper_program("/usr/bin/coreutils"));
+        assert!(is_session_interpreter("coreutils"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn login6_pending_prompt_cleared_on_error() {
+        // Malformed second reply: answer errors, stale prompt gone.
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut stream = server;
+            let mut count = 0;
+            for reply in [
+                r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password: "}"#,
+                "not json",
+            ] {
+                let mut prefix = [0u8; 4];
+                if stream.read_exact(&mut prefix).is_err() {
+                    break;
+                }
+                let len = u32::from_ne_bytes(prefix) as usize;
+                let mut payload = vec![0u8; len];
+                if stream.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                count += 1;
+                let frame = reply.as_bytes();
+                let _ = stream.write_all(&(frame.len() as u32).to_ne_bytes());
+                let _ = stream.write_all(frame);
+                let _ = stream.flush();
+            }
+            count
+        });
+        let mut session = GreetdSession::new(client);
+        session.begin("roshan").unwrap();
+        let mut entry = SecureEntry::new();
+        for c in "secret1".chars() {
+            entry.push(CredentialKind::Password, c);
+        }
+        assert!(session.answer_secret(&mut entry).is_err());
+        let mut entry2 = SecureEntry::new();
+        for c in "secret2".chars() {
+            entry2.push(CredentialKind::Password, c);
+        }
+        assert!(
+            session.answer_secret(&mut entry2).is_err(),
+            "stale prompt accepted"
+        );
+        assert!(!entry2.is_empty(), "entry consumed by stale prompt");
+        drop(session);
+        assert_eq!(handle.join().unwrap(), 2);
     }
 }

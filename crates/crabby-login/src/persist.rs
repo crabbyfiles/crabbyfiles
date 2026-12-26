@@ -73,6 +73,13 @@ pub fn default_path_from(
                     .split('/')
                     .skip(1)
                     .all(|part| !part.is_empty() && part != "." && part != "..")
+                // Staged/system bases are not a home (login6):
+                // untrusted XDG/HOME must not plant prefs in
+                // world-writable or system dirs. /var/lib/<user>
+                // stays legal.
+                && !["/tmp", "/var/tmp", "/dev/shm", "/etc", "/usr", "/bin", "/sbin"]
+                    .iter()
+                    .any(|p| text == *p || text.starts_with(&format!("{p}/")))
         }
     };
     // One trailing slash on an otherwise clean base is
@@ -398,6 +405,17 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         // mode 0700 atomically: create_dir_all + chmod left a
         // umask-dependent world-writable window.
         if let Some(grand) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+            // Created ancestors never group/world-writable
+            // whatever the umask (login6).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o755)
+                    .recursive(true)
+                    .create(grand)?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(grand)?;
         }
         #[cfg(unix)]
@@ -439,23 +457,9 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         let designated = parent
             .file_name()
             .is_some_and(|n| n == "crabby" || n == "Crabby");
-        let shared = parent.file_name().is_some_and(|n| {
-            matches!(
-                n.to_str(),
-                Some(
-                    ".config"
-                        | "Library"
-                        | "Application Support"
-                        | "AppData"
-                        | ".local"
-                        | "share"
-                        | "config"
-                )
-            )
-        });
         let tighten = md.uid() == crate::discover::euid()
             && md.mode() & 0o077 != 0
-            && (!existed || designated || !shared)
+            && (!existed || designated) // login6 Remy: never chmod home/shared parents
             && parent != Path::new(".")
             && parent != Path::new("/");
         if tighten && !md.file_type().is_symlink() {
@@ -1048,6 +1052,12 @@ mod hostile_tests {
     fn save_never_follows_planted_temp_symlink() {
         let base = std::env::temp_dir().join(format!("crabby-login-prefs-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &base,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let victim = base.join("victim.txt");
         std::fs::write(&victim, "untouched").unwrap();
         let path = base.join("prefs.txt");
@@ -1074,11 +1084,23 @@ mod hostile_tests {
         let _ = std::fs::remove_dir_all(&base);
         let victim = base.join("victim");
         std::fs::create_dir_all(&victim).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &victim,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         std::fs::write(victim.join("keep.txt"), "untouched").unwrap();
         // Save through a symlinked parent component refuses and
         // creates nothing in the link target.
         let state = base.join("state");
         std::fs::create_dir_all(&state).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &state,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&victim, state.join("crabby")).unwrap();
         let prefs = GreeterPrefs::default();
         assert!(prefs
@@ -1205,6 +1227,12 @@ mod hostile_tests {
             std::env::temp_dir().join(format!("crabby-login-prefs-proof5-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("prefs.txt");
         let prefs = GreeterPrefs {
             last_user: Some("mallory".into()),
@@ -1298,6 +1326,12 @@ mod proof70_tests {
                 .join(format!("crabby-login-prefs-proof70-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                &dir,
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+            )
+            .unwrap();
             let path = dir.join("prefs.txt");
             let prefs = GreeterPrefs {
                 last_user: Some("mallory".into()),
@@ -1323,6 +1357,12 @@ mod proof4_tests {
             std::env::temp_dir().join(format!("crabby-login-proof4-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &base,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let mut marked = GreeterPrefs::default();
         marked.last_user = Some("victim-user".into());
         // Group-writable prefs preselecting a user load as
@@ -1334,6 +1374,12 @@ mod proof4_tests {
         // Prefs beneath a symlinked parent component too.
         let real = base.join("real");
         std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &real,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         marked.save_to(&real.join("prefs.txt")).unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1564,6 +1610,12 @@ mod login3_tests {
         let base = std::env::temp_dir().join(format!("crabby-login3-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &base,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Created prefs dir is 0700.
         let path = base.join("crabby").join("login-prefs.txt");
@@ -1625,6 +1677,12 @@ mod login3_tests {
         let base = std::env::temp_dir().join(format!("crabby-login3-temp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &base,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         // Random suffixes differ and are hex.
         let a = temp_suffix();
         let b = temp_suffix();
@@ -1705,6 +1763,12 @@ mod login5_tests {
         let dir = std::env::temp_dir().join(format!("crabby-login5-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("login-prefs.txt");
         GreeterPrefs::default().save_to(&path).unwrap();
@@ -1712,5 +1776,53 @@ mod login5_tests {
         let (_, status) = GreeterPrefs::load_from_with_status(&path);
         assert_eq!(status, PrefsLoadStatus::UntrustedFile);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod login6_tests {
+    use super::*;
+    #[test]
+    fn login6_staged_prefs_base_refused() {
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("/tmp")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(None, Some(PathBuf::from("/var/tmp")), None, "linux"),
+            None
+        );
+        assert!(
+            default_path_from(None, Some(PathBuf::from("/var/lib/greetd")), None, "linux")
+                .is_some()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn login6_save_never_chmods_home_parent() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("crabby-login6-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        GreeterPrefs::default()
+            .save_to(&base.join("prefs.txt"))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&base).unwrap().mode() & 0o777, 0o755);
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(GreeterPrefs::default()
+            .save_to(&base.join("prefs.txt"))
+            .is_err());
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().mode() & 0o777,
+            0o775,
+            "chmodded on refuse"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

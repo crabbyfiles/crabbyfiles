@@ -240,6 +240,13 @@ struct PendingAuth {
 /// field: a field is taken from `desired` only when it
 /// changed since `baseline`; otherwise the on-disk value
 /// (possibly externally edited) wins.
+fn pick<T: PartialEq + Clone>(baseline: T, on_disk: T, desired: T) -> T {
+    if desired != baseline {
+        desired
+    } else {
+        on_disk
+    }
+}
 fn merge_prefs(
     baseline: &GreeterPrefs,
     on_disk: &GreeterPrefs,
@@ -266,10 +273,44 @@ fn merge_prefs(
         } else {
             on_disk.keyboard_code.clone()
         },
-        accessibility: if desired.accessibility != baseline.accessibility {
-            desired.accessibility
-        } else {
-            on_disk.accessibility
+        // Per-toggle merge (login6): toggling one must not
+        // clobber an external change to another.
+        accessibility: AccessibilitySettings {
+            large_text: pick(
+                baseline.accessibility.large_text,
+                on_disk.accessibility.large_text,
+                desired.accessibility.large_text,
+            ),
+            high_contrast: pick(
+                baseline.accessibility.high_contrast,
+                on_disk.accessibility.high_contrast,
+                desired.accessibility.high_contrast,
+            ),
+            reduce_motion: pick(
+                baseline.accessibility.reduce_motion,
+                on_disk.accessibility.reduce_motion,
+                desired.accessibility.reduce_motion,
+            ),
+            announcements: pick(
+                baseline.accessibility.announcements,
+                on_disk.accessibility.announcements,
+                desired.accessibility.announcements,
+            ),
+            screen_reader: pick(
+                baseline.accessibility.screen_reader,
+                on_disk.accessibility.screen_reader,
+                desired.accessibility.screen_reader,
+            ),
+            on_screen_keyboard: pick(
+                baseline.accessibility.on_screen_keyboard,
+                on_disk.accessibility.on_screen_keyboard,
+                desired.accessibility.on_screen_keyboard,
+            ),
+            magnifier: pick(
+                baseline.accessibility.magnifier,
+                on_disk.accessibility.magnifier,
+                desired.accessibility.magnifier,
+            ),
         },
     }
 }
@@ -660,6 +701,10 @@ impl App {
             .last_submit
             .is_some_and(|t| now_i.duration_since(t) < Duration::from_millis(400))
         {
+            // Honest feedback, entry kept (login6, Remy):
+            // a silently swallowed Enter reads as a hang.
+            self.status = "Please wait a moment before signing in again.".into();
+            self.controller.announcement = self.status.clone();
             return;
         }
         self.last_submit = Some(now_i);
@@ -3820,7 +3865,15 @@ fn main() {
                     if !app.enter_down {
                         app.enter_down = true;
                         if app.power.phase != PowerPhase::Idle {
-                            app.activate("power-confirm");
+                            // Planned dialog: Enter is OK, not a
+                            // false expiry (login6).
+                            app.activate(
+                                if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_)) {
+                                    "power-ok"
+                                } else {
+                                    "power-confirm"
+                                },
+                            );
                         } else if app.controller.phase == GreeterPhase::Greeter {
                             app.submit();
                         }
@@ -4039,6 +4092,12 @@ mod args_tests {
             std::env::temp_dir().join(format!("crabby-login-prefs-main-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("login-prefs.txt");
         let mut prefs = GreeterPrefs::default();
         prefs.last_user = Some("ghost-user".into());
@@ -4198,6 +4257,12 @@ mod proof15_tests {
             std::env::temp_dir().join(format!("crabby-login-proof15-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("login-prefs.txt");
         GreeterPrefs::default().save_to(&path).unwrap();
         let mut app = App::new(
@@ -4295,6 +4360,12 @@ mod proof18_tests {
             std::env::temp_dir().join(format!("crabby-login-proof18-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("login-prefs.txt");
         prefs.save_to(&path).unwrap();
         let app = App::new(
@@ -4547,6 +4618,12 @@ mod login3_tests {
             std::env::temp_dir().join(format!("crabby-login-login3-render-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &base,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let dest = base.join("a/b/out.png");
         write_render_png(dest.to_str().unwrap(), b"png-bytes").unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
@@ -4629,5 +4706,36 @@ mod login5_tests {
             );
         }
         assert!(check_path_value("CRABBY_LOGIN_RENDER", "out.png").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod login6_tests {
+    use super::*;
+    #[test]
+    fn login6_debounce_feedback_and_merge_per_toggle() {
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            crabby_login::time::OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        app.push_text("secret1");
+        app.last_submit = Some(Instant::now());
+        app.submit();
+        assert!(app.status.contains("wait"), "{}", app.status);
+        assert_eq!(app.controller.entry.len(), 7, "debounce consumed entry");
+        let baseline = GreeterPrefs::default();
+        let mut on_disk = baseline.clone();
+        on_disk.accessibility.magnifier = true;
+        let mut desired = baseline.clone();
+        desired.accessibility.large_text = true;
+        let merged = merge_prefs(&baseline, &on_disk, &desired);
+        assert!(merged.accessibility.large_text && merged.accessibility.magnifier);
     }
 }
