@@ -525,6 +525,22 @@ pub fn plan_coverage(
     policy: &CoveragePolicy,
     now_unix: u64,
 ) -> Result<CoveragePlan, String> {
+    plan_coverage_inner(points, policy, now_unix, None)
+}
+
+/// Planner core. `projected` is the hypothetical point from
+/// [`project_coverage`]: it is not a real restore point, so it
+/// neither counts against the point cap (an at-cap input is
+/// valid and must still project) nor merges with a real point
+/// that happens to carry the sentinel id (merging would lose
+/// the hypothetical's freshness and lend it the real point's
+/// verified/location credit).
+fn plan_coverage_inner(
+    points: &[CoveragePoint],
+    policy: &CoveragePolicy,
+    now_unix: u64,
+    projected: Option<CoveragePoint>,
+) -> Result<CoveragePlan, String> {
     policy.validate()?;
     if points.len() > MAX_COVERAGE_POINTS {
         return Err(format!(
@@ -578,8 +594,9 @@ pub fn plan_coverage(
 
     let mut future = 0usize;
     let mut failed = 0usize;
+    let projected_included = projected.is_some();
     let mut usable: Vec<CoveragePoint> = Vec::new();
-    for p in by_id.into_values() {
+    for p in by_id.into_values().chain(projected) {
         if p.created_unix > now_unix {
             future += 1;
         } else if p.verified == Some(false) {
@@ -754,10 +771,11 @@ pub fn plan_coverage(
 
     Ok(CoveragePlan {
         verdict,
-        total_points: points.len(),
+        total_points: points.len() + usize::from(projected_included),
         usable_points: usable.len(),
         verified_points: verified.len(),
-        excluded_points: points.len().saturating_sub(usable.len()),
+        excluded_points: (points.len() + usize::from(projected_included))
+            .saturating_sub(usable.len()),
         newest_usable_id: newest.map(|p| p.id.clone()),
         newest_usable_age_secs: newest.map(age),
         newest_verified_id: newest_verified.map(|p| p.id.clone()),
@@ -789,9 +807,12 @@ pub fn project_coverage(
     if hypothetical_unix < now_unix {
         return Err("hypothetical backup time is in the past".into());
     }
-    let mut projected: Vec<CoveragePoint> = points.to_vec();
-    projected.push(CoveragePoint::new("__projected__", hypothetical_unix));
-    plan_coverage(&projected, policy, hypothetical_unix)
+    plan_coverage_inner(
+        points,
+        policy,
+        hypothetical_unix,
+        Some(CoveragePoint::new("__projected__", hypothetical_unix)),
+    )
 }
 
 #[cfg(test)]
@@ -979,6 +1000,51 @@ mod tests {
             .collect();
         assert!(plan_coverage(&many, &CoveragePolicy::default(), 100).is_err());
     }
+    #[test]
+    fn projection_at_point_cap_still_plans() {
+        // Input exactly at the cap is valid for plan_coverage, so
+        // projecting one hypothetical backup onto it must not
+        // refuse as cap+1.
+        let now = 10 * 86_400;
+        let points: Vec<_> = (0..MAX_COVERAGE_POINTS)
+            .map(|i| pt(&format!("p{i}"), now - 86_400))
+            .collect();
+        let plan = project_coverage(&points, &CoveragePolicy::default(), now, now).unwrap();
+        assert_eq!(plan.newest_usable_age_secs, Some(0));
+        assert_eq!(plan.total_points, MAX_COVERAGE_POINTS + 1);
+        // Over-cap real input still refuses.
+        let mut over = points.clone();
+        over.push(pt("one-too-many", now));
+        assert!(project_coverage(&over, &CoveragePolicy::default(), now, now).is_err());
+    }
+
+    #[test]
+    fn projection_sentinel_id_collision_gets_no_credit() {
+        // A real point already carrying the sentinel id must not
+        // merge with the hypothetical point: freshness stays the
+        // hypothetical's, verified/offsite credit stays the real
+        // point's alone.
+        let now = 10 * 86_400;
+        let points = vec![verified(
+            "__projected__",
+            now - 5 * 86_400,
+            LocationClass::Offsite,
+        )];
+        let plan = project_coverage(&points, &CoveragePolicy::default(), now, now).unwrap();
+        assert_eq!(plan.newest_usable_age_secs, Some(0));
+        assert_eq!(plan.newest_verified_age_secs, Some(5 * 86_400));
+        assert_eq!(plan.usable_points, 2);
+        assert_eq!(plan.verified_points, 1);
+        assert_eq!(
+            plan.usable_by_location.get(&LocationClass::Offsite),
+            Some(&1)
+        );
+        assert!(!plan
+            .findings
+            .iter()
+            .any(|f| matches!(f, CoverageFinding::DuplicateIdsMerged { .. })));
+    }
+
     #[test]
     fn proof16_policy_empty_and_noncanonical_numbers_refused() {
         assert!(CoveragePolicy::from_text("").is_err());
