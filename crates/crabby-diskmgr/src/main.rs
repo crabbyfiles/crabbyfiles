@@ -462,7 +462,18 @@ impl App {
                 .record("gui", kind.id(), &target, "refused", why);
             return;
         }
-        let identity = capture_target_identity(&self.mgr.snapshot, &target).ok();
+        // Identity capture failure refuses the dialog instead
+        // of silently downgrading to an unbound confirmation.
+        let identity = match capture_target_identity(&self.mgr.snapshot, &target) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                self.status = e.to_string();
+                self.mgr
+                    .audit
+                    .record("gui", kind.id(), &target, "refused", &e.to_string());
+                return;
+            }
+        };
         self.dialog = Some(Dialog {
             kind,
             target_id: target,

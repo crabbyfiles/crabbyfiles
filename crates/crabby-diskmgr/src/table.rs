@@ -466,9 +466,13 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         return None;
     } // protective MBR but no readable GPT header
     mbr_warnings.extend(overlap_warnings(&mbr_parts, "MBR"));
+    let mbr_signature = u32::from_le_bytes(data[440..444].try_into().unwrap());
+    if mbr_signature == 0 {
+        mbr_warnings.push("MBR disk signature is zero; disk identity is unbound".into());
+    }
     Some(PartitionTable {
         kind: "MBR",
-        disk_guid: None,
+        disk_guid: (mbr_signature != 0).then(|| format!("mbr-signature-{mbr_signature:08x}")),
         gpt_geometry: None,
         partitions: mbr_parts,
         header_crc_ok: None,
@@ -479,6 +483,13 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
 /// Read-only header probe of a device path (never writes). Errors are
 /// honest strings (permission, not a device, short read).
 pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
+    probe_partition_table_with_sector_size(path).map(|(t, _)| t)
+}
+/// Probe returning the sector size that actually parsed, so
+/// callers plan in the right LBA units instead of guessing.
+pub fn probe_partition_table_with_sector_size(
+    path: &str,
+) -> Result<(PartitionTable, usize), String> {
     use std::io::Read;
     // Open nonblocking first, then fstat the opened file: a path
     // swapped to a FIFO between stat and open must not block, and
@@ -526,9 +537,19 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
     // 4Kn disks place the GPT header at LBA1 = byte 4096;
     // trying only 512-byte sectors reports "no signature" for
     // a valid protective-MBR/GPT disk.
-    parse_partition_table(&buf, 512)
-        .or_else(|| parse_partition_table(&buf, 4096))
-        .ok_or_else(|| format!("no MBR/GPT signature in first {n} bytes of {path}"))
+    // A real 4Kn header at byte 4096 wins over a crafted/leftover
+    // header at byte 512 inside LBA0.
+    let order: [usize; 2] = if buf.len() >= 4104 && &buf[4096..4104] == b"EFI PART" {
+        [4096, 512]
+    } else {
+        [512, 4096]
+    };
+    for sector in order {
+        if let Some(t) = parse_partition_table(&buf, sector) {
+            return Ok((t, sector));
+        }
+    }
+    Err(format!("no MBR/GPT signature in first {n} bytes of {path}"))
 }
 
 // ---------- fstab ----------
@@ -724,9 +745,28 @@ fn unescape_octal(s: &str) -> String {
 /// Checked fstab read: unreadable, non-regular (FIFO/symlink
 /// swap), or truncated input is an error, never a silently
 /// empty table presented as success.
+pub fn parse_fstab_checked(text: &str) -> (Vec<FstabEntry>, bool) {
+    let entries = parse_fstab(text);
+    let meaningful = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .count();
+    let complete = text.lines().count() <= 4096 && entries.len() == meaningful;
+    (entries, complete)
+}
 pub fn read_fstab_checked() -> Result<Vec<FstabEntry>, String> {
     match crate::read_bounded_text_checked(std::path::Path::new("/etc/fstab"), 256 * 1024) {
-        Some((text, false)) => Ok(parse_fstab(&text)),
+        Some((text, false)) => {
+            let (entries, complete) = parse_fstab_checked(&text);
+            if complete {
+                Ok(entries)
+            } else {
+                Err("/etc/fstab has truncated, malformed, or duplicate entries; mount state is incomplete".into())
+            }
+        }
         Some((_, true)) => Err("/etc/fstab exceeds the 256 KiB read cap".into()),
         None => Err("/etc/fstab is unreadable or not a regular file".into()),
     }
@@ -757,13 +797,22 @@ impl Default for DiskPrefs {
 impl DiskPrefs {
     pub fn serialize(&self) -> String {
         fn clean(s: &str) -> String {
-            s.chars().filter(|c| !c.is_control()).take(128).collect()
+            // Never mint a different value by stripping/truncating:
+            // invalid values serialise empty (parse then defaults).
+            if s.chars().count() > 128 || s.chars().any(|c| c.is_control()) {
+                String::new()
+            } else {
+                s.to_string()
+            }
         }
         format!(
             "theme={}\nlocale={}\nselected_disk={}\nshow_pseudo={}\n",
             clean(&self.theme),
             clean(&self.locale),
-            clean(self.selected_disk.as_deref().unwrap_or("")),
+            self.selected_disk
+                .as_deref()
+                .filter(|d| crate::clean_device_name(d))
+                .unwrap_or(""),
             self.show_pseudo
         )
     }
