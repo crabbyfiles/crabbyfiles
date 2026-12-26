@@ -1,21 +1,9 @@
-//! Files design system: the distinct Crabby look for the flagship
-//! file manager, derived from the shared [`Theme`] so every user
-//! customization (accent colour, density, radius, font scale,
-//! high contrast) flows through instead of being hard-coded here.
-//!
-//! Direction (Roshan, 2026-12-26, distinct-format reference):
-//! deep navy sidebar, warm cream canvas in Light, coral accent
-//! used sparingly (active pill, tab underline, primary marks),
-//! a floating command pill for navigation/address/search,
-//! rounded cards, and a *small* crab mark (20px, never a tile).
-//! Dark keeps the navy identity instead of neutral charcoal;
-//! Glass is translucent navy over a deep-sea gradient.
-//!
-//! Geometry is deliberately untouched: hit rects, tab strip,
-//! toolbar fields, sidebar rows and listing geometry stay exactly
-//! where the tested layout puts them. This module only supplies
-//! colours/radii/marks, so the overhaul cannot drift draw and
-//! hit-testing apart.
+//! Files design: consumes the shared unified theme engine
+//! (`crabby_suite_ui::theme`) — no hardcoded look here. Default
+//! Auto = B Soft Light / A Sleek Dark / D Glass, native-first,
+//! clean not clumsy (Roshan 2026-12-26). Geometry untouched:
+//! hit rects stay where tested layout puts them; this module
+//! only supplies resolved tokens.
 
 use foundation::{Color, Point, Rect};
 use render::Painter;
@@ -58,6 +46,8 @@ pub(crate) struct FilesDesign {
     pub radius_card: f32,
     pub radius_pill: f32,
     pub radius_row: f32,
+    pub border_width: f32,
+    pub resolved: crabby_suite_ui::theme::ResolvedTheme,
 }
 
 fn hex(v: u32) -> Color {
@@ -85,98 +75,83 @@ impl FilesDesign {
     /// (kind, accent, radii); a settings change misses and
     /// recomputes exactly once.
     pub(crate) fn from_theme(t: &Theme) -> Self {
-        use std::cell::Cell;
-        thread_local! {
-            static CACHE: Cell<Option<(u64, FilesDesign)>> = const { Cell::new(None) };
-        }
-        let key = ((t.kind as u64) << 56)
-            | ((t.accent.r as u64) << 40)
-            | ((t.accent.g as u64) << 32)
-            | ((t.accent.b as u64) << 24)
-            | ((t.radius_lg.to_bits() as u64 & 0xfff) << 12)
-            | (t.radius_md.to_bits() as u64 & 0xfff);
-        if let Some((k, d)) = CACHE.with(|c| c.get()) {
-            if k == key {
-                return d;
-            }
-        }
-        let d = Self::derive(t);
-        CACHE.with(|c| c.set(Some((key, d))));
-        d
+        Self::from_theme_id(t, "auto", false, false)
     }
 
-    fn derive(t: &Theme) -> Self {
-        // Radius follows the density metrics the user picked,
-        // clamped to the modern range (never square, never blob).
-        let radius_card = (t.radius_lg + 6.0).clamp(10.0, 20.0);
-        let radius_row = (t.radius_md + 4.0).clamp(8.0, 14.0);
-        let accent = t.accent;
-        match t.kind {
-            ThemeKind::Light => Self {
-                kind: t.kind,
-                // Warm cream, faintly tinted by the chosen accent
-                // so a violet accent does not sit on orange paper.
-                canvas: hex(0xfaf6ef).lerp(accent, 0.03),
-                canvas_bottom: hex(0xf5efe4).lerp(accent, 0.04),
-                command: Color::WHITE,
-                command_border: hex(0xe8e0d2),
-                field: hex(0xfaf6ef).lerp(accent, 0.03),
-                card: Color::WHITE,
-                card_border: hex(0xe9e2d4),
-                sidebar_top: hex(0x0d2650),
-                sidebar_bottom: hex(0x071633),
-                sidebar_ink: hex(0xf4f7ff),
-                sidebar_muted: hex(0xa9bcd9),
-                sidebar_hover: Color::WHITE.with_alpha(26),
-                sidebar_active: active_pill(accent),
-                sidebar_active_ink: Color::WHITE,
-                accent,
-                radius_card,
-                radius_pill: 18.0,
-                radius_row,
-            },
-            ThemeKind::Dark => Self {
-                kind: t.kind,
-                canvas: hex(0x0b1526),
-                canvas_bottom: hex(0x081020),
-                command: hex(0x14233d),
-                command_border: hex(0x24365a),
-                field: hex(0x1b2e4f),
-                card: hex(0x101e35),
-                card_border: hex(0x22345a),
-                sidebar_top: hex(0x0a1e42),
-                sidebar_bottom: hex(0x050f24),
-                sidebar_ink: hex(0xf4f7ff),
-                sidebar_muted: hex(0xa9bcd9),
-                sidebar_hover: Color::WHITE.with_alpha(28),
-                sidebar_active: active_pill(accent),
-                sidebar_active_ink: Color::WHITE,
-                accent,
-                radius_card,
-                radius_pill: 18.0,
-                radius_row,
-            },
-            ThemeKind::Glass => Self {
-                kind: t.kind,
-                canvas: hex(0x10263f),
-                canvas_bottom: hex(0x081426),
-                command: Color::rgb(0x1a, 0x34, 0x58).with_alpha(190),
-                command_border: Color::WHITE.with_alpha(56),
-                field: Color::WHITE.with_alpha(30),
-                card: Color::rgb(0x16, 0x2c, 0x47).with_alpha(215),
-                card_border: Color::WHITE.with_alpha(48),
-                sidebar_top: Color::rgb(0x0d, 0x26, 0x50).with_alpha(205),
-                sidebar_bottom: Color::rgb(0x07, 0x16, 0x33).with_alpha(225),
-                sidebar_ink: hex(0xf4f7ff),
-                sidebar_muted: hex(0xb9cbe6),
-                sidebar_hover: Color::WHITE.with_alpha(34),
-                sidebar_active: active_pill(accent),
-                sidebar_active_ink: Color::WHITE,
-                accent,
-                radius_card: radius_card.max(14.0),
-                radius_pill: 18.0,
-                radius_row,
-            },
+    /// Resolve through the shared theme engine. Env
+    /// `CRABBY_THEME_ID`/`CRABBY_DENSITY` override for live
+    /// switching/screenshots; settings id otherwise.
+    pub(crate) fn from_theme_id(
+        t: &Theme,
+        theme_id: &str,
+        high_contrast: bool,
+        reduce_motion: bool,
+    ) -> Self {
+        use crabby_suite_ui::theme::{resolve, ThemeDensity, ThemeId};
+        let (env_id, env_density) = crabby_suite_ui::theme::from_env();
+        let id = if std::env::var_os("CRABBY_THEME_ID").is_some() {
+            env_id
+        } else {
+            ThemeId::from_id(theme_id).unwrap_or(ThemeId::Auto)
+        };
+        let density = if std::env::var_os("CRABBY_DENSITY").is_some() {
+            env_density
+        } else {
+            ThemeDensity::Comfortable
+        };
+        // Cached resolve: draw asks per element; key covers
+        // theme/mode/density/accent/a11y. Perf: one resolve per
+        // appearance change, never per row/frame.
+        use std::cell::Cell;
+        thread_local! {
+            static CACHE: Cell<Option<(u64, crabby_suite_ui::theme::ResolvedTheme)>> =
+                const { Cell::new(None) };
+        }
+        let key = ((id as u64) << 56)
+            | ((t.kind as u64) << 52)
+            | ((density as u64) << 50)
+            | ((high_contrast as u64) << 49)
+            | ((reduce_motion as u64) << 48)
+            | ((t.accent.r as u64) << 32)
+            | ((t.accent.g as u64) << 16)
+            | t.accent.b as u64;
+        let r = match CACHE.with(|c| c.get()) {
+            Some((k, r)) if k == key => r,
+            _ => {
+                let r = resolve(
+                    id,
+                    t.kind,
+                    density,
+                    Some(t.accent),
+                    high_contrast,
+                    reduce_motion,
+                );
+                CACHE.with(|c| c.set(Some((key, r))));
+                r
+            }
+        };
+        Self {
+            kind: t.kind,
+            canvas: r.canvas,
+            canvas_bottom: r.canvas_bottom,
+            command: r.command,
+            command_border: r.command_border,
+            field: r.field,
+            card: r.card,
+            card_border: r.card_border,
+            sidebar_top: r.sidebar_top,
+            sidebar_bottom: r.sidebar_bottom,
+            sidebar_ink: r.sidebar_ink,
+            sidebar_muted: r.sidebar_muted,
+            sidebar_hover: r.sidebar_hover,
+            sidebar_active: r.active,
+            sidebar_active_ink: r.active_ink,
+            accent: r.accent,
+            radius_card: r.radius_card,
+            radius_pill: r.radius_pill,
+            radius_row: r.radius_row,
+            border_width: r.border_width,
+            resolved: r,
         }
     }
 
@@ -378,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_ink_is_aa_on_navy_for_every_accent() {
+    fn sidebar_ink_is_aa_for_every_accent() {
         for t in themes() {
             let d = FilesDesign::from_theme(&t);
             for bg in [d.sidebar_top, d.sidebar_bottom] {
@@ -405,17 +380,29 @@ mod tests {
     }
 
     #[test]
-    fn light_is_cream_and_navy_dark_keeps_navy_identity() {
-        let l = FilesDesign::from_theme(&Theme::light());
-        assert!(l.canvas.r > 0xf0 && l.canvas.b < l.canvas.r, "warm cream");
-        assert!(l.sidebar_top.b > l.sidebar_top.r, "navy sidebar");
-        let d = FilesDesign::from_theme(&Theme::dark());
-        assert!(d.canvas.b > d.canvas.r, "dark canvas is navy, not grey");
-        let g = FilesDesign::from_theme(&Theme::glass());
-        assert!(
-            g.command.a < 255 && g.sidebar_top.a < 255,
-            "glass translucent"
+    fn default_auto_is_b_light_a_dark_d_glass() {
+        use crabby_suite_ui::theme::ThemeId;
+        assert_eq!(
+            FilesDesign::from_theme(&Theme::light()).resolved.id,
+            ThemeId::Soft
         );
+        assert_eq!(
+            FilesDesign::from_theme(&Theme::dark()).resolved.id,
+            ThemeId::Sleek
+        );
+        let g = FilesDesign::from_theme(&Theme::glass());
+        assert_eq!(g.resolved.id, ThemeId::Glass);
+        assert!(g.command.a < 255, "glass translucent");
+        // Every built-in resolves in Files with AA sidebar ink.
+        for id in ThemeId::BUILTINS {
+            let d = FilesDesign::from_theme_id(&Theme::light(), id.id(), false, false);
+            assert_eq!(d.resolved.id, id);
+            assert!(
+                d.sidebar_ink
+                    .contrast_ratio(d.sidebar_top.blend_over(d.canvas))
+                    >= 4.5
+            );
+        }
     }
 
     #[test]
@@ -423,9 +410,8 @@ mod tests {
         assert!(LOGO_PX <= 20.0);
         for t in themes() {
             let d = FilesDesign::from_theme(&t);
-            assert!((10.0..=20.0).contains(&d.radius_card));
-            assert!((8.0..=14.0).contains(&d.radius_row));
-            assert_eq!(d.radius_pill, 18.0);
+            assert!((0.0..=20.0).contains(&d.radius_card));
+            assert!((0.0..=14.0).contains(&d.radius_row));
         }
         assert_eq!(WINDOW_RADIUS, 14.0);
     }

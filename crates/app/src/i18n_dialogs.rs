@@ -359,6 +359,7 @@ pub(crate) const FEATURE_STRINGS: &[(&str, [&str; 7])] = &[
     ("cmd.global_search", ["Search Everywhere (Global)", "Buscar en todas partes (global)", "Rechercher partout (global)", "Überall suchen (global)", "Поиск везде (глобальный)", "全体を検索（グローバル）", "البحث في كل مكان (شامل)"]),
     ("cmd.quick_look", ["Quick Look", "Vista rápida", "Aperçu rapide", "Schnellansicht", "Быстрый просмотр", "クイックルック", "نظرة سريعة"]),
     ("cmd.toggle_preview", ["Toggle Preview Pane", "Mostrar/ocultar vista previa", "Afficher/masquer l'aperçu", "Vorschaubereich ein-/ausblenden", "Панель предпросмотра вкл/выкл", "プレビューパネル切替", "تبديل لوحة المعاينة"]),
+    ("cmd.cycle_theme", ["Cycle Unified Theme (Auto/A-I)", "Cambiar tema unificado", "Changer de thème unifié", "Einheitliches Design wechseln", "Сменить единую тему", "統一テーマ切替", "تبديل السمة الموحدة"]),
     ("cmd.toggle_theme", ["Toggle Dark / Light Theme", "Alternar tema oscuro / claro", "Basculer thème sombre / clair", "Zwischen hellem und dunklem Design wechseln", "Тёмная / светлая тема", "ダーク/ライトテーマ切替", "تبديل السمة الداكنة/الفاتحة"]),
     ("cmd.toggle_dual", ["Toggle Dual Pane", "Alternar doble panel", "Basculer double panneau", "Geteilte Ansicht ein-/ausschalten", "Две панели вкл/выкл", "デュアルペイン切替", "تبديل اللوحة المزدوجة"]),
     ("cmd.switch_pane", ["Switch Active Pane", "Cambiar panel activo", "Changer de panneau actif", "Aktiven Bereich wechseln", "Сменить активную панель", "アクティブペイン切替", "تبديل اللوحة النشطة"]),

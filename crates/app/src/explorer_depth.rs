@@ -2919,6 +2919,13 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         "glass" => crate::settings::ThemePref::Glass,
         _ => crate::settings::ThemePref::Light,
     };
+    // Unified theme proof: CRABBY_THEME_ID / CRABBY_DENSITY env
+    // select A-I + density for screenshots (design resolves it).
+    if let Ok(id) = std::env::var("CRABBY_THEME_ID") {
+        if crabby_suite_ui::theme::ThemeId::from_id(&id).is_some() {
+            app.settings.theme_id = id;
+        }
+    }
     // Accessibility screenshot variants: deterministic settings
     // regardless of the persisted record.
     app.settings.high_contrast = theme_name == "high-contrast";

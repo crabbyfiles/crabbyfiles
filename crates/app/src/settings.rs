@@ -432,6 +432,8 @@ fn windows_apps_dark() -> Option<bool> {
 #[derive(Clone, Debug)]
 pub(crate) struct AppSettings {
     pub theme_pref: ThemePref,
+    /// Unified suite theme id (auto = B Light / A Dark / D Glass).
+    pub theme_id: String,
     pub accent_hex: String,
     pub density: Density,
     pub font_size: i64,
@@ -518,6 +520,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_pref: ThemePref::System,
+            theme_id: "auto".to_string(),
             // Crab orange by default (the suite identity accent);
             // a saved accent choice always wins over this default.
             accent_hex: "#EA580C".to_string(),
@@ -1034,6 +1037,11 @@ impl AppSettings {
                 .get_string("appearance.theme")
                 .and_then(ThemePref::from_id)
                 .unwrap_or(d.theme_pref),
+            theme_id: cfg
+                .get_string("appearance.theme_id")
+                .filter(|v| crabby_suite_ui::theme::ThemeId::from_id(v).is_some())
+                .map(|v| v.to_string())
+                .unwrap_or(d.theme_id),
             accent_hex: cfg
                 .get_string("appearance.accent")
                 .and_then(canonical_accent)
@@ -1218,6 +1226,7 @@ impl AppSettings {
             _ => "ask",
         };
         cfg.set("appearance.theme", s(self.theme_pref.id()));
+        cfg.set("appearance.theme_id", s(&self.theme_id));
         cfg.set("appearance.accent", s(&accent));
         cfg.set("appearance.density", s(self.density.id()));
         cfg.set(

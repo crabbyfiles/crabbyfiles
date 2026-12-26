@@ -2741,7 +2741,12 @@ fn grid_cols(avail_w: f32) -> usize {
 
 impl App {
     pub(crate) fn design(&self) -> design::FilesDesign {
-        design::FilesDesign::from_theme(&self.theme)
+        design::FilesDesign::from_theme_id(
+            &self.theme,
+            &self.settings.theme_id,
+            self.settings.high_contrast,
+            self.settings.reduce_motion,
+        )
     }
 
     fn draw_field(
@@ -3089,7 +3094,7 @@ impl App {
         } else {
             p.rounded_rect(pill, d.radius_pill, d.command);
         }
-        p.border(pill, d.radius_pill, 1.0, d.command_border);
+        p.border(pill, d.radius_pill, d.border_width, d.command_border);
         let can_back = tab.hist_idx > 0;
         let can_fwd = tab.hist_idx + 1 < tab.history.len();
         for (i, glyph) in [
@@ -3154,13 +3159,63 @@ impl App {
                 SIDEBAR_W - 16.0,
                 (h - side_top - STATUS_H - self.terminal.height() - 16.0).max(0.0),
             );
-            p.shadow(side_rect, 16.0, Point::new(0.0, 3.0), 12.0, t.shadow);
-            if t.is_glass() {
-                p.glass_panel(side_rect, 16.0, d.sidebar_top, 16.0);
+            // Expressive primitives from the unified theme:
+            // hard shadow (H), wavy edge (G), radius/border tokens.
+            if let crabby_suite_ui::theme::ShadowKind::Hard { dx, dy } = d.resolved.shadow_kind {
+                p.rounded_rect(
+                    Rect::new(
+                        side_rect.left() + dx,
+                        side_rect.top() + dy,
+                        side_rect.width(),
+                        side_rect.height(),
+                    ),
+                    d.radius_card,
+                    d.resolved.ink,
+                );
             } else {
-                p.rounded_rect_gradient(side_rect, 16.0, d.sidebar_top, d.sidebar_bottom);
+                p.shadow(
+                    side_rect,
+                    d.radius_card,
+                    Point::new(0.0, 3.0),
+                    12.0,
+                    t.shadow,
+                );
             }
-            p.border(side_rect, 16.0, 1.0, d.command_border.with_alpha(90));
+            if t.is_glass() {
+                p.glass_panel(side_rect, d.radius_card, d.sidebar_top, 16.0);
+            } else {
+                p.rounded_rect_gradient(side_rect, d.radius_card, d.sidebar_top, d.sidebar_bottom);
+            }
+            if let crabby_suite_ui::theme::ShapeKind::Wave {
+                amplitude,
+                wavelength,
+            } = d.resolved.shape
+            {
+                let edge_x = if rtl {
+                    side_rect.left()
+                } else {
+                    side_rect.right()
+                };
+                let dir = if rtl { -1.0 } else { 1.0 };
+                let mut pts: Vec<Point> = crabby_suite_ui::theme::wave_edge_points(
+                    side_rect.height(),
+                    amplitude,
+                    wavelength,
+                    72,
+                )
+                .into_iter()
+                .map(|(x, y)| Point::new(edge_x + dir * x.max(0.0), side_rect.top() + y))
+                .collect();
+                pts.push(Point::new(edge_x, side_rect.bottom()));
+                pts.push(Point::new(edge_x, side_rect.top()));
+                p.polygon(&pts, d.sidebar_bottom);
+            }
+            p.border(
+                side_rect,
+                d.radius_card,
+                d.border_width,
+                d.command_border.with_alpha(160),
+            );
             // Small crab mark + section label (never a big tile).
             let logo_x = if rtl {
                 sx + SIDEBAR_W - 18.0 - design::LOGO_PX

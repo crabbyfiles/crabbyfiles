@@ -140,6 +140,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("quick-look", "cmd.quick_look", "Space"),
     ("toggle-preview", "cmd.toggle_preview", "Ctrl+Shift+V"),
     ("toggle-theme", "cmd.toggle_theme", ""),
+    ("cycle-theme", "cmd.cycle_theme", "Ctrl+Shift+T"),
     ("toggle-dual", "cmd.toggle_dual", ""),
     ("switch-pane", "cmd.switch_pane", "F6"),
     ("batch-rename", "cmd.batch_rename", ""),
@@ -287,6 +288,18 @@ impl App {
                 ),
             ],
         );
+    }
+    /// Live unified-theme switcher: cycle Auto -> A..I, persist
+    /// `appearance.theme_id`, repaint next frame (damage-bounded
+    /// by the normal present path).
+    pub(crate) fn cycle_theme_id(&mut self) {
+        use crabby_suite_ui::theme::ThemeId;
+        let cur = ThemeId::from_id(&self.settings.theme_id).unwrap_or(ThemeId::Auto);
+        let next = cur.next();
+        self.settings.theme_id = next.id().to_string();
+        self.apply_appearance();
+        self.save_settings();
+        self.tab().status = format!("Theme: {} ({})", next.name(), next.id());
     }
     pub(crate) fn toggle_preview(&mut self) {
         self.preview_open = !self.preview_open;
@@ -1712,6 +1725,7 @@ impl App {
             }
             "toggle-preview" => self.toggle_preview(),
             "toggle-theme" => self.toggle_theme(),
+            "cycle-theme" => self.cycle_theme_id(),
             "toggle-dual" => self.toggle_dual(),
             "switch-pane" => self.switch_pane(),
             "batch-rename" => self.open_batch(),

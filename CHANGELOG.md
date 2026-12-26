@@ -6,6 +6,28 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Theme engine Phase 1 + Files proof 2026-12-26
+
+- Shared unified theme engine (`crabby-suite-ui::theme`): one
+  theme suite-wide, declarative tokens/primitives only (shape
+  incl. wave/blob, fill, stroke, hard/soft/glow shadow,
+  material, typography, density, layout, motion). All nine
+  built-ins A-I plus high-contrast override resolve in
+  Light/Dark/Glass x comfortable/compact with AA ink/active
+  pills; HC wins verbatim, shapes may remain.
+- Default Auto = B Soft Colorful Light / A Dark Sleek Dark /
+  D Frosted Glass Glass, native-first, clean not clumsy.
+- Files consumes resolved tokens only (hardcoded navy design
+  deleted); wavy sidebar edge (G) and hard shadow/border (H)
+  paint from primitives, hit geometry unchanged. Live
+  switcher: command palette "Cycle Unified Theme" persists
+  `appearance.theme_id`; `CRABBY_THEME_ID`/`CRABBY_DENSITY`
+  env for screenshots. Resolve cached per appearance change.
+- Screenshots: `crates/app/screenshots/files-*.png` A-I+HC,
+  Auto Light/Dark/Glass, compact, laptop. Headless renders;
+  real Windows/macOS native-feel proof still owed. Other
+  apps migrate next, one owner each, no overlap.
+
 ### Chief 0811 cycle 2026-12-26: Mail store / Office package / Notes lock bounded reads
 
 - Mail: `MailStore::load_from_path` replaces the metadata
