@@ -33,6 +33,28 @@ version (currently 0.2.0, pre-release).
   and error text for oversized criterion values with a
   streaming fingerprint instead of copying, sorting,
   retaining, and echoing hostile megabyte strings.
+### Browser flagship pass 2026-12-25
+
+- Browser: Boa 0.22.0 pure-Rust ECMAScript engine integrated
+  feature-gated (`boa-js`, off by default, exact-pinned,
+  audited in crates/crabby-browser/DEPS_AUDIT.md) behind an
+  isolated eval bridge; page execution still uses the own
+  JS subset until DOM arena bindings land.
+- Browser: local meta-search rework module — user-chosen
+  engines queried from the user's machine, results deduped,
+  tracking parameters stripped, blocked/boosted host rules
+  applied locally; no Crabby server, no query database.
+- Browser: compat corpus expanded to 16 cases with a
+  baseline report; WPT/test262 remain unscored and are
+  never conflated with the local number.
+- Browser: live-site compat probes (YouTube, YouTube watch,
+  GitHub, Wikipedia, Hacker News) through own fetch+parse,
+  honest verdicts: YouTube HTML/title load, app shell needs
+  full JS/DOM compat, video playback not possible yet
+  (no MSE, no H.264/VP9/AV1 decoder in Browser, no EME).
+- Browser: sandbox policy, fuzz harness, reader scoring,
+  private netstate files, binary fetch bodies (flagship
+  pass base commit).
 
 ### Chief cycle 2026-12-25 22:41 EST: correctness fixes
 

@@ -265,6 +265,7 @@
 pub mod agent;
 pub mod anim_clock;
 pub mod autofill;
+pub mod boa_bridge;
 pub mod content_script_injection;
 pub mod css_anim;
 pub mod declarative_net;
@@ -296,6 +297,8 @@ pub mod i18n;
 pub mod import_export;
 pub mod js;
 pub mod library;
+pub mod live_sites;
+pub mod local_search;
 pub mod memory_saver;
 pub mod message_clone;
 pub mod mirror;

@@ -49,6 +49,46 @@ pub const CORPUS: &[Case] = &[
         html: "<body><h1>Title</h1><p>body text here</p></body>",
         expect_text: "Title",
     },
+    Case {
+        name: "nested-divs",
+        html: "<body><div><div><p>deep text</p></div></div></body>",
+        expect_text: "deep text",
+    },
+    Case {
+        name: "link-text",
+        html: "<body><a href=\"https://example.com\">click here</a></body>",
+        expect_text: "click here",
+    },
+    Case {
+        name: "style-hidden-ish",
+        html: "<body><style>p{color:red}</style><p>visible</p></body>",
+        expect_text: "visible",
+    },
+    Case {
+        name: "unicode",
+        html: "<body><p>caf\u{e9} \u{1f980} crab</p></body>",
+        expect_text: "crab",
+    },
+    Case {
+        name: "dl",
+        html: "<body><dl><dt>term</dt><dd>definition</dd></dl></body>",
+        expect_text: "definition",
+    },
+    Case {
+        name: "blockquote",
+        html: "<body><blockquote>quoted words</blockquote></body>",
+        expect_text: "quoted words",
+    },
+    Case {
+        name: "pre",
+        html: "<body><pre>code line</pre></body>",
+        expect_text: "code line",
+    },
+    Case {
+        name: "details",
+        html: "<body><details><summary>more</summary>hidden-ish</details></body>",
+        expect_text: "more",
+    },
 ];
 pub fn run_corpus() -> (usize, usize, Vec<&'static str>) {
     let mut pass = 0;
@@ -70,4 +110,20 @@ mod tests {
         let (pass, total, failed) = super::run_corpus();
         assert_eq!(pass, total, "failed: {failed:?}");
     }
+}
+
+/// Human-readable baseline for Updates/compat page. Local corpus
+/// only; WPT/test262 are external suites scored separately and
+/// never conflated with this number.
+pub fn baseline_report() -> String {
+    let (pass, total, failed) = run_corpus();
+    format!(
+        "local corpus {pass}/{total} ({}%{}); WPT/test262 not yet scored",
+        if total == 0 { 0 } else { pass * 100 / total },
+        if failed.is_empty() {
+            String::new()
+        } else {
+            format!("; failed: {}", failed.join(","))
+        }
+    )
 }

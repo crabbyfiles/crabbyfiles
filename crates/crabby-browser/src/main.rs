@@ -10919,7 +10919,11 @@ fn main() {
             .clone()
             .or_else(|| std::env::var("CRABBY_BROWSER_PAGE").ok())
             .unwrap_or_else(|| "start".into());
-        apply_page(&mut app, &page);
+        // --page live: keep the URL navigation above (real
+        // fetched site) for live-site compat screenshots.
+        if page != "live" {
+            apply_page(&mut app, &page);
+        }
         if let Ok(scroll) = std::env::var("CRABBY_BROWSER_SCROLL") {
             app.page_scroll = scroll.parse::<f32>().unwrap_or(0.0).max(0.0);
         }

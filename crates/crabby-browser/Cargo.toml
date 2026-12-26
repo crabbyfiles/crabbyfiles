@@ -16,3 +16,14 @@ render = { path = "../render" }
 crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
+
+[features]
+# Pure-Rust Boa ECMAScript engine, exact-pinned, justified in
+# DEPS_AUDIT.md. Off by default: ~160-package tree, DOM arena
+# bindings land before it replaces the own JS subset.
+boa-js = ["dep:boa_engine"]
+
+[dependencies.boa_engine]
+version = "=0.22.0"
+default-features = false
+optional = true
