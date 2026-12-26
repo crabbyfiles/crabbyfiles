@@ -14,6 +14,54 @@ pub const MAX_NAME: usize = 64;
 pub const MAX_FIELD: usize = 512;
 pub const MAX_VIEWS_BYTES: u64 = 256 * 1024;
 
+/// Folded identity for view names: Unicode lowercase, common
+/// Latin accents decomposed to their base letter, combining
+/// marks dropped, Unicode spaces folded to ASCII space. Thus
+/// composed/decomposed "Café", "Änderung"/"änderung" and
+/// NBSP-spaced names are one identity, not lookalike twins.
+pub fn view_name_key(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            out.push(' ');
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            out.push(match lc {
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+                'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+                'ď' | 'đ' => 'd',
+                'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+                'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+                'ĥ' | 'ħ' => 'h',
+                'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+                'ĵ' => 'j',
+                'ķ' => 'k',
+                'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+                'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+                'ŕ' | 'ŗ' | 'ř' => 'r',
+                'ś' | 'ŝ' | 'ş' | 'š' => 's',
+                'ţ' | 'ť' | 'ŧ' => 't',
+                'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+                'ý' | 'ÿ' | 'ŷ' => 'y',
+                'ź' | 'ż' | 'ž' => 'z',
+                'æ' => 'æ',
+                'ß' => 'ß',
+                other => other,
+            });
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn same_view_name(a: &str, b: &str) -> bool {
+    view_name_key(a) == view_name_key(b)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedView {
     pub name: String,
@@ -54,6 +102,9 @@ impl SavedView {
             return Err("view name contains illegal characters".into());
         }
         let check_field = |v: &str| -> Result<String, String> {
+            if v.trim() != v {
+                return Err("view field has edge whitespace".into());
+            }
             if v.trim().is_empty() {
                 // Empty optional (source=/provider=) round-trips
                 // into an unknown-source hard error at apply time
@@ -173,9 +224,24 @@ fn canonical_i64(s: &str) -> Option<i64> {
     s.parse().ok()
 }
 
-pub fn serialize_views(views: &[SavedView]) -> String {
+/// Serialize validated views. Fallible: more than MAX_VIEWS,
+/// duplicate folded names, or a hand-built view that fails
+/// `SavedView::new` is an error, never silent truncation,
+/// masking, or an unloadable file.
+pub fn serialize_views(views: &[SavedView]) -> Result<String, String> {
+    if views.len() > MAX_VIEWS {
+        return Err(format!("saved-view limit ({MAX_VIEWS}) exceeded"));
+    }
+    let mut normalized: Vec<SavedView> = Vec::with_capacity(views.len());
+    for v in views {
+        let v = SavedView::new(&v.name, v.source.clone(), v.filter.clone(), v.sort)?;
+        if normalized.iter().any(|x| same_view_name(&x.name, &v.name)) {
+            return Err(format!("duplicate saved view name {:?}", v.name));
+        }
+        normalized.push(v);
+    }
     let mut out = String::from("# Crabby Event Viewer saved views v1\n");
-    for v in views.iter().take(MAX_VIEWS) {
+    for v in &normalized {
         out.push_str("[view]\n");
         out.push_str(&format!("name={}\n", esc(&v.name)));
         if let Some(s) = &v.source {
@@ -186,7 +252,7 @@ pub fn serialize_views(views: &[SavedView]) -> String {
         if let Some(s) = &v.filter.source {
             out.push_str(&format!("filter_source={}\n", esc(s)));
         }
-        out.push_str(&format!("levels={}\n", v.filter.levels.0 & 0b1_1111));
+        out.push_str(&format!("levels={}\n", v.filter.levels.0));
         if !v.filter.query.is_empty() {
             out.push_str(&format!("query={}\n", esc(&v.filter.query)));
         }
@@ -201,25 +267,35 @@ pub fn serialize_views(views: &[SavedView]) -> String {
         }
         out.push_str(&format!("sort={}\n", v.sort.label()));
     }
-    out
+    Ok(out)
 }
 
 /// Tolerant parse: malformed blocks/keys are skipped, never fatal;
 /// duplicate names keep the first. Returns (views, skipped_blocks).
 pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
+    if text.len() as u64 > MAX_VIEWS_BYTES {
+        return (Vec::new(), 1);
+    }
     let mut views: Vec<SavedView> = Vec::new();
+    let mut header_seen = false;
     let mut skipped = 0usize;
     // (name, source, filter, sort, seen keys, malformed)
     type Cur = (String, Option<String>, Filter, EventSort, Vec<String>, bool);
     let mut cur: Option<Cur> = None;
     let flush = |cur: &mut Option<Cur>, views: &mut Vec<SavedView>, skipped: &mut usize| {
-        if let Some((name, source, filter, sort, _seen, bad)) = cur.take() {
+        if let Some((name, source, filter, sort, seen, bad)) = cur.take() {
+            // Writer blocks always carry name+levels+sort: a
+            // truncated block is malformed, not a default view.
+            let complete = ["name", "levels", "sort"]
+                .iter()
+                .all(|k| seen.iter().any(|x| x == k));
             match SavedView::new(&name, source, filter, sort) {
                 Ok(v)
                     if !bad
+                        && complete
                         && !views
                             .iter()
-                            .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
+                            .any(|x: &SavedView| same_view_name(&x.name, &v.name))
                         && views.len() < MAX_VIEWS =>
                 {
                     views.push(v)
@@ -247,8 +323,10 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             // Only the writer's exact v1 header is a comment;
             // any other #-line is foreign content a save would
             // silently drop, so it counts as skipped/malformed.
-            if line != "# Crabby Event Viewer saved views v1" || cur.is_some() {
+            if line != "# Crabby Event Viewer saved views v1" || cur.is_some() || header_seen {
                 skipped += 1;
+            } else {
+                header_seen = true;
             }
             continue;
         }
@@ -429,20 +507,22 @@ fn check_owner_mode(meta: &std::fs::Metadata, what: &Path) -> Result<(), String>
 }
 
 #[cfg(unix)]
-fn check_parent(path: &Path) -> Result<(), String> {
+fn check_parent(path: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt as _;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let meta = std::fs::metadata(parent)
+    let meta = std::fs::symlink_metadata(parent)
         .map_err(|e| format!("cannot stat saved views parent {}: {e}", parent.display()))?;
-    if !meta.is_dir() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
-            "saved views parent {} is not a directory",
+            "saved views parent {} is not a plain directory",
             parent.display()
         ));
     }
-    check_owner_mode(&meta, parent)
+    check_owner_mode(&meta, parent)?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 pub fn load_views(path: &Path) -> Result<Vec<SavedView>, String> {
@@ -534,11 +614,21 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
         let v = SavedView::new(&v.name, v.source.clone(), v.filter.clone(), v.sort)?;
         if normalized
             .iter()
-            .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
+            .any(|x: &SavedView| same_view_name(&x.name, &v.name))
         {
             return Err(format!("duplicate saved view name {:?}", v.name));
         }
         normalized.push(v);
+    }
+    // Serialize and size-check before creating anything: an
+    // oversize save must leave no temp file behind (repeated
+    // leaks exhausted the temp-name space and DoSed saving).
+    let serialized = serialize_views(&normalized)?;
+    if serialized.len() as u64 > MAX_VIEWS_BYTES {
+        return Err(format!(
+            "saved views serialize to {} bytes, over the {MAX_VIEWS_BYTES} load cap; refusing to replace a loadable file with an unloadable one",
+            serialized.len()
+        ));
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -563,8 +653,8 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
         load_views(path)?;
     }
     #[cfg(unix)]
-    {
-        check_parent(path)?;
+    let parent_id = {
+        let id = check_parent(path)?;
         // An existing target must be ours and not group/world-
         // writable, and never a symlink (load refuses those;
         // save must not launder one into a regular file).
@@ -581,7 +671,8 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
         }
-    }
+        id
+    };
     // Unique create_new temp (never follow a planted symlink at a
     // predictable path), owner-only on Unix, fsync before rename.
     let mut tmp = path.with_extension("txt.tmp");
@@ -606,13 +697,6 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
     }
     let mut file =
         file.ok_or_else(|| format!("cannot create temp file beside {}", path.display()))?;
-    let serialized = serialize_views(&normalized);
-    if serialized.len() as u64 > MAX_VIEWS_BYTES {
-        return Err(format!(
-            "saved views serialize to {} bytes, over the {MAX_VIEWS_BYTES} load cap; refusing to replace a loadable file with an unloadable one",
-            serialized.len()
-        ));
-    }
     use std::io::Write;
     if let Err(e) = file
         .write_all(serialized.as_bytes())
@@ -627,9 +711,16 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
     // have been swapped for a foreign/writable directory while
     // the temp file was being written.
     #[cfg(unix)]
-    if let Err(e) = check_parent(path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    match check_parent(path) {
+        Ok(id) if id == parent_id => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("saved views parent changed during save; refusing".into());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -655,7 +746,7 @@ pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), St
     let view = SavedView::new(&view.name, view.source, view.filter, view.sort)?;
     if let Some(slot) = views
         .iter_mut()
-        .find(|v| v.name.eq_ignore_ascii_case(&view.name))
+        .find(|v| same_view_name(&v.name, &view.name))
     {
         *slot = view;
         return Ok(());
@@ -669,7 +760,7 @@ pub fn upsert_view(views: &mut Vec<SavedView>, view: SavedView) -> Result<(), St
 
 pub fn delete_view(views: &mut Vec<SavedView>, name: &str) -> bool {
     let before = views.len();
-    views.retain(|v| !v.name.eq_ignore_ascii_case(name.trim()));
+    views.retain(|v| !same_view_name(&v.name, name));
     views.len() != before
 }
 
@@ -697,7 +788,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let views = vec![sample()];
-        let (back, skipped) = parse_views(&serialize_views(&views));
+        let (back, skipped) = parse_views(&serialize_views(&views).unwrap());
         assert_eq!(skipped, 0);
         assert_eq!(back, views);
     }
@@ -705,7 +796,7 @@ mod tests {
     #[test]
     fn tolerant_parse_skips_bad_and_dupes() {
         // Unknown key poisons its block (proof150 exact grammar).
-        let text = "[view]\nname=\n[view]\nname=Ok\nlevels=31\n[view]\nname=ok\n[view]\nname=Masked\nlevels=99\n";
+        let text = "[view]\nname=\n[view]\nname=Ok\nlevels=31\nsort=Newest first\n[view]\nname=ok\n[view]\nname=Masked\nlevels=99\n";
         let (views, skipped) = parse_views(text);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].filter.levels.0, 0b1_1111);
@@ -883,7 +974,7 @@ mod proof168_tests {
             ("NEWEST FIRST", false),
             ("oldest", false),
         ] {
-            let (v, _) = parse_views(&format!("[view]\nname=Ok\nsort={val}\n"));
+            let (v, _) = parse_views(&format!("[view]\nname=Ok\nlevels=31\nsort={val}\n"));
             assert_eq!(!v.is_empty(), ok, "{val:?}");
         }
     }
@@ -918,7 +1009,7 @@ mod hardening_tests {
             EventSort::Newest,
         )
         .unwrap();
-        let text = serialize_views(std::slice::from_ref(&v));
+        let text = serialize_views(std::slice::from_ref(&v)).unwrap();
         assert!(
             text.contains("filter_source=file:/var/log/syslog\n"),
             "{text}"
@@ -942,7 +1033,7 @@ mod hardening_tests {
         // hand back a shorter list a later save would clobber with.
         std::fs::write(
             &path,
-            "# Crabby Event Viewer saved views v1\n[view]\nname=Good\nlevels=31\n[view]\nname=Bad\nlevels=99\n",
+            "# Crabby Event Viewer saved views v1\n[view]\nname=Good\nlevels=31\nsort=Newest first\n[view]\nname=Bad\nlevels=99\nsort=Newest first\n",
         )
         .unwrap();
         #[cfg(unix)]

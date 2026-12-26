@@ -57,10 +57,10 @@ fn clean_display(text: &str, max_chars: usize) -> String {
 /// FIFO between the metadata check and the open, and the opened
 /// handle is re-checked to be a regular file.
 fn readable_regular_file(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(md) if md.is_file() => {}
+    let before = match std::fs::metadata(path) {
+        Ok(md) if md.is_file() => md,
         _ => return false,
-    }
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "linux")]
@@ -68,13 +68,32 @@ fn readable_regular_file(path: &Path) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0o4000); // O_NONBLOCK
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0004); // O_NONBLOCK
+        opts.custom_flags(0x0004); // O_NONBLOCK (macOS/BSD)
     }
     match opts.open(path) {
-        Ok(f) => f.metadata().map(|md| md.is_file()).unwrap_or(false),
+        Ok(f) => f
+            .metadata()
+            .map(|md| {
+                if !md.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    // Same file as the pre-open metadata, not a
+                    // regular-file swap during the open.
+                    (md.dev(), md.ino()) == (before.dev(), before.ino())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = &before;
+                    true
+                }
+            })
+            .unwrap_or(false),
         Err(_) => false,
     }
 }
@@ -91,15 +110,13 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     const MAX_FILES: usize = 20;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut scan_capped = false;
+    let mut dirs_capped = dirs.len() > 64;
+    let mut entry_errors = 0usize;
+    let mut non_utf8 = 0usize;
     let mut unreadable_dirs = 0usize;
-    // Bound caller-supplied dirs and collected paths: the
-    // advertised 20-file cap must bound work, not just output.
-    if dirs.len() > 64 {
-        scan_capped = true;
-    }
     for dir in dirs.iter().take(64) {
         if files.len() >= 4096 {
-            scan_capped = true;
+            dirs_capped = true;
             break;
         }
         match std::fs::read_dir(dir) {
@@ -108,14 +125,23 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
             Ok(rd) => {
                 let mut examined = 0usize;
                 for entry in rd {
-                    if examined >= MAX_ENTRIES_PER_DIR {
+                    if examined >= MAX_ENTRIES_PER_DIR || files.len() >= 4096 {
                         scan_capped = true;
                         break;
                     }
                     examined += 1;
-                    let Ok(e) = entry else { continue };
+                    let Ok(e) = entry else {
+                        entry_errors += 1;
+                        continue;
+                    };
                     let path = e.path();
-                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    // Non-UTF-8 names lossy-collide into one
+                    // source id; skip and disclose instead.
+                    let Some(raw_name) = e.file_name().to_str().map(str::to_string) else {
+                        non_utf8 += 1;
+                        continue;
+                    };
+                    let name = raw_name.to_lowercase();
                     if !(name.ends_with(".log") || name.ends_with(".txt")) {
                         continue;
                     }
@@ -134,7 +160,9 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     }
     files.sort();
     files.dedup();
-    if files.is_empty() && (scan_capped || unreadable_dirs > 0) {
+    if files.is_empty()
+        && (scan_capped || dirs_capped || unreadable_dirs > 0 || entry_errors > 0 || non_utf8 > 0)
+    {
         // Honest empty: capped/unreadable scan is not "none found".
         return vec![Source {
             id: "crabby:none".into(),
@@ -143,9 +171,9 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
             detail: "none found".into(),
             available: false,
             note: format!(
-                "log discovery incomplete: {unreadable_dirs} unreadable directorie(s){}",
-                if scan_capped {
-                    ", directory scan capped; some logs may be omitted"
+                "log discovery incomplete: {unreadable_dirs} unreadable directorie(s), {entry_errors} entry error(s), {non_utf8} non-UTF-8 name(s) skipped{}",
+                if scan_capped || dirs_capped {
+                    ", scan capped; some logs may be omitted"
                 } else {
                     ""
                 }
@@ -163,6 +191,17 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
         notes.push(format!(
             "directory scan capped at {MAX_ENTRIES_PER_DIR} entries per directory; some logs may be omitted"
         ));
+    }
+    if dirs_capped {
+        notes.push("directory list capped; some logs may be omitted".into());
+    }
+    if entry_errors > 0 {
+        notes.push(format!(
+            "{entry_errors} directory entry error(s); some logs may be omitted"
+        ));
+    }
+    if non_utf8 > 0 {
+        notes.push(format!("{non_utf8} non-UTF-8 log name(s) skipped"));
     }
     if unreadable_dirs > 0 {
         notes.push(format!(
@@ -248,9 +287,31 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
         let (key, display) = if e.provider.trim().is_empty() {
             ("\u{0}no-provider".to_string(), "(no provider)".to_string())
         } else {
-            let collapsed = e.provider.split_whitespace().collect::<Vec<_>>().join(" ");
-            let cleaned = crate::sanitize_log_text(&collapsed, 256);
-            if e.provider.trim().chars().count() > 256 {
+            // Stream a bounded collapsed identity: collecting/
+            // joining a multi-MiB provider before the 256-char
+            // cap allocated proportionally to the hostile field.
+            let mut cleaned = String::new();
+            let mut pending_space = false;
+            let mut cleaned_len = 0usize;
+            let mut trimmed_chars = 0usize;
+            for c in e.provider.trim().chars() {
+                trimmed_chars = trimmed_chars.saturating_add(1).min(257);
+                if c.is_whitespace() {
+                    pending_space = !cleaned.is_empty();
+                    continue;
+                }
+                if pending_space && cleaned_len < 256 {
+                    cleaned.push(' ');
+                    cleaned_len += 1;
+                }
+                pending_space = false;
+                if cleaned_len < 256 {
+                    cleaned.push(c);
+                    cleaned_len += 1;
+                }
+            }
+            let cleaned = crate::sanitize_log_text(&cleaned, 256);
+            if trimmed_chars > 256 {
                 let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
                 for b in e.provider.trim().bytes() {
                     hash ^= b as u64;
@@ -258,6 +319,10 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
                 }
                 let k = format!("{cleaned}#{hash:016x}");
                 (k.clone(), k)
+            } else if cleaned == "(no provider)" {
+                // Literal name, quoted so it cannot be confused
+                // with the empty-provider row.
+                (cleaned, "\"(no provider)\"".to_string())
             } else {
                 (cleaned.clone(), cleaned)
             }
@@ -368,6 +433,7 @@ pub fn sort_events(events: &mut [&Event], key: EventSort) {
                     .collect::<String>()
                     .to_lowercase(),
                 std::cmp::Reverse(e.sort_key),
+                std::cmp::Reverse(e.id),
             )
         });
         return;
@@ -419,14 +485,14 @@ pub fn summary_line(events: &[Event]) -> String {
         .next()
         .map(|p| {
             format!(
-                " · top provider {} ({})",
+                " · top provider {:?} ({})",
                 clean_display(&p.provider, 256),
                 p.total
             )
         })
         .unwrap_or_default();
     let cap_note = if events.len() > 200_000 {
-        " (provider rollup: newest 200000 considered)"
+        " (provider rollup: last 200000 in input order considered)"
     } else {
         ""
     };

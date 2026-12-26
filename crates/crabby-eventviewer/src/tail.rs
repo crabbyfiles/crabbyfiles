@@ -38,6 +38,13 @@ pub struct TailWatcher {
     /// symlink where the path was a plain file — is a swap and
     /// is refused BEFORE opening, so the target is never read.
     link_identity: Option<(u64, u64)>,
+    /// Last consumed bytes (up to 4 KiB) before `offset`:
+    /// copy-truncate-and-regrow past the offset keeps identity
+    /// and length plausible, but the consumed prefix changes.
+    tail_bytes: Vec<u8>,
+    /// Opened at EOF mid-line: discard through the first
+    /// newline instead of emitting the completion as an event.
+    discard_partial: bool,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +52,12 @@ pub struct TailBatch {
     pub events: Vec<Event>,
     /// True when rotation/truncation was detected this poll.
     pub rotated: bool,
+    /// The followed file was missing this poll.
+    pub missing: bool,
+    /// An oversized unterminated line was flushed in chunks.
+    pub continued: bool,
+    /// Input contained invalid UTF-8 (lossily replaced).
+    pub lossy: bool,
 }
 
 /// Per-poll caps: one poll never emits more than this many
@@ -58,7 +71,7 @@ const MAX_PARTIAL: usize = 64 * 1024;
 /// Open once, nonblocking on Unix (a FIFO swapped in must not
 /// block), and let the caller fstat the fd: stat-then-open let
 /// a swap change the file between check and read.
-fn open_follow(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_follow(path: &Path, nofollow: bool) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -71,7 +84,18 @@ fn open_follow(path: &Path) -> std::io::Result<std::fs::File> {
         let nonblock = 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let nonblock = 0x0004;
-        opts.custom_flags(nonblock);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nofollow_flag = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nofollow_flag = 0x0100;
+        // A path that was a plain file at open is opened
+        // no-follow forever: a swap-to-symlink/swap-back race
+        // cannot make the fd a secret target.
+        opts.custom_flags(if nofollow {
+            nonblock | nofollow_flag
+        } else {
+            nonblock
+        });
     }
     opts.open(path)
 }
@@ -92,6 +116,26 @@ fn link_identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+enum LinkState {
+    Plain,
+    Link(Option<(u64, u64)>),
+    Missing,
+    Error,
+}
+
+fn link_state(path: &Path) -> LinkState {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => LinkState::Link(link_identity(path)),
+        Ok(_) => LinkState::Plain,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LinkState::Missing,
+        Err(_) => LinkState::Error,
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    crate::sanitize_terminal_text(&path.display().to_string(), 512)
+}
+
 fn identity_owner(meta: &std::fs::Metadata) -> (Option<(u64, u64)>, Option<u32>) {
     #[cfg(unix)]
     {
@@ -109,28 +153,69 @@ impl TailWatcher {
     /// Start following at end-of-file (only new lines), or from the
     /// start when `from_start` is set.
     pub fn open(path: &Path, source_id: &str, from_start: bool) -> Result<Self, String> {
-        let link_identity = link_identity(path);
-        let f = open_follow(path).map_err(|e| format!("cannot follow {}: {e}", path.display()))?;
+        if source_id.is_empty()
+            || source_id.len() > 4096
+            || source_id
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof_char(c))
+        {
+            return Err("cannot follow: invalid source id".into());
+        }
+        let (link_id, plain) = match link_state(path) {
+            LinkState::Plain => (None, true),
+            LinkState::Link(id) => (id, false),
+            LinkState::Missing => {
+                return Err(format!("cannot follow {}: not found", display_path(path)))
+            }
+            LinkState::Error => {
+                return Err(format!(
+                    "cannot follow {}: cannot stat path",
+                    display_path(path)
+                ))
+            }
+        };
+        let mut f = open_follow(path, plain)
+            .map_err(|e| format!("cannot follow {}: {e}", display_path(path)))?;
+        if !plain && link_identity(path) != link_id {
+            return Err(format!(
+                "cannot follow {}: path changed during open; refusing",
+                display_path(path)
+            ));
+        }
         let meta = f
             .metadata()
-            .map_err(|e| format!("cannot follow {}: {e}", path.display()))?;
+            .map_err(|e| format!("cannot follow {}: {e}", display_path(path)))?;
         if !meta.is_file() {
             return Err(format!(
                 "cannot follow {}: not a regular file",
-                path.display()
+                display_path(path)
             ));
         }
         let (identity, owner) = identity_owner(&meta);
+        let offset = if from_start { 0 } else { meta.len() };
+        // Fingerprint the consumed prefix and note a mid-line
+        // EOF so its completion is not emitted standalone.
+        let mut tail_bytes = Vec::new();
+        let mut discard_partial = false;
+        if offset > 0 {
+            let start = offset.saturating_sub(4096);
+            if f.seek(SeekFrom::Start(start)).is_ok() {
+                let _ = f.by_ref().take(offset - start).read_to_end(&mut tail_bytes);
+            }
+            discard_partial = tail_bytes.last().is_some_and(|b| *b != b'\n');
+        }
         Ok(TailWatcher {
             path: path.to_path_buf(),
             source_id: source_id.to_string(),
-            offset: if from_start { 0 } else { meta.len() },
+            offset,
             identity,
             owner,
             partial: Vec::new(),
             missing: false,
             next_id: 1,
-            link_identity,
+            link_identity: link_id,
+            tail_bytes,
+            discard_partial,
         })
     }
 
@@ -148,51 +233,90 @@ impl TailWatcher {
         // Symlink-swap check BEFORE open: checking after open
         // let a swap-to-symlink / swap-back race read the
         // target while the post-open lstat saw a regular file.
-        let link_now = link_identity(&self.path);
-        if link_now.is_some() && link_now != self.link_identity {
-            return Err(format!(
-                "cannot follow {}: rotated to a symlink; refusing",
-                self.path.display()
-            ));
+        let plain = self.link_identity.is_none();
+        match link_state(&self.path) {
+            LinkState::Plain if plain => {}
+            LinkState::Link(id) if !plain && id == self.link_identity => {}
+            LinkState::Missing => {
+                self.partial.clear();
+                self.offset = 0;
+                self.tail_bytes.clear();
+                self.discard_partial = false;
+                self.missing = true;
+                return Ok(TailBatch {
+                    missing: true,
+                    ..Default::default()
+                });
+            }
+            _ => {
+                return Err(format!(
+                    "cannot follow {}: rotated to a symlink or unreadable path; refusing",
+                    display_path(&self.path)
+                ));
+            }
         }
-        let mut f = match open_follow(&self.path) {
+        let mut f = match open_follow(&self.path, plain) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.partial.clear();
                 self.offset = 0;
+                self.tail_bytes.clear();
+                self.discard_partial = false;
                 self.missing = true;
-                return Ok(TailBatch::default());
+                return Ok(TailBatch {
+                    missing: true,
+                    ..Default::default()
+                });
             }
-            Err(e) => return Err(format!("cannot open {}: {e}", self.path.display())),
+            Err(e) => return Err(format!("cannot open {}: {e}", display_path(&self.path))),
         };
-        if link_identity(&self.path) != link_now {
+        if !plain && link_identity(&self.path) != self.link_identity {
             return Err(format!(
                 "cannot follow {}: path changed during open; refusing",
-                self.path.display()
+                display_path(&self.path)
             ));
         }
         let meta = f
             .metadata()
-            .map_err(|e| format!("cannot stat {}: {e}", self.path.display()))?;
+            .map_err(|e| format!("cannot stat {}: {e}", display_path(&self.path)))?;
         if !meta.is_file() {
             return Err(format!(
                 "cannot follow {}: not a regular file",
-                self.path.display()
+                display_path(&self.path)
             ));
         }
         let (identity, owner) = identity_owner(&meta);
         if self.owner.is_some() && owner != self.owner {
             return Err(format!(
                 "cannot follow {}: owner changed; refusing",
-                self.path.display()
+                display_path(&self.path)
             ));
         }
         // Work on locals; commit to self only at the end.
         let mut offset = self.offset;
         let mut partial = self.partial.clone();
+        let mut tail_bytes = self.tail_bytes.clone();
+        let mut discard_partial = self.discard_partial;
         let mut rotated = false;
         let identity_changed = self.identity.is_some() && identity != self.identity;
-        if self.missing || identity_changed || meta.len() < offset {
+        // Copy-truncate/regrow: same identity, plausible length,
+        // but the consumed prefix no longer matches.
+        let prefix_changed = !self.missing
+            && !identity_changed
+            && offset > 0
+            && meta.len() >= offset
+            && !tail_bytes.is_empty()
+            && {
+                let start = offset - tail_bytes.len() as u64;
+                let mut window = Vec::new();
+                f.seek(SeekFrom::Start(start)).is_err()
+                    || f.by_ref()
+                        .take(tail_bytes.len() as u64)
+                        .read_to_end(&mut window)
+                        .is_err()
+                    || window != tail_bytes
+            };
+        if self.missing || identity_changed || meta.len() < offset || prefix_changed {
             // Rotation/truncation/reappearance: before following
             // the new file, refuse a symlink swap or an owner
             // change. (The initial open may legitimately follow
@@ -210,38 +334,43 @@ impl TailWatcher {
                 {
                     return Err(format!(
                         "cannot follow {}: rotated to a symlink; refusing",
-                        self.path.display()
+                        display_path(&self.path)
                     ));
                 }
                 if self.owner.is_some() && owner != self.owner {
                     return Err(format!(
                         "cannot follow {}: rotated to a file owned by another user; refusing",
-                        self.path.display()
+                        display_path(&self.path)
                     ));
                 }
             }
             offset = 0;
             partial.clear();
+            tail_bytes.clear();
+            discard_partial = false;
             rotated = true;
         }
         if meta.len() == offset {
             self.offset = offset;
             self.partial = partial;
+            self.tail_bytes = tail_bytes;
+            self.discard_partial = discard_partial;
             self.identity = identity;
             self.owner = owner;
             self.missing = false;
             return Ok(TailBatch {
                 events: Vec::new(),
                 rotated,
+                ..Default::default()
             });
         }
         f.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("cannot seek {}: {e}", self.path.display()))?;
+            .map_err(|e| format!("cannot seek {}: {e}", display_path(&self.path)))?;
         let mut buf = Vec::new();
         f.by_ref()
             .take(MAX_POLL_BYTES)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
+            .map_err(|e| format!("cannot read {}: {e}", display_path(&self.path)))?;
         // The file must not have been truncated under the read:
         // bytes past the new EOF were not stable input. Refuse
         // without committing; the next poll sees the rotation.
@@ -250,8 +379,57 @@ impl TailWatcher {
             if after_identity != identity || after.len() < offset + buf.len() as u64 {
                 return Err(format!(
                     "cannot follow {}: file changed during read",
-                    self.path.display()
+                    display_path(&self.path)
                 ));
+            }
+        }
+        if discard_partial {
+            // Drop through the first newline: the completion of
+            // a line that began before we started following is
+            // not a standalone event.
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    let consumed = buf[..=i].to_vec();
+                    tail_bytes.extend_from_slice(&consumed);
+                    if tail_bytes.len() > 4096 {
+                        tail_bytes.drain(..tail_bytes.len() - 4096);
+                    }
+                    buf.drain(..=i);
+                    offset += consumed.len() as u64;
+                    discard_partial = false;
+                    if buf.is_empty() {
+                        self.offset = offset;
+                        self.partial = partial;
+                        self.tail_bytes = tail_bytes;
+                        self.discard_partial = false;
+                        self.identity = identity;
+                        self.owner = owner;
+                        self.missing = false;
+                        return Ok(TailBatch {
+                            events: Vec::new(),
+                            rotated,
+                            ..Default::default()
+                        });
+                    }
+                }
+                None => {
+                    tail_bytes.extend_from_slice(&buf);
+                    if tail_bytes.len() > 4096 {
+                        tail_bytes.drain(..tail_bytes.len() - 4096);
+                    }
+                    self.offset = offset + buf.len() as u64;
+                    self.partial = partial;
+                    self.tail_bytes = tail_bytes;
+                    self.discard_partial = true;
+                    self.identity = identity;
+                    self.owner = owner;
+                    self.missing = false;
+                    return Ok(TailBatch {
+                        events: Vec::new(),
+                        rotated,
+                        ..Default::default()
+                    });
+                }
             }
         }
         // Logical stream position of data[0]: the held partial
@@ -275,6 +453,7 @@ impl TailWatcher {
             }
         }
         let capped = complete_end < data.len() && data[complete_end..].iter().any(|b| *b == b'\n');
+        let data_snapshot = data.clone();
         let (complete_bytes, mut rest) = if lines == MAX_POLL_LINES && capped {
             (data[..complete_end].to_vec(), Vec::new())
         } else {
@@ -284,6 +463,8 @@ impl TailWatcher {
             }
         };
         let complete_len = complete_bytes.len();
+        let lossy =
+            std::str::from_utf8(&complete_bytes).is_err() || std::str::from_utf8(&rest).is_err();
         let mut complete = String::from_utf8_lossy(&complete_bytes).into_owned();
         // A never-terminated line must not grow without bound
         // across polls: flush MAX_PARTIAL-sized chunks as events
@@ -293,6 +474,7 @@ impl TailWatcher {
         // amount and the next poll re-reads it as continuation.
         let mut budget = MAX_POLL_LINES.saturating_sub(lines.min(MAX_POLL_LINES));
         let mut flushed = 0usize;
+        let mut continued = false;
         while rest.len() > MAX_PARTIAL && budget > 0 {
             let mut cut = MAX_PARTIAL;
             while cut > 0 && (rest[cut] & 0xc0) == 0x80 {
@@ -305,7 +487,8 @@ impl TailWatcher {
                 cut = MAX_PARTIAL;
             }
             complete.push_str(&String::from_utf8_lossy(&rest[..cut]));
-            complete.push('\n');
+            complete.push_str(" \u{2026}[continued]\n");
+            continued = true;
             flushed += cut;
             budget -= 1;
             rest = rest[cut..].to_vec();
@@ -314,19 +497,39 @@ impl TailWatcher {
         let new_partial = rest[..held].to_vec();
         let new_offset = base + (complete_len + flushed + held) as u64;
         let mut events = parse_log_text(&complete, &self.source_id);
+        if self.next_id.checked_add(events.len() as u64).is_none() {
+            return Err(format!(
+                "cannot follow {}: event id space exhausted; refusing duplicate ids",
+                display_path(&self.path)
+            ));
+        }
         let mut next_id = self.next_id;
         for e in &mut events {
             e.id = next_id;
             next_id = next_id.saturating_add(1);
         }
+        // Fingerprint the consumed stream tail.
+        let consumed = &data_snapshot[..(new_offset - base) as usize];
+        tail_bytes.extend_from_slice(consumed);
+        if tail_bytes.len() > 4096 {
+            tail_bytes.drain(..tail_bytes.len() - 4096);
+        }
         // Commit only now that the poll has fully succeeded.
         self.offset = new_offset;
         self.partial = new_partial;
+        self.tail_bytes = tail_bytes;
+        self.discard_partial = discard_partial;
         self.identity = identity;
         self.owner = owner;
         self.missing = false;
         self.next_id = next_id;
-        Ok(TailBatch { events, rotated })
+        Ok(TailBatch {
+            events,
+            rotated,
+            missing: false,
+            continued,
+            lossy,
+        })
     }
 }
 
