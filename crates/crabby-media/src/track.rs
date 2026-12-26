@@ -73487,4 +73487,211 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "GrayResponse InterColorProfile placement");
     }
+
+    #[test]
+    fn proof361_png_exif_thresholding_intercolor_profile() {
+        // Thresholding 2 (ordered dither/halftone)
+        // and 3 (randomized) state conversion to a
+        // bilevel image, and CellWidth/CellLength
+        // state that conversion's dithering/
+        // halftoning matrix, as the photometric and
+        // depth gate already states: a bilevel
+        // image's samples are grayscale, so
+        // InterColorProfile in the same IFD, whose
+        // data colour space states its samples'
+        // colour model, states GRAY, never RGB or
+        // CMYK. Thresholding 1 states no conversion
+        // (it is also the default), so it states no
+        // profile space here; either side alone,
+        // and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let thresholding = |value: u16| (0x0107, 3, value.to_le_bytes().to_vec());
+        let cell = vec![
+            (0x0108, 3, 8u16.to_le_bytes().to_vec()),
+            (0x0109, 3, 8u16.to_le_bytes().to_vec()),
+        ];
+        let pair = |entries: &[(u16, u16, Vec<u8>)], profile: &[u8]| {
+            let mut stated = entries.to_vec();
+            stated.push(proof355_prof(profile));
+            proof355_case(0, &stated, &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(&[thresholding(2)], &gray),
+                true,
+                "pin: Thresholding 2 GRAY profile",
+            ),
+            (
+                pair(&[thresholding(3)], &gray),
+                true,
+                "pin: Thresholding 3 GRAY profile",
+            ),
+            (pair(&cell, &gray), true, "pin: cell matrix GRAY profile"),
+            (
+                pair(&[thresholding(2), cell[0].clone(), cell[1].clone()], &gray),
+                true,
+                "pin: Thresholding 2 and cell matrix GRAY profile",
+            ),
+            (
+                pair(&[thresholding(1)], &rgb),
+                true,
+                "pin: Thresholding 1 RGB profile",
+            ),
+            (
+                pair(&[thresholding(1)], &gray),
+                true,
+                "pin: Thresholding 1 GRAY profile",
+            ),
+            (
+                pair(&[thresholding(1)], &cmyk),
+                true,
+                "pin: Thresholding 1 CMYK profile",
+            ),
+            (
+                proof355_case(0, &[thresholding(2)], &[]),
+                true,
+                "pin: Thresholding 2 alone",
+            ),
+            (
+                proof355_case(0, &[thresholding(3)], &[]),
+                true,
+                "pin: Thresholding 3 alone",
+            ),
+            (proof355_case(0, &cell, &[]), true, "pin: cell matrix alone"),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no thresholding",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no thresholding",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no thresholding",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (
+                pair(&[thresholding(2)], &rgb),
+                false,
+                "Thresholding 2 RGB profile",
+            ),
+            (
+                pair(&[thresholding(2)], &cmyk),
+                false,
+                "Thresholding 2 CMYK profile",
+            ),
+            (
+                pair(&[thresholding(3)], &rgb),
+                false,
+                "Thresholding 3 RGB profile",
+            ),
+            (
+                pair(&[thresholding(3)], &cmyk),
+                false,
+                "Thresholding 3 CMYK profile",
+            ),
+            (pair(&cell, &rgb), false, "cell matrix RGB profile"),
+            (pair(&cell, &cmyk), false, "cell matrix CMYK profile"),
+        ];
+        proof351_run(&cases, "Thresholding InterColorProfile");
+    }
+
+    #[test]
+    fn proof361_png_exif_thresholding_intercolor_profile_placement() {
+        // The thresholding/cell tags and
+        // InterColorProfile state one image's
+        // bilevel conversion and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while a thresholding tag in one IFD
+        // beside a profile in another states that
+        // other image's model and states as
+        // before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let thresholding = |value: u16| (0x0107, 3, value.to_le_bytes().to_vec());
+        let cell = vec![
+            (0x0108, 3, 8u16.to_le_bytes().to_vec()),
+            (0x0109, 3, 8u16.to_le_bytes().to_vec()),
+        ];
+        let pair = |place: u8, entries: &[(u16, u16, Vec<u8>)], profile: &[u8]| {
+            let mut stated = entries.to_vec();
+            stated.push(proof355_prof(profile));
+            proof355_case(place, &[], &stated)
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[thresholding(2), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 Thresholding 2 GRAY profile",
+            ),
+            (
+                pair(1, &[thresholding(3)], &gray),
+                true,
+                "pin: IFD1 Thresholding 3 GRAY profile",
+            ),
+            (
+                pair(3, &cell, &gray),
+                true,
+                "pin: SubIFD cell matrix GRAY profile",
+            ),
+            (
+                pair(1, &[thresholding(1)], &rgb),
+                true,
+                "pin: IFD1 Thresholding 1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[thresholding(2)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 Thresholding 2 beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[thresholding(2)]),
+                true,
+                "pin: IFD1 Thresholding 2 beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &cell, &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 cell matrix beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[thresholding(2), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, &[thresholding(2)], &rgb),
+                false,
+                "IFD1 Thresholding 2 RGB profile",
+            ),
+            (
+                pair(1, &cell, &cmyk),
+                false,
+                "IFD1 cell matrix CMYK profile",
+            ),
+            (
+                pair(3, &[thresholding(3)], &cmyk),
+                false,
+                "SubIFD Thresholding 3 CMYK profile",
+            ),
+            (
+                pair(3, &cell, &rgb),
+                false,
+                "SubIFD cell matrix RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "Thresholding InterColorProfile placement");
+    }
 }
