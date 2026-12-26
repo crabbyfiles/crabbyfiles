@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
+    app_palette, app_palette_with_accent, border_alpha, ink_alpha, load_shared_accent, scrim_alpha,
+    shadow_alpha, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
-use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -764,13 +764,7 @@ fn list_row(content: Rect, i: usize, top: f32, row_h: f32) -> Rect {
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     let pal = app_palette(app.theme.kind);
     if app.theme.is_glass() {
-        p.shadow(
-            r,
-            radius,
-            elevation::CARD.offset(),
-            elevation::CARD.blur,
-            pal.shadow,
-        );
+        p.shadow(r, radius, Point::new(0.0, 6.0), 18.0, pal.shadow);
         p.glass_panel(r, radius, pal.card, 6.0);
     } else {
         p.rounded_rect(r, radius, pal.card);
@@ -798,7 +792,12 @@ fn chip(
             wash_alpha::TINT
         }),
     );
-    p.border(r, radius_token(11.0), 1.0, color.with_alpha(140));
+    p.border(
+        r,
+        radius_token(11.0),
+        1.0,
+        color.with_alpha(border_alpha::MEDIUM),
+    );
     text.draw_center(p, label, r.center().x, cy + 4.0, 11.5, color);
     r.x()
 }
@@ -1065,7 +1064,7 @@ fn draw_clipped(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     draw_sidebar(app, text, &mut p, &l);
 
@@ -1108,7 +1107,12 @@ fn draw_clipped(
                 radius_token(11.0),
                 warn(app).with_alpha(wash_alpha::BADGE),
             );
-            p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
+            p.border(
+                badge,
+                radius_token(11.0),
+                1.0,
+                warn(app).with_alpha(border_alpha::BADGE),
+            );
             text.draw_center(
                 &mut p,
                 "SAMPLE DATA",
@@ -1346,7 +1350,7 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     for (i, section) in Section::ALL.iter().enumerate() {
         let r = l.nav[i];
@@ -2084,7 +2088,12 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             wash_alpha::CHIP
         }),
     );
-    p.border(banner, t.radius_lg, 1.0, t.danger.with_alpha(150));
+    p.border(
+        banner,
+        t.radius_lg,
+        1.0,
+        t.danger.with_alpha(border_alpha::CHIP),
+    );
     draw_icon(
         p,
         Section::Reset,
@@ -2576,8 +2585,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.shadow(
         r,
         radius_token(16.0),
-        elevation::DIALOG.offset(),
-        elevation::DIALOG.blur,
+        Point::new(0.0, 10.0),
+        28.0,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG_STRONG),
     );
     // Opaque dialog surface in every theme (Glass included).
@@ -4714,6 +4723,14 @@ mod recovery_ui_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::BADGE, 180);
+        assert_eq!(border_alpha::CHIP, 150);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -4734,25 +4751,5 @@ mod recovery_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::CARD, 6.0, 18.0),
-            (elevation::DIALOG, 10.0, 28.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
