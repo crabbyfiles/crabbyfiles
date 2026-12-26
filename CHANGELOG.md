@@ -6,6 +6,155 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Nearby UI overhaul 2026-12-26: unified Crabby design
+
+- Share-nearby dialog + incoming-transfer prompt: floating navy
+  command pill header (small crab mark, status chip), warm cream
+  Light / navy Dark / sea Glass surfaces, device avatar rows with
+  teal selection wash + coral edge, receiver pill with state dot,
+  QR card with finder-pattern off state, pill Send/Accept with AA
+  user-accent derivation, radar-ring searching empty state,
+  sender/file cards on the incoming prompt. Colours resolve
+  through the shared `app_palette` single owner (no per-dialog
+  copy); high contrast wins verbatim. Geometry/hit-testing
+  unchanged. Perf: design tokens cached per (theme, accent,
+  contrast); identity fingerprint computed once per frame.
+  Seeded `nearby` / `nearby-empty` headless render scenes.
+  Headless screenshot proof only; real Windows/macOS retest owed.
+
+### Chief cycle 2026-12-26 02:41 EST: sort-header predicate, backup resume shape
+
+- Files: one `sort_headers_visible()` predicate (single-pane
+  local List only) gates column-header draw, mouse
+  sort/columns-menu, Tab stops, the a11y tree, focus rect,
+  keyboard activation, and AT `sort:` resolution. Stale Sort
+  focus after switching view/dual/archive/network no longer
+  rings or sorts invisibly, and sort buttons are no longer
+  announced over archive/network headers. Same stale class:
+  AT `place:` resolution while the sidebar is collapsed, and
+  disabled nav activation/resolution.
+- Backup: resume adoption now requires the exact crashed-run
+  partial shape (checkpoint + real `files/` dir only),
+  rebuilds `files/` from the fresh scan on adoption so stale
+  or foreign content cannot ride the rename into a landed
+  snapshot, and refuses hardlinked checkpoints on Unix
+  (Windows link-count check remains a documented residual).
+- Calendar sub-daily COUNT credit: see the entry below.
+  Headless/offline proof only; real Windows/macOS retest
+  still owed generally.
+
+### Calendar: old sub-daily limiting COUNT series reach current windows
+
+- Sub-daily recurrence with weekday/time-of-day limiting
+  (`BYDAY`/`BYHOUR`, plus `BYMINUTE`/`BYSECOND` where they
+  limit) and `COUNT` now credits skipped periods by weekly
+  cycle instead of walking them, so a very old series (e.g.
+  `FREQ=SECONDLY;BYHOUR=9` from 2020) no longer truncates
+  before a current window. Residual documented bound:
+  sub-daily with `BYMONTH`/`BYMONTHDAY` limiting, and
+  variable-shape date frequencies, may still truncate like
+  the existing caps.
+
+### Shell desktop UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy taskbar pill, navy Start/panels/widgets/toast
+  in every theme, coral AA active pill, teal selection wash,
+  rounded cards. Colours resolve through the shared
+  `app_palette` single owner (no per-app copy); accessibility
+  contrast/reduced-transparency overrides still win.
+  Geometry/hit-testing unchanged. Perf: design cached per
+  (theme, accent). Bounded `CRABBY_SHELL_RENDER_SIZE` QA.
+  Headless screenshot proof only; real Windows/macOS retest
+  owed.
+### Settings UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, coral theme
+  segmented pill), warm cream Light canvas (navy Dark, sea
+  Glass), AA coral ON toggle tiles and slider fills, rounded
+  cards, status pill, whole frame clipped to the window
+  radius. Colours resolve through the shared `app_palette`
+  single owner and the `app_pal` bridge (no per-app copy);
+  accessibility high-contrast/reduced-transparency palettes
+  still win verbatim. Geometry/hit-testing unchanged. Perf:
+  design + bridged palette cached per theme kind, re-resolved
+  only on theme change. Bounded `CRABBY_SETTINGS_RENDER_SIZE`
+  QA. Headless screenshot proof only; real Windows/macOS
+  retest owed.
+
+### Store UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, pill search),
+  navy sidebar card with coral active nav/category pills,
+  warm cream Light canvas (navy Dark, sea Glass), navy hero
+  card, rounded app/list/detail cards with shadows and teal
+  hover border, status pill, whole frame clipped to the
+  window radius. Colours resolve through the shared
+  `app_palette` single owner and the `app_pal` bridge (no
+  per-app copy); accessibility high-contrast/reduced-
+  transparency palettes still win verbatim. Geometry/
+  hit-testing unchanged. Perf: design + bridged palette
+  resolve once per frame (was rebuilt per button/row/dialog).
+  Bounded `CRABBY_STORE_RENDER_SIZE` QA. Headless screenshot
+  proof only; real Windows/macOS retest owed.
+
+### Tasks UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, coral theme
+  segmented pill, pill Refresh), warm cream Light canvas
+  (navy Dark, sea Glass), rounded stat/table cards with
+  shadows, coral active tab/action pills, teal selected-row
+  wash with coral edge, pill search/buttons, status pill,
+  whole frame clipped to the window radius. Colours resolve
+  through the shared `app_palette` single owner (no per-app
+  copy); accessibility high-contrast/reduced-transparency
+  palettes still win verbatim. Geometry/hit-testing
+  unchanged. Perf: palette/design resolve once per frame
+  (was rebuilt per button/row), text fitting is incremental
+  instead of quadratic, descendant count computed once.
+  Bounded `CRABBY_TM_RENDER_SIZE` QA. Headless screenshot
+  proof only; real Windows/macOS retest owed.
+
+### Calendar UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, pill search,
+  coral theme/view segmented pills), navy sidebar card,
+  warm cream Light canvas (navy Dark, sea Glass), rounded
+  main card and event chips, whole frame clipped to the
+  window radius. Colours resolve through the shared
+  `app_palette` single owner (no per-app copy);
+  accessibility high-contrast/reduced-transparency palettes
+  still win verbatim. Geometry/hit-testing unchanged.
+  Bounded `CRABBY_CAL_RENDER_SIZE` QA. Headless screenshot
+  proof only; real Windows/macOS retest owed.
+
+### Notes UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill, navy sidebar card with coral
+  active pill, warm cream Light canvas (navy Dark, sea
+  Glass), rounded note/editor cards with teal selected ring,
+  pill search/actions/chips, status pill, small crab mark,
+  whole frame clipped to the window radius. Colours resolve
+  through the shared `app_palette` single owner (no per-app
+  copy); accessibility high-contrast/reduced-transparency
+  palettes still win verbatim. Geometry/hit-testing
+  unchanged. Search hits now resolve once per frame instead
+  of a full index search per card. Bounded
+  `CRABBY_NOTES_RENDER_SIZE` QA. Headless screenshot proof
+  only; real Windows/macOS retest owed.
+
+### Office UI overhaul 2026-12-26: special Office UI library
+
+- New `office_ui` library layer for Writer/Sheets/Slides:
+  design tokens from the shared `app_palette` (no per-app
+  copy), ribbon layout planner (full → scaled → compact →
+  named overflow chips instead of buttons silently falling
+  off the panel), gallery/status/sheet-tab/ruler planners,
+  and per-region damage declarations. Floating ribbon card
+  with navy command band, coral active pills, white active
+  ribbon tab, group cards, teal hover/selection accents.
+  Bounded `CRABBY_OFFICE_RENDER_SIZE` QA. Headless
+  screenshot proof only; real Windows/macOS retest owed.
+
 ### Mail UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill, navy sidebar card with coral
@@ -16,6 +165,27 @@ version (currently 0.2.0, pre-release).
   cached per theme; active pill is AA for any accent.
   Geometry/hit-testing unchanged. Headless screenshot proof
   only; real Windows/macOS retest owed.
+### Chief cycle 2026-12-26 01:41 EST: recurrence floor, pill/hit-test, Office hardening
+
+- Calendar: occurrences_between now threads a range floor into
+  series expansion (skip-ahead period index + exact COUNT credit),
+  so old dense series no longer burn the caps pre-window and
+  vanish from current views. generated_starts_until keeps
+  DTSTART-anchored semantics. Residual documented bound:
+  sub-daily + limiting BYxxx + COUNT + very old may still
+  truncate like the existing caps.
+- Files: dual-pane no longer exposes the invisible Hidden pill
+  to draw/hit-test/focus/a11y (one hidden_toggle_visible
+  predicate, also fixes archive/network Close/Disconnect
+  mismatch); sort/column interactions no longer live under
+  pane headers. Top-button labels are measured and fall back
+  to icon-only instead of spilling over neighbours (all locales).
+- Office: Sheet.merges privatized (accessor added, no external
+  callers); sanitize_merges first-wins at XLSX/ODS/own-format
+  boundaries; add_merge grid-bounds ranges; unmerge_at clears
+  every covering range; sort_rows and pivot_from_sheet refuse
+  oversized sparse rectangles before materializing (4M-cell /
+  row/col/cell caps), leaving sheet and undo unchanged.
 
 ### Chief cycle 2026-12-26 01:11 EST: focus, panic, and bounds fixes
 

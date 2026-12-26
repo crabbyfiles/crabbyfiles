@@ -2945,6 +2945,34 @@ impl App {
         sidebar_x(self.win_w)
     }
 
+    /// Whether the header Hidden-files pill is actually on
+    /// screen: single-pane local listing only. Dual pane
+    /// headers paint opaque over the pill's band, and in
+    /// archive/network listings the pill is Close/Disconnect
+    /// instead. Draw, hit-test, keyboard focus, and the a11y
+    /// tree all gate on this one predicate so an invisible
+    /// pill can never be clicked, tabbed to, or announced.
+    /// Hidden files stay reachable in every mode via Ctrl+H,
+    /// the command palette, and the menu (`toggle-hidden`).
+    pub(crate) fn hidden_toggle_visible(&self) -> bool {
+        !self.dual && self.archive.session.is_none() && !self.network_listing_active()
+    }
+
+    /// Whether the details column headers (sort zones) are
+    /// actually on screen: single-pane local List only. Dual
+    /// pane headers own the header band, archive/network
+    /// listings replace it with their own label +
+    /// Close/Disconnect pill, and Grid/Columns/Gallery draw a
+    /// view hint instead. Draw, mouse sort/columns-menu,
+    /// keyboard focus, and the a11y tree all gate on this one
+    /// predicate so stale Sort focus (view/dual/archive/network
+    /// switched under it) can never ring, sort, or be
+    /// announced invisibly. Sorting stays reachable in every
+    /// mode via the menu / command palette.
+    pub(crate) fn sort_headers_visible(&self) -> bool {
+        self.view == ViewMode::List && self.hidden_toggle_visible()
+    }
+
     /// Paint one frame through `p` — CPU rasterizer or scene
     /// recorder; draw code is identical either way.
     fn draw(&self, painter: &mut Painter, w: f32, h: f32, text: &TextRenderer) {
@@ -3357,7 +3385,7 @@ impl App {
                 13.0,
                 t.text_muted,
             );
-        } else if self.view == ViewMode::List {
+        } else if self.sort_headers_visible() {
             // Details columns from the shared core geometry:
             // labels, separators, sort zones, and row cells all
             // read the same spans. Right-click chooses columns;
@@ -3454,7 +3482,13 @@ impl App {
             text.draw(p, &label, lx, header_y + 25.0, 13.0, t.text_muted);
         }
         // Hidden-files toggle at header right (view switcher is in the
-        // top bar: List / Grid / Columns / Gallery).
+        // top bar: List / Grid / Columns / Gallery). In dual pane
+        // the pane headers own this band, so the pill is not drawn
+        // at all; archive/network keep their Close/Disconnect pill
+        // even with dual on (their listing replaces the panes).
+        let header_pill_visible = self.hidden_toggle_visible()
+            || self.archive.session.is_some()
+            || self.network_listing_active();
         let hidden_btn = if self.network_listing_active() || self.archive.session.is_some() {
             Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0)
         } else {
@@ -3467,7 +3501,10 @@ impl App {
         } else {
             (i18n::t("header.hidden"), self.show_hidden)
         };
-        for (r, label, on) in [(hidden_btn, hdr_label, hdr_on)] {
+        for (r, label, on) in [(hidden_btn, hdr_label, hdr_on)]
+            .into_iter()
+            .filter(|_| header_pill_visible)
+        {
             p.rounded_rect(
                 r,
                 13.0,
@@ -3478,7 +3515,7 @@ impl App {
                 },
             );
             let tw = text.width(&label, 12.0);
-            if self.archive.session.is_none() && !self.network_listing_active() {
+            if self.hidden_toggle_visible() {
                 icons::glyph(
                     &mut p,
                     Rect::new(r.left() + 7.0, r.center().y - 7.0, 14.0, 14.0),
@@ -4963,15 +5000,19 @@ impl App {
         if y < content_top() {
             let right = self.content_right(w);
             let list_x = self.content_left(w);
-            let local_list = self.view == ViewMode::List
-                && self.archive.session.is_none()
-                && self.network.session.is_none();
+            // Dual pane headers cover this band: no sort,
+            // column drag, or columns menu underneath them
+            // (focus/a11y already exclude dual sort stops).
+            let local_list = self.sort_headers_visible();
             if button == MouseButton::Right && local_list && x >= list_x && x < right {
                 self.open_columns_menu(x, y, w, h, text);
                 return;
             }
             if button == MouseButton::Left {
-                let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some()
+                // Same rect/label decision as draw: a network
+                // job snapshot still shows Disconnect, so it
+                // must hit-test as Disconnect, not as Hidden.
+                let hidden_btn = if self.network_listing_active() || self.archive.session.is_some()
                 {
                     Rect::new(right - 116.0, TABS_H + TOOLBAR_H + 6.0, 104.0, 26.0)
                 } else {
@@ -4981,11 +5022,11 @@ impl App {
                     self.archive_close();
                     return;
                 }
-                if hidden_btn.contains(p) && self.network.session.is_some() {
+                if hidden_btn.contains(p) && self.network_listing_active() {
                     self.network_disconnect();
                     return;
                 }
-                if hidden_btn.contains(p) {
+                if hidden_btn.contains(p) && self.hidden_toggle_visible() {
                     self.kb_focus = Some(FocusTarget::ToggleHidden);
                     self.toggle_show_hidden();
                     return;
@@ -7284,6 +7325,67 @@ mod perf_tests {
     }
 
     #[test]
+    fn top_button_labels_never_spill_over_neighbours() {
+        // Glyph+label (label+22) used to be centered unclipped
+        // in any rect >=54px: "Columns" (~52px at 12.5px) and
+        // "Gallery" (~41px) spilled over neighbours while the
+        // cluster scaled down at 700-~800px, and long locale
+        // labels (94px here) spilled at every width. A shown
+        // label must now fit its real rect with 2px per side.
+        for rtl in [false, true] {
+            for w in (320..=1920).step_by(20).map(|w| w as f32) {
+                for (id, r) in App::top_buttons_for(w, rtl) {
+                    for label_w in [52.0, 41.0, 94.0] {
+                        if crate::features::top_button_shows_label(r.width(), label_w) {
+                            assert!(
+                                r.width() >= 54.0,
+                                "label on compact {id} rtl={rtl} w={w}: {r:?}"
+                            );
+                            assert!(
+                                label_w + 22.0 <= r.width() - 4.0,
+                                "label {label_w} spills {id} rtl={rtl} w={w}: {r:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let rect_at = |w: f32, id: &str| {
+            App::top_buttons_for(w, false)
+                .into_iter()
+                .find(|(bid, _)| *bid == id)
+                .map(|(_, r)| r)
+                .unwrap()
+        };
+        // Columns icon-only while scaled down, labeled once
+        // the cluster reaches full size at 834px.
+        assert!(!crate::features::top_button_shows_label(
+            rect_at(700.0, "view-columns").width(),
+            52.0
+        ));
+        assert!(crate::features::top_button_shows_label(
+            rect_at(834.0, "view-columns").width(),
+            52.0
+        ));
+        assert!(crate::features::top_button_shows_label(
+            rect_at(834.0, "view-gallery").width(),
+            41.0
+        ));
+        // A long locale label is icon-only even at full width,
+        // on every button.
+        assert!(!crate::features::top_button_shows_label(
+            rect_at(1180.0, "view-columns").width(),
+            94.0
+        ));
+        assert!(App::top_buttons_for(1180.0, false)
+            .iter()
+            .all(|(_, r)| !crate::features::top_button_shows_label(r.width(), 94.0)));
+        // Compact rule still applies to short labels.
+        assert!(!crate::features::top_button_shows_label(53.9, 10.0));
+        assert!(crate::features::top_button_shows_label(54.0, 28.0));
+    }
+
+    #[test]
     fn sidebar_collapses_below_threshold() {
         // #1333: the fixed 232px sidebar covered most of the
         // listing at narrow widths. Below the threshold it is
@@ -7391,5 +7493,120 @@ mod perf_tests {
         assert_eq!(window.paste_requests, 3);
         app.paste_clipboard_text("pasted");
         assert_eq!(app.search.text(), "pasted");
+    }
+
+    #[test]
+    fn hidden_pill_click_only_in_single_pane() {
+        // Dual pane headers paint over the Hidden pill's band,
+        // but the pill used to stay clickable underneath (and
+        // sort/columns-menu live under the pane headers). In
+        // dual, clicks there must do nothing; single-pane
+        // clicks keep working exactly as before.
+        let mut app = App::new();
+        app.wizard = None;
+        app.view = ViewMode::List;
+        app.preview_open = false;
+        app.show_hidden = false;
+        app.dual = true;
+        let mut window = ClipboardWindow {
+            clipboard: String::new(),
+            paste_requests: 0,
+        };
+        // No font needed: header hit-testing never measures.
+        let text = TextRenderer {
+            font: None,
+            mono: None,
+            cache: RefCell::new(HashMap::new()),
+            mono_cache: RefCell::new(HashMap::new()),
+            width_cache: RefCell::new(HashMap::new()),
+            ascii_ok: RefCell::new(None),
+            fallback: RefCell::new(None),
+            glyph_cache: RefCell::new(HashMap::new()),
+        };
+        let (w, h) = (1180.0, 760.0);
+        let pill = hidden_rect(app.content_right(w), app.content_left(w));
+        let header_x = ((app.content_left(w) + app.content_right(w)) / 2.0) as i32;
+        let header_y = pill.center().y as i32;
+        // Dual: right-click opens no columns menu...
+        app.on_mouse_down(
+            header_x,
+            header_y,
+            MouseButton::Right,
+            Modifiers::NONE,
+            w,
+            h,
+            &text,
+            &mut window,
+        );
+        assert!(app.menu.is_none(), "columns menu under pane headers");
+        // ...and clicking the covered pill toggles nothing.
+        app.on_mouse_down(
+            pill.center().x as i32,
+            header_y,
+            MouseButton::Left,
+            Modifiers::NONE,
+            w,
+            h,
+            &text,
+            &mut window,
+        );
+        assert!(!app.show_hidden, "invisible pill toggled hidden files");
+        assert_ne!(app.kb_focus, Some(FocusTarget::ToggleHidden));
+        // Stale keyboard focus on the pill must not activate
+        // it in dual either.
+        app.kb_focus = Some(FocusTarget::ToggleHidden);
+        assert!(!app.activate_kb_focus(&mut window));
+        assert!(!app.show_hidden, "stale focus toggled hidden files");
+        // Single pane: columns menu and pill both work again.
+        app.dual = false;
+        app.kb_focus = None;
+        app.on_mouse_down(
+            header_x,
+            header_y,
+            MouseButton::Right,
+            Modifiers::NONE,
+            w,
+            h,
+            &text,
+            &mut window,
+        );
+        assert!(app.menu.is_some(), "columns menu in single pane");
+        app.menu = None;
+        app.on_mouse_down(
+            pill.center().x as i32,
+            header_y,
+            MouseButton::Left,
+            Modifiers::NONE,
+            w,
+            h,
+            &text,
+            &mut window,
+        );
+        assert!(app.show_hidden, "visible pill toggles hidden files");
+        assert_eq!(app.kb_focus, Some(FocusTarget::ToggleHidden));
+        // Keyboard activation of the visible pill still works
+        // (and restores the starting state).
+        assert!(app.activate_kb_focus(&mut window));
+        assert!(!app.show_hidden);
+        // Same stale-focus class for sort headers: in dual
+        // the headers are covered by pane headers, so stale
+        // Sort focus must not sort invisibly; single-pane
+        // List activation still sorts.
+        app.dual = true;
+        let before = app.primary_sort();
+        app.kb_focus = Some(FocusTarget::Sort(SortKey::Name));
+        assert!(!app.activate_kb_focus(&mut window));
+        assert_eq!(
+            app.primary_sort(),
+            before,
+            "stale sort focus sorted in dual"
+        );
+        app.dual = false;
+        assert!(app.activate_kb_focus(&mut window));
+        assert_ne!(
+            app.primary_sort(),
+            before,
+            "visible sort header did not sort"
+        );
     }
 }

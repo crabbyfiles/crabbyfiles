@@ -12,6 +12,11 @@
 //!
 //!   crabby-backup [--theme light|dark|glass]
 //!   crabby-backup --render out.png   (headless screenshot;
+//!     CRABBY_BACKUP_RENDER_SIZE=<w>x<h> sizes it, strict
+//!     640-5120 x 480-2880, junk exits 2, default 1180x760;
+//!     surfaces use the shared teal-glass app palette
+//!     (`crabby_suite_ui::app_palette`) with a command-pill
+//!     header (Run + Light/Dark/Glass segmented);
 //!     CRABBY_BACKUP_RENDER_JOB=<index> selects that job first,
 //!     for paging screenshot QA;
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
@@ -47,7 +52,9 @@ use std::time::Duration;
 use crabby_backup::i18n::{locale_from_env, parse_locale_tag, tr, tr_count, BackupLocale};
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
+use crabby_suite_ui::{
+    app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -158,7 +165,15 @@ impl Text {
     }
 }
 
-// ---------- palette: navy / crab / paper ----------
+// ---------- palette: shared teal-glass AppPalette ----------
+// One token source (`crabby_suite_ui::app_palette`, bridged
+// by `app_pal` for the shared chrome helpers); no local hex
+// palette. High contrast derives every token from the a11y
+// palette instead (app_palette has no HC variant), and
+// reduced transparency opaque-ifies Glass over the
+// background, mirroring Clipboard. The bridged `Pal` is
+// resolved once here and cached in the struct: draw paths
+// used to re-resolve `a11y.palette(kind)` per button.
 #[derive(Clone, Copy)]
 struct Palette {
     kind: ThemeKind,
@@ -170,30 +185,100 @@ struct Palette {
     faint: Color,
     chip: Color,
     dialog: Color,
+    chrome: Color,
+    chrome_bottom: Color,
+    teal: Color,
+    accent: Color,
+    on_accent: Color,
+    bg_top: Color,
+    bg_bottom: Color,
+    suite: suite::Pal,
 }
 #[cfg(test)]
 fn palette(kind: ThemeKind) -> Palette {
-    palette_from(suite::palette(kind), kind)
+    palette_from(&SuiteA11y::load(), kind)
 }
-fn palette_from(pal: suite::Pal, kind: ThemeKind) -> Palette {
-    // Suite design-system tokens (harbor navy / crab / warm paper),
-    // resolved through SuiteA11y so high contrast / reduced
-    // transparency apply.
+fn palette_from(a11y: &SuiteA11y, kind: ThemeKind) -> Palette {
+    let settings = a11y.settings();
+    let mut ap = if matches!(settings.contrast, ui::ContrastMode::Theme(_)) {
+        let pal = a11y.palette(kind);
+        AppPalette {
+            bg_top: pal.bg_top,
+            bg_bottom: pal.bg_bottom,
+            chrome: pal.chrome,
+            chrome_bottom: pal.chrome_bottom,
+            sidebar: pal.sidebar,
+            content: pal.paper,
+            card: pal.card,
+            ink: pal.ink,
+            muted: pal.muted,
+            line: pal.border,
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: pal.info,
+            teal_soft: pal.accent_soft,
+            shadow: pal.shadow,
+        }
+    } else {
+        app_palette(kind)
+    };
+    if kind == ThemeKind::Glass && matches!(settings.reduced_transparency, ui::Preference::On) {
+        let bg = ap.bg_bottom;
+        for c in [
+            &mut ap.chrome,
+            &mut ap.chrome_bottom,
+            &mut ap.sidebar,
+            &mut ap.content,
+            &mut ap.card,
+            &mut ap.line,
+            &mut ap.teal_soft,
+        ] {
+            *c = c.blend_over(bg);
+        }
+    }
+    palette_from_app(ap, app_pal(a11y, kind), kind)
+}
+fn palette_from_app(ap: AppPalette, suite_pal: suite::Pal, kind: ThemeKind) -> Palette {
     Palette {
         kind,
-        panel: if kind == ThemeKind::Glass {
-            pal.paper.with_alpha(208)
-        } else {
-            pal.paper
-        },
-        panel_alt: pal.chip,
-        border: pal.border,
-        text: pal.ink,
-        muted: pal.muted,
-        faint: pal.faint,
-        chip: pal.chip,
-        dialog: pal.paper, // opaque, always
+        panel: ap.content,
+        panel_alt: ap.card,
+        border: ap.line,
+        text: ap.ink,
+        muted: ap.muted,
+        faint: ap.muted.lerp(ap.bg_bottom, 0.10),
+        chip: ap.teal_soft,
+        // Opaque, always: dialogs stack over dimmed content.
+        dialog: ap.content.blend_over(ap.bg_bottom),
+        chrome: ap.chrome,
+        chrome_bottom: ap.chrome_bottom,
+        teal: ap.teal,
+        accent: ap.accent,
+        on_accent: ap.on_accent,
+        bg_top: ap.bg_top,
+        bg_bottom: ap.bg_bottom,
+        suite: suite_pal,
     }
+}
+
+/// Strict `CRABBY_BACKUP_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros,
+/// within sane window bounds. Anything else is refused,
+/// never guessed (mirrors Clipboard/Image/Archive).
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
 }
 
 // ---------- app state ----------
@@ -849,7 +934,7 @@ impl App {
         }
         let a11y = SuiteA11y::load();
         Self {
-            pal: palette_from(a11y.palette(kind), kind),
+            pal: palette_from(&a11y, kind),
             jobs,
             real,
             jobs_path,
@@ -2783,7 +2868,7 @@ impl App {
                         "glass" => ThemeKind::Glass,
                         _ => ThemeKind::Light,
                     };
-                    self.pal = palette_from(self.a11y.palette(kind), kind);
+                    self.pal = palette_from(&self.a11y, kind);
                 } else if let Some(n) = id.strip_prefix("job:") {
                     if let Some(i) = parse_action_index(n) {
                         self.select_job(i);
@@ -7149,10 +7234,14 @@ impl App {
 const JOBS_PER_PAGE: usize = 3;
 
 struct Layout {
+    /// Left edge of the (possibly centred) content column;
+    /// the header logo/title align to it.
+    content_x: f32,
     theme_btns: [Rect; 3],
     run_btn: Rect,
     job_rows: Vec<Rect>,
     jobs_panel: Rect,
+    how_card: Rect,
     prev_jobs_btn: Rect,
     next_jobs_btn: Rect,
     detail: Rect,
@@ -7176,49 +7265,133 @@ struct Layout {
     repair_btn: Rect,
     manage_btn: Rect,
 }
-fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
-    let margin = 24.0;
-    let theme_x = w - margin - 188.0 - 12.0 - 192.0;
-    let jobs_panel = Rect::new(margin, 92.0, 300.0, 452.0);
+/// Project the fixed 1180x760 design onto any window size.
+/// (The pre-overhaul layout hardcoded x=340 button rows out
+/// to 1156 and y=496 history: at 2560x1440 everything
+/// stranded top-left, at 640 wide the action rows clipped
+/// off-screen.) Content caps at 1680x940 and centres on
+/// larger windows; below that panels, both button rows
+/// (proportional weights, fitted labels) and the history
+/// panel stretch/shrink with the window, and the
+/// how-it-works card drops out when height is scarce.
+fn layout(w: f32, h: f32, job_count: usize, job_scroll: usize) -> Layout {
+    let margin = if w < 900.0 { 16.0 } else { 24.0 };
+    let content_w = (w - margin * 2.0).min(1680.0).max(320.0);
+    let content_x = (w - content_w) / 2.0;
+    let content_right = content_x + content_w;
+    let avail_h = (h - 92.0 - 48.0).max(300.0);
+    let content_h = avail_h.min(940.0);
+    let top = 92.0 + (avail_h - content_h) / 2.0;
+    let bottom = top + content_h;
+
+    let run_w = if w < 900.0 { 160.0 } else { 188.0 };
+    let seg_w = if w < 900.0 { 56.0 } else { 64.0 };
+    let theme_x = content_right - run_w - 12.0 - seg_w * 3.0;
+
+    let jobs_w = if w < 900.0 {
+        (content_w * 0.34).clamp(220.0, 300.0)
+    } else {
+        (content_w * 0.255).clamp(280.0, 380.0)
+    };
+    let detail_x = content_x + jobs_w + 16.0;
+    let detail_w = (content_right - detail_x).max(240.0);
+
+    let how_h = if content_h > 520.0 { 138.0 } else { 0.0 };
+    let jobs_h = content_h - if how_h > 0.0 { how_h + 12.0 } else { 0.0 };
+    let jobs_panel = Rect::new(content_x, top, jobs_w, jobs_h);
+    let how_card = Rect::new(content_x, bottom - how_h, jobs_w, how_h);
+    let row_h = ((jobs_h - 134.0) / JOBS_PER_PAGE as f32).clamp(76.0, 124.0);
     let visible = job_count.saturating_sub(job_scroll).min(JOBS_PER_PAGE);
     let job_rows = (0..visible)
-        .map(|i| Rect::new(margin + 12.0, 138.0 + i as f32 * 112.0, 276.0, 104.0))
+        .map(|i| {
+            Rect::new(
+                content_x + 12.0,
+                top + 46.0 + i as f32 * (row_h + 8.0),
+                jobs_w - 24.0,
+                row_h,
+            )
+        })
         .collect();
-    let detail = Rect::new(340.0, 92.0, w - 340.0 - margin, 300.0);
-    Layout {
-        theme_btns: [
-            Rect::new(theme_x, 20.0, 64.0, 36.0),
-            Rect::new(theme_x + 64.0, 20.0, 64.0, 36.0),
-            Rect::new(theme_x + 128.0, 20.0, 64.0, 36.0),
+
+    // Scarce heights: detail takes what the button rows and
+    // a minimal history strip leave (compact detail draw).
+    let detail_h = if content_h < 500.0 {
+        (content_h - 160.0).max(150.0)
+    } else {
+        (content_h * 0.46).clamp(260.0, 440.0)
+    };
+    let detail = Rect::new(detail_x, top, detail_w, detail_h);
+    let row1_y = top + detail_h + 12.0;
+    let row2_y = row1_y + 44.0;
+    let history_y = row2_y + 48.0;
+    let history = Rect::new(
+        detail_x,
+        history_y,
+        detail_w,
+        (bottom - history_y).max(40.0),
+    );
+
+    // Proportional button rows: old design widths as weights.
+    let spread = |weights: &[f32], y: f32, gap: f32| -> Vec<Rect> {
+        let total: f32 = weights.iter().sum();
+        let usable = detail_w - gap * (weights.len() - 1) as f32;
+        let mut x = detail_x;
+        weights
+            .iter()
+            .map(|weight| {
+                let bw = usable * weight / total;
+                let r = Rect::new(x, y, bw, 36.0);
+                x += bw + gap;
+                r
+            })
+            .collect()
+    };
+    let r1 = spread(&[176.0, 148.0, 176.0, 132.0, 136.0], row1_y, 8.0);
+    let r2 = spread(
+        &[
+            48.0, 48.0, 56.0, 60.0, 60.0, 64.0, 56.0, 72.0, 60.0, 56.0, 72.0, 56.0, 60.0,
         ],
-        run_btn: Rect::new(w - margin - 188.0, 20.0, 188.0, 36.0),
+        row2_y,
+        6.0,
+    );
+    Layout {
+        content_x,
+        theme_btns: [
+            Rect::new(theme_x, 16.0, seg_w, 36.0),
+            Rect::new(theme_x + seg_w, 16.0, seg_w, 36.0),
+            Rect::new(theme_x + seg_w * 2.0, 16.0, seg_w, 36.0),
+        ],
+        run_btn: Rect::new(content_right - run_w, 16.0, run_w, 36.0),
         job_rows,
         jobs_panel,
-        prev_jobs_btn: Rect::new(margin + 12.0, 476.0, 88.0, 30.0),
-        next_jobs_btn: Rect::new(margin + 200.0, 476.0, 88.0, 30.0),
+        how_card,
+        prev_jobs_btn: Rect::new(content_x + 12.0, jobs_panel.bottom() - 76.0, 88.0, 30.0),
+        next_jobs_btn: Rect::new(
+            jobs_panel.right() - 100.0,
+            jobs_panel.bottom() - 76.0,
+            88.0,
+            30.0,
+        ),
         detail,
-        history: Rect::new(340.0, 496.0, w - 340.0 - margin, 200.0),
-        backup_btn: Rect::new(340.0, 404.0, 176.0, 36.0),
-        verify_btn: Rect::new(528.0, 404.0, 148.0, 36.0),
-        restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
-        health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
-        bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        // Second button row, thirteen actions: the twelve
-        // Leap-35-era dialogs plus Manage (Leap-26), widths
-        // rebalanced with 4px gaps to fit 340..=1156.
-        new_job_btn: Rect::new(340.0, 448.0, 48.0, 36.0),
-        edit_job_btn: Rect::new(392.0, 448.0, 48.0, 36.0),
-        toggle_job_btn: Rect::new(444.0, 448.0, 56.0, 36.0),
-        repair_btn: Rect::new(504.0, 448.0, 60.0, 36.0),
-        timeline_btn: Rect::new(568.0, 448.0, 60.0, 36.0),
-        shared_btn: Rect::new(632.0, 448.0, 64.0, 36.0),
-        rotate_btn: Rect::new(700.0, 448.0, 56.0, 36.0),
-        orch_btn: Rect::new(760.0, 448.0, 72.0, 36.0),
-        service_btn: Rect::new(836.0, 448.0, 60.0, 36.0),
-        verify_sched_btn: Rect::new(900.0, 448.0, 56.0, 36.0),
-        kit_btn: Rect::new(960.0, 448.0, 72.0, 36.0),
-        window_btn: Rect::new(1036.0, 448.0, 56.0, 36.0),
-        manage_btn: Rect::new(1096.0, 448.0, 60.0, 36.0),
+        history,
+        backup_btn: r1[0],
+        verify_btn: r1[1],
+        restore_btn: r1[2],
+        health_btn: r1[3],
+        bundle_btn: r1[4],
+        new_job_btn: r2[0],
+        edit_job_btn: r2[1],
+        toggle_job_btn: r2[2],
+        repair_btn: r2[3],
+        timeline_btn: r2[4],
+        shared_btn: r2[5],
+        rotate_btn: r2[6],
+        orch_btn: r2[7],
+        service_btn: r2[8],
+        verify_sched_btn: r2[9],
+        kit_btn: r2[10],
+        window_btn: r2[11],
+        manage_btn: r2[12],
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -7541,7 +7714,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect) {
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary: bool) {
     let hovered = r.contains(app.hover);
-    let pal = app.a11y.palette(app.pal.kind);
+    let pal = app.pal.suite;
     let style = if primary {
         suite::Btn::Accent
     } else {
@@ -7557,13 +7730,18 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary
             ..Default::default()
         },
     );
+    let size = if r.width() < 100.0 { 11.5 } else { 13.5 };
     text.draw_center(
         p,
-        label,
+        &text.fit(label, size, (r.width() - 10.0).max(0.0)),
         r.center().x,
-        r.center().y + 5.0,
-        13.5,
-        if primary { Color::WHITE } else { app.pal.text },
+        r.center().y + size * 0.37,
+        size,
+        if primary {
+            app.pal.on_accent
+        } else {
+            app.pal.text
+        },
     );
 }
 
@@ -7571,13 +7749,16 @@ fn button_enabled(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str,
     if enabled {
         button(app, text, p, r, label, false);
     } else {
-        p.rounded_rect(r, 8.0, app.pal.chip.with_alpha(120));
+        // chip is a translucent teal wash now; forcing its
+        // alpha up made disabled buttons look primary.
+        p.rounded_rect(r, 8.0, app.pal.border.with_alpha(70));
+        let size = if r.width() < 100.0 { 11.5 } else { 13.5 };
         text.draw_center(
             p,
-            label,
+            &text.fit(label, size, (r.width() - 10.0).max(0.0)),
             r.center().x,
-            r.center().y + 5.0,
-            13.5,
+            r.center().y + size * 0.37,
+            size,
             app.pal.faint,
         );
     }
@@ -7607,11 +7788,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    suite::draw_background(&mut p, w, h, pal.kind, &app.a11y.palette(pal.kind));
+    // Teal-glass background: AppPalette gradient, with teal/
+    // crab glows under the translucent Glass surfaces.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
+    if pal.kind == ThemeKind::Glass {
+        p.circle(
+            Point::new(w * 0.86, h * 0.10),
+            190.0,
+            pal.teal.with_alpha(16),
+        );
+        p.circle(Point::new(w * 0.06, h * 0.94), 150.0, CRAB.with_alpha(12));
+    }
 
-    // Navy OS header band (shared suite chrome); click rects unchanged.
-    let sub_owned = tr(&app.locale, "app.subtitle", &[]);
-    let sub = sub_owned.as_str();
+    // Command-pill header: small crab logo tile, title +
+    // subtitle + demo/real badge, Light/Dark/Glass segmented
+    // track, coral Run command pill. Hit rects/ids unchanged
+    // (layout theme_btns/run_btn, register_hits).
+    let sub = tr(&app.locale, "app.subtitle", &[]);
     let run_label = tr(
         &app.locale,
         if app.real {
@@ -7621,41 +7814,117 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         },
         &[],
     );
-    suite::draw_os_header_ex(
-        &mut p,
-        w,
-        "Crabby Backup",
-        sub,
-        pal.kind,
-        &app.a11y.palette(pal.kind),
-        l.theme_btns,
-        l.theme_btns[0].x(),
-        Some((
-            run_label.as_str(),
-            l.run_btn,
-            l.run_btn.contains(app.hover),
-            true,
-        )),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, 68.0),
+        0.0,
+        pal.chrome,
+        pal.chrome_bottom,
     );
-    pill(
-        app,
-        text,
+    p.fill_rect(Rect::new(0.0, 67.0, w, 1.0), pal.teal.with_alpha(90));
+    let tile = Rect::new(l.content_x, 17.0, 34.0, 34.0);
+    p.rounded_rect(tile, 9.0, pal.accent);
+    suite::crab_mark(
         &mut p,
-        77.0 + text.width(sub, 12.5) + 12.0,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        9.5,
+        Color::WHITE,
+    );
+    let title_x = l.content_x + 46.0;
+    let title_max = (l.theme_btns[0].x() - title_x - 16.0).max(0.0);
+    text.draw(
+        &mut p,
+        &text.fit("Crabby Backup", 19.0, title_max),
+        title_x,
+        32.0,
+        19.0,
+        Color::WHITE,
+    );
+    let sub_fit = text.fit(&sub, 12.5, title_max);
+    text.draw(
+        &mut p,
+        &sub_fit,
+        title_x + 1.0,
+        53.0,
+        12.5,
+        Color::rgb(0xb9, 0xd2, 0xd8),
+    );
+    let badge = tr(
+        &app.locale,
+        if app.real {
+            "badge.real_jobs"
+        } else {
+            "badge.demo_data"
+        },
+        &[],
+    );
+    let badge_x = title_x + 1.0 + text.width(&sub_fit, 12.5) + 12.0;
+    if badge_x + text.width(&badge, 11.5) + 18.0 < l.theme_btns[0].x() - 8.0 {
+        pill(
+            app,
+            text,
+            &mut p,
+            badge_x,
+            40.0,
+            &badge,
+            CRAB.with_alpha(72),
+            Color::rgb(0xff, 0xb3, 0x8a),
+        );
+    }
+    // Segmented theme track (flush segments, coral active).
+    let seg = Rect::new(
+        l.theme_btns[0].x() - 3.0,
+        13.0,
+        l.theme_btns[2].right() - l.theme_btns[0].x() + 6.0,
         42.0,
-        &tr(
-            &app.locale,
-            if app.real {
-                "badge.real_jobs"
+    );
+    p.rounded_rect(seg, 21.0, Color::WHITE.with_alpha(10));
+    p.border(seg, 21.0, 1.0, Color::WHITE.with_alpha(28));
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = l.theme_btns[i];
+        let active = pal.kind == *kind;
+        if active {
+            p.rounded_rect(r, 18.0, pal.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 18.0, Color::WHITE.with_alpha(30));
+        }
+        text.draw_center(
+            &mut p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            13.0,
+            if active {
+                pal.on_accent
             } else {
-                "badge.demo_data"
+                Color::rgb(0xb9, 0xd2, 0xd8)
             },
-            &[],
-        ),
-        CRAB.with_alpha(72),
-        Color::rgb(0xff, 0xb3, 0x8a),
+        );
+    }
+    // Run command pill.
+    let run = l.run_btn;
+    p.rounded_rect(
+        run,
+        run.height() / 2.0,
+        if run.contains(app.hover) {
+            pal.accent.lerp(Color::WHITE, 0.12)
+        } else {
+            pal.accent
+        },
+    );
+    text.draw_center(
+        &mut p,
+        &text.fit(&run_label, 13.5, (run.width() - 24.0).max(0.0)),
+        run.center().x,
+        run.center().y + 5.0,
+        13.5,
+        pal.on_accent,
     );
 
     draw_jobs(app, text, &mut p, &l);
@@ -7840,8 +8109,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.backup_task.is_none() {
         text.draw(
             &mut p,
-            &text.fit(&app.status, 12.5, w - 360.0),
-            24.0,
+            &text.fit(&app.status, 12.5, (w - 360.0).max(80.0)),
+            l.content_x,
             h - 18.0,
             12.5,
             pal.muted,
@@ -7849,7 +8118,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text.draw_right(
             &mut p,
             &tr(&app.locale, "footer.exports", &[]),
-            w - 24.0,
+            l.history.right(),
             h - 18.0,
             12.5,
             pal.faint,
@@ -7943,7 +8212,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
-    let suite_pal = app.a11y.palette(app.pal.kind);
+    let suite_pal = app.pal.suite;
     app.a11y.draw_focus_ring(&mut p, &suite_pal);
     if let (Some(node), _issues) = app.a11y.publish("Crabby Backup", Rect::new(0.0, 0.0, w, h)) {
         app.a11y_shared.set(node);
@@ -7956,8 +8225,8 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &tr(&app.locale, "panel.jobs", &[]),
-        40.0,
-        120.0,
+        l.jobs_panel.x() + 16.0,
+        l.jobs_panel.y() + 28.0,
         12.0,
         pal.faint,
     );
@@ -7965,7 +8234,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &tr_count(&app.locale, "jobs.count", app.jobs.len()),
         l.jobs_panel.right() - 16.0,
-        120.0,
+        l.jobs_panel.y() + 28.0,
         12.0,
         pal.faint,
     );
@@ -7978,16 +8247,11 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .enumerate()
     {
         let r = l.job_rows[slot];
-        suite::list_row(
-            p,
-            r,
-            &app.a11y.palette(pal.kind),
-            r.contains(app.hover),
-            i == app.selected,
-        );
+        suite::list_row(p, r, &pal.suite, r.contains(app.hover), i == app.selected);
         let x = r.x() + 16.0;
+        let dy = (r.height() / 104.0).clamp(0.72, 1.15);
         p.circle(
-            Point::new(x + 5.0, r.y() + 24.0),
+            Point::new(x + 5.0, r.y() + 24.0 * dy),
             5.0,
             if demo.status == "Verified OK" || demo.status == "Up to date" {
                 GREEN
@@ -7995,12 +8259,19 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 CRAB
             },
         );
-        text.draw(p, &demo.job.name, x + 18.0, r.y() + 30.0, 16.0, pal.text);
+        text.draw(
+            p,
+            &text.fit(&demo.job.name, 16.0, r.width() - 120.0),
+            x + 18.0,
+            r.y() + 30.0 * dy,
+            16.0,
+            pal.text,
+        );
         text.draw_right(
             p,
             &demo.last_run,
             r.right() - 14.0,
-            r.y() + 30.0,
+            r.y() + 30.0 * dy,
             11.5,
             pal.faint,
         );
@@ -8008,7 +8279,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &demo.job.schedule.label(),
             x + 18.0,
-            r.y() + 52.0,
+            r.y() + 52.0 * dy,
             12.5,
             pal.muted,
         );
@@ -8021,7 +8292,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &text.fit(&dest, 12.0, r.width() - 32.0),
             x + 18.0,
-            r.y() + 72.0,
+            r.y() + 72.0 * dy,
             12.0,
             pal.faint,
         );
@@ -8036,7 +8307,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 ],
             ),
             x + 18.0,
-            r.y() + 94.0,
+            r.y() + 94.0 * dy,
             12.0,
             pal.muted,
         );
@@ -8079,7 +8350,12 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         pal.muted,
     );
     if total > JOBS_PER_PAGE {
-        let track = Rect::new(l.jobs_panel.right() - 8.0, 138.0, 4.0, 328.0);
+        let track = Rect::new(
+            l.jobs_panel.right() - 8.0,
+            l.jobs_panel.y() + 46.0,
+            4.0,
+            (l.jobs_panel.height() - 130.0).max(40.0),
+        );
         p.rounded_rect(track, 2.0, pal.chip);
         let thumb_h = (track.height() * JOBS_PER_PAGE as f32 / total as f32).max(28.0);
         let travel = track.height() - thumb_h;
@@ -8103,31 +8379,34 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(&jobs_hint, 12.5, l.jobs_panel.width() - 32.0),
-        40.0,
+        l.jobs_panel.x() + 16.0,
         l.jobs_panel.bottom() - 14.0,
         12.5,
         pal.faint,
     );
-    // How-it-works card under the job list.
-    let card = Rect::new(24.0, 558.0, 300.0, 138.0);
-    panel(app, p, card);
-    text.draw(
-        p,
-        &tr(&app.locale, "panel.how", &[]),
-        40.0,
-        584.0,
-        12.0,
-        pal.faint,
-    );
-    for (i, key) in ["how.1", "how.2", "how.3", "how.4"].iter().enumerate() {
+    // How-it-works card under the job list (drops out at
+    // scarce heights; layout gives it zero height then).
+    let card = l.how_card;
+    if card.height() > 0.0 {
+        panel(app, p, card);
         text.draw(
             p,
-            &tr(&app.locale, key, &[]),
-            40.0,
-            608.0 + i as f32 * 20.0,
-            12.5,
-            pal.muted,
+            &tr(&app.locale, "panel.how", &[]),
+            card.x() + 16.0,
+            card.y() + 26.0,
+            12.0,
+            pal.faint,
         );
+        for (i, key) in ["how.1", "how.2", "how.3", "how.4"].iter().enumerate() {
+            text.draw(
+                p,
+                &text.fit(&tr(&app.locale, key, &[]), 12.5, card.width() - 32.0),
+                card.x() + 16.0,
+                card.y() + 50.0 + i as f32 * 20.0,
+                12.5,
+                pal.muted,
+            );
+        }
     }
 }
 
@@ -8137,8 +8416,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let r = l.detail;
     panel(app, p, r);
     let x = r.x() + 20.0;
-    text.draw(p, &demo.job.name, x, r.y() + 38.0, 20.0, pal.text);
-    let name_w = text.width(&demo.job.name, 20.0);
+    let name_fit = text.fit(&demo.job.name, 20.0, (r.width() - 320.0).max(80.0));
+    text.draw(p, &name_fit, x, r.y() + 38.0, 20.0, pal.text);
+    let name_w = text.width(&name_fit, 20.0);
     pill(
         app,
         text,
@@ -8242,7 +8522,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         // Eight rows (Leap-15 drill row) at 19px pitch: last
         // baseline r.y()+191, stat cards start r.bottom()-92
         // (r.y()+208 at the 300px detail height) — no overlap.
-        let y = r.y() + 58.0 + i as f32 * 19.0;
+        let compact = r.height() < 260.0;
+        let pitch = if compact {
+            13.5
+        } else {
+            ((r.height() - 170.0) / 8.0).clamp(17.0, 30.0)
+        };
+        let y = r.y() + if compact { 46.0 } else { 58.0 } + i as f32 * pitch;
         // Long locale labels (fr "Prochaine exécution") must not
         // run into the value column.
         text.draw(p, &text.fit(label, 12.5, 112.0), x, y, 12.5, pal.faint);
@@ -8280,21 +8566,33 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
         ),
     ];
+    if r.height() < 210.0 {
+        return;
+    }
+    let card_h = if r.height() < 300.0 { 56.0 } else { 72.0 };
     let card_w = (r.width() - 40.0 - 36.0) / 4.0;
     for (i, (label, value)) in stats.iter().enumerate() {
         let card = Rect::new(
             x + i as f32 * (card_w + 12.0),
-            r.bottom() - 92.0,
+            r.bottom() - card_h - 20.0,
             card_w,
-            72.0,
+            card_h,
         );
         p.rounded_rect(card, 12.0, pal.chip);
-        text.draw(p, label, card.x() + 14.0, card.y() + 24.0, 11.0, pal.faint);
+        p.border(card, 12.0, 1.0, pal.border);
+        text.draw(
+            p,
+            label,
+            card.x() + 14.0,
+            card.y() + (card_h * 0.34).min(24.0),
+            11.0,
+            pal.faint,
+        );
         text.draw(
             p,
             &text.fit(value, 17.0, card.width() - 24.0),
             card.x() + 14.0,
-            card.y() + 52.0,
+            card.y() + card_h - 14.0,
             17.0,
             pal.text,
         );
@@ -8331,13 +8629,14 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         1.0,
         pal.border,
     );
+    let max_rows = (((r.height() - 64.0) / 31.0).floor() as usize).clamp(1, 20);
     let history_rows: Vec<(String, String, String)> = if app.real {
         let job = app.selected_job();
         let mut entries = load_history(&job.job_dir());
         entries.reverse();
         entries
             .into_iter()
-            .take(4)
+            .take(max_rows)
             .map(|e| {
                 (
                     format_unix(e.unix),
@@ -8362,25 +8661,30 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             pal.muted,
         );
     }
-    for (i, (when, job, event)) in history_rows.iter().take(4).enumerate() {
+    for (i, (when, job, event)) in history_rows.iter().take(max_rows).enumerate() {
         let y = r.y() + 72.0 + i as f32 * 31.0;
         if i % 2 == 0 {
             p.rounded_rect(
                 Rect::new(r.x() + 12.0, y - 20.0, r.width() - 24.0, 30.0),
                 8.0,
-                pal.panel_alt.with_alpha(if pal.kind == ThemeKind::Glass {
-                    60
-                } else {
-                    120
-                }),
+                pal.chip,
             );
         }
+        let job_x = if r.width() > 700.0 { 170.0 } else { 128.0 };
+        let event_x = job_x + 120.0;
         text.draw(p, when, r.x() + 20.0, y, 12.5, pal.faint);
-        text.draw(p, job, r.x() + 170.0, y, 13.0, pal.text);
         text.draw(
             p,
-            &text.fit(event, 13.0, r.width() - 320.0),
-            r.x() + 290.0,
+            &text.fit(job, 13.0, 112.0),
+            r.x() + job_x,
+            y,
+            13.0,
+            pal.text,
+        );
+        text.draw(
+            p,
+            &text.fit(event, 13.0, (r.width() - event_x - 24.0).max(40.0)),
+            r.x() + event_x,
             y,
             13.0,
             pal.muted,
@@ -8431,7 +8735,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         suite::list_row(
             p,
             r,
-            &app.a11y.palette(pal.kind),
+            &pal.suite,
             r.contains(app.hover),
             *policy == app.policy,
         );
@@ -13384,7 +13688,18 @@ fn main() {
                 None => apply_render_state(&mut app, RenderState::Health),
             }
         }
-        let (w, h) = (1180u32, 760u32);
+        let (w, h) = match std::env::var("CRABBY_BACKUP_RENDER_SIZE") {
+            Ok(v) => match parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-backup: CRABBY_BACKUP_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1180u32, 760u32),
+        };
         let mut fb = Framebuffer::new(w, h);
         if a11y_focus {
             // Warm draw registers controls; Tab to Back up now so
@@ -13555,6 +13870,115 @@ mod gui_wiring_tests {
             "{lines:?}"
         );
     }
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for bad in [
+            "",
+            "1280",
+            "1280x",
+            "x800",
+            "01280x800",
+            "1280x0800",
+            "1280 x800",
+            "1280x800 ",
+            "+1280x800",
+            "-1280x800",
+            "639x800",
+            "1280x479",
+            "5121x800",
+            "1280x2881",
+            "1280X800",
+            "1280x800x1",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn palette_tokens_come_from_shared_app_palette() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let ap = app_palette(kind);
+            let pal = palette_from_app(ap, suite::palette(kind), kind);
+            assert_eq!(pal.panel, ap.content);
+            assert_eq!(pal.border, ap.line);
+            assert_eq!(pal.text, ap.ink);
+            assert_eq!(pal.muted, ap.muted);
+            assert_eq!(pal.chip, ap.teal_soft);
+            assert_eq!(pal.teal, ap.teal);
+            assert_eq!(pal.chrome, ap.chrome);
+            assert_eq!(pal.accent, ap.accent);
+            assert_eq!(pal.dialog.a, 255, "dialog stays opaque");
+        }
+    }
+
+    #[test]
+    fn layout_projects_to_window_sizes_without_clipping() {
+        // Projection fix: every main-view rect stays inside
+        // the window and rows/panels do not overlap, from
+        // the render-size floor to a large display.
+        for (w, h) in [
+            (640.0, 480.0),
+            (720.0, 450.0),
+            (1180.0, 760.0),
+            (1280.0, 800.0),
+            (1366.0, 768.0),
+            (2560.0, 1440.0),
+        ] {
+            let l = layout(w, h, 3, 0);
+            let rects = [
+                l.run_btn,
+                l.jobs_panel,
+                l.detail,
+                l.history,
+                l.backup_btn,
+                l.verify_btn,
+                l.restore_btn,
+                l.health_btn,
+                l.bundle_btn,
+                l.new_job_btn,
+                l.edit_job_btn,
+                l.toggle_job_btn,
+                l.repair_btn,
+                l.timeline_btn,
+                l.shared_btn,
+                l.rotate_btn,
+                l.orch_btn,
+                l.service_btn,
+                l.verify_sched_btn,
+                l.kit_btn,
+                l.window_btn,
+                l.manage_btn,
+                l.prev_jobs_btn,
+                l.next_jobs_btn,
+            ];
+            for r in rects
+                .iter()
+                .chain(l.theme_btns.iter())
+                .chain(l.job_rows.iter())
+            {
+                assert!(
+                    r.x() >= 0.0 && r.y() >= 0.0 && r.right() <= w + 0.5 && r.bottom() <= h,
+                    "{w}x{h}: {r:?} clips"
+                );
+                assert!(r.width() > 0.0 && r.height() > 0.0, "{w}x{h}: {r:?}");
+            }
+            if l.how_card.height() > 0.0 {
+                assert!(l.how_card.bottom() <= h && l.how_card.y() >= l.jobs_panel.bottom());
+            }
+            assert!(l.detail.bottom() <= l.backup_btn.y());
+            assert!(l.bundle_btn.bottom() <= l.new_job_btn.y());
+            assert!(l.manage_btn.bottom() <= l.history.y());
+            assert!(l.jobs_panel.right() <= l.detail.x());
+            assert!(l.theme_btns[2].right() <= l.run_btn.x());
+            // Button rows end flush with the detail panel.
+            assert!((l.bundle_btn.right() - l.detail.right()).abs() < 0.5);
+            assert!((l.manage_btn.right() - l.detail.right()).abs() < 0.5);
+        }
+    }
+
     #[test]
     fn render_state_names_parse_and_unknown_is_none() {
         assert_eq!(parse_render_state("main"), Some(RenderState::Main));

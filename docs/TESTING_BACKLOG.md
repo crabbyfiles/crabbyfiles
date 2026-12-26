@@ -6891,8 +6891,7 @@ app, the testing still owed before the app can be called done.
 - [ ] Real shell startup proof owed with a planted oversized
       .desktop file and progress seam on Linux/Windows/macOS
       compositors (VM unit tests only so far).
-- [ ] Calendar recurrence floor owed (finder 2026-12-26):
-      occurrences_between materializes from DTSTART before
-      range filtering, so old dense series burn the 50k cap
-      pre-window and current occurrences vanish; thread a
-      range floor into series_starts next cycle.
+- [x] Calendar recurrence floor fixed 2026-12-26 (range floor
+      threaded into series_starts with skip-ahead + COUNT credit;
+      unit tests added). Real-hardware/UI proof still owed in
+      the normal cycle.

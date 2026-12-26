@@ -77,9 +77,11 @@ pub const REFRESH_SECS: u64 = 60;
 /// as the reader treats it). Anything else is `None`, the
 /// explicit unknown, never a repaired guess.
 pub fn normalize_identity(raw: &str) -> Option<String> {
+    // wm8: length cap first — trim()/chars() over a forged
+    // megabyte identity walked it whole before rejecting.
     if raw.is_empty()
-        || raw.trim() != raw
         || raw.len() > MAX_IDENTITY_BYTES
+        || raw.trim() != raw
         || raw == "none"
         || raw.chars().any(|c| {
             c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
@@ -164,9 +166,12 @@ pub fn render(
 ) -> Result<String, String> {
     let identity = match app {
         None => None,
-        Some(raw) => {
-            Some(normalize_identity(raw).ok_or_else(|| format!("invalid app identity: {raw:?}"))?)
-        }
+        Some(raw) => Some(normalize_identity(raw).ok_or_else(|| {
+            // wm8: bounded preview only; echoing a forged
+            // identity whole allocated/escaped it unbounded.
+            let preview: String = raw.chars().take(32).collect();
+            format!("invalid app identity: {preview:?} ({} bytes)", raw.len())
+        })?),
     };
     if writer_pid == 0 {
         return Err("invalid writer-pid: 0".into());
@@ -1001,5 +1006,18 @@ mod wm4_tests {
         // Restore a removable mode before cleanup.
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod wm8_tests {
+    use super::*;
+    #[test]
+    fn wm8_huge_identity_rejected_with_bounded_error() {
+        let huge = " ".repeat(1_000_000);
+        assert_eq!(normalize_identity(&huge), None);
+        let err = render(Some(&huge), 7, 1).unwrap_err();
+        assert!(err.len() < 200, "unbounded identity echoed: {}", err.len());
+        assert!(err.contains("1000000 bytes"), "{err}");
     }
 }

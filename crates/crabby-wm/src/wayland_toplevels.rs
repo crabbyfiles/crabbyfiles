@@ -1656,9 +1656,18 @@ impl WaylandTracker {
                             if slot.len() < MAX_CANDIDATES {
                                 slot.push((name, version));
                             }
-                        } else if interface == OUTPUT_INTERFACE
-                            && self.output_globals.len() < MAX_OUTPUTS
-                        {
+                        } else if interface == OUTPUT_INTERFACE {
+                            // wm8: refuse by name past the cap,
+                            // like toplevel/workspace/group
+                            // caps. Silently dropping the 65th
+                            // output served a partial output
+                            // list as complete (Ready), and a
+                            // toplevel on it reported no outputs.
+                            if self.output_globals.len() >= MAX_OUTPUTS {
+                                return Err(format!(
+                                    "compositor lists over {MAX_OUTPUTS} outputs; refusing"
+                                ));
+                            }
                             self.output_globals.push((name, version));
                         }
                     }
@@ -2419,9 +2428,17 @@ pub fn sync_workspaces_into(wm: &mut Wm, snap: &WorkspaceSnapshot) {
         {
             return;
         }
+        // wm8: bound the multiple-active scan at the same
+        // model cap as the duplicate scan above. The old
+        // filter-then-take(2) walked a forged snapshot to
+        // its end whenever fewer than two actives existed;
+        // actives past the cap name workspaces that cannot
+        // exist in the model and switch nothing (proof21),
+        // so they neither refuse nor select here.
         if snap
             .workspaces
             .iter()
+            .take(crate::model::MAX_WORKSPACES)
             .filter(|w| w.active && !w.hidden)
             .take(2)
             .count()
@@ -2590,7 +2607,19 @@ impl WaylandWm {
                 changed = true;
             }
             if messages >= MAX_MESSAGES_PER_POLL {
-                return Ok(changed);
+                // wm8: the cap must not report a settled
+                // snapshot mid-burst: a queued message past
+                // it (second activated, close) would leave
+                // sync/focus acting on partial state until
+                // the next poll. Refuse/poison like
+                // drain_buffered instead of Ok(changed).
+                return match self.has_buffered_message() {
+                    Ok(false) => Ok(changed),
+                    Ok(true) => self.fail(
+                        "compositor flooded the connection with queued events; refusing".into(),
+                    ),
+                    Err(err) => self.fail(err),
+                };
             }
             if changed {
                 // A malformed buffered header is a protocol
@@ -4760,5 +4789,98 @@ mod wm7_tests {
             );
             assert_eq!(wm.primary_monitor().unwrap().workspace, shown);
         }
+    }
+}
+
+#[cfg(test)]
+mod wm8_tests {
+    use super::*;
+    fn ws(handle: u32, active: bool) -> WaylandWorkspace {
+        WaylandWorkspace {
+            handle,
+            id: None,
+            name: "ws".into(),
+            coordinates: vec![0],
+            active,
+            urgent: false,
+            hidden: false,
+            capabilities: None,
+            group: None,
+        }
+    }
+    #[test]
+    fn wm8_multiple_active_scan_bounded_at_model_cap() {
+        // Two actives inside the model cap still refuse whole.
+        let mut wm = crate::model::demo_wm();
+        let shown = wm.primary_monitor().unwrap().workspace;
+        sync_workspaces_into(
+            &mut wm,
+            &WorkspaceSnapshot {
+                groups: vec![],
+                workspaces: vec![ws(SERVER_ID_MIN, true), ws(SERVER_ID_MIN + 1, true)],
+            },
+        );
+        assert_eq!(wm.primary_monitor().unwrap().workspace, shown);
+        // A forged flood whose only actives sit past the model
+        // cap: the scan stops at the cap, growth stops at the
+        // cap, and no past-cap active switches the monitor.
+        let mut wm = Wm::new();
+        let shown = wm.primary_monitor().unwrap().workspace;
+        let workspaces: Vec<WaylandWorkspace> = (0..100_000)
+            .map(|i| ws(SERVER_ID_MIN + i as u32, i >= 99_998))
+            .collect();
+        sync_workspaces_into(
+            &mut wm,
+            &WorkspaceSnapshot {
+                groups: vec![],
+                workspaces,
+            },
+        );
+        assert_eq!(wm.workspaces.len(), crate::model::MAX_WORKSPACES);
+        assert_eq!(wm.primary_monitor().unwrap().workspace, shown);
+    }
+    #[test]
+    fn wm8_output_global_past_cap_refused_not_dropped() {
+        let mut t = WaylandTracker::new();
+        for i in 0..MAX_OUTPUTS {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(100 + i as u32).to_ne_bytes());
+            push_string(&mut body, OUTPUT_INTERFACE);
+            body.extend_from_slice(&4u32.to_ne_bytes());
+            t.feed(ID_REGISTRY, 0, &body).unwrap();
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&999u32.to_ne_bytes());
+        push_string(&mut body, OUTPUT_INTERFACE);
+        body.extend_from_slice(&4u32.to_ne_bytes());
+        assert!(
+            t.feed(ID_REGISTRY, 0, &body).is_err(),
+            "65th output silently dropped: partial list would serve as complete"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn wm8_poll_cap_with_queued_message_refuses_not_settled() {
+        // 4097 harmless delete_id messages already buffered:
+        // at the poll cap one is still queued, so poll must
+        // refuse/poison rather than report a settled Ok.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..=MAX_MESSAGES_PER_POLL {
+            let body = 4242u32.to_ne_bytes();
+            let size = 8 + body.len();
+            buf.extend_from_slice(&ID_DISPLAY.to_ne_bytes());
+            buf.extend_from_slice(&(((size as u32) << 16) | 1).to_ne_bytes());
+            buf.extend_from_slice(&body);
+        }
+        let mut conn = WaylandWm {
+            stream,
+            buf,
+            tracker: WaylandTracker::new(),
+            timeout: Duration::from_secs(1),
+            next_roundtrip_id: ROUNDTRIP_ID_MIN,
+        };
+        assert!(conn.poll(Duration::from_secs(1)).is_err());
+        assert!(conn.toplevels().is_err(), "poisoned snapshot still served");
     }
 }

@@ -102,7 +102,7 @@ impl App {
                 out.push(FocusTarget::Place(i));
             }
         }
-        if self.view == ViewMode::List && !self.dual {
+        if self.sort_headers_visible() {
             // One Tab stop per visible sortable details column,
             // in display order (rating/tags are display-only).
             let spans = self.column_spans(
@@ -122,7 +122,13 @@ impl App {
                 }
             }
         }
-        out.push(FocusTarget::ToggleHidden);
+        // The Hidden pill is only a Tab stop while it is on
+        // screen (not dual pane / archive / network, where
+        // the header band shows pane headers or
+        // Close/Disconnect). Ctrl+H still toggles there.
+        if self.hidden_toggle_visible() {
+            out.push(FocusTarget::ToggleHidden);
+        }
         // Roving tabindex: the file list is ONE Tab stop (the
         // roving row); arrow keys move within it. Tabbing through
         // every row made large folders keyboard-hostile.
@@ -684,6 +690,10 @@ impl App {
             // Stale focus on a control the narrow layout hid:
             // never activate an invisible button/place.
             FocusTarget::TopButton(_) => return false,
+            // Stale focus on a nav button that has since
+            // disabled (history/parent changed under it):
+            // never activate a disabled control.
+            FocusTarget::Nav(i) if !self.nav_enabled(i) => return false,
             FocusTarget::Nav(i) => match i {
                 0 => self.go_history(-1),
                 1 => self.go_history(1),
@@ -713,9 +723,23 @@ impl App {
                 }
             }
             FocusTarget::Sort(key) => {
+                // Stale focus after switching view / dual /
+                // archive / network: never sort from a header
+                // that is no longer on screen (mirrors Place).
+                if !self.sort_headers_visible() {
+                    return false;
+                }
                 self.click_sort_column(key);
             }
-            FocusTarget::ToggleHidden => self.toggle_show_hidden(),
+            FocusTarget::ToggleHidden => {
+                // Stale focus after switching to dual pane /
+                // archive / network: never activate a pill
+                // that is no longer on screen (mirrors Place).
+                if !self.hidden_toggle_visible() {
+                    return false;
+                }
+                self.toggle_show_hidden();
+            }
             FocusTarget::Row(_) => return false, // Enter/Space keep list meanings
         }
         let _ = window;
@@ -750,6 +774,12 @@ impl App {
                 )
             }
             FocusTarget::Sort(key) => {
+                // No rect (no focus ring) while the column
+                // headers are covered/replaced (dual pane
+                // headers, archive/network label, view hint).
+                if !self.sort_headers_visible() {
+                    return None;
+                }
                 let right = self.content_right(w);
                 let list_x = self.content_left(w);
                 let header_y = toolbar_y() + TOOLBAR_H;
@@ -767,7 +797,15 @@ impl App {
                     HEADER_H - 8.0,
                 )
             }
-            FocusTarget::ToggleHidden => hidden_rect(self.content_right(w), self.content_left(w)),
+            FocusTarget::ToggleHidden => {
+                // No rect (no focus ring) while the pill is
+                // covered by pane headers or replaced by
+                // Close/Disconnect.
+                if !self.hidden_toggle_visible() {
+                    return None;
+                }
+                hidden_rect(self.content_right(w), self.content_left(w))
+            }
             FocusTarget::Row(vi) => return self.row_rect(vi, w, h),
         };
         Some(rect)
@@ -883,13 +921,17 @@ impl App {
     fn focus_target_for(&self, action_id: &str) -> Option<FocusTarget> {
         match action_id {
             "tab.new" => Some(FocusTarget::NewTab),
-            "nav.back" => Some(FocusTarget::Nav(0)),
-            "nav.forward" => Some(FocusTarget::Nav(1)),
-            "nav.up" => Some(FocusTarget::Nav(2)),
+            // Disabled nav buttons are not Tab stops; AT
+            // focus/activate must not land on them either.
+            "nav.back" if self.nav_enabled(0) => Some(FocusTarget::Nav(0)),
+            "nav.forward" if self.nav_enabled(1) => Some(FocusTarget::Nav(1)),
+            "nav.up" if self.nav_enabled(2) => Some(FocusTarget::Nav(2)),
             "nav.refresh" => Some(FocusTarget::Nav(3)),
             "field.address" => Some(FocusTarget::Address),
             "field.search" => Some(FocusTarget::Search),
-            "toggle.hidden" => Some(FocusTarget::ToggleHidden),
+            // AT focus/activate must not land on the pill
+            // while it is off screen (dual/archive/network).
+            "toggle.hidden" if self.hidden_toggle_visible() => Some(FocusTarget::ToggleHidden),
             _ => {
                 if let Some(id) = action_id.strip_prefix("tab:") {
                     id.parse::<u64>().ok().map(FocusTarget::Tab)
@@ -899,11 +941,23 @@ impl App {
                         .find(|(bid, _)| *bid == id)
                         .map(|(bid, _)| FocusTarget::TopButton(bid))
                 } else if let Some(path) = action_id.strip_prefix("place:") {
+                    // Places are off screen while the sidebar
+                    // is collapsed (#1333); AT must not focus
+                    // or activate an invisible row.
+                    if !sidebar_visible(self.win_w) {
+                        return None;
+                    }
                     self.places
                         .iter()
                         .position(|place| place.path.display().to_string() == path)
                         .map(FocusTarget::Place)
                 } else if let Some(key) = action_id.strip_prefix("sort:") {
+                    // Sort headers off screen (dual/archive/
+                    // network/non-List): AT must not focus or
+                    // activate an invisible header.
+                    if !self.sort_headers_visible() {
+                        return None;
+                    }
                     SortKey::from_str(key).map(FocusTarget::Sort)
                 } else if let Some(path) = action_id.strip_prefix("row:") {
                     let tab = self.tab_ref();
@@ -1651,7 +1705,7 @@ impl App {
 
         // Column header + view toggles
         let mut header_children: Vec<A11yNode> = Vec::new();
-        if self.view == ViewMode::List && !self.dual {
+        if self.sort_headers_visible() {
             for (column, _) in self.detail_columns.columns().to_vec() {
                 let Some(key) = column.sort_key() else {
                     continue;
@@ -1698,16 +1752,22 @@ impl App {
                 );
             }
         }
-        let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
-        header_children.push(
-            b.node(Role::CheckBox, i18n::t("a11y.show_hidden"), hidden_btn)
-                .action_id("toggle.hidden")
-                .state(A11yState {
-                    checked: self.show_hidden,
-                    focused: self.focused(FocusTarget::ToggleHidden),
-                    ..Default::default()
-                }),
-        );
+        // Only advertise the Hidden checkbox while the pill
+        // is on screen; in dual pane the header band is the
+        // pane headers, in archive/network it is
+        // Close/Disconnect (bounds would point at those).
+        if self.hidden_toggle_visible() {
+            let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
+            header_children.push(
+                b.node(Role::CheckBox, i18n::t("a11y.show_hidden"), hidden_btn)
+                    .action_id("toggle.hidden")
+                    .state(A11yState {
+                        checked: self.show_hidden,
+                        focused: self.focused(FocusTarget::ToggleHidden),
+                        ..Default::default()
+                    }),
+            );
+        }
         let header = b
             .node(
                 Role::Group,
@@ -3064,6 +3124,134 @@ mod tests {
         assert_eq!(
             app.focus_target_for("top:settings"),
             Some(FocusTarget::TopButton("settings"))
+        );
+    }
+
+    #[test]
+    fn toggle_hidden_focus_and_tree_follow_pill_visibility() {
+        // Dual pane headers cover the Hidden pill: it must
+        // not be a Tab stop, have no focus rect, and not be
+        // announced to AT (its bounds would point at the
+        // pane header / Active pill). Single pane keeps all.
+        fn has_action(node: &A11yNode, id: &str) -> bool {
+            node.action_id.as_deref() == Some(id) || node.children.iter().any(|c| has_action(c, id))
+        }
+        let mut app = App::new();
+        app.win_w = 1180.0;
+        app.view = ViewMode::List;
+        app.preview_open = false;
+        app.dual = true;
+        assert!(
+            !app.focus_targets().contains(&FocusTarget::ToggleHidden),
+            "invisible pill is a Tab stop in dual pane"
+        );
+        assert_eq!(
+            app.focus_rect(FocusTarget::ToggleHidden, 1180.0, 760.0),
+            None,
+            "invisible pill has a focus rect in dual pane"
+        );
+        assert_eq!(app.focus_target_for("toggle.hidden"), None);
+        assert!(
+            !has_action(&app.build_a11y_tree(1180.0, 760.0), "toggle.hidden"),
+            "invisible pill announced to AT in dual pane"
+        );
+        app.dual = false;
+        assert!(
+            app.focus_targets().contains(&FocusTarget::ToggleHidden),
+            "visible pill lost its Tab stop"
+        );
+        assert!(
+            app.focus_rect(FocusTarget::ToggleHidden, 1180.0, 760.0)
+                .is_some(),
+            "visible pill lost its focus rect"
+        );
+        assert_eq!(
+            app.focus_target_for("toggle.hidden"),
+            Some(FocusTarget::ToggleHidden)
+        );
+        assert!(
+            has_action(&app.build_a11y_tree(1180.0, 760.0), "toggle.hidden"),
+            "visible pill missing from AT tree"
+        );
+    }
+
+    #[test]
+    fn sort_focus_and_tree_follow_header_visibility() {
+        // Column headers exist only in single-pane local List.
+        // In dual pane (pane headers own the band) and in
+        // Grid (view hint instead) a Sort target must not be
+        // a Tab stop, have a focus rect, resolve for AT, or
+        // be announced — stale focus there used to ring and
+        // sort invisibly. Single-pane List keeps all four.
+        fn has_action(node: &A11yNode, id: &str) -> bool {
+            node.action_id.as_deref() == Some(id) || node.children.iter().any(|c| has_action(c, id))
+        }
+        fn any_sort(targets: &[FocusTarget]) -> bool {
+            targets.iter().any(|t| matches!(t, FocusTarget::Sort(_)))
+        }
+        let mut app = App::new();
+        app.win_w = 1180.0;
+        app.view = ViewMode::List;
+        app.preview_open = false;
+        for (dual, view) in [(true, ViewMode::List), (false, ViewMode::Grid)] {
+            app.dual = dual;
+            app.view = view;
+            assert!(
+                !any_sort(&app.focus_targets()),
+                "invisible sort header is a Tab stop (dual={dual}, view={view:?})"
+            );
+            assert_eq!(
+                app.focus_rect(FocusTarget::Sort(SortKey::Name), 1180.0, 760.0),
+                None,
+                "invisible sort header has a focus rect (dual={dual}, view={view:?})"
+            );
+            assert_eq!(app.focus_target_for("sort:name"), None);
+            assert!(
+                !has_action(&app.build_a11y_tree(1180.0, 760.0), "sort:name"),
+                "invisible sort header announced to AT (dual={dual}, view={view:?})"
+            );
+        }
+        app.dual = false;
+        app.view = ViewMode::List;
+        assert!(
+            any_sort(&app.focus_targets()),
+            "visible sort headers lost their Tab stops"
+        );
+        assert!(
+            app.focus_rect(FocusTarget::Sort(SortKey::Name), 1180.0, 760.0)
+                .is_some(),
+            "visible sort header lost its focus rect"
+        );
+        assert_eq!(
+            app.focus_target_for("sort:name"),
+            Some(FocusTarget::Sort(SortKey::Name))
+        );
+        assert!(
+            has_action(&app.build_a11y_tree(1180.0, 760.0), "sort:name"),
+            "visible sort header missing from AT tree"
+        );
+    }
+
+    #[test]
+    fn at_resolution_skips_collapsed_places_and_disabled_nav() {
+        // Same stale/invisible class: places are off screen
+        // while the sidebar is collapsed (#1333) and disabled
+        // nav buttons are not Tab stops, so AT focus/activate
+        // resolution must refuse both; visible/enabled ones
+        // still resolve.
+        let mut app = App::new();
+        app.preview_open = false;
+        let place_id = format!("place:{}", app.places[0].path.display());
+        app.win_w = 1180.0;
+        assert_eq!(app.focus_target_for(&place_id), Some(FocusTarget::Place(0)));
+        app.win_w = 400.0;
+        assert_eq!(app.focus_target_for(&place_id), None);
+        // Fresh app: no back/forward history.
+        assert_eq!(app.focus_target_for("nav.back"), None);
+        assert_eq!(app.focus_target_for("nav.forward"), None);
+        assert_eq!(
+            app.focus_target_for("nav.refresh"),
+            Some(FocusTarget::Nav(3))
         );
     }
 

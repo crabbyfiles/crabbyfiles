@@ -39,6 +39,38 @@ wait then fail closed), so concurrent posters cannot lose
 each other's writes in a check-to-rename race. `--demo` seeds
 clearly labelled sample notifications and never touches a store.
 
+## UI overhaul (shared AppPalette)
+
+The window uses the shared suite design system: deep navy
+rail with section rows and honest source labels, command
+pill (accent dot cycling coral/teal/navy, Light/Dark/Glass,
+Refresh), footer status pill, content capped at 1720px and
+centred on desktop widths, rail collapsing to tab chips
+below 1100px. Every colour resolves from the shared
+`AppPalette`/semantic tokens — no local palette fork.
+Performance: shared density, frame pacer and damage-set
+hover repaint into a retained framebuffer (full redraws can
+never be downgraded by coalesced hover damage), and
+counts/inbox groups are cached between mutations instead of
+rescanning the center per frame. Dialogs and the banner
+toast are opaque in every theme.
+
+Screenshot QA env (strict, exit 2 on bad values):
+`CRABBY_NOTIFICATIONS_RENDER_SIZE=WxH`
+(1000x720..3840x2160, render-only),
+`CRABBY_NOTIFICATIONS_STATE=empty|error|loading|dialog`
+(render-only; dialog arms the real clear-all confirmation
+and never clears), `CRABBY_NOTIFICATIONS_ACCENT=
+coral|teal|navy` (gui-or-render). Bundle screenshots live in
+`screenshots/` (`notifications-<theme>-<size>[-<state>].png`,
+real `--render` demo frames, sample labelled in-frame).
+
+Honest limits: accent choice is not persisted; loading is
+render-QA only (store refresh is synchronous, never claims
+async progress live); state-overlay strings are English-only;
+hover damage is a neighbourhood rect; the banner toast
+overlaps the top inbox card like an OS banner.
+
 ## Posting from apps
 
 Suite apps post through `crabby_notifications::Poster`

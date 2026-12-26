@@ -105,7 +105,11 @@ impl AccentChoice {
         match self {
             AccentChoice::Coral => (pal.accent, pal.accent_ink),
             AccentChoice::Teal => (pal.teal, pal.teal),
-            AccentChoice::Navy => (pal.sidebar, pal.sidebar),
+            // Navy fill is the rail colour; using it as ink
+            // too made navy-accent text invisible on the rail
+            // and low-contrast on dark content. Ink resolves
+            // to the palette ink, readable on every surface.
+            AccentChoice::Navy => (pal.sidebar, pal.ink),
         }
     }
 }
@@ -2164,7 +2168,7 @@ fn draw_clipped(
         28.0,
         78.0,
         12.5,
-        Color::WHITE.with_alpha(175),
+        Color::WHITE.with_alpha(225),
     );
     text.draw(
         &mut p,
@@ -2172,7 +2176,7 @@ fn draw_clipped(
         28.0,
         96.0,
         12.5,
-        Color::WHITE.with_alpha(175),
+        Color::WHITE.with_alpha(225),
     );
     for (i, page) in Page::ALL.into_iter().enumerate() {
         let r = l.nav[i];
@@ -2185,7 +2189,7 @@ fn draw_clipped(
         let col = if active {
             pal.on_accent
         } else {
-            Color::WHITE.with_alpha(190)
+            Color::WHITE.with_alpha(235)
         };
         icon_nav(&mut p, page, r.x() + 26.0, r.center().y, col);
         text.draw(
@@ -2240,7 +2244,7 @@ fn draw_clipped(
         28.0,
         foot.y() + 37.0,
         11.5,
-        Color::WHITE.with_alpha(175),
+        Color::WHITE.with_alpha(225),
     );
     button(
         app,
@@ -4897,6 +4901,35 @@ fn scan_exit_code(verdict: &ScanVerdict) -> i32 {
     }
 }
 
+/// Pending redraw request that survives across loop
+/// iterations until a present actually happens. Hoisting
+/// this (like `damage`/`pacer`) fixes a lost full redraw:
+/// a click/key coalescing with hover damage inside one
+/// frame interval used to have its `full` flag discarded
+/// when the pacer was not due, so the next present was
+/// clipped hover-only and could hide a dialog.
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+
+impl PendingRedraw {
+    /// Hover damage only: clipped present is enough.
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    /// State changed: next present must be a full frame.
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
+    }
+}
+
 fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -5081,6 +5114,7 @@ fn main() {
     let mut pacer = suite::motion::frame_pacer();
     pacer.request_redraw();
     let mut damage = DamageSet::new();
+    let mut pending = PendingRedraw::default();
     let mut retained: Option<Framebuffer> = None;
     let mut last_tick = Instant::now();
     loop {
@@ -5119,7 +5153,11 @@ fn main() {
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
                 app.hover = Point::new(x as f32, y as f32);
-                if app.dialog.is_none() {
+                if app.dialog.is_none() && !vault_ticked && !password_ticked {
+                    // Hover-only clipped damage. Never downgrade
+                    // a same-iteration auto-lock/password tick:
+                    // the locked form must present full-frame,
+                    // not clipped to the hover rect.
                     full = false;
                     for pt in [old, app.hover] {
                         damage.add_rect(DamageRect::new(
@@ -5413,6 +5451,11 @@ fn main() {
             full = true;
         }
         if dirty {
+            if full {
+                pending.request_full();
+            } else {
+                pending.request_damage();
+            }
             pacer.request_redraw();
         }
         if pacer.take_due(Instant::now()) {
@@ -5429,9 +5472,9 @@ fn main() {
             let fb = retained.get_or_insert_with(|| Framebuffer::new(pw.max(1), ph.max(1)));
             if fb.width() != pw || fb.height() != ph {
                 *fb = Framebuffer::new(pw.max(1), ph.max(1));
-                full = true;
+                pending.request_full();
             }
-            if full || damage.is_empty() {
+            if pending.full || damage.is_empty() {
                 draw(&mut app, &text, fb, w as f32, h as f32, scale);
                 window.present(fb.pixels(), pw, ph);
             } else if let Some(b) = damage.bounding_rect() {
@@ -5454,7 +5497,33 @@ fn main() {
                 }
             }
             damage.clear();
+            pending.clear_after_present();
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_redraw_tests {
+    use super::PendingRedraw;
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        // Hover first: clipped present would be enough.
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
+        // Click coalesces before the pacer is due: full must
+        // stick across iterations until a present happens.
+        pending.request_full();
+        assert!(pending.dirty && pending.full);
+        // A later hover must not downgrade the pending full.
+        pending.request_damage();
+        assert!(pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+        // Hover alone is clipped again after the present.
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
     }
 }
 
@@ -5622,6 +5691,42 @@ mod security7_tests {
 #[cfg(test)]
 mod security_ui_tests {
     use super::*;
+    #[test]
+    fn palette_text_contrast_meets_aa() {
+        fn lum(c: Color) -> f64 {
+            let f = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        }
+        fn ratio(a: Color, b: Color) -> f64 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let pal = app_palette(kind);
+            for bg in [pal.bg_bottom, pal.content] {
+                assert!(ratio(pal.ink, bg) >= 4.5, "{kind:?} ink {bg:?}");
+                assert!(ratio(pal.muted, bg) >= 4.5, "{kind:?} muted {bg:?}");
+            }
+            // Rail text is white on the navy chrome/sidebar.
+            assert!(ratio(Color::WHITE, pal.sidebar) >= 4.5, "{kind:?} rail");
+            assert!(ratio(Color::WHITE, pal.chrome) >= 4.5, "{kind:?} chrome");
+            for accent in [AccentChoice::Coral, AccentChoice::Teal, AccentChoice::Navy] {
+                let (_, ink) = accent.tokens(&pal);
+                assert!(
+                    ratio(ink, pal.bg_bottom) >= 3.0,
+                    "{kind:?} {accent:?} accent ink"
+                );
+            }
+        }
+    }
+
     #[test]
     fn accent_and_state_names_strict() {
         assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));

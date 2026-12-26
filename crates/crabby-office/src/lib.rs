@@ -70,6 +70,7 @@ pub mod lint;
 pub mod mail_merge;
 pub mod master_document;
 pub mod math_funcs;
+pub mod office_ui;
 pub mod pdf_options;
 pub mod pivot;
 pub mod presenter_view;
@@ -128,14 +129,14 @@ pub use pivot::{
     build_pivot, parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet,
     CalculatedField, DateGroup, PivotAgg, PivotCell, PivotError, PivotRow, PivotSort, PivotSpec,
     PivotTable, BLANK_LABEL, MAX_CALC_FORMULA_CHARS, MAX_CALC_NODES, MAX_PIVOT_COLS,
-    MAX_PIVOT_GROUPS, MAX_PIVOT_ROWS, OTHER_LABEL,
+    MAX_PIVOT_GROUPS, MAX_PIVOT_ROWS, MAX_PIVOT_SOURCE_CELLS, MAX_PIVOT_SOURCE_COLS, OTHER_LABEL,
 };
 pub use sheet::{
     recalc_workbook, unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellFormat,
     CellValue, CfKind, CfOp, CfRule, CfStyle, CfTextOp, ColumnFilter, CustomCriterion,
     DvErrorStyle, DvKind, DvRule, DvViolation, DynamicFilter, DynamicFilterKind, FilterOp,
     LinkedSheet, NamedRange, ReanchorReport, Sheet, SheetClipboard, SpillInfo, WorkbookRecalc,
-    MAX_CF_RANGE_CELLS, MAX_CF_RULES, MAX_DV_LIST_ITEMS, MAX_DV_RULES,
+    MAX_CF_RANGE_CELLS, MAX_CF_RULES, MAX_DV_LIST_ITEMS, MAX_DV_RULES, MAX_SORT_CELLS,
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use spill::{is_spill_function, ArrayGrid, MAX_SPILL_CELLS};

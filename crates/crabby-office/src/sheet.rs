@@ -1080,6 +1080,21 @@ type SheetSnapshot = (
 /// formula range-expansion cap.
 pub const MAX_CLIPBOARD_CELLS: u64 = 100_000;
 
+/// Largest dense rectangle [`Sheet::sort_rows`] will
+/// materialise, counted as sorted rows x columns from A to
+/// the sheet's used edge. Sorting is a whole-table operation
+/// a user legitimately runs on large sheets (100k rows x 40
+/// columns fits), so this sits far above
+/// [`MAX_CLIPBOARD_CELLS`]; but the sort builds one
+/// `Option<Cell>` per position, so an unbounded rectangle --
+/// one stray cell at XFD1048576 makes the UI's used-range
+/// sort span ~17 billion positions -- would abort on
+/// allocation instead of refusing. Past the cap the sort
+/// refuses and changes nothing. Sparse (stored-cells-only)
+/// row materialisation would lift this; until then the cap
+/// is the honest bound.
+pub const MAX_SORT_CELLS: u64 = 4_000_000;
+
 /// A copied rectangle (internal clipboard; there is no system
 /// clipboard integration yet). Cells keep their input text and
 /// format; formula refs are translated at paste time, relative
@@ -2486,6 +2501,49 @@ pub const MAX_CF_RANGE_CELLS: u64 = 1_000_000;
 /// skipped with a warning on import, never silently.
 pub const MAX_MERGES_PER_SHEET: usize = 16_384;
 
+/// Defence in depth for writers (XLSX/ODS export, own-format
+/// save): reduce a merge list to the ranges a reader will
+/// accept -- normalized, non-single-cell, inside the Excel
+/// grid (columns A..XFD, rows 1..1048576, zero-based here),
+/// mutually non-overlapping, at most
+/// [`MAX_MERGES_PER_SHEET`]. Sorted first, then first range
+/// wins and any later range overlapping a kept one is
+/// dropped. Every public path already maintains these
+/// invariants ([`Sheet::add_merge`] is the only way in), so
+/// on a well-formed sheet this is the identity; it exists so
+/// no future internal slip (a structural edit shifting a
+/// merge past the grid, say) can make export write an
+/// invalid overlapping `<mergeCells>` / ODS span, or make
+/// own-format save emit a file its own loader refuses whole.
+pub(crate) fn sanitize_merges(merges: &[(CellAddr, CellAddr)]) -> Vec<(CellAddr, CellAddr)> {
+    let mut sorted: Vec<(CellAddr, CellAddr)> = merges
+        .iter()
+        .copied()
+        .filter(|(lo, hi)| {
+            lo.col <= hi.col
+                && lo.row <= hi.row
+                && lo != hi
+                && hi.col <= 16_383
+                && hi.row <= 1_048_575
+        })
+        .collect();
+    sorted.sort_unstable();
+    let mut kept: Vec<(CellAddr, CellAddr)> = Vec::new();
+    for (lo, hi) in sorted {
+        if kept.len() >= MAX_MERGES_PER_SHEET {
+            break;
+        }
+        if kept
+            .iter()
+            .any(|(x, y)| lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row)
+        {
+            continue;
+        }
+        kept.push((lo, hi));
+    }
+    kept
+}
+
 impl CfRule {
     pub fn reference(&self) -> String {
         if self.lo == self.hi {
@@ -3293,9 +3351,16 @@ pub struct Sheet {
     pub name: String,
     pub cells: BTreeMap<CellAddr, Cell>,
     /// Merged ranges as normalized inclusive (top-left,
-    /// bottom-right) pairs, non-overlapping, never single-cell.
-    /// Only the top-left anchor holds a value.
-    pub merges: Vec<(CellAddr, CellAddr)>,
+    /// bottom-right) pairs, non-overlapping, never single-cell,
+    /// inside the Excel grid. Only the top-left anchor holds a
+    /// value. Private on purpose: a public field let any
+    /// caller push an overlapping range straight in, which
+    /// export then wrote as invalid XLSX/ODS and own-format
+    /// save emitted as a file its loader refuses whole. Read
+    /// via [`Sheet::merges`]; write via `merge_cells` /
+    /// `unmerge_at` (import and load go through `add_merge`,
+    /// which validates).
+    merges: Vec<(CellAddr, CellAddr)>,
     pub col_widths: BTreeMap<u32, f32>,
     /// Defined names keyed by upper-cased name (lookup is
     /// case-insensitive, display case preserved in the value).
@@ -3367,7 +3432,7 @@ impl Sheet {
     fn checkpoint(&mut self) {
         self.undo.push((
             self.cells.clone(),
-            self.merges.clone(),
+            self.merges().to_vec(),
             self.names.clone(),
             self.cf_rules.clone(),
             self.dv_rules.clone(),
@@ -4769,9 +4834,15 @@ impl Sheet {
         }
         count
     }
+    /// Merged ranges, normalized inclusive (top-left,
+    /// bottom-right) pairs sorted by anchor, non-overlapping,
+    /// never single-cell, inside the Excel grid.
+    pub fn merges(&self) -> &[(CellAddr, CellAddr)] {
+        &self.merges
+    }
     /// The merged range covering `addr`, if any.
     pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
-        self.merges.iter().copied().find(|(a, b)| {
+        self.merges().iter().copied().find(|(a, b)| {
             addr.col >= a.col && addr.col <= b.col && addr.row >= a.row && addr.row <= b.row
         })
     }
@@ -4781,7 +4852,11 @@ impl Sheet {
     }
     /// Record a normalized merge without touching cells or undo
     /// (import / own-format load). Rejects single-cell ranges,
-    /// overlaps with existing merges, and merges past
+    /// ranges reaching past the Excel grid (column XFD / row
+    /// 1048576 -- the one place that bound is checked, so XLSX
+    /// and ODS import both skip such ranges with a warning
+    /// instead of each re-deriving it), overlaps with existing
+    /// merges, and merges past
     /// [`MAX_MERGES_PER_SHEET`]. Keeps `merges` sorted by
     /// insertion, not a re-sort per add: import feeds this
     /// once per declared merge, and a hostile sheet can
@@ -4793,8 +4868,10 @@ impl Sheet {
             CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
         );
         if lo == hi
-            || self.merges.len() >= MAX_MERGES_PER_SHEET
-            || self.merges.iter().any(|(x, y)| {
+            || hi.col > 16_383
+            || hi.row > 1_048_575
+            || self.merges().len() >= MAX_MERGES_PER_SHEET
+            || self.merges().iter().any(|(x, y)| {
                 lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row
             })
         {
@@ -4815,10 +4892,10 @@ impl Sheet {
     /// scan this replaces was quadratic in merges x cells --
     /// both attacker-controlled counts on import.
     pub(crate) fn clear_covered_merge_values(&mut self) -> bool {
-        if self.merges.is_empty() {
+        if self.merges().is_empty() {
             return false;
         }
-        let mut by_row: Vec<(CellAddr, CellAddr)> = self.merges.clone();
+        let mut by_row: Vec<(CellAddr, CellAddr)> = self.merges().to_vec();
         by_row.sort_by_key(|(lo, _)| (lo.row, lo.col));
         let mut valued: Vec<CellAddr> = self
             .cells
@@ -4866,17 +4943,24 @@ impl Sheet {
     /// Merge `a..=b` into one cell anchored at the top-left;
     /// non-anchor cells in the range are cleared (as in Excel /
     /// LibreOffice). Returns false for a single cell, a range
-    /// overlapping an existing merge, or a sheet already at
+    /// reaching past the Excel grid, a range overlapping an
+    /// existing merge, or a sheet already at
     /// [`MAX_MERGES_PER_SHEET`] -- checked before any cell is
-    /// cleared, so a refused merge changes nothing.
+    /// cleared, so a refused merge changes nothing (and takes
+    /// no undo checkpoint). Mirrors `add_merge`'s validation;
+    /// the grid bound must be repeated here, not left to
+    /// `add_merge`, or an out-of-grid merge would clear cells
+    /// and checkpoint before `add_merge` refused it.
     pub fn merge_cells(&mut self, a: CellAddr, b: CellAddr) -> bool {
         let (lo, hi) = (
             CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
             CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
         );
         if lo == hi
-            || self.merges.len() >= MAX_MERGES_PER_SHEET
-            || self.merges.iter().any(|(x, y)| {
+            || hi.col > 16_383
+            || hi.row > 1_048_575
+            || self.merges().len() >= MAX_MERGES_PER_SHEET
+            || self.merges().iter().any(|(x, y)| {
                 lo.col <= y.col && hi.col >= x.col && lo.row <= y.row && hi.row >= x.row
             })
         {
@@ -4894,13 +4978,21 @@ impl Sheet {
         self.recalc();
         true
     }
-    /// Remove the merge covering `addr`, if any.
+    /// Remove the merge covering `addr`, if any. Retains only
+    /// ranges not covering `addr` rather than removing the
+    /// first match `merge_at` finds: merges never overlap, so
+    /// the two are equivalent on a well-formed sheet, but if
+    /// an overlapping pair ever existed, unmerging the doubly
+    /// covered cell must clear both, not leave the second
+    /// behind still covering it.
     pub fn unmerge_at(&mut self, addr: CellAddr) -> bool {
-        let Some(range) = self.merge_at(addr) else {
+        if self.merge_at(addr).is_none() {
             return false;
-        };
+        }
         self.checkpoint();
-        self.merges.retain(|m| *m != range);
+        self.merges.retain(|(a, b)| {
+            !(addr.col >= a.col && addr.col <= b.col && addr.row >= a.row && addr.row <= b.row)
+        });
         true
     }
     /// Define (or redefine) a named range. One undo step;
@@ -5136,7 +5228,7 @@ impl Sheet {
             .map(|(addr, cell)| (addr.col - lo.col, addr.row - lo.row, cell.clone()))
             .collect();
         let merges = self
-            .merges
+            .merges()
             .iter()
             .filter(|(mlo, mhi)| {
                 mlo.col >= lo.col && mhi.col <= hi.col && mlo.row >= lo.row && mhi.row <= hi.row
@@ -5177,7 +5269,7 @@ impl Sheet {
         let overlaps = |mlo: CellAddr, mhi: CellAddr| {
             mlo.col <= hi.col && mhi.col >= dest.col && mlo.row <= hi.row && mhi.row >= dest.row
         };
-        if self.merges.iter().any(|(mlo, mhi)| {
+        if self.merges().iter().any(|(mlo, mhi)| {
             overlaps(*mlo, *mhi)
                 && !(mlo.col >= dest.col
                     && mhi.col <= hi.col
@@ -5187,15 +5279,18 @@ impl Sheet {
             return false;
         }
         // The pasted merges must fit under the per-sheet cap
-        // alongside the merges outside the destination;
-        // refuse whole rather than paste cells whose merges
-        // were silently dropped at the cap.
+        // alongside the merges outside the destination, and
+        // land inside the Excel grid (`add_merge` refuses a
+        // merge past it); refuse whole rather than paste cells
+        // whose merges were silently dropped.
         let retained = self
-            .merges
+            .merges()
             .iter()
             .filter(|(mlo, mhi)| !overlaps(*mlo, *mhi))
             .count();
-        if retained + clip.merges.len() > MAX_MERGES_PER_SHEET {
+        if retained + clip.merges.len() > MAX_MERGES_PER_SHEET
+            || (!clip.merges.is_empty() && (hi.col > 16_383 || hi.row > 1_048_575))
+        {
             return false;
         }
         self.checkpoint();
@@ -5246,7 +5341,7 @@ impl Sheet {
         if (down && height < 2)
             || (!down && width < 2)
             || u64::from(width) * u64::from(height) > MAX_CLIPBOARD_CELLS
-            || self.merges.iter().any(|(mlo, mhi)| {
+            || self.merges().iter().any(|(mlo, mhi)| {
                 mlo.col <= hi.col && mhi.col >= lo.col && mlo.row <= hi.row && mhi.row >= lo.row
             })
         {
@@ -5650,14 +5745,26 @@ impl Sheet {
 
     /// Sort rows `[first..=last]` by the numeric/text value in
     /// `by_col` (stable). Formulas move with their row as text.
-    pub fn sort_rows(&mut self, first: u32, last: u32, by_col: u32, ascending: bool) {
+    /// Returns false, changing nothing (no undo checkpoint
+    /// either), for a range of fewer than two rows or one
+    /// whose dense materialisation -- sorted rows x columns
+    /// from A to the used edge -- exceeds [`MAX_SORT_CELLS`].
+    /// The cap is checked before `checkpoint()`: the UI sorts
+    /// the whole used range, so one stray cell at XFD1048576
+    /// would otherwise size the row vectors at ~17 billion
+    /// entries and abort on allocation.
+    pub fn sort_rows(&mut self, first: u32, last: u32, by_col: u32, ascending: bool) -> bool {
         if last <= first {
-            return;
+            return false;
+        }
+        let max_col = self.used_range().map(|(c, _)| c).unwrap_or(by_col);
+        let dense_cells = u64::from(last - first + 1).saturating_mul(u64::from(max_col) + 1);
+        if dense_cells > MAX_SORT_CELLS {
+            return false;
         }
         self.checkpoint();
         // Row order changes under a merge would corrupt it.
         self.merges.retain(|(a, b)| b.row < first || a.row > last);
-        let max_col = self.used_range().map(|(c, _)| c).unwrap_or(by_col);
         let rows: Vec<Vec<Option<Cell>>> = (first..=last)
             .map(|r| {
                 (0..=max_col)
@@ -5703,6 +5810,7 @@ impl Sheet {
             }
         }
         self.recalc();
+        true
     }
 
     /// Recompute every cell value. Formula cells evaluate
@@ -5846,7 +5954,7 @@ impl Sheet {
                             .cells
                             .get(&addr)
                             .is_some_and(|c| !c.input.trim().is_empty());
-                        let merged = self.merges.iter().any(|(lo, hi)| {
+                        let merged = self.merges().iter().any(|(lo, hi)| {
                             addr.col >= lo.col
                                 && addr.col <= hi.col
                                 && addr.row >= lo.row
@@ -5860,7 +5968,7 @@ impl Sheet {
                     }
                 }
                 // A merge covering the anchor itself also blocks.
-                if self.merges.iter().any(|(lo, hi)| {
+                if self.merges().iter().any(|(lo, hi)| {
                     anchor.col >= lo.col
                         && anchor.col <= hi.col
                         && anchor.row >= lo.row
@@ -13238,7 +13346,10 @@ impl Sheet {
         for (col, w) in &self.col_widths {
             out.push_str(&format!("colw|{col}|{w:.0}\n"));
         }
-        for (a, b) in &self.merges {
+        // Sanitized, so save can never emit a merge record
+        // (overlapping, single-cell, past the grid) that the
+        // loader would refuse the whole file over.
+        for (a, b) in sanitize_merges(self.merges()) {
             out.push_str(&format!("merge|{}|{}|{}|{}\n", a.col, a.row, b.col, b.row));
         }
         if self.freeze != (0, 0) {
@@ -17866,7 +17977,7 @@ mod tests {
         s.set(CellAddr::parse("B1").unwrap(), "=9+1"); // 10
         s.set(CellAddr::parse("A2").unwrap(), "y");
         s.set(CellAddr::parse("B2").unwrap(), "=2+1"); // 3
-        s.sort_rows(0, 1, 1, true);
+        assert!(s.sort_rows(0, 1, 1, true));
         assert_eq!(val(&s, "A1"), CellValue::Text("y".into()));
         assert_eq!(val(&s, "A2"), CellValue::Text("x".into()));
     }
@@ -17874,7 +17985,7 @@ mod tests {
     #[test]
     fn sort_rows_and_undo() {
         let mut s = Sheet::from_csv("t", "b,2\na,3\nc,1\n");
-        s.sort_rows(0, 2, 1, true);
+        assert!(s.sort_rows(0, 2, 1, true));
         assert_eq!(val(&s, "A1"), CellValue::Text("c".into()));
         assert_eq!(val(&s, "A3"), CellValue::Text("a".into()));
         assert!(s.undo());
@@ -17978,7 +18089,10 @@ mod tests {
         s.set(CellAddr::new(1, 0), "cleared");
         assert!(!s.merge_cells(CellAddr::new(3, 3), CellAddr::new(3, 3)));
         assert!(s.merge_cells(CellAddr::new(2, 1), CellAddr::new(0, 0)));
-        assert_eq!(s.merges, vec![(CellAddr::new(0, 0), CellAddr::new(2, 1))]);
+        assert_eq!(
+            s.merges().to_vec(),
+            vec![(CellAddr::new(0, 0), CellAddr::new(2, 1))]
+        );
         assert_eq!(
             s.value(CellAddr::new(0, 0)),
             CellValue::Text("Title".into())
@@ -17991,19 +18105,25 @@ mod tests {
         );
         // Own format round-trips merges.
         let back = Sheet::from_own_format(&s.to_own_format()).unwrap();
-        assert_eq!(back.merges, s.merges);
+        assert_eq!(back.merges(), s.merges());
         // Undo restores merges too.
         assert!(s.unmerge_at(CellAddr::new(1, 1)));
-        assert!(s.merges.is_empty());
+        assert!(s.merges().is_empty());
         assert!(s.undo());
-        assert_eq!(s.merges.len(), 1);
+        assert_eq!(s.merges().len(), 1);
         // Insert/delete row shifts and shrinks merges.
         s.insert_row(0);
-        assert_eq!(s.merges, vec![(CellAddr::new(0, 1), CellAddr::new(2, 2))]);
+        assert_eq!(
+            s.merges().to_vec(),
+            vec![(CellAddr::new(0, 1), CellAddr::new(2, 2))]
+        );
         s.delete_row(2);
-        assert_eq!(s.merges, vec![(CellAddr::new(0, 1), CellAddr::new(2, 1))]);
+        assert_eq!(
+            s.merges().to_vec(),
+            vec![(CellAddr::new(0, 1), CellAddr::new(2, 1))]
+        );
         s.delete_row(1);
-        assert!(s.merges.is_empty(), "merge on deleted row dropped");
+        assert!(s.merges().is_empty(), "merge on deleted row dropped");
     }
 
     #[test]
@@ -18049,7 +18169,161 @@ mod tests {
         assert!(!full.merge_cells(CellAddr::new(0, 0), CellAddr::new(1, 0)));
         assert_eq!(full.input(CellAddr::new(0, 0)), "keep");
         assert_eq!(full.input(CellAddr::new(1, 0)), "keep too");
-        assert_eq!(full.merges.len(), MAX_MERGES_PER_SHEET);
+        assert_eq!(full.merges().len(), MAX_MERGES_PER_SHEET);
+    }
+
+    #[test]
+    fn add_merge_overlap_matrix_and_grid_bound() {
+        let at = CellAddr::new;
+        let mut s = Sheet::new("M");
+        assert!(s.add_merge(at(1, 1), at(3, 3)));
+        for (a, b, what) in [
+            (at(3, 3), at(5, 5), "partial overlap at the corner"),
+            (at(2, 2), at(3, 2), "contained"),
+            (at(0, 0), at(4, 4), "containing"),
+            (at(1, 1), at(3, 3), "identical"),
+            (at(0, 2), at(4, 2), "crossing"),
+        ] {
+            assert!(!s.add_merge(a, b), "{what} must refuse");
+        }
+        assert_eq!(s.merges().len(), 1, "refusals recorded nothing");
+        // Edge-adjacent on all four sides is not overlap.
+        assert!(s.add_merge(at(4, 1), at(5, 3)), "right neighbour");
+        assert!(s.add_merge(at(1, 4), at(3, 5)), "below neighbour");
+        assert!(s.add_merge(at(0, 1), at(0, 3)), "left neighbour");
+        assert!(s.add_merge(at(1, 0), at(3, 0)), "above neighbour");
+        // Reversed corners normalize.
+        assert!(s.add_merge(at(8, 8), at(7, 7)));
+        assert!(s.merges().contains(&(at(7, 7), at(8, 8))));
+        // Single cell refuses.
+        assert!(!s.add_merge(at(10, 10), at(10, 10)));
+        // Past the Excel grid refuses on either axis; the
+        // grid corner itself is fine.
+        assert!(!s.add_merge(at(16_383, 0), at(16_384, 0)), "past XFD");
+        assert!(
+            !s.add_merge(at(0, 1_048_575), at(0, 1_048_576)),
+            "past row 1048576"
+        );
+        assert!(s.add_merge(at(16_382, 1_048_575), at(16_383, 1_048_575)));
+        // merge_cells refuses out-of-grid before clearing any
+        // cell or taking an undo checkpoint.
+        let mut t = Sheet::new("T");
+        t.set(at(16_384, 0), "keep");
+        t.set(at(16_383, 0), "anchor");
+        assert!(!t.merge_cells(at(16_383, 0), at(16_384, 1)));
+        assert_eq!(t.input(at(16_384, 0)), "keep");
+        assert_eq!(t.input(at(16_383, 0)), "anchor");
+        assert!(t.merges().is_empty());
+        assert!(t.undo(), "undo reaches the last set, no merge checkpoint");
+        assert_eq!(t.input(at(16_383, 0)), "");
+        assert_eq!(t.input(at(16_384, 0)), "keep");
+    }
+
+    #[test]
+    fn overlapping_merges_sanitized_on_export_and_own_format() {
+        // Direct field write, possible only in-module now that
+        // the field is private: overlapping pair (sorted-first
+        // wins), single-cell, inverted and out-of-grid ranges.
+        let at = CellAddr::new;
+        let mut s = Sheet::new("M");
+        s.set(at(0, 0), "Title");
+        s.merges = vec![
+            (at(1, 0), at(3, 0)),
+            (at(0, 0), at(2, 0)),
+            (at(5, 5), at(5, 5)),
+            (at(7, 7), at(6, 6)),
+            (at(16_383, 10), at(16_384, 10)),
+        ];
+        assert_eq!(
+            sanitize_merges(s.merges()),
+            vec![(at(0, 0), at(2, 0))],
+            "first in sorted order wins, invalid ranges dropped"
+        );
+        fn part(bytes: &[u8], name: &str) -> String {
+            let entries = crabby_core::list_zip(bytes).expect("valid zip");
+            let entry = entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("part {name} missing"));
+            String::from_utf8(crabby_core::read_zip_entry(bytes, entry).expect("read part"))
+                .expect("utf8 part")
+        }
+        // XLSX: exactly one mergeCell, the sorted-first range.
+        let xml = part(
+            &crate::export::export_xlsx(std::slice::from_ref(&s), 0),
+            "xl/worksheets/sheet1.xml",
+        );
+        assert!(
+            xml.contains("<mergeCells count=\"1\"><mergeCell ref=\"A1:C1\"/></mergeCells>"),
+            "{xml}"
+        );
+        // ODS: exactly one spanned anchor.
+        let content = part(
+            &crate::export::export_ods(std::slice::from_ref(&s), 0),
+            "content.xml",
+        );
+        assert_eq!(
+            content.matches("table:number-columns-spanned").count(),
+            1,
+            "{content}"
+        );
+        assert!(
+            content.contains("table:number-columns-spanned=\"3\""),
+            "{content}"
+        );
+        // Own format: save emits only the sanitized merge, so
+        // the loader accepts its own file.
+        let back = Sheet::from_own_format(&s.to_own_format()).unwrap();
+        assert_eq!(back.merges().to_vec(), vec![(at(0, 0), at(2, 0))]);
+        // But a hand-written file with overlapping merge
+        // records is still refused whole.
+        assert!(
+            Sheet::from_own_format("CRABSHEET 1\nname|T\nmerge|0|0|2|0\nmerge|1|0|3|0\n").is_err()
+        );
+    }
+
+    #[test]
+    fn unmerge_at_clears_every_covering_range() {
+        // Overlapping pair via direct field write (in-module
+        // only): unmerging the doubly covered cell must leave
+        // no merge still covering it.
+        let at = CellAddr::new;
+        let mut s = Sheet::new("M");
+        s.merges = vec![(at(0, 0), at(2, 2)), (at(1, 1), at(3, 3))];
+        assert!(s.unmerge_at(at(2, 2)));
+        assert!(s.merges().is_empty(), "both covering ranges removed");
+        assert!(s.undo());
+        assert_eq!(s.merges().len(), 2, "undo restores both");
+        assert!(!s.unmerge_at(at(9, 9)));
+        assert_eq!(s.merges().len(), 2);
+    }
+
+    #[test]
+    fn sort_rows_far_cell_refused_unchanged() {
+        // The UI sorts the whole used range: one stray cell at
+        // XFD1048576 makes that ~17 billion dense positions.
+        // The sort must refuse before checkpointing, leaving
+        // cells, merges and undo exactly as they were.
+        let at = CellAddr::new;
+        let mut s = Sheet::from_csv("t", "b,2\na,3\nc,1\n");
+        s.set(at(16_383, 1_048_575), "far");
+        assert!(s.merge_cells(at(0, 1), at(1, 1)));
+        assert!(!s.sort_rows(1, 1_048_575, 0, true), "over the sort cap");
+        assert_eq!(s.input(at(0, 1)), "a");
+        assert_eq!(s.input(at(0, 2)), "c");
+        assert_eq!(s.input(at(16_383, 1_048_575)), "far");
+        assert_eq!(
+            s.merges().to_vec(),
+            vec![(at(0, 1), at(1, 1))],
+            "merge inside the refused range kept"
+        );
+        // No checkpoint was taken: undo reverts the merge
+        // itself, restoring the cell it cleared.
+        assert!(s.undo());
+        assert!(s.merges().is_empty());
+        assert_eq!(s.input(at(1, 1)), "3");
+        // Fewer than two rows is also a refusal, not a sort.
+        assert!(!s.sort_rows(0, 0, 0, true));
     }
 
     #[test]

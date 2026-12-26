@@ -1135,16 +1135,42 @@ impl Event {
     /// All occurrence starts of the series (before EXDATE removal is
     /// NOT applied here; see [`Event::occurrences_between`]) generated
     /// in chronological order, stopping at COUNT/UNTIL; no start
-    /// after `hard_stop` is returned. DTSTART is first when it
-    /// falls within the horizon.
-    fn series_starts(&self, hard_stop: DateTime) -> Vec<DateTime> {
+    /// before `floor` or after `hard_stop` is returned. DTSTART is
+    /// first when it falls within the horizon.
+    ///
+    /// `floor` is the caller's window start (minus the event
+    /// duration, for overlap): expansion skips ahead to the period
+    /// just before it instead of materialising every occurrence
+    /// since DTSTART, so the occurrence/candidate/period caps are
+    /// spent on the queried window, not on decades of pre-window
+    /// occurrences. Skipped occurrences still consume COUNT
+    /// exactly (constant-shape periods by arithmetic, sub-daily
+    /// weekday/time-of-day limiting by weekly cycle, other
+    /// variable shapes by a count-only walk; see below).
+    /// Residual bound, like the caps themselves: a COUNT series
+    /// whose skipped periods are variable-shape (or sub-daily
+    /// with BYMONTH/BYMONTHDAY limiting) and so old/dense that
+    /// the count walk's candidate budget plus the main loop's
+    /// pre-floor period cap cannot reach `floor` truncates
+    /// before the window rather than running unbounded.
+    fn series_starts(&self, floor: DateTime, hard_stop: DateTime) -> Vec<DateTime> {
         let Some(rule) = &self.recurrence else {
-            return if self.start <= hard_stop {
+            return if floor <= self.start && self.start <= hard_stop {
                 vec![self.start]
             } else {
                 Vec::new()
             };
         };
+        // Skip-ahead only when the window starts after DTSTART;
+        // otherwise expansion is exactly the from-DTSTART walk.
+        let skip = floor > self.start;
+        if self.start > hard_stop
+            || floor > hard_stop
+            || rule.count == Some(0)
+            || rule.until.is_some_and(|until| until < floor)
+        {
+            return Vec::new();
+        }
         let mut out: Vec<DateTime> = Vec::new();
         let mut seen: BTreeSet<DateTime> = BTreeSet::new();
         let mut generated: u32 = 0; // counts toward COUNT, incl. DTSTART
@@ -1170,10 +1196,26 @@ impl Event {
                     return false;
                 }
             }
+            if dt < floor {
+                // Pre-window candidate: it consumes COUNT but is
+                // not materialised (no `out`/`seen` entry, so the
+                // caps stay spent on the window). The loops credit
+                // these analytically and normally never push one;
+                // this keeps `push` correct if one reaches it.
+                // Only reachable when skipping; candidates are
+                // otherwise >= DTSTART >= floor. Cross-period
+                // duplicates cannot occur here: period candidate
+                // sets
+                // partition time (weeks/months/years, BYWEEKNO
+                // weeks included), and the DTSTART duplicate is
+                // skipped by the loops before `push`.
+                *generated = generated.saturating_add(1);
+                return rule.count.is_none_or(|count| *generated < count);
+            }
             if !seen.insert(dt) {
                 return true; // duplicate candidate, keep going
             }
-            *generated += 1;
+            *generated = generated.saturating_add(1);
             if let Some(count) = rule.count {
                 if *generated > count {
                     return false;
@@ -1183,7 +1225,15 @@ impl Event {
             out.len() < MAX_OCCURRENCES_PER_EVENT_QUERY
         };
 
-        if !push(self.start, &mut out, &mut seen, &mut generated) {
+        if skip {
+            // DTSTART is before the window: seed COUNT/duplicate
+            // accounting with it, but do not emit it.
+            seen.insert(self.start);
+            generated = 1;
+            if rule.count.is_some_and(|count| generated >= count) {
+                return out;
+            }
+        } else if !push(self.start, &mut out, &mut seen, &mut generated) {
             return out;
         }
 
@@ -1251,38 +1301,45 @@ impl Event {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let selected: Option<Vec<usize>> = if set_pos.is_empty() {
-                None // walk the grid in order, stopping early
-            } else {
-                let n = grid_len as i64;
-                let mut keep: BTreeSet<usize> = BTreeSet::new();
-                for &pos in &set_pos {
-                    let idx = if pos > 0 {
-                        i64::from(pos) - 1
-                    } else {
-                        n + i64::from(pos)
-                    };
-                    if (0..n).contains(&idx) {
-                        keep.insert(idx as usize);
-                    }
+            let selected = selected_indices(&set_pos, grid_len);
+            let selected_count = selected.as_ref().map_or(grid_len, |v| v.len());
+            if selected_count == 0 {
+                // The grid names no candidate in any period (e.g.
+                // every BYMINUTE value invalid); DTSTART alone
+                // remains, already handled above.
+                out.sort();
+                return out;
+            }
+            // Candidate at grid index `idx` of `period`. `None`
+            // only for an index outside the grid: a non-empty
+            // grid's components are all valid (filtered above),
+            // so every selected index names a real time.
+            let candidate = |period: i64, idx: usize| -> Option<DateTime> {
+                let anchor = self.start.add_seconds(period.saturating_mul(step));
+                match rule.freq {
+                    Frequency::Hourly => crate::datetime::TimeOfDay::new(
+                        anchor.time.hour,
+                        *minutes.get(idx / seconds.len().max(1))?,
+                        *seconds.get(idx % seconds.len().max(1))?,
+                    )
+                    .map(|t| DateTime::new(anchor.date, t)),
+                    Frequency::Minutely => crate::datetime::TimeOfDay::new(
+                        anchor.time.hour,
+                        anchor.time.minute,
+                        *seconds.get(idx)?,
+                    )
+                    .map(|t| DateTime::new(anchor.date, t)),
+                    _ => Some(anchor),
                 }
-                Some(keep.into_iter().collect())
             };
-            let mut examined: usize = 0;
-            // Same period bound as the date loop: 250k periods
-            // of a SECONDLY rule is ~2.9 days of candidates,
-            // and the occurrence cap stops output long before.
-            const MAX_SUB_DAILY_PERIODS: i64 = 250_000;
-            let mut period: i64 = 0;
-            'sub_daily: loop {
-                if period > MAX_SUB_DAILY_PERIODS {
-                    break;
-                }
-                let anchor = self.start.add_seconds(period * step);
-                // Earliest candidate this period can name; once
-                // it passes both horizons nothing later can
-                // qualify (periods are chronological).
-                let floor = match rule.freq {
+            // Earliest candidate a period can name, and whether
+            // the limiting filters pass for it (evaluated once
+            // per period on that representative; see grid
+            // comment). Once the earliest candidate passes both
+            // horizons nothing later can qualify.
+            let period_info = |period: i64| -> (DateTime, bool) {
+                let anchor = self.start.add_seconds(period.saturating_mul(step));
+                let earliest = match rule.freq {
                     Frequency::Hourly => DateTime::new(
                         anchor.date,
                         crate::datetime::TimeOfDay {
@@ -1300,13 +1357,8 @@ impl Event {
                     ),
                     _ => anchor,
                 };
-                if period > 0 && floor > hard_stop && rule.until.is_none_or(|until| floor > until) {
-                    break;
-                }
-                // Limiting filters, evaluated once per period on
-                // a representative candidate (see grid comment).
-                let rep = floor;
-                let period_passes = (rule.by_month.is_empty()
+                let rep = earliest;
+                let passes = (rule.by_month.is_empty()
                     || rule.by_month.contains(&(rep.date.month as u8)))
                     && (rule.by_month_day.is_empty() || {
                         let dim = days_in_month(rep.date.year, rep.date.month) as i32;
@@ -1331,39 +1383,324 @@ impl Event {
                     && (rule.freq != Frequency::Secondly
                         || rule.by_second.is_empty()
                         || rule.by_second.contains(&(rep.time.second as u8)));
+                (earliest, passes)
+            };
+            // Same period bound as the date loop: 250k periods
+            // of a SECONDLY rule is ~2.9 days of candidates,
+            // and the occurrence cap stops output long before.
+            // Relative to the skip-ahead landing period, so a
+            // window decades after DTSTART gets the same budget
+            // as one at DTSTART.
+            const MAX_SUB_DAILY_PERIODS: i64 = 250_000;
+            // Land one period before the period containing
+            // `floor`: a period's grid can name candidates
+            // before its anchor (HOURLY BYMINUTE=0 on a :30
+            // anchor), so the containing period alone is not
+            // quite early enough. Every earlier period's grid
+            // ends before `floor`.
+            let first_period: i64 = if skip {
+                (self.start.seconds_until(floor).div_euclid(step) - 1).max(0)
+            } else {
+                0
+            };
+            let mut start_period = first_period;
+            if skip && first_period > 0 {
+                if let Some(count) = rule.count {
+                    // COUNT credit for the skipped periods
+                    // [0, first_period), all of whose candidates
+                    // precede `floor` (hence UNTIL/hard_stop).
+                    let limiting = !rule.by_month.is_empty()
+                        || !rule.by_month_day.is_empty()
+                        || !rule.by_weekday.is_empty()
+                        || !rule.by_hour.is_empty()
+                        || (rule.freq != Frequency::Hourly && !rule.by_minute.is_empty())
+                        || (rule.freq == Frequency::Secondly && !rule.by_second.is_empty());
+                    if !limiting {
+                        // Every period selects the same number of
+                        // candidates; only period 0 can name any
+                        // at/before DTSTART.
+                        let c0 = selected_count as u64
+                            - selected_count_before(
+                                selected.as_deref(),
+                                grid_len,
+                                &|idx| candidate(0, idx).unwrap_or(self.start),
+                                self.start,
+                                true,
+                            );
+                        match constant_shape_credit(selected_count as u64, c0, first_period, count)
+                        {
+                            Some(credit) => generated = credit,
+                            None => return Vec::new(),
+                        }
+                    } else if rule.by_month.is_empty()
+                        && rule.by_month_day.is_empty()
+                        && self.start.time.hour <= 23
+                        && self.start.time.minute <= 59
+                        && self.start.time.second <= 59
+                    {
+                        // Weekday/time-of-day limiting only
+                        // (BYDAY/BYHOUR, plus BYMINUTE under
+                        // MINUTELY/SECONDLY and BYSECOND under
+                        // SECONDLY): whether a period passes
+                        // depends only on its anchor's weekday
+                        // and time of day, so the pass/fail
+                        // sequence repeats every week. Count
+                        // passing skipped periods by whole
+                        // cycles plus the remainder instead of
+                        // walking them: a SECONDLY BYHOUR=9
+                        // series from years ago has hundreds of
+                        // millions of skipped periods, and the
+                        // count walk below plus the main loop's
+                        // pre-floor cap truncated it before the
+                        // window even though COUNT had not run
+                        // out. Enumerating one cycle costs at
+                        // most 604,800 predicate checks (a
+                        // one-second step), inside the candidate
+                        // budget, however old the series is.
+                        // The sets mirror `period_info` exactly,
+                        // including ignoring BYDAY ordinals and
+                        // out-of-range hand-built values, which
+                        // simply never match. A hand-built invalid
+                        // DTSTART time keeps the walk below, whose
+                        // anchor arithmetic it already matched.
+                        let mut weekday_ok = [rule.by_weekday.is_empty(); 7];
+                        for w in &rule.by_weekday {
+                            weekday_ok[w.weekday.index() as usize] = true;
+                        }
+                        let mut hour_ok = [rule.by_hour.is_empty(); 24];
+                        for &h in &rule.by_hour {
+                            if h <= 23 {
+                                hour_ok[usize::from(h)] = true;
+                            }
+                        }
+                        let mut minute_ok =
+                            [rule.freq == Frequency::Hourly || rule.by_minute.is_empty(); 60];
+                        for &m in &rule.by_minute {
+                            if m <= 59 {
+                                minute_ok[usize::from(m)] = true;
+                            }
+                        }
+                        let mut second_ok =
+                            [rule.freq != Frequency::Secondly || rule.by_second.is_empty(); 60];
+                        for &sec in &rule.by_second {
+                            if sec <= 59 {
+                                second_ok[usize::from(sec)] = true;
+                            }
+                        }
+                        // Periods per weekly cycle: the smallest
+                        // number of steps totalling whole weeks.
+                        let (mut a, mut b) = (step, 604_800i64);
+                        while b != 0 {
+                            let r = a % b;
+                            a = b;
+                            b = r;
+                        }
+                        let cycle = 604_800 / a;
+                        let full_cycles = first_period / cycle;
+                        let remainder = first_period % cycle;
+                        // With no full cycle, enumerate the
+                        // skipped periods themselves (fewer than
+                        // one cycle); otherwise one cycle, whose
+                        // first `remainder` periods also stand in
+                        // for the trailing partial cycle.
+                        let enumerated = if full_cycles > 0 { cycle } else { first_period };
+                        let step_in_week = step.rem_euclid(604_800);
+                        let mut offset = self.start.date.weekday().index() * 86_400
+                            + i64::from(self.start.time.hour) * 3_600
+                            + i64::from(self.start.time.minute) * 60
+                            + i64::from(self.start.time.second);
+                        let mut cycle_passing: i64 = 0;
+                        let mut remainder_passing: i64 = 0;
+                        for i in 0..enumerated {
+                            let tod = offset % 86_400;
+                            if weekday_ok[(offset / 86_400) as usize]
+                                && hour_ok[(tod / 3_600) as usize]
+                                && minute_ok[((tod % 3_600) / 60) as usize]
+                                && second_ok[(tod % 60) as usize]
+                            {
+                                cycle_passing += 1;
+                                if i < remainder {
+                                    remainder_passing += 1;
+                                }
+                            }
+                            offset += step_in_week;
+                            if offset >= 604_800 {
+                                offset -= 604_800;
+                            }
+                        }
+                        let passing: u128 = if full_cycles > 0 {
+                            full_cycles as u128 * cycle_passing as u128 + remainder_passing as u128
+                        } else {
+                            remainder_passing as u128
+                        };
+                        // Every passing period selects the same
+                        // number of candidates, grids partition
+                        // time (distinct hours/minutes/seconds),
+                        // and only period 0 can name candidates
+                        // at/before DTSTART (later grids start
+                        // after it), so the credit is DTSTART
+                        // plus passing periods' selections minus
+                        // period 0's at/before-DTSTART ones.
+                        // u128: a representable date span of
+                        // SECONDLY periods times a dense grid
+                        // overflows u64, and only the comparison
+                        // against COUNT (u32) matters.
+                        let before_start: u128 = if period_info(0).1 {
+                            u128::from(selected_count_before(
+                                selected.as_deref(),
+                                grid_len,
+                                &|idx| candidate(0, idx).unwrap_or(self.start),
+                                self.start,
+                                true,
+                            ))
+                        } else {
+                            0
+                        };
+                        let credit = 1u128 + passing * selected_count as u128 - before_start;
+                        if credit >= u128::from(count) {
+                            return Vec::new();
+                        }
+                        // credit < count; start_period stays at
+                        // first_period, so the main loop starts
+                        // at the window.
+                        generated = credit as u32;
+                    } else {
+                        // BYMONTH/BYMONTHDAY limiting makes the
+                        // per-period count vary with the calendar
+                        // date: count-only walk over the skipped
+                        // periods, bounded by the candidate
+                        // budget. On exhaustion the main loop
+                        // resumes at the reached period with the
+                        // exact credit so far and fast-forwards
+                        // whole pre-floor periods (see the
+                        // residual bound on `series_starts`).
+                        let by_scan_len = rule.by_month.len()
+                            + rule.by_month_day.len()
+                            + rule.by_weekday.len()
+                            + rule.by_hour.len()
+                            + rule.by_minute.len()
+                            + rule.by_second.len();
+                        let mut examined_walk: usize = 0;
+                        let mut credit: u64 = 1; // DTSTART
+                        let mut period: i64 = 0;
+                        while period < first_period {
+                            let (_, passes) = period_info(period);
+                            examined_walk = examined_walk.saturating_add(
+                                1 + by_scan_len + if passes { selected_count } else { 0 },
+                            );
+                            if examined_walk > MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY {
+                                break;
+                            }
+                            if passes {
+                                credit += selected_count as u64
+                                    - selected_count_before(
+                                        selected.as_deref(),
+                                        grid_len,
+                                        &|idx| candidate(period, idx).unwrap_or(self.start),
+                                        self.start,
+                                        true,
+                                    );
+                                if credit >= u64::from(count) {
+                                    return Vec::new();
+                                }
+                            }
+                            period += 1;
+                        }
+                        generated = credit as u32; // credit < count
+                        start_period = period;
+                    }
+                }
+            }
+            let mut examined: usize = 0;
+            let mut pre_floor_periods: i64 = 0;
+            let mut period = start_period;
+            'sub_daily: loop {
+                if period - first_period > MAX_SUB_DAILY_PERIODS {
+                    break;
+                }
+                if skip && period < first_period {
+                    // Count-walk fallback fast-forward: bound the
+                    // pre-floor periods walked here too, so a
+                    // very old BYMONTH/BYMONTHDAY-limiting series
+                    // truncates instead of iterating to `floor`
+                    // period by period.
+                    pre_floor_periods += 1;
+                    if pre_floor_periods > MAX_SUB_DAILY_PERIODS {
+                        break;
+                    }
+                }
+                let (earliest, period_passes) = period_info(period);
+                if period > 0
+                    && earliest > hard_stop
+                    && rule.until.is_none_or(|until| earliest > until)
+                {
+                    break;
+                }
                 if period_passes {
-                    let walk_len = selected.as_ref().map_or(grid_len, |v| v.len());
-                    for walk in 0..walk_len {
+                    let dt_of = |idx: usize| candidate(period, idx).unwrap_or(self.start);
+                    if skip {
+                        let last_idx = selected
+                            .as_ref()
+                            .map_or(grid_len - 1, |v| v[selected_count - 1]);
+                        if dt_of(last_idx) < floor {
+                            // Whole period before the window:
+                            // credit COUNT without walking (or
+                            // charging examined for) its grid.
+                            let credit = selected_count as u64
+                                - selected_count_before(
+                                    selected.as_deref(),
+                                    grid_len,
+                                    &dt_of,
+                                    self.start,
+                                    true,
+                                );
+                            generated =
+                                generated.saturating_add(u32::try_from(credit).unwrap_or(u32::MAX));
+                            period += 1;
+                            if rule.count.is_some_and(|count| generated >= count) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    // Within-period skip: credit the selected
+                    // candidates before `floor` analytically
+                    // and walk only the rest, so a dense period
+                    // straddling the window cannot burn the
+                    // examined budget before reaching it.
+                    let walk_from = if skip {
+                        let before_floor = selected_count_before(
+                            selected.as_deref(),
+                            grid_len,
+                            &dt_of,
+                            floor,
+                            false,
+                        );
+                        let credit = before_floor
+                            - selected_count_before(
+                                selected.as_deref(),
+                                grid_len,
+                                &dt_of,
+                                self.start,
+                                true,
+                            );
+                        generated =
+                            generated.saturating_add(u32::try_from(credit).unwrap_or(u32::MAX));
+                        if rule.count.is_some_and(|count| generated >= count) {
+                            break;
+                        }
+                        before_floor as usize
+                    } else {
+                        0
+                    };
+                    for walk in walk_from..selected_count {
                         examined += 1;
                         if examined > MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY {
                             break 'sub_daily;
                         }
                         let idx = selected.as_ref().map_or(walk, |v| v[walk]);
-                        let dt = match rule.freq {
-                            Frequency::Hourly => {
-                                if seconds.is_empty() {
-                                    break;
-                                }
-                                match crate::datetime::TimeOfDay::new(
-                                    anchor.time.hour,
-                                    minutes[idx / seconds.len()],
-                                    seconds[idx % seconds.len()],
-                                ) {
-                                    Some(t) => DateTime::new(anchor.date, t),
-                                    None => continue,
-                                }
-                            }
-                            Frequency::Minutely => {
-                                match crate::datetime::TimeOfDay::new(
-                                    anchor.time.hour,
-                                    anchor.time.minute,
-                                    seconds[idx],
-                                ) {
-                                    Some(t) => DateTime::new(anchor.date, t),
-                                    None => continue,
-                                }
-                            }
-                            _ => anchor,
+                        let Some(dt) = candidate(period, idx) else {
+                            continue;
                         };
                         if dt == self.start {
                             continue; // already pushed (and counted)
@@ -1371,18 +1708,14 @@ impl Event {
                         if !push(dt, &mut out, &mut seen, &mut generated) {
                             break 'sub_daily;
                         }
-                        if let Some(count) = rule.count {
-                            if generated >= count {
-                                break 'sub_daily;
-                            }
+                        if rule.count.is_some_and(|count| generated >= count) {
+                            break 'sub_daily;
                         }
                     }
                 }
                 period += 1;
-                if let Some(count) = rule.count {
-                    if generated >= count {
-                        break;
-                    }
+                if rule.count.is_some_and(|count| generated >= count) {
+                    break;
                 }
             }
             out.sort();
@@ -1392,6 +1725,9 @@ impl Event {
         // Candidate dates per period, in chronological order. The cap
         // keeps a pathological rule (daily, no COUNT/UNTIL, queried a
         // century out) bounded; 250k daily steps is ~680 years.
+        // Relative to the skip-ahead landing period (below), so an
+        // old series queried in a current window gets the same
+        // budget as a new one.
         const MAX_PERIODS: i64 = 250_000;
         let interval = rule.interval.max(1) as i64;
         // Times of day each candidate date expands to: BYHOUR /
@@ -1467,16 +1803,16 @@ impl Event {
             offsets.sort_unstable();
             offsets
         };
-        let mut period: i64 = 0;
-        'outer: loop {
-            if period > MAX_PERIODS {
-                break;
-            }
-            let dates: Vec<Date> = match rule.freq {
+        // Candidate dates of one period, in chronological
+        // order, before the limiting filters. Shared by the
+        // COUNT count-only walk and the main loop so the two
+        // can never disagree on what a period names.
+        let dates_for = |period: i64| -> Vec<Date> {
+            match rule.freq {
                 // Sub-daily frequencies returned above.
                 Frequency::Secondly | Frequency::Minutely | Frequency::Hourly => Vec::new(),
                 Frequency::Daily => {
-                    vec![self.start.date.add_days(period * interval)]
+                    vec![self.start.date.add_days(period.saturating_mul(interval))]
                 }
                 Frequency::Weekly => {
                     // WKST anchors the interval: periods are the
@@ -1486,7 +1822,7 @@ impl Event {
                     // termination and BYSETPOS see date order).
                     let wkst = rule.week_start.unwrap_or(Weekday::Mon);
                     let week0 = self.start.date.start_of_week(wkst);
-                    let week = week0.add_days(period * interval * 7);
+                    let week = week0.add_days(period.saturating_mul(interval).saturating_mul(7));
                     weekly_offsets.iter().map(|o| week.add_days(*o)).collect()
                 }
                 Frequency::Monthly => {
@@ -1494,7 +1830,7 @@ impl Event {
                         .start
                         .date
                         .first_of_month()
-                        .add_months_clamped(period * interval);
+                        .add_months_clamped(period.saturating_mul(interval));
                     month_candidate_dates(rule, self.start.date, anchor.year, anchor.month)
                 }
                 Frequency::Yearly => {
@@ -1517,8 +1853,169 @@ impl Event {
                         year_candidate_dates(rule, self.start.date, year)
                     }
                 }
+            }
+        };
+        let filtered_dates = |dates: Vec<Date>| -> Vec<Date> {
+            let mut filtered: Vec<Date> = dates
+                .into_iter()
+                .filter(|d| date_matches_filters(rule, *d, self.start.date))
+                .collect();
+            filtered.sort();
+            filtered.dedup();
+            filtered
+        };
+        // Skip-ahead landing period: one before the period
+        // containing `floor`, so candidates that spill across a
+        // period boundary (BYWEEKNO weeks into the adjacent
+        // Dec/Jan) are still generated. Every earlier period's
+        // candidates precede `floor`. The period cap below is
+        // relative to this landing period.
+        let first_period: i64 = if skip {
+            let containing = match rule.freq {
+                Frequency::Daily => {
+                    (floor.date.to_days() - self.start.date.to_days()).div_euclid(interval)
+                }
+                Frequency::Weekly => {
+                    let wkst = rule.week_start.unwrap_or(Weekday::Mon);
+                    (floor.date.to_days() - self.start.date.start_of_week(wkst).to_days())
+                        .div_euclid(7 * interval)
+                }
+                Frequency::Monthly => {
+                    ((i64::from(floor.date.year) - i64::from(self.start.date.year)) * 12
+                        + i64::from(floor.date.month)
+                        - i64::from(self.start.date.month))
+                    .div_euclid(interval)
+                }
+                Frequency::Yearly => (i64::from(floor.date.year) - i64::from(self.start.date.year))
+                    .div_euclid(interval),
+                _ => 0,
             };
-
+            (containing - 1).max(0)
+        } else {
+            0
+        };
+        let mut start_period = first_period;
+        if skip && first_period > 0 {
+            if let Some(count) = rule.count {
+                // COUNT credit for the skipped periods
+                // [0, first_period), all of whose candidates
+                // precede `floor` (hence UNTIL/hard_stop).
+                let constant_shape = match rule.freq {
+                    Frequency::Daily => {
+                        rule.by_month.is_empty()
+                            && rule.by_month_day.is_empty()
+                            && rule.by_weekday.is_empty()
+                    }
+                    Frequency::Weekly => rule.by_month.is_empty() && rule.by_month_day.is_empty(),
+                    _ => false,
+                };
+                if constant_shape {
+                    // Every period names the same candidate
+                    // dates (one day, or the same weekday
+                    // offsets) and no limiting filter rejects
+                    // any, so each period selects the same
+                    // count; only period 0 can name candidates
+                    // at/before DTSTART.
+                    let dates0 = filtered_dates(dates_for(0));
+                    let total = dates0.len().saturating_mul(times.len());
+                    let selected = selected_indices(&set_pos, total);
+                    let selected_count = selected.as_ref().map_or(total, |v| v.len());
+                    let dt0 = |idx: usize| {
+                        DateTime::new(dates0[idx / times.len()], times[idx % times.len()])
+                    };
+                    let c0 = selected_count as u64
+                        - selected_count_before(selected.as_deref(), total, &dt0, self.start, true);
+                    match constant_shape_credit(selected_count as u64, c0, first_period, count) {
+                        Some(credit) => generated = credit,
+                        None => return Vec::new(),
+                    }
+                } else {
+                    // Variable per-period counts (MONTHLY/YEARLY,
+                    // or limiting filters): count-only walk over
+                    // the skipped periods reusing the same
+                    // candidate generation, bounded by the
+                    // candidate budget. On exhaustion the main
+                    // loop resumes at the reached period with
+                    // the exact credit so far and fast-forwards
+                    // whole pre-floor periods (see the residual
+                    // bound on `series_starts`).
+                    let weekno = rule.freq == Frequency::Yearly && !rule.by_week_no.is_empty();
+                    let mut seen_walk: BTreeSet<DateTime> = BTreeSet::new();
+                    let mut examined_walk: usize = 0;
+                    let mut credit: u64 = 1; // DTSTART
+                    let mut period: i64 = 0;
+                    while period < first_period {
+                        let dates = dates_for(period);
+                        let dates_len = dates.len();
+                        let filtered = filtered_dates(dates);
+                        let total = filtered.len().saturating_mul(times.len());
+                        let selected = selected_indices(&set_pos, total);
+                        let selected_count = selected.as_ref().map_or(total, |v| v.len());
+                        examined_walk = examined_walk.saturating_add(
+                            1 + dates_len + by_scan_len + set_pos.len() + selected_count,
+                        );
+                        if examined_walk > MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY {
+                            break;
+                        }
+                        if weekno {
+                            // BYWEEKNO weeks partition time, so a
+                            // candidate should never repeat across
+                            // periods; the seen set keeps COUNT
+                            // credit exact even if a hand-built
+                            // rule breaks that invariant.
+                            for pos in 0..selected_count {
+                                let idx = selected.as_ref().map_or(pos, |v| v[pos]);
+                                let dt = DateTime::new(
+                                    filtered[idx / times.len()],
+                                    times[idx % times.len()],
+                                );
+                                if dt > self.start && seen_walk.insert(dt) {
+                                    credit += 1;
+                                    if credit >= u64::from(count) {
+                                        return Vec::new();
+                                    }
+                                }
+                            }
+                        } else if selected_count > 0 {
+                            let dt_of = |idx: usize| {
+                                DateTime::new(filtered[idx / times.len()], times[idx % times.len()])
+                            };
+                            credit += selected_count as u64
+                                - selected_count_before(
+                                    selected.as_deref(),
+                                    total,
+                                    &dt_of,
+                                    self.start,
+                                    true,
+                                );
+                            if credit >= u64::from(count) {
+                                return Vec::new();
+                            }
+                        }
+                        period += 1;
+                    }
+                    generated = credit as u32; // credit < count
+                    start_period = period;
+                }
+            }
+        }
+        let mut period = start_period;
+        let mut pre_floor_periods: i64 = 0;
+        'outer: loop {
+            if period - first_period > MAX_PERIODS {
+                break;
+            }
+            if skip && period < first_period {
+                // Count-walk fallback fast-forward: bound the
+                // pre-floor periods walked here too, so a very
+                // old variable-shape series truncates instead
+                // of iterating to `floor` period by period.
+                pre_floor_periods += 1;
+                if pre_floor_periods > MAX_PERIODS {
+                    break;
+                }
+            }
+            let dates = dates_for(period);
             examined = examined.saturating_add(1 + dates.len() + by_scan_len + set_pos.len());
             if examined > MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY {
                 break;
@@ -1548,7 +2045,7 @@ impl Event {
                         self.start
                             .date
                             .first_of_month()
-                            .add_months_clamped(period * interval)
+                            .add_months_clamped(period.saturating_mul(interval))
                             > hard_stop.date
                     }
                     Frequency::Yearly => {
@@ -1576,62 +2073,107 @@ impl Event {
             // only needs the selected indices, which map back to
             // (date, time) by division. Without BYSETPOS we walk
             // candidates in order and stop at the expansion cap.
-            let mut filtered: Vec<Date> = dates
-                .into_iter()
-                .filter(|d| date_matches_filters(rule, *d, self.start.date))
-                .collect();
-            filtered.sort();
-            filtered.dedup();
+            let filtered = filtered_dates(dates);
             let total_candidates = filtered.len().saturating_mul(times.len());
-            let selected: Vec<usize> = if set_pos.is_empty() {
+            let selected = selected_indices(&set_pos, total_candidates);
+            let selected_count = selected.as_ref().map_or(total_candidates, |v| v.len());
+            if selected_count > 0 {
+                let dt_of = |idx: usize| {
+                    DateTime::new(filtered[idx / times.len()], times[idx % times.len()])
+                };
+                if skip {
+                    let last_idx = selected
+                        .as_ref()
+                        .map_or(total_candidates - 1, |v| v[selected_count - 1]);
+                    if dt_of(last_idx) < floor {
+                        // Whole period before the window: credit
+                        // COUNT for its selected candidates
+                        // without walking (or charging examined
+                        // for) the selection itself. The
+                        // per-period date charge above still
+                        // bounds a count-walk fallback
+                        // fast-forwarding many such periods.
+                        let credit = selected_count as u64
+                            - selected_count_before(
+                                selected.as_deref(),
+                                total_candidates,
+                                &dt_of,
+                                self.start,
+                                true,
+                            );
+                        generated =
+                            generated.saturating_add(u32::try_from(credit).unwrap_or(u32::MAX));
+                        period += 1;
+                        if rule.count.is_some_and(|count| generated >= count) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                // Within-period skip: credit the selected
+                // candidates before `floor` analytically and
+                // walk only the rest, so a dense period
+                // straddling the window (a YEARLY every-second
+                // rule queried in December) cannot burn the
+                // occurrence budget on January candidates.
+                let walk_from = if skip {
+                    let before_floor = selected_count_before(
+                        selected.as_deref(),
+                        total_candidates,
+                        &dt_of,
+                        floor,
+                        false,
+                    );
+                    let credit = before_floor
+                        - selected_count_before(
+                            selected.as_deref(),
+                            total_candidates,
+                            &dt_of,
+                            self.start,
+                            true,
+                        );
+                    generated = generated.saturating_add(u32::try_from(credit).unwrap_or(u32::MAX));
+                    if rule.count.is_some_and(|count| generated >= count) {
+                        break;
+                    }
+                    before_floor as usize
+                } else {
+                    0
+                };
                 // Walk at most enough candidates to fill the cap
                 // (plus DTSTART, already counted); push() stops
-                // earlier at COUNT/UNTIL/hard_stop.
+                // earlier at COUNT/UNTIL/hard_stop. BYSETPOS
+                // selections are small and walked whole, as
+                // before.
                 let budget = MAX_OCCURRENCES_PER_EVENT_QUERY
                     .saturating_sub(out.len())
                     .saturating_add(1);
-                (0..total_candidates.min(budget)).collect()
-            } else {
-                let n = total_candidates as i64;
-                let mut keep: BTreeSet<usize> = BTreeSet::new();
-                for &pos in &set_pos {
-                    let idx = if pos > 0 {
-                        i64::from(pos) - 1
-                    } else {
-                        n + i64::from(pos)
-                    };
-                    if (0..n).contains(&idx) {
-                        keep.insert(idx as usize);
+                let walk_to = if selected.is_some() {
+                    selected_count
+                } else {
+                    total_candidates.min(walk_from.saturating_add(budget))
+                };
+                examined = examined.saturating_add(walk_to - walk_from);
+                if examined > MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY {
+                    break;
+                }
+                for pos in walk_from..walk_to {
+                    let idx = selected.as_ref().map_or(pos, |v| v[pos]);
+                    let dt = dt_of(idx);
+                    if dt == self.start {
+                        continue; // already pushed (and counted) above
                     }
-                }
-                keep.into_iter().collect()
-            };
-            examined = examined.saturating_add(selected.len());
-            if examined > MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY {
-                break;
-            }
-            let period_starts: Vec<DateTime> = selected
-                .into_iter()
-                .map(|idx| DateTime::new(filtered[idx / times.len()], times[idx % times.len()]))
-                .collect();
-            for dt in period_starts {
-                if dt == self.start {
-                    continue; // already pushed (and counted) above
-                }
-                if !push(dt, &mut out, &mut seen, &mut generated) {
-                    break 'outer;
-                }
-                if let Some(count) = rule.count {
-                    if generated >= count {
+                    if !push(dt, &mut out, &mut seen, &mut generated) {
+                        break 'outer;
+                    }
+                    if rule.count.is_some_and(|count| generated >= count) {
                         break 'outer;
                     }
                 }
             }
             period += 1;
-            if let Some(count) = rule.count {
-                if generated >= count {
-                    break;
-                }
+            if rule.count.is_some_and(|count| generated >= count) {
+                break;
             }
         }
         out.sort();
@@ -1645,7 +2187,9 @@ impl Event {
     /// build on; display code should use
     /// [`Event::occurrences_between`].
     pub fn generated_starts_until(&self, hard_stop: DateTime) -> Vec<DateTime> {
-        self.series_starts(hard_stop)
+        // Floor at DTSTART: the from-DTSTART walk, caps and all,
+        // exactly as before skip-ahead existed.
+        self.series_starts(self.start, hard_stop)
     }
 
     /// Occurrences overlapping `[range_start, range_end)`, with
@@ -1660,8 +2204,13 @@ impl Event {
         }
         let dur = self.duration_seconds();
         let exdates: BTreeSet<DateTime> = self.exdates.iter().copied().collect();
+        // Floor one duration before the window: occurrences
+        // starting earlier cannot overlap it, and expansion
+        // skips ahead to there instead of burning its caps on
+        // pre-window occurrences of an old series. The overlap
+        // filter below removes the slack.
         let mut starts: BTreeSet<DateTime> = self
-            .series_starts(range_end)
+            .series_starts(range_start.add_seconds(-dur), range_end)
             .into_iter()
             .filter(|s| !exdates.contains(s))
             .collect();
@@ -1733,6 +2282,73 @@ impl Event {
         .into_iter()
         .find(|o| o.end > from)
     }
+}
+
+/// BYSETPOS-selected indices into one period's chronological
+/// candidate set of length `total`: `None` when there is no
+/// BYSETPOS (walk the whole set in order), otherwise the sorted
+/// selected indices (positions past either end select nothing,
+/// duplicate positions select once).
+fn selected_indices(set_pos: &[i16], total: usize) -> Option<Vec<usize>> {
+    if set_pos.is_empty() {
+        return None;
+    }
+    let n = total as i64;
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    for &pos in set_pos {
+        let idx = if pos > 0 {
+            i64::from(pos) - 1
+        } else {
+            n + i64::from(pos)
+        };
+        if (0..n).contains(&idx) {
+            keep.insert(idx as usize);
+        }
+    }
+    Some(keep.into_iter().collect())
+}
+
+/// How many of one period's selected candidates fall before
+/// `bound` (at or before it, when `inclusive`), where `dt` maps
+/// a candidate index to its start and candidates are
+/// chronological in index order. Binary search over the
+/// selection, so crediting a dense period's pre-window
+/// candidates costs O(log n) candidate constructions, not a
+/// walk of the whole grid.
+fn selected_count_before(
+    selected: Option<&[usize]>,
+    total: usize,
+    dt: &dyn Fn(usize) -> DateTime,
+    bound: DateTime,
+    inclusive: bool,
+) -> u64 {
+    let positions = selected.map_or(total, |v| v.len());
+    let (mut lo, mut hi) = (0usize, positions);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let idx = selected.map_or(mid, |v| v[mid]);
+        let candidate = dt(idx);
+        if candidate < bound || (inclusive && candidate == bound) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo as u64
+}
+
+/// COUNT credit for skipped periods `[0, first_period)` of a
+/// constant-shape rule: DTSTART, plus period 0's selected
+/// candidates after DTSTART (`c0`), plus `per_period` selected
+/// candidates for each later skipped period. `None` when the
+/// credit already reaches `count` (the series ended before the
+/// window; nothing to emit). Saturating throughout: a credit
+/// past `u32` simply reaches any representable COUNT.
+fn constant_shape_credit(per_period: u64, c0: u64, first_period: i64, count: u32) -> Option<u32> {
+    let credit = 1u64
+        .saturating_add(c0)
+        .saturating_add(per_period.saturating_mul((first_period - 1).max(0) as u64));
+    (credit < u64::from(count)).then_some(credit as u32)
 }
 
 /// RFC 5545 `BYSETPOS` selection over one period's sorted,
@@ -4086,6 +4702,421 @@ mod tests {
             .validate()
             .iter()
             .any(|p| p.contains("times of day per date")));
+    }
+
+    #[test]
+    fn old_daily_series_expands_in_current_window() {
+        // Expansion must skip ahead to the queried window: a
+        // daily series from 1880 previously burned the whole
+        // occurrence cap on pre-window starts and returned
+        // nothing for a current week.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Old daily",
+            dt(1880, 1, 1, 9, 0),
+            dt(1880, 1, 1, 10, 0),
+        );
+        e.recurrence = Some(RecurrenceRule::new(Frequency::Daily));
+        assert_eq!(
+            starts(&e, dt(2026, 12, 21, 0, 0), dt(2026, 12, 28, 0, 0)),
+            vec![
+                "2026-12-21 09:00",
+                "2026-12-22 09:00",
+                "2026-12-23 09:00",
+                "2026-12-24 09:00",
+                "2026-12-25 09:00",
+                "2026-12-26 09:00",
+                "2026-12-27 09:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn old_sub_daily_series_expand_in_current_window() {
+        // SECONDLY from six days ago and HOURLY from 2020 both
+        // previously exhausted the period cap before reaching
+        // the window.
+        let start = dt(2026, 12, 20, 0, 0);
+        let mut e = Event::new("1", "c", "Secondly", start, start.add_seconds(1));
+        e.recurrence = Some(RecurrenceRule::new(Frequency::Secondly));
+        let occ = e.occurrences_between(dt(2026, 12, 26, 10, 0), dt(2026, 12, 26, 10, 1));
+        assert_eq!(occ.len(), 60);
+        assert_eq!(occ[0].start, dt(2026, 12, 26, 10, 0));
+        assert_eq!(occ[59].start.time.second, 59);
+
+        let mut e = Event::new(
+            "2",
+            "c",
+            "Hourly",
+            dt(2020, 1, 1, 0, 0),
+            dt(2020, 1, 1, 0, 30),
+        );
+        e.recurrence = Some(RecurrenceRule::new(Frequency::Hourly));
+        let occ = e.occurrences_between(dt(2026, 12, 26, 0, 0), dt(2026, 12, 27, 0, 0));
+        assert_eq!(occ.len(), 24);
+        assert_eq!(occ[0].start.iso(), "2026-12-26 00:00");
+        assert_eq!(occ[23].start.iso(), "2026-12-26 23:00");
+    }
+
+    #[test]
+    fn old_sub_daily_limiting_count_credit_is_exact() {
+        // SECONDLY limited to the 09:00 hour: 3,600 starts a day
+        // from 2020-01-01, so 2,551 days (9,183,600 starts)
+        // precede 2026-12-26 and COUNT ending 60 starts later
+        // leaves exactly that day's first minute. The skipped
+        // span is ~220M periods, far past the count walk's
+        // candidate budget plus the main loop's pre-floor cap,
+        // which previously truncated before the window.
+        let start = dt(2020, 1, 1, 9, 0);
+        let mut e = Event::new("1", "c", "Secondly 9am", start, start.add_seconds(1));
+        let mut r = RecurrenceRule::new(Frequency::Secondly);
+        r.by_hour = vec![9];
+        r.count = Some(9_183_660);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 26, 9, 0), dt(2026, 12, 26, 10, 0));
+        assert_eq!(occ.len(), 60);
+        assert_eq!(occ[0].start, dt(2026, 12, 26, 9, 0));
+        assert_eq!(occ[59].start.time.second, 59);
+        assert!(e
+            .occurrences_between(dt(2026, 12, 27, 9, 0), dt(2026, 12, 27, 10, 0))
+            .is_empty());
+
+        // Off-pattern DTSTART (08:00, outside BYHOUR=9) still
+        // counts once toward COUNT on top of the same daily
+        // 3,600, so the same window needs COUNT one larger.
+        let start = dt(2020, 1, 1, 8, 0);
+        let mut e = Event::new("2", "c", "Off-pattern", start, start.add_seconds(1));
+        let mut r = RecurrenceRule::new(Frequency::Secondly);
+        r.by_hour = vec![9];
+        r.count = Some(9_183_661);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 26, 9, 0), dt(2026, 12, 26, 10, 0));
+        assert_eq!(occ.len(), 60);
+        assert_eq!(occ[59].start.time.second, 59);
+
+        // HOURLY limited to 09:00 with a dense BYMINUTE x
+        // BYSECOND grid: 3,600 starts a day from 1990-01-01,
+        // 13,508 days precede 2026-12-26, so COUNT ending 120
+        // starts later leaves that day's first two minutes.
+        let start = dt(1990, 1, 1, 9, 0);
+        let mut e = Event::new("3", "c", "Dense 9am", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_hour = vec![9];
+        r.by_minute = (0..60).collect();
+        r.by_second = (0..60).collect();
+        r.count = Some(48_628_920);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 26, 9, 0), dt(2026, 12, 26, 9, 2));
+        assert_eq!(occ.len(), 120);
+        assert_eq!(occ[0].start, dt(2026, 12, 26, 9, 0));
+        assert_eq!(occ[119].start.time.minute, 1);
+        assert_eq!(occ[119].start.time.second, 59);
+
+        // MINUTELY every 7 minutes limited to Monday 09:30
+        // (BYDAY/BYHOUR/BYMINUTE all limit): the 7-minute step
+        // realigns with that wall time only weekly, so starts
+        // are Mondays 09:30 from Mon 2000-01-03; the 1,408th is
+        // Mon 2026-12-21.
+        let start = dt(2000, 1, 3, 9, 30);
+        let mut e = Event::new("4", "c", "Monday check", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::every(Frequency::Minutely, 7);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+        r.by_hour = vec![9];
+        r.by_minute = vec![30];
+        r.count = Some(1_408);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec!["2026-12-07 09:30", "2026-12-14 09:30", "2026-12-21 09:30"]
+        );
+        assert!(starts(&e, dt(2027, 1, 1, 0, 0), dt(2027, 2, 1, 0, 0)).is_empty());
+
+        // HOURLY BYHOUR=9 with BYMINUTE=0,30 expanding the grid,
+        // DTSTART 09:30: period 0's 09:00 candidate precedes
+        // DTSTART and is not part of the set, so 2020-01-01
+        // contributes one start and each later day two; 5,101
+        // starts precede 2026-12-26 and COUNT=5,103 ends there.
+        let start = dt(2020, 1, 1, 9, 30);
+        let mut e = Event::new("5", "c", "Half hours", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_hour = vec![9];
+        r.by_minute = vec![0, 30];
+        r.count = Some(5_103);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 26, 0, 0), dt(2026, 12, 27, 0, 0)),
+            vec!["2026-12-26 09:00", "2026-12-26 09:30"]
+        );
+
+        // SECONDLY with BYSECOND limiting as well as BYHOUR:
+        // 60 starts a day (09:00:00, 09:01:00, ..., 09:59:00)
+        // from 2020-01-01, so COUNT ending three starts into
+        // 2026-12-26 is 2,551 x 60 + 3.
+        let start = dt(2020, 1, 1, 9, 0);
+        let mut e = Event::new("6", "c", "On the minute", start, start.add_seconds(1));
+        let mut r = RecurrenceRule::new(Frequency::Secondly);
+        r.by_hour = vec![9];
+        r.by_second = vec![0];
+        r.count = Some(153_063);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 26, 9, 0), dt(2026, 12, 26, 10, 0)),
+            vec!["2026-12-26 09:00", "2026-12-26 09:01", "2026-12-26 09:02"]
+        );
+
+        // HOURLY limited to Monday 09:00 (BYDAY + BYHOUR) from
+        // Mon 1990-01-01: the 1,930th start is Mon 2026-12-21.
+        let start = dt(1990, 1, 1, 9, 0);
+        let mut e = Event::new("7", "c", "Monday 9am", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Mon)];
+        r.by_hour = vec![9];
+        r.count = Some(1_930);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec!["2026-12-07 09:00", "2026-12-14 09:00", "2026-12-21 09:00"]
+        );
+        assert!(starts(&e, dt(2027, 1, 1, 0, 0), dt(2027, 2, 1, 0, 0)).is_empty());
+    }
+
+    #[test]
+    fn old_dense_daily_count_credit_is_exact() {
+        // 24 starts a day from 2020-01-01: 2,546 days precede
+        // 2026-12-21 (61,104 starts), so COUNT=61,176 leaves
+        // exactly Dec 21-23 in the window.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense daily",
+            dt(2020, 1, 1, 0, 0),
+            dt(2020, 1, 1, 0, 30),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = (0..24).collect();
+        r.count = Some(61_176);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 21, 0, 0), dt(2026, 12, 28, 0, 0));
+        assert_eq!(occ.len(), 72);
+        assert_eq!(occ[0].start.iso(), "2026-12-21 00:00");
+        assert_eq!(occ.last().unwrap().start.iso(), "2026-12-23 23:00");
+    }
+
+    #[test]
+    fn old_weekly_interval_dense_expands_in_current_window() {
+        // Every second Mon/Wed/Fri (WKST=SU), 96 starts a day,
+        // from Mon 2020-01-06. The week of Mon 2026-12-14 is an
+        // interval week: 3 days x 96 = 288 starts before Sat.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense weekly",
+            dt(2020, 1, 6, 0, 0),
+            dt(2020, 1, 6, 0, 15),
+        );
+        let mut r = RecurrenceRule::every(Frequency::Weekly, 2);
+        r.by_weekday = vec![
+            WeekdayRule::every(Weekday::Mon),
+            WeekdayRule::every(Weekday::Wed),
+            WeekdayRule::every(Weekday::Fri),
+        ];
+        r.week_start = Some(Weekday::Sun);
+        r.by_hour = (0..24).collect();
+        r.by_minute = vec![0, 15, 30, 45];
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 14, 0, 0), dt(2026, 12, 19, 0, 0));
+        assert_eq!(occ.len(), 288);
+        assert_eq!(occ[0].start.iso(), "2026-12-14 00:00");
+        assert_eq!(occ.last().unwrap().start.iso(), "2026-12-18 23:45");
+    }
+
+    #[test]
+    fn old_monthly_dense_and_count_boundary() {
+        // Last Friday of the month, every minute of the day,
+        // from Fri 2023-01-27. Dec 2026's last Friday is the
+        // 25th: 1,440 starts that day.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense monthly",
+            dt(2023, 1, 27, 0, 0),
+            dt(2023, 1, 27, 0, 1),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        r.by_hour = (0..24).collect();
+        r.by_minute = (0..60).collect();
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 25, 0, 0), dt(2026, 12, 26, 0, 0));
+        assert_eq!(occ.len(), 1_440);
+        assert_eq!(occ[0].start.iso(), "2026-12-25 00:00");
+        assert_eq!(occ.last().unwrap().start.iso(), "2026-12-25 23:59");
+
+        // Jan 2023..Dec 2026 is 48 months x 1,440 = 69,120
+        // starts, so that COUNT ends the series on Dec 25 and
+        // a window after it is empty.
+        let mut counted = e.clone();
+        counted.recurrence.as_mut().unwrap().count = Some(69_120);
+        assert!(counted
+            .occurrences_between(dt(2026, 12, 26, 0, 0), dt(2027, 2, 1, 0, 0))
+            .is_empty());
+    }
+
+    #[test]
+    fn old_yearly_dense_expands_in_current_window() {
+        // Every day of the year, hourly, from 2020: the window
+        // week holds 7 x 24 starts, not January's.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense yearly",
+            dt(2020, 1, 1, 0, 0),
+            dt(2020, 1, 1, 0, 30),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_year_day = (1..=366).collect();
+        r.by_hour = (0..24).collect();
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 21, 0, 0), dt(2026, 12, 28, 0, 0));
+        assert_eq!(occ.len(), 168);
+        assert_eq!(occ[0].start.iso(), "2026-12-21 00:00");
+        assert_eq!(occ.last().unwrap().start.iso(), "2026-12-27 23:00");
+    }
+
+    #[test]
+    fn old_dense_until_bounds_window() {
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense until",
+            dt(2020, 1, 1, 0, 0),
+            dt(2020, 1, 1, 0, 30),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = (0..24).collect();
+        r.until = Some(dt(2026, 12, 23, 12, 0));
+        e.recurrence = Some(r);
+        // Dec 21 + Dec 22 in full, Dec 23 through 12:00.
+        let occ = e.occurrences_between(dt(2026, 12, 21, 0, 0), dt(2026, 12, 28, 0, 0));
+        assert_eq!(occ.len(), 61);
+        assert_eq!(occ.last().unwrap().start.iso(), "2026-12-23 12:00");
+
+        let mut ended = e.clone();
+        ended.recurrence.as_mut().unwrap().until = Some(dt(2025, 6, 1, 0, 0));
+        assert!(ended
+            .occurrences_between(dt(2026, 12, 21, 0, 0), dt(2026, 12, 28, 0, 0))
+            .is_empty());
+    }
+
+    #[test]
+    fn old_daily_long_duration_overlap_window() {
+        // A three-day daily event from 1880: the Dec 22 window
+        // overlaps the Dec 19-22 starts (the floor is one
+        // duration before the window, not the window itself).
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Long daily",
+            dt(1880, 1, 1, 9, 0),
+            dt(1880, 1, 4, 9, 0),
+        );
+        e.recurrence = Some(RecurrenceRule::new(Frequency::Daily));
+        assert_eq!(
+            starts(&e, dt(2026, 12, 22, 0, 0), dt(2026, 12, 23, 0, 0)),
+            vec![
+                "2026-12-19 09:00",
+                "2026-12-20 09:00",
+                "2026-12-21 09:00",
+                "2026-12-22 09:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn skip_ahead_count_guards() {
+        // Off-pattern DTSTART (Wed) with a Friday weekly rule:
+        // DTSTART counts, then 365 Fridays through 2026-12-25
+        // make COUNT=366 end exactly there.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Fridays",
+            dt(2020, 1, 1, 9, 0),
+            dt(2020, 1, 1, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Fri)];
+        r.count = Some(366);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec![
+                "2026-12-04 09:00",
+                "2026-12-11 09:00",
+                "2026-12-18 09:00",
+                "2026-12-25 09:00",
+            ]
+        );
+
+        // BYWEEKNO last week (WKST=MO) from Mon 2020-12-28:
+        // 2026's last week is Mon 2026-12-28..Sun 2027-01-03,
+        // spilling into the January window.
+        let mut e = Event::new(
+            "2",
+            "c",
+            "Last week",
+            dt(2020, 12, 28, 9, 0),
+            dt(2020, 12, 28, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_week_no = vec![-1];
+        r.week_start = Some(Weekday::Mon);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2027, 1, 1, 0, 0), dt(2027, 1, 4, 0, 0)),
+            vec!["2027-01-01 09:00", "2027-01-02 09:00", "2027-01-03 09:00",]
+        );
+
+        // Leap-day yearly with COUNT=3: 2020, 2024, 2028. The
+        // 2028 window sees the last one; 2032 sees none.
+        let mut e = Event::new(
+            "3",
+            "c",
+            "Leap",
+            dt(2020, 2, 29, 9, 0),
+            dt(2020, 2, 29, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.count = Some(3);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2028, 1, 1, 0, 0), dt(2029, 1, 1, 0, 0)),
+            vec!["2028-02-29 09:00"]
+        );
+        assert!(starts(&e, dt(2032, 1, 1, 0, 0), dt(2033, 1, 1, 0, 0)).is_empty());
+    }
+
+    #[test]
+    fn old_dense_exdate_rdate_in_window() {
+        // EXDATE/RDATE still apply on top of a skipped-ahead
+        // dense series.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense daily",
+            dt(2020, 1, 1, 0, 0),
+            dt(2020, 1, 1, 0, 30),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = (0..24).collect();
+        e.recurrence = Some(r);
+        e.exdates = vec![dt(2026, 12, 21, 5, 0)];
+        e.rdates = vec![dt(2026, 12, 21, 5, 30)];
+        let got = starts(&e, dt(2026, 12, 21, 0, 0), dt(2026, 12, 22, 0, 0));
+        assert_eq!(got.len(), 24);
+        assert!(got.contains(&"2026-12-21 05:30".to_string()));
+        assert!(!got.contains(&"2026-12-21 05:00".to_string()));
     }
 
     #[test]

@@ -3208,7 +3208,10 @@ fn xlsx_sheet(
             };
             let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
             let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
-            if hi.col > 16_383 || hi.row > 1_048_575 || !sheet.add_merge(lo, hi) {
+            // `add_merge` owns every validity check, grid
+            // bound included; a refusal skips with the warning
+            // below.
+            if !sheet.add_merge(lo, hi) {
                 skipped = true;
                 continue;
             }
@@ -6604,8 +6607,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                         ),
                     )
                 {
-                    // Overlapping span or past the per-sheet
-                    // merge limit: skipped, reported below.
+                    // Overlapping span, a span reaching past
+                    // the Excel grid (`add_merge` owns that
+                    // bound), or past the per-sheet merge
+                    // limit: skipped, reported below.
                     skipped_merges = true;
                 }
                 if cell_el.local() == "table-cell" {
@@ -6749,8 +6754,8 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
         if skipped_merges {
             w.push(
-                "some merged ranges were overlapping \
-                 (or past the per-sheet merge limit) and were skipped",
+                "some merged ranges were overlapping, out-of-grid, \
+                 or past the per-sheet merge limit and were skipped",
             );
         }
         // Only the span anchor holds a value. A well-formed
@@ -8074,7 +8079,7 @@ mod tests {
         ]);
         let (sheets, report) = import_xlsx_bytes(&bytes).unwrap();
         assert_eq!(
-            sheets[0].merges,
+            sheets[0].merges().to_vec(),
             vec![
                 (CellAddr::new(0, 0), CellAddr::new(2, 0)),
                 (CellAddr::new(6, 1), CellAddr::new(7, 2)),
@@ -8744,7 +8749,10 @@ mod tests {
         let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
         let (sheets, report) = import_ods_bytes(&bytes).unwrap();
         let s = &sheets[0];
-        assert_eq!(s.merges, vec![(CellAddr::new(0, 0), CellAddr::new(2, 0))]);
+        assert_eq!(
+            s.merges().to_vec(),
+            vec![(CellAddr::new(0, 0), CellAddr::new(2, 0))]
+        );
         assert_eq!(
             s.value(CellAddr::new(0, 0)),
             CellValue::Text("Title".into())
@@ -8760,6 +8768,74 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("covered by a merge")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn ods_overlapping_and_out_of_grid_spans_skipped_with_warning() {
+        // First span A1:B2 wins; a second anchor inside it
+        // (A2:B2, written as a plain spanned cell on row 2)
+        // overlaps and is skipped, never recorded.
+        let content = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Data">
+<table:table-row>
+<table:table-cell table:number-columns-spanned="2"
+  table:number-rows-spanned="2"
+  office:value-type="string"><text:p>Title</text:p></table:table-cell>
+<table:covered-table-cell/>
+</table:table-row>
+<table:table-row>
+<table:table-cell table:number-columns-spanned="2"
+  office:value-type="string"><text:p>Overlap</text:p></table:table-cell>
+<table:covered-table-cell/>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+        let (sheets, report) = import_ods_bytes(&bytes).unwrap();
+        assert_eq!(
+            sheets[0].merges().to_vec(),
+            vec![(CellAddr::new(0, 0), CellAddr::new(1, 1))],
+            "first span kept, overlapping span dropped"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("merged ranges were overlapping")),
+            "{:?}",
+            report.warnings
+        );
+
+        // A span anchored at the last grid column reaching one
+        // past it (XFD + span 2) is out-of-grid: `add_merge`
+        // refuses it and the same warning path reports it.
+        let content = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Data">
+<table:table-row>
+<table:table-cell table:number-columns-repeated="16383"/>
+<table:table-cell table:number-columns-spanned="2"
+  office:value-type="string"><text:p>Edge</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+        let (sheets, report) = import_ods_bytes(&bytes).unwrap();
+        assert!(
+            sheets[0].merges().is_empty(),
+            "out-of-grid span not recorded: {:?}",
+            sheets[0].merges()
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("out-of-grid")),
             "{:?}",
             report.warnings
         );

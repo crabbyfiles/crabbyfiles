@@ -7,6 +7,11 @@
 //!                    [--render out.png]
 //!   crabby-installer --first-boot [--fb-step welcome|locale|appearance|
 //!                    defaults|privacy|updates|done] [--render out.png]
+//!     CRABBY_INSTALLER_RENDER_SIZE=<w>x<h> sizes a --render,
+//!     strict (junk/out-of-range exits 2); unset is 1280x820.
+//!     Unified teal-glass UI (`crabby_suite_ui::app_palette`)
+//!     with a command-pill header (Light/Dark/Glass segmented,
+//!     hit ids `theme:light|dark|glass`, as before).
 //!   crabby-installer --dry-run-plan [--json]
 //!   crabby-installer --persistence-plan
 //!   crabby-installer --persistence-status   (read-only status probe)
@@ -28,11 +33,11 @@
 //! PAYLOAD_DIR is a staged flat payload: suite binaries plus
 //! LICENSE, README.md and docs/ (as the Inno [Files] list).
 
-use crabby_suite_ui::chrome;
+use crabby_suite_ui::{app_palette, chrome};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, HitMeta, Hits, Pal, PillTone, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, HitMeta, Hits, Pal, PillTone, Text, CRAB};
 use crabby_installer::firstboot::{
     config_home_from_env, FirstBootState, FirstBootStep, ThemeChoice, ACCENTS,
 };
@@ -65,6 +70,86 @@ use ui::ThemeKind;
 enum GuiMode {
     Installer,
     FirstBoot,
+}
+
+/// Unified teal-glass palette: the shared `app_palette`
+/// tokens bridged into the chrome `Pal` the helpers take.
+/// Installer carries no `SuiteA11y` (its own focus model),
+/// so there is no high-contrast/reduced-transparency
+/// override to preserve — the pre-overhaul surface likewise
+/// resolved plain `chrome::palette(kind)`; this is exactly
+/// `app_pal`'s no-override result, via the shared bridge.
+/// Note the bridge's `surface1` is the sidebar token, so
+/// content rows/panels below draw on `pal.card`, never
+/// `surface1` (navy in Light).
+fn installer_palette(kind: ThemeKind) -> Pal {
+    Pal::from_app_palette(&app_palette(kind), &chrome::palette(kind))
+}
+
+/// Strict `CRABBY_INSTALLER_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros,
+/// within sane window bounds. Anything else is refused,
+/// never guessed (mirrors Clipboard/Backup/Archive).
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
+}
+
+/// Command-pill header / floating-status geometry, shared
+/// by draw and tests. The content column caps and centres
+/// on very wide windows instead of stretching rows across
+/// 2560px, and the sidebar narrows on small windows so the
+/// content card keeps a usable width.
+const HEADER_H: f32 = 56.0;
+const STATUS_RESERVE: f32 = 38.0;
+
+fn layout(w: f32, h: f32) -> (Rect, Rect) {
+    let total_w = (w - 32.0).clamp(0.0, 1880.0);
+    let x0 = (w - total_w) / 2.0;
+    let side_w = if w < 1000.0 {
+        (w * 0.30).clamp(168.0, 232.0)
+    } else if w > 1800.0 {
+        264.0
+    } else {
+        232.0
+    }
+    .min((total_w - 320.0).max(0.0));
+    let y = HEADER_H + 14.0;
+    let height = (h - y - STATUS_RESERVE).max(0.0);
+    let side = Rect::new(x0, y, side_w, height);
+    let card = Rect::new(
+        side.right() + 14.0,
+        y,
+        (x0 + total_w - side.right() - 14.0).max(0.0),
+        height,
+    );
+    (side, card)
+}
+
+/// Light/Dark/Glass segmented geometry: flush segments in
+/// one pill track at the header's right edge. Pure in `w`
+/// so tests exercise the real rects; segment width shrinks
+/// on narrow windows so the track never leaves the header.
+fn theme_segment_rects(w: f32) -> [Rect; 3] {
+    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
+    let track_w = seg_w * 3.0 + 6.0;
+    let x = (w - 16.0 - track_w).max(0.0);
+    let y = (HEADER_H - 36.0) / 2.0;
+    [
+        Rect::new(x + 3.0, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
+    ]
 }
 
 struct App {
@@ -1024,7 +1109,7 @@ fn row(
     } else if !disabled && r.contains(hover) {
         pal.chip
     } else {
-        pal.surface1
+        pal.card
     };
     p.rounded_rect(r, 10.0, fill);
     p.border(
@@ -1032,7 +1117,7 @@ fn row(
         10.0,
         if selected && !disabled { 1.6 } else { 1.0 },
         if selected && !disabled {
-            CRAB
+            pal.info
         } else {
             pal.border
         },
@@ -1044,17 +1129,18 @@ fn row(
         8.0,
         1.6,
         if selected && !disabled {
-            CRAB
+            pal.info
         } else {
             pal.faint
         },
     );
     if selected {
-        p.circle(c, 4.0, if disabled { pal.faint } else { CRAB });
+        p.circle(c, 4.0, if disabled { pal.faint } else { pal.info });
     }
+    let detail_w = (r.width() * 0.38).min(170.0);
     text.draw_bold(
         p,
-        &text.fit(label, 13.5, r.width() - 190.0),
+        &text.fit(label, 13.5, (r.width() - 64.0 - detail_w).max(0.0)),
         r.x() + 40.0,
         r.center().y + 5.0,
         13.5,
@@ -1063,7 +1149,7 @@ fn row(
     if !detail.is_empty() {
         text.draw_right(
             p,
-            &text.fit(detail, 12.0, 170.0),
+            &text.fit(detail, 12.0, detail_w),
             r.right() - 14.0,
             r.center().y + 4.0,
             12.0,
@@ -1108,7 +1194,7 @@ fn toggle(
         if on && !disabled {
             pal.card_sel
         } else {
-            pal.surface1
+            pal.card
         },
     );
     p.border(
@@ -1209,24 +1295,45 @@ fn sidebar(
     heading: &str,
     sub: &str,
 ) {
-    p.rounded_rect(r, 16.0, pal.sidebar);
+    if app.kind == ThemeKind::Glass {
+        p.shadow(
+            r,
+            16.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(60),
+        );
+        p.glass_panel(r, 16.0, pal.sidebar, 7.0);
+    } else {
+        p.rounded_rect_gradient(r, 16.0, pal.sidebar_top, pal.sidebar_bottom);
+    }
     p.border(r, 16.0, 1.0, Color::WHITE.with_alpha(40));
     chrome::crab_mark(p, Point::new(r.x() + 44.0, r.y() + 44.0), 20.0, CRAB);
-    text.draw_bold(p, heading, r.x() + 78.0, r.y() + 40.0, 16.0, pal.on_chrome);
+    text.draw_bold(
+        p,
+        &text.fit(heading, 16.0, (r.width() - 92.0).max(0.0)),
+        r.x() + 78.0,
+        r.y() + 40.0,
+        16.0,
+        pal.on_chrome,
+    );
     text.draw(
         p,
-        sub,
+        &text.fit(sub, 11.5, (r.width() - 92.0).max(0.0)),
         r.x() + 78.0,
         r.y() + 60.0,
         11.5,
         pal.on_chrome_muted,
     );
+    // Step rows tighten on short windows so the last step
+    // and the prototype note never overlap.
+    let pitch = ((r.height() - 96.0 - 84.0) / titles.len().max(1) as f32).clamp(34.0, 48.0);
     let mut y = r.y() + 96.0;
     for (i, title) in titles.iter().enumerate() {
-        let row_r = Rect::new(r.x() + 14.0, y, r.width() - 28.0, 42.0);
+        let row_r = Rect::new(r.x() + 14.0, y, r.width() - 28.0, pitch - 6.0);
         if i == current {
-            p.rounded_rect(row_r, 10.0, CRAB.with_alpha(46));
-            p.fill_rect(Rect::new(row_r.x(), row_r.y() + 8.0, 4.0, 26.0), CRAB);
+            p.rounded_rect(row_r, 10.0, pal.selected);
+            p.fill_rect(Rect::new(row_r.x(), row_r.y() + 8.0, 4.0, 26.0), pal.info);
         }
         let c = Point::new(row_r.x() + 24.0, row_r.center().y);
         if i < current {
@@ -1271,7 +1378,7 @@ fn sidebar(
         }
         text.draw(
             p,
-            title,
+            &text.fit(title, 13.5, (row_r.width() - 60.0).max(0.0)),
             row_r.x() + 48.0,
             row_r.center().y + 5.0,
             13.5,
@@ -1281,9 +1388,12 @@ fn sidebar(
                 pal.on_chrome_muted
             },
         );
-        y += 48.0;
+        y += pitch;
     }
     let note = "Prototype build.\nDry-run only:\nno disk writes.";
+    if y > r.bottom() - 84.0 {
+        return;
+    }
     for (i, line) in note.lines().enumerate() {
         text.draw(
             p,
@@ -1294,11 +1404,11 @@ fn sidebar(
             pal.on_chrome_muted,
         );
     }
-    let _ = app;
 }
 
 fn content_card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
-    // Glass rule: reading surface stays opaque.
+    // Glass rule: reading surface stays opaque (pal.paper is
+    // the bridged content token, composited solid).
     if glass {
         p.shadow(
             r,
@@ -1307,11 +1417,148 @@ fn content_card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
             14.0,
             Color::BLACK.with_alpha(60),
         );
-        p.rounded_rect(r, 16.0, pal.paper);
-        p.border(r, 16.0, 1.0, pal.border);
-    } else {
-        chrome::card(p, r, pal, false);
     }
+    p.rounded_rect(r, 16.0, pal.paper);
+    p.border(r, 16.0, 1.0, pal.border);
+}
+
+/// Command-pill header: teal-glass chrome band in every
+/// theme, small crab logo tile, title/subtitle, and the
+/// Light/Dark/Glass segmented track. Hit ids, roles, names
+/// and Tab order are the pre-overhaul titlebar's
+/// (`theme:light|dark|glass`, radio group "Theme"), and
+/// activation still syncs the first-boot ThemeChoice.
+fn draw_header(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    title: &str,
+    subtitle: &str,
+    pal: &Pal,
+) {
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, HEADER_H),
+        0.0,
+        pal.chrome,
+        pal.chrome_bottom,
+    );
+    p.fill_rect(
+        Rect::new(0.0, HEADER_H - 1.0, w, 1.0),
+        pal.info.with_alpha(90),
+    );
+    let tile = Rect::new(16.0, (HEADER_H - 34.0) / 2.0, 34.0, 34.0);
+    p.rounded_rect(tile, 9.0, pal.accent);
+    chrome::crab_mark(
+        p,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        9.5,
+        Color::WHITE,
+    );
+    let segs = theme_segment_rects(w);
+    let title_x = tile.right() + 12.0;
+    let title_max = (segs[0].x() - title_x - 18.0).max(0.0);
+    text.draw_bold(
+        p,
+        &text.fit(title, 17.0, title_max),
+        title_x,
+        HEADER_H / 2.0 - 3.0,
+        17.0,
+        pal.on_chrome,
+    );
+    text.draw(
+        p,
+        &text.fit(subtitle, 11.5, title_max),
+        title_x,
+        HEADER_H / 2.0 + 14.0,
+        11.5,
+        pal.on_chrome_muted,
+    );
+    let track = Rect::new(
+        segs[0].x() - 3.0,
+        segs[0].y() - 3.0,
+        segs[2].right() - segs[0].x() + 6.0,
+        segs[0].height() + 6.0,
+    );
+    p.rounded_rect(track, track.height() / 2.0, Color::WHITE.with_alpha(10));
+    p.border(
+        track,
+        track.height() / 2.0,
+        1.0,
+        Color::WHITE.with_alpha(28),
+    );
+    for (r, (label, kind)) in segs.iter().zip([
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]) {
+        let active = app.kind == kind;
+        if active {
+            p.rounded_rect(*r, r.height() / 2.0, pal.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(*r, r.height() / 2.0, Color::WHITE.with_alpha(30));
+        }
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            if active {
+                pal.on_accent
+            } else {
+                pal.on_chrome_muted
+            },
+            active,
+        );
+        app.hits.push_semantic(
+            *r,
+            format!("theme:{}", label.to_ascii_lowercase()),
+            HitMeta::button(format!("{label} theme"))
+                .role(ui::Role::RadioButton)
+                .selected(active)
+                .checked(active)
+                .group("Theme"),
+        );
+    }
+}
+
+/// Floating status pill over the background at the bottom:
+/// teal dot + status left, prototype note right, both
+/// fitted inside the pill. No hit regions (as the old
+/// status bar), so focus order is unchanged.
+fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    let right = "Crabby Linux prototype · based on Debian";
+    let size = 12.0;
+    let pill_w = (text.width(&app.status, size) + text.width(right, size) + 84.0)
+        .min((w - 32.0).max(0.0))
+        .max(320.0_f32.min((w - 16.0).max(0.0)));
+    let pill_h = 30.0;
+    let pill = Rect::new((w - pill_w) / 2.0, h - pill_h - 6.0, pill_w, pill_h);
+    p.shadow(pill, pill_h / 2.0, Point::new(0.0, 3.0), 10.0, pal.shadow);
+    // Opaque chrome fill: the pill floats over content-free
+    // background but status text must stay readable in Glass.
+    p.rounded_rect(
+        pill,
+        pill_h / 2.0,
+        pal.chrome_bottom.blend_over(pal.bg_bottom.with_alpha(255)),
+    );
+    p.border(pill, pill_h / 2.0, 1.0, pal.info.with_alpha(80));
+    p.circle(Point::new(pill.x() + 18.0, pill.center().y), 3.5, pal.info);
+    let baseline = pill.center().y + 4.0;
+    let right_fit = text.fit(right, size, (pill_w - 240.0).max(0.0));
+    let right_w = text.width(&right_fit, size);
+    let left_fit = text.fit(&app.status, size, (pill_w - right_w - 76.0).max(0.0));
+    text.draw(p, &left_fit, pill.x() + 30.0, baseline, size, pal.on_chrome);
+    text.draw_right(
+        p,
+        &right_fit,
+        pill.right() - 18.0,
+        baseline,
+        size,
+        pal.on_chrome_muted,
+        false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1371,12 +1618,22 @@ fn footer(
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    let pal = installer_palette(app.kind);
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    // Teal-glass background: AppPalette gradient, with teal/
+    // crab glows under the translucent Glass surfaces.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
+    if glass {
+        p.circle(
+            Point::new(w * 0.86, h * 0.10),
+            190.0,
+            pal.info.with_alpha(16),
+        );
+        p.circle(Point::new(w * 0.06, h * 0.94), 150.0, CRAB.with_alpha(12));
+    }
     let (title, subtitle) = match app.mode {
         GuiMode::Installer => (
             "Install Crabby Linux",
@@ -1387,42 +1644,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             "First-boot setup (runs once per home)",
         ),
     };
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        title,
-        subtitle,
-        app.kind,
-        &pal,
-        &mut app.hits,
-    );
-
-    let side = Rect::new(16.0, TITLE_H + 16.0, 232.0, h - TITLE_H - STATUS_H - 32.0);
-    let card = Rect::new(
-        side.right() + 16.0,
-        side.y(),
-        w - side.right() - 32.0,
-        side.height(),
-    );
-
+    draw_header(app, text, &mut p, w, title, subtitle, &pal);
+    let (side, card) = layout(w, h);
     match app.mode {
         GuiMode::Installer => draw_installer(app, text, &mut p, side, card, &pal, glass),
         GuiMode::FirstBoot => draw_firstboot(app, text, &mut p, side, card, &pal, glass),
     }
     app.sync_focus();
     draw_focus_ring(app, &mut p, &pal);
-
-    chrome::draw_statusbar(
-        text,
-        &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        "Crabby Linux prototype · based on Debian",
-        app.kind,
-        &pal,
-    );
+    draw_status_pill(app, text, &mut p, w, h, &pal);
 }
 
 fn draw_installer(
@@ -1473,7 +1703,11 @@ fn draw_installer(
                 pal.muted,
             );
             y += 26.0;
-            let col_w = (cw - 24.0) * 0.52;
+            // Narrow card: language list takes the full width
+            // and the requirements column is dropped rather
+            // than clipped (it returns at normal widths).
+            let show_reqs = cw >= 700.0;
+            let col_w = if show_reqs { (cw - 24.0) * 0.52 } else { cw };
             // Recovery banner above the language list when a
             // journal was probed at launch. Informational
             // only (no hit regions): resume execution stays
@@ -1502,7 +1736,7 @@ fn draw_installer(
                 }
                 let banner_h = 58.0 + lines.len() as f32 * 15.0;
                 let banner = Rect::new(x, y, col_w, banner_h);
-                p.rounded_rect(banner, 12.0, pal.surface1);
+                p.rounded_rect(banner, 12.0, pal.card);
                 p.border(banner, 12.0, 1.5, tone);
                 text.draw_bold(
                     p,
@@ -1545,8 +1779,12 @@ fn draw_installer(
                 );
                 rows_y = y + banner_h + 12.0;
             }
+            // Rows tighten on short cards so the last language
+            // never slides under the footer.
+            let pitch =
+                ((card.bottom() - 92.0 - rows_y) / LANGUAGES.len() as f32).clamp(32.0, 46.0);
             for (i, (label, code)) in LANGUAGES.iter().enumerate() {
-                let r = Rect::new(x, rows_y + i as f32 * 46.0, col_w, 40.0);
+                let r = Rect::new(x, rows_y + i as f32 * pitch, col_w, pitch - 6.0);
                 row(
                     text,
                     p,
@@ -1564,55 +1802,57 @@ fn draw_installer(
                 );
             }
             let rx = x + col_w + 24.0;
-            chrome::heading(
-                text,
-                p,
-                &format!("This computer ({})", app.state.data_source),
-                rx,
-                y + 14.0,
-                pal,
-            );
-            let mut cy = y + 34.0;
-            for (label, ok, detail) in app.state.requirements.checks() {
-                let c = Point::new(rx + 10.0, cy + 8.0);
-                p.circle(c, 9.0, if ok { pal.good } else { pal.warn });
-                if ok {
-                    p.line(
-                        Point::new(c.x - 4.0, c.y),
-                        Point::new(c.x - 1.0, c.y + 3.5),
-                        2.0,
-                        Color::WHITE,
-                    );
-                    p.line(
-                        Point::new(c.x - 1.0, c.y + 3.5),
-                        Point::new(c.x + 4.5, c.y - 3.5),
-                        2.0,
-                        Color::WHITE,
-                    );
-                } else {
-                    text.draw_center(p, "!", c.x, c.y + 4.0, 11.0, Color::WHITE, true);
+            if show_reqs {
+                chrome::heading(
+                    text,
+                    p,
+                    &format!("This computer ({})", app.state.data_source),
+                    rx,
+                    y + 14.0,
+                    pal,
+                );
+                let mut cy = y + 34.0;
+                for (label, ok, detail) in app.state.requirements.checks() {
+                    let c = Point::new(rx + 10.0, cy + 8.0);
+                    p.circle(c, 9.0, if ok { pal.good } else { pal.warn });
+                    if ok {
+                        p.line(
+                            Point::new(c.x - 4.0, c.y),
+                            Point::new(c.x - 1.0, c.y + 3.5),
+                            2.0,
+                            Color::WHITE,
+                        );
+                        p.line(
+                            Point::new(c.x - 1.0, c.y + 3.5),
+                            Point::new(c.x + 4.5, c.y - 3.5),
+                            2.0,
+                            Color::WHITE,
+                        );
+                    } else {
+                        text.draw_center(p, "!", c.x, c.y + 4.0, 11.0, Color::WHITE, true);
+                    }
+                    text.draw_bold(p, &label, rx + 28.0, cy + 12.0, 13.0, pal.ink);
+                    for (i, line) in text
+                        .wrap(&detail, 12.0, cw - col_w - 60.0, 2)
+                        .iter()
+                        .enumerate()
+                    {
+                        text.draw(
+                            p,
+                            line,
+                            rx + 28.0,
+                            cy + 30.0 + i as f32 * 16.0,
+                            12.0,
+                            pal.muted,
+                        );
+                    }
+                    cy += 62.0;
                 }
-                text.draw_bold(p, &label, rx + 28.0, cy + 12.0, 13.0, pal.ink);
-                for (i, line) in text
-                    .wrap(&detail, 12.0, cw - col_w - 60.0, 2)
-                    .iter()
-                    .enumerate()
-                {
-                    text.draw(
-                        p,
-                        line,
-                        rx + 28.0,
-                        cy + 30.0 + i as f32 * 16.0,
-                        12.0,
-                        pal.muted,
-                    );
-                }
-                cy += 62.0;
-            }
-            for note in app.state.probe_notes.iter().take(3) {
-                for line in text.wrap(note, 11.0, cw - col_w - 60.0, 2).iter() {
-                    text.draw(p, line, rx + 28.0, cy + 6.0, 11.0, pal.muted);
-                    cy += 15.0;
+                for note in app.state.probe_notes.iter().take(3) {
+                    for line in text.wrap(note, 11.0, cw - col_w - 60.0, 2).iter() {
+                        text.draw(p, line, rx + 28.0, cy + 6.0, 11.0, pal.muted);
+                        cy += 15.0;
+                    }
                 }
             }
         }
@@ -1648,7 +1888,7 @@ fn draw_installer(
             let py = y + TIMEZONES.len() as f32 * 48.0 + 14.0;
             let profile = crabby_installer::LocaleProfile::from_state(&app.state);
             let strip = Rect::new(x, py, cw, 54.0);
-            p.rounded_rect(strip, 12.0, pal.surface1);
+            p.rounded_rect(strip, 12.0, pal.card);
             p.border(strip, 12.0, 1.0, pal.border);
             text.draw_bold(
                 p,
@@ -1867,7 +2107,7 @@ fn draw_installer(
             // Deep validation + bootloader panel (configgen).
             {
                 let panel = Rect::new(x, y + 6.0, cw, 84.0);
-                p.rounded_rect(panel, 12.0, pal.surface1);
+                p.rounded_rect(panel, 12.0, pal.card);
                 match crabby_installer::build_config_bundle(&app.state) {
                     Ok(bundle) => {
                         p.border(panel, 12.0, 1.2, pal.good);
@@ -2006,11 +2246,11 @@ fn draw_installer(
                         pal.warn,
                     );
                 }
-                let mut jy = dy + 76.0;
+                let mut jy = dy + 70.0;
                 // The passphrase block needs vertical room:
                 // job rows tighten when it is present.
                 let job_row_h = if view.passphrase.is_some() {
-                    21.0
+                    20.0
                 } else {
                     26.0
                 };
@@ -2098,7 +2338,7 @@ fn draw_installer(
                         12.5,
                         if pv.ready { pal.good } else { pal.warn },
                     );
-                    jy += 90.0;
+                    jy += 84.0;
                 }
                 // Action row: primary, secondary, cancel.
                 // Execute is disabled (Tab skips it, click
@@ -2106,7 +2346,7 @@ fn draw_installer(
                 // ready, so the one-shot run is never burned
                 // on a secret refusal.
                 let mut bx = x;
-                let by = jy + 16.0;
+                let by = jy + 12.0;
                 if let Some((id, label)) = view.primary_action {
                     let blocked = id == "run:execute" && view.execute_blocked.is_some();
                     let r = Rect::new(bx, by, 230.0, 44.0);
@@ -2170,7 +2410,7 @@ fn draw_installer(
                         p,
                         &text.fit(&format!("Execute unavailable: {reason}"), 12.5, cw),
                         x,
-                        by + 68.0,
+                        by + 62.0,
                         12.5,
                         pal.warn,
                     );
@@ -2353,12 +2593,12 @@ fn draw_partitions(
     for (i, mode) in PartitionMode::ALL.iter().enumerate() {
         let r = Rect::new(x + i as f32 * (mw + 12.0), y, mw, 76.0);
         let selected = app.state.mode == *mode;
-        p.rounded_rect(r, 12.0, if selected { pal.card_sel } else { pal.surface1 });
+        p.rounded_rect(r, 12.0, if selected { pal.card_sel } else { pal.card });
         p.border(
             r,
             12.0,
             if selected { 1.6 } else { 1.0 },
-            if selected { CRAB } else { pal.border },
+            if selected { pal.info } else { pal.border },
         );
         text.draw_bold(p, mode.title(), r.x() + 14.0, r.y() + 24.0, 13.5, pal.ink);
         for (j, line) in text
@@ -3918,6 +4158,8 @@ Crabby Installer — Calamares-style installer prototype + first-boot wizard
 
 Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         [--render out.png] [--recovery-journal PATH]
+                        (CRABBY_INSTALLER_RENDER_SIZE=<w>x<h> sizes
+                        a --render, strict; unset is 1280x820)
                         [--recovery-manifest PATH]
        crabby-installer --first-boot [--fb-step <step>] [--render out.png]
        crabby-installer --dry-run-plan [--json]
@@ -5345,7 +5587,25 @@ fn main() {
         },
     };
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        // Logical render size (strict env parse, refused
+        // rather than guessed; mirrors Clipboard/Backup).
+        // Non-UTF-8 is refused too, like the other env vars.
+        let (w, h) = match env_utf8("CRABBY_INSTALLER_RENDER_SIZE") {
+            Ok(Some(v)) => match parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-installer: CRABBY_INSTALLER_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Ok(None) => (1280u32, 820u32),
+            Err(e) => {
+                eprintln!("crabby-installer: {e}");
+                std::process::exit(2);
+            }
+        };
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -5425,6 +5685,143 @@ fn main() {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_overhaul_tests {
+    use super::*;
+
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for junk in [
+            "",
+            "junk",
+            "1280",
+            "1280x",
+            "x800",
+            "1280x800x1",
+            "1280X800",
+            " 1280x800",
+            "1280x800 ",
+            "+1280x800",
+            "-1280x800",
+            "01280x800",
+            "1280x0800",
+            "639x800",
+            "1280x479",
+            "5121x800",
+            "1280x2881",
+            "99999999999999999999x800",
+        ] {
+            assert_eq!(parse_render_size(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn palette_tokens_come_from_shared_app_palette() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let ap = app_palette(kind);
+            let pal = installer_palette(kind);
+            assert_eq!(pal, Pal::from_app_palette(&ap, &chrome::palette(kind)));
+            assert_eq!(pal.chrome, ap.chrome);
+            assert_eq!(pal.chrome_bottom, ap.chrome_bottom);
+            assert_eq!(pal.sidebar, ap.sidebar);
+            assert_eq!(pal.bg_top, ap.bg_top);
+            assert_eq!(pal.bg_bottom, ap.bg_bottom);
+            assert_eq!(pal.ink, ap.ink);
+            assert_eq!(pal.muted, ap.muted);
+            assert_eq!(pal.border, ap.line);
+            assert_eq!(pal.accent, ap.accent);
+            assert_eq!(pal.on_accent, ap.on_accent);
+            assert_eq!(pal.info, ap.teal);
+            assert_eq!(pal.selected, ap.teal_soft);
+            assert_eq!(pal.card_sel, ap.teal_soft);
+        }
+    }
+
+    #[test]
+    fn theme_segmented_geometry_fits_header() {
+        for w in [640.0, 800.0, 1280.0, 1366.0, 2560.0] {
+            let segs = theme_segment_rects(w);
+            for r in segs {
+                assert!(r.x() >= 0.0 && r.right() <= w, "{w}: {r:?}");
+                assert!(r.y() >= 0.0 && r.bottom() <= HEADER_H, "{w}: {r:?}");
+            }
+            // Flush, ordered, non-overlapping.
+            assert_eq!(segs[0].right(), segs[1].x());
+            assert_eq!(segs[1].right(), segs[2].x());
+        }
+    }
+
+    #[test]
+    fn theme_segmented_hits_first_with_radio_semantics() {
+        let text = Text::load();
+        for (kind, active_id) in [
+            (ThemeKind::Light, "theme:light"),
+            (ThemeKind::Dark, "theme:dark"),
+            (ThemeKind::Glass, "theme:glass"),
+        ] {
+            let mut app = App::new(kind, GuiMode::Installer, InstallerState::demo());
+            let mut fb = Framebuffer::new(1280, 800);
+            draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+            let entries: Vec<_> = app.hits.entries().collect();
+            let ids: Vec<&str> = entries.iter().map(|(_, id, _)| *id).collect();
+            assert_eq!(&ids[..3], ["theme:light", "theme:dark", "theme:glass"]);
+            let segs = theme_segment_rects(1280.0);
+            for (i, (r, id, meta)) in entries[..3].iter().enumerate() {
+                assert_eq!(*r, segs[i], "{id} rect is the geometry rect");
+                assert_eq!(meta.role, ui::Role::RadioButton, "{id}");
+                assert_eq!(meta.group.as_deref(), Some("Theme"), "{id}");
+                assert_eq!(meta.selected, *id == active_id, "{id}");
+                assert_eq!(meta.checked, *id == active_id, "{id}");
+                assert!(!meta.disabled, "{id}");
+            }
+            assert_eq!(entries[0].2.label, "Light theme");
+            assert_eq!(entries[1].2.label, "Dark theme");
+            assert_eq!(entries[2].2.label, "Glass theme");
+        }
+    }
+
+    #[test]
+    fn theme_activation_syncs_firstboot_choice() {
+        let mut app = App::new(ThemeKind::Light, GuiMode::FirstBoot, InstallerState::demo());
+        app.activate("theme:glass");
+        assert_eq!(app.kind, ThemeKind::Glass);
+        assert_eq!(app.fb.theme, ThemeChoice::Glass);
+        app.activate("theme:dark");
+        assert_eq!(app.kind, ThemeKind::Dark);
+        assert_eq!(app.fb.theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn layout_fits_supported_and_small_sizes() {
+        for (w, h) in [
+            (1280.0, 800.0),
+            (2560.0, 1440.0),
+            (1366.0, 768.0),
+            (800.0, 600.0),
+            (640.0, 480.0),
+        ] {
+            let (side, card) = layout(w, h);
+            assert!(side.x() >= 0.0 && card.right() <= w, "{w}x{h}");
+            assert!(side.y() >= HEADER_H && card.bottom() <= h - 36.0, "{w}x{h}");
+            assert!(
+                side.width() > 0.0 && card.width() >= 300.0,
+                "{w}x{h}: {card:?}"
+            );
+            assert!(side.right() < card.x(), "{w}x{h}");
+        }
+        // Wide windows cap and centre instead of stretching.
+        let (side, card) = layout(2560.0, 1440.0);
+        assert!(side.x() > 300.0 && card.right() < 2260.0);
+        assert_eq!(side.width(), 264.0);
+        // Reference size keeps the established sidebar width.
+        assert_eq!(layout(1280.0, 800.0).0.width(), 232.0);
     }
 }
 

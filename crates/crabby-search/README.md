@@ -150,3 +150,27 @@ audit, and undo — not a network endpoint.
 ```sh
 cargo test --manifest-path crates/crabby-search/Cargo.toml
 ```
+
+## UI overhaul (shared AppPalette)
+
+Deep navy category rail (collapses to chips under 980px) with
+facet counts and honest source list, command pill (accent
+dot cycles coral/teal/navy, Light/Dark/Glass, Clear), shared
+`AppPalette` tokens bridged into `Pal` (no local fork),
+density-scaled rows, frame pacer + hover damage repaint into
+a retained framebuffer, cached draw-path results/provider
+notes (750ms TTL; execute always searches fresh), opaque
+confirmation dialog for destructive actions and saved-search
+deletes. Render QA:
+`CRABBY_SEARCH_RENDER_SIZE=2560x1440`,
+`CRABBY_SEARCH_STATE=empty|error|loading|dialog` (render
+only), `CRABBY_SEARCH_ACCENT=coral|teal|navy`, all
+strict-validated. Screenshots in `screenshots/`
+(`search-<theme>-<size>-<state>.png`, demo data labelled
+in-frame). Federation planner bounds hardened: pre-cap
+id/label/dedup-key scans and adapter clones are bounded
+(shell mirror of the planner should take the same bounds).
+Honest limits: accent not persisted; loading is render-QA
+only (search is synchronous); state-overlay strings
+English-only; hover damage is a neighbourhood rect; no
+hardware/Windows/macOS/screen-reader claim.

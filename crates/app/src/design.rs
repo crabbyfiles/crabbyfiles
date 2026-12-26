@@ -243,6 +243,119 @@ pub(crate) fn draw_crab_mark(p: &mut Painter, r: Rect, ink: Color) {
     }
 }
 
+/// Nearby share dialog tokens: surfaces/ink/teal resolve through
+/// the shared `app_palette` single owner (same tokens Media, PDF,
+/// Tasks, Store, Shell draw from — no per-dialog palette copy),
+/// while the primary-action pill derives AA from the user's own
+/// accent exactly like the sidebar active pill. High contrast
+/// wins verbatim: every token then comes from the theme itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NearbyDesign {
+    pub surface_top: Color,
+    pub surface_bottom: Color,
+    pub card: Color,
+    pub ink: Color,
+    pub muted: Color,
+    pub line: Color,
+    /// Navy header band (chrome tokens) + ink that is AA on it.
+    pub header_top: Color,
+    pub header_bottom: Color,
+    pub header_ink: Color,
+    pub header_muted: Color,
+    /// Selected device row: teal wash + teal edge.
+    pub selected: Color,
+    pub selected_edge: Color,
+    pub hover: Color,
+    /// Primary action (Send / Accept): user accent deepened to AA.
+    pub action: Color,
+    pub action_ink: Color,
+    pub danger: Color,
+    pub danger_ink: Color,
+    pub shadow: Color,
+    pub radius_card: f32,
+    pub radius_row: f32,
+}
+
+impl NearbyDesign {
+    /// Cached like [`FilesDesign::from_theme`]: the AA accent
+    /// search and palette resolve run once per (theme, accent,
+    /// contrast) change, never per row/frame.
+    pub(crate) fn from_theme(t: &Theme, high_contrast: bool) -> Self {
+        use std::cell::Cell;
+        thread_local! {
+            static CACHE: Cell<Option<(u64, NearbyDesign)>> = const { Cell::new(None) };
+        }
+        let key = ((t.kind as u64) << 56)
+            | ((high_contrast as u64) << 55)
+            | ((t.accent.r as u64) << 40)
+            | ((t.accent.g as u64) << 32)
+            | ((t.accent.b as u64) << 24)
+            | ((t.radius_lg.to_bits() as u64 & 0xfff) << 12)
+            | (t.radius_md.to_bits() as u64 & 0xfff);
+        if let Some((k, d)) = CACHE.with(|c| c.get()) {
+            if k == key {
+                return d;
+            }
+        }
+        let d = Self::derive(t, high_contrast);
+        CACHE.with(|c| c.set(Some((key, d))));
+        d
+    }
+
+    fn derive(t: &Theme, high_contrast: bool) -> Self {
+        let radius_card = (t.radius_lg + 6.0).clamp(10.0, 20.0);
+        let radius_row = (t.radius_md + 4.0).clamp(8.0, 14.0);
+        if high_contrast {
+            // Accessibility palette verbatim — no tinting over it.
+            return Self {
+                surface_top: t.background,
+                surface_bottom: t.background,
+                card: t.surface,
+                ink: t.text,
+                muted: t.text_muted,
+                line: t.border,
+                header_top: t.surface,
+                header_bottom: t.surface,
+                header_ink: t.text,
+                header_muted: t.text_muted,
+                selected: t.surface_selected,
+                selected_edge: t.focus_ring,
+                hover: t.surface_hover,
+                action: t.accent,
+                action_ink: t.accent_text,
+                danger: t.danger,
+                danger_ink: t.danger_text,
+                shadow: t.shadow,
+                radius_card,
+                radius_row,
+            };
+        }
+        let pal = crabby_suite_ui::app_palette(t.kind);
+        Self {
+            surface_top: pal.content,
+            surface_bottom: pal.bg_bottom,
+            card: pal.card,
+            ink: pal.ink,
+            muted: pal.muted,
+            line: pal.line,
+            header_top: pal.chrome,
+            header_bottom: pal.chrome_bottom,
+            header_ink: Color::WHITE,
+            header_muted: hex(0xa9bcd9),
+            selected: pal.teal_soft,
+            selected_edge: pal.teal,
+            hover: pal.teal_soft,
+            action: active_pill(t.accent),
+            action_ink: Color::WHITE,
+            danger: t.danger,
+            danger_ink: t.danger_text,
+            shadow: pal.shadow,
+            radius_card,
+            radius_row,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +439,37 @@ mod tests {
         assert_ne!(orange.sidebar_active, violet.sidebar_active);
         assert!(orange.sidebar_active.r > orange.sidebar_active.b);
         assert!(violet.sidebar_active.b > violet.sidebar_active.r);
+    }
+
+    #[test]
+    fn nearby_tokens_come_from_shared_app_palette() {
+        for t in [Theme::light(), Theme::dark(), Theme::glass()] {
+            let d = NearbyDesign::from_theme(&t, false);
+            let pal = crabby_suite_ui::app_palette(t.kind);
+            assert_eq!(d.surface_top, pal.content);
+            assert_eq!(d.header_top, pal.chrome);
+            assert_eq!(d.selected_edge, pal.teal);
+            assert_eq!(d.ink, pal.ink);
+            // Header ink + action ink AA for every accent.
+            assert!(
+                d.header_ink
+                    .contrast_ratio(d.header_top.blend_over(d.surface_top))
+                    >= 4.5
+            );
+            assert!(d.action_ink.contrast_ratio(d.action) >= 4.5);
+        }
+        // Pale accent still yields an AA action pill.
+        let pale = NearbyDesign::from_theme(&Theme::light().with_accent(Color::WHITE), false);
+        assert!(pale.action_ink.contrast_ratio(pale.action) >= 4.5);
+    }
+
+    #[test]
+    fn nearby_high_contrast_wins_verbatim() {
+        let t = Theme::dark();
+        let d = NearbyDesign::from_theme(&t, true);
+        assert_eq!(d.surface_top, t.background);
+        assert_eq!(d.ink, t.text);
+        assert_eq!(d.action, t.accent);
+        assert_eq!(d.selected_edge, t.focus_ring);
     }
 }

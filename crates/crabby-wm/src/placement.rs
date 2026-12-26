@@ -105,8 +105,14 @@ impl Strut {
 pub fn work_area_with_struts(monitor: Geo, struts: &[Strut]) -> Geo {
     let m = monitor.sanitized();
     let (mut x, mut y, mut r, mut b) = (m.x, m.y, m.right(), m.bottom());
-    // wm7: same bounded prefix as push_out_of_struts.
-    for s in struts.iter().take(64).map(|s| s.sanitized(m)) {
+    // wm8: aggregate every full strut. The old 64-prefix cap
+    // made a 65th reservation invisible, so the returned
+    // work area falsely claimed reserved pixels were usable
+    // (false-ready). Aggregation is one linear, allocation-
+    // free pass over a slice the caller already built; only
+    // the quadratic candidate search in push_out_of_struts
+    // stays capped.
+    for s in struts.iter().map(|s| s.sanitized(m)) {
         if s.span.is_some() {
             continue;
         }
@@ -134,7 +140,10 @@ pub fn work_area_with_struts(monitor: Geo, struts: &[Strut]) -> Geo {
 /// (full or partial) of `monitor`.
 pub fn rect_avoids_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> bool {
     let m = monitor.sanitized();
-    for s in struts.iter().take(64).map(|s| s.sanitized(m)) {
+    // wm8: check every strut (linear, allocation-free, early
+    // exit on intrusion). Capping at a 64-prefix returned
+    // `true` for a rect intruding into the 65th strut.
+    for s in struts.iter().map(|s| s.sanitized(m)) {
         if s.thickness == 0 {
             continue;
         }
@@ -178,9 +187,11 @@ pub fn rect_avoids_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> bool {
 pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
     let m = monitor.sanitized();
     let mut r = rect.sanitized();
-    // Strut lists are caller/forged input: scan a bounded
-    // prefix (real desktops have a handful) (wm5).
-    let struts = &struts[..struts.len().min(64)];
+    // wm8: push passes scan every strut (8 bounded linear
+    // passes, no allocation). The old 64-prefix cap left a
+    // rect sitting inside the 65th strut while the result
+    // looked pushed clear. Only candidate generation below
+    // (quadratic if unbounded) remains capped.
     for _ in 0..8 {
         let mut moved = false;
         for s in struts.iter().map(|s| s.sanitized(m)) {
@@ -237,13 +248,22 @@ pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
     // partial span; first candidate that truly avoids
     // every strut wins. If none fits, the clamped rect is
     // the documented fallback.
+    // wm8: candidate generation/checking is the quadratic
+    // part (candidates x struts), so it stays bounded:
+    // spans come from a 64-prefix, and a forged flood past
+    // 4096 struts skips refinement entirely and returns
+    // the clamped fallback — rect_avoids_struts still
+    // answers honestly for it, nothing claims it is clear.
+    if struts.len() > 4096 {
+        return clamped;
+    }
     let mut candidates = vec![
         Geo::new(work.x, clamped.y, clamped.w, clamped.h),
         Geo::new(work.right() - clamped.w, clamped.y, clamped.w, clamped.h),
         Geo::new(clamped.x, work.y, clamped.w, clamped.h),
         Geo::new(clamped.x, work.bottom() - clamped.h, clamped.w, clamped.h),
     ];
-    for s in struts.iter().map(|s| s.sanitized(m)) {
+    for s in struts.iter().take(64).map(|s| s.sanitized(m)) {
         if let Some((lo, hi)) = s.span {
             candidates.push(Geo::new(
                 clamped.x,
@@ -440,16 +460,17 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
 /// are deterministic.
 pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     let area = area.sanitized();
-    // Sanitise and cap the existing set once: candidate
-    // generation and scoring both use this bounded set, so
-    // hostile rects (right() == i32::MAX) cannot overflow
-    // candidate arithmetic and scoring stays bounded.
-    // Score against every existing window (bounded scan):
-    // capping at 64 let the 65th occupant be overlapped
-    // as if absent (proof18). Candidate generation below
-    // stays capped.
-    let existing: Vec<Geo> = existing.iter().take(4096).map(|e| e.sanitized()).collect();
-    let existing = &existing[..];
+    // wm8: score against *every* existing window. Capping
+    // the scored set (64 in proof18, then 4096) let the
+    // first occupant past the cap be overlapped as if
+    // absent while a zero-overlap candidate existed.
+    // Scoring is linear per candidate over a slice the
+    // caller already built (overlap_area widens to i64, so
+    // hostile rects cannot overflow it); the quadratic
+    // part is candidates x existing, so flush-candidate
+    // generation below is skipped for a forged flood past
+    // 4096 occupants, leaving anchors+grid (<=25) scored
+    // exactly against all of them.
     let w = w.clamp(1, area.w.max(1));
     let h = h.clamp(1, area.h.max(1));
     let max_x = area.right() - w;
@@ -481,8 +502,11 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
         push(x, y);
     }
     // Flush against existing windows (with a 1px breathing
-    // gap so borders do not merge visually).
-    for e in existing.iter().take(64) {
+    // gap so borders do not merge visually). Sanitised so
+    // hostile rects cannot overflow candidate arithmetic;
+    // skipped entirely past 4096 occupants (see above).
+    let flush = if existing.len() <= 4096 { 64 } else { 0 };
+    for e in existing.iter().take(flush).map(|e| e.sanitized()) {
         push(e.right().saturating_add(1), e.y);
         push(e.x.saturating_sub(w).saturating_sub(1), e.y);
         push(e.x, e.bottom().saturating_add(1));
@@ -1418,5 +1442,57 @@ mod wm7_tests {
         ));
         let moved = push_out_of_struts(Geo::new(0, 200, 400, 300), monitor, &[strut]);
         assert!(moved.x >= 64, "{moved:?}");
+    }
+}
+
+#[cfg(test)]
+mod wm8_tests {
+    use super::*;
+    #[test]
+    fn wm8_strut_past_old_cap_still_blocks() {
+        let monitor = Geo::new(0, 0, 1000, 800);
+        // 64 harmless zero struts, then a real left reservation
+        // as the 65th: the old prefix cap made it invisible.
+        let mut struts = vec![Strut::full(Edge::Left, 0); 64];
+        struts.push(Strut::full(Edge::Left, 120));
+        let rect = Geo::new(0, 100, 400, 300);
+        assert!(
+            !rect_avoids_struts(rect, monitor, &struts),
+            "65th strut ignored: false-ready"
+        );
+        let wa = work_area_with_struts(monitor, &struts);
+        assert_eq!(wa.x, 120, "work area claimed reserved pixels: {wa:?}");
+        let moved = push_out_of_struts(rect, monitor, &struts);
+        assert!(moved.x >= 120, "not pushed out of 65th strut: {moved:?}");
+        assert!(rect_avoids_struts(moved, monitor, &struts));
+        // A partial strut past the cap blocks its span too.
+        let mut partial = vec![Strut::full(Edge::Top, 0); 64];
+        partial.push(Strut::partial(Edge::Bottom, 48, 0, 400));
+        assert!(!rect_avoids_struts(
+            Geo::new(0, 700, 300, 80),
+            monitor,
+            &partial
+        ));
+        let moved = push_out_of_struts(Geo::new(0, 700, 300, 80), monitor, &partial);
+        assert!(
+            rect_avoids_struts(moved, monitor, &partial),
+            "partial 65th strut not avoided: {moved:?}"
+        );
+    }
+    #[test]
+    fn wm8_smart_place_scores_occupant_past_old_cap() {
+        // 4096 occupants in the far corner, then a 4097th
+        // covering the origin quadrant: the old scored-prefix
+        // cap returned the origin overlapping it by 10_000
+        // while zero-overlap candidates exist.
+        let area = Geo::new(0, 0, 400, 400);
+        let mut existing = vec![Geo::new(390, 390, 10, 10); 4096];
+        existing.push(Geo::new(0, 0, 200, 200));
+        let placed = smart_place(area, 100, 100, &existing);
+        assert_eq!(
+            total_overlap(placed, &existing),
+            0,
+            "placed overlapping past-cap occupant: {placed:?}"
+        );
     }
 }

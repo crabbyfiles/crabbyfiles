@@ -12,11 +12,19 @@
 //!
 //! Consumers must draw from these tokens, never hardcode hex:
 //! that is what lets one design-system change lift every app.
+//!
+//! Apps whose surface is built on the shared chrome helpers
+//! (`chrome::Pal` / `Btn` / `Hits`, e.g. Clipboard) take
+//! [`app_pal`] instead: the same tokens bridged into `Pal`
+//! (see [`chrome::Pal::from_app_palette`]), high contrast and
+//! reduced transparency honoured. One owner, no fork, no
+//! dual palette.
 
 use foundation::Color;
-use ui::ThemeKind;
+use ui::{ContrastMode, Preference, ThemeKind};
 
-use crate::chrome;
+use crate::a11y::SuiteA11y;
+use crate::chrome::{self, Pal};
 
 // Brand anchors for the surface derivations below. Private:
 // apps read the resolved `color.*` tokens, not the anchors.
@@ -136,6 +144,101 @@ pub fn app_palette(kind: ThemeKind) -> AppPalette {
             shadow: pal.shadow,
         },
     }
+}
+
+/// The unified teal-glass palette as a [`Pal`] for `kind`,
+/// accessibility settings applied — the drop-in replacement
+/// for `a11y.palette(kind)` in a `Pal`-based app surface:
+///
+/// ```ignore
+/// let pal = crabby_suite_ui::app_pal(&app.a11y, app.kind);
+/// // draw_background / draw_titlebar / search_bar / button /
+/// // card / chip / draw_statusbar all take &pal unchanged;
+/// // teal is pal.info, the teal selection wash pal.selected.
+/// ```
+///
+/// High contrast is preserved exactly: when an HC theme is
+/// active (explicit, or resolved from the system) the AAA
+/// token set from [`SuiteA11y::palette`] is returned
+/// untouched, never tinted over. Reduced transparency in
+/// Glass opaque-ifies the bridged palette over its
+/// background (every token but `shadow`, mirroring
+/// `SuiteA11y::palette`), so the teal-glass surfaces stay,
+/// just solid. Otherwise this is
+/// `Pal::from_app_palette(&app_palette(kind), &chrome::palette(kind))`.
+pub fn app_pal(a11y: &SuiteA11y, kind: ThemeKind) -> Pal {
+    let resolved = a11y.palette(kind);
+    let base = chrome::palette(kind);
+    if resolved == base {
+        // No accessibility override in play.
+        return Pal::from_app_palette(&app_palette(kind), &base);
+    }
+    let settings = a11y.settings();
+    if kind == ThemeKind::Glass
+        && matches!(settings.reduced_transparency, Preference::On)
+        && !matches!(settings.contrast, ContrastMode::Theme(_))
+    {
+        return opaque_pal(Pal::from_app_palette(&app_palette(kind), &base));
+    }
+    // High contrast (or a system-resolved override this
+    // bridge cannot see): the a11y token set wins verbatim.
+    resolved
+}
+
+/// Composite every token but `shadow` over the palette's own
+/// background, fully opaque (reduced transparency).
+fn opaque_pal(mut pal: Pal) -> Pal {
+    let bg = pal.bg_bottom.with_alpha(255);
+    for c in [
+        &mut pal.chrome,
+        &mut pal.chrome_top,
+        &mut pal.chrome_bottom,
+        &mut pal.sidebar,
+        &mut pal.sidebar_top,
+        &mut pal.sidebar_bottom,
+        &mut pal.bg,
+        &mut pal.bg_top,
+        &mut pal.bg_bottom,
+        &mut pal.card,
+        &mut pal.card_top,
+        &mut pal.card_sel,
+        &mut pal.paper,
+        &mut pal.ink,
+        &mut pal.muted,
+        &mut pal.faint,
+        &mut pal.border,
+        &mut pal.border_strong,
+        &mut pal.chip,
+        &mut pal.field,
+        &mut pal.key,
+        &mut pal.key_op,
+        &mut pal.hover,
+        &mut pal.pressed,
+        &mut pal.accent,
+        &mut pal.accent_top,
+        &mut pal.accent_soft,
+        &mut pal.on_accent,
+        &mut pal.accent_ink,
+        &mut pal.focus,
+        &mut pal.divider,
+        &mut pal.disabled_ink,
+        &mut pal.info,
+        &mut pal.on_chrome,
+        &mut pal.on_chrome_muted,
+        &mut pal.good,
+        &mut pal.warn,
+        &mut pal.danger,
+        &mut pal.surface0,
+        &mut pal.surface1,
+        &mut pal.surface2,
+        &mut pal.surface3,
+        &mut pal.selected,
+        &mut pal.stroke_strong,
+        &mut pal.acrylic,
+    ] {
+        *c = c.blend_over(bg).with_alpha(255);
+    }
+    pal
 }
 
 #[cfg(test)]
@@ -281,5 +384,231 @@ mod tests {
 
         let dark = app_palette(ThemeKind::Dark);
         assert_eq!(dark.content.a, 255, "dark content must be opaque");
+    }
+
+    // ----- Pal bridge (Clipboard surface contract) -----
+
+    fn bridged(kind: ThemeKind) -> Pal {
+        Pal::from_app_palette(&app_palette(kind), &chrome::palette(kind))
+    }
+
+    #[test]
+    fn bridge_maps_app_tokens_verbatim_all_themes() {
+        for kind in KINDS {
+            let app = app_palette(kind);
+            let base = chrome::palette(kind);
+            let pal = bridged(kind);
+            // AppPalette tokens, verbatim.
+            assert_eq!(pal.chrome, app.chrome, "{kind:?} chrome");
+            assert_eq!(pal.chrome_top, app.chrome, "{kind:?} chrome_top");
+            assert_eq!(pal.chrome_bottom, app.chrome_bottom, "{kind:?}");
+            assert_eq!(pal.sidebar, app.sidebar, "{kind:?} sidebar");
+            assert_eq!(pal.bg, app.bg_top, "{kind:?} bg");
+            assert_eq!(pal.bg_top, app.bg_top, "{kind:?} bg_top");
+            assert_eq!(pal.bg_bottom, app.bg_bottom, "{kind:?} bg_bottom");
+            assert_eq!(pal.card, app.card, "{kind:?} card");
+            assert_eq!(pal.card_top, app.card, "{kind:?} card_top");
+            assert_eq!(pal.ink, app.ink, "{kind:?} ink");
+            assert_eq!(pal.muted, app.muted, "{kind:?} muted");
+            assert_eq!(pal.border, app.line, "{kind:?} border=line");
+            assert_eq!(pal.accent, app.accent, "{kind:?} accent");
+            assert_eq!(pal.accent_ink, app.accent_ink, "{kind:?}");
+            assert_eq!(pal.on_accent, app.on_accent, "{kind:?}");
+            assert_eq!(pal.shadow, app.shadow, "{kind:?} shadow");
+            assert_eq!(pal.info, app.teal, "{kind:?} info=teal");
+            assert_eq!(pal.selected, app.teal_soft, "{kind:?} selected");
+            assert_eq!(pal.accent_soft, app.teal_soft, "{kind:?}");
+            assert_eq!(pal.card_sel, app.teal_soft, "{kind:?} card_sel");
+            assert_eq!(pal.field, app.card, "{kind:?} field=card");
+            assert_eq!(pal.key, app.card, "{kind:?} key=card");
+            assert_eq!(pal.surface0, app.bg_top, "{kind:?} surface0");
+            assert_eq!(pal.surface1, app.sidebar, "{kind:?} surface1");
+            assert_eq!(pal.surface2, app.content, "{kind:?} surface2");
+            assert_eq!(pal.on_chrome, Color::WHITE, "{kind:?} on_chrome");
+            // Paper is content composited opaque (Glass rule).
+            assert_eq!(pal.paper.a, 255, "{kind:?} paper opaque");
+            assert_eq!(
+                pal.paper,
+                app.content.blend_over(app.bg_bottom.with_alpha(255)),
+                "{kind:?} paper=content over bg"
+            );
+            // Semantic inks with no app token come from base.
+            assert_eq!(pal.accent_top, base.accent_top, "{kind:?}");
+            assert_eq!(pal.good, base.good, "{kind:?} good");
+            assert_eq!(pal.warn, base.warn, "{kind:?} warn");
+            assert_eq!(pal.danger, base.danger, "{kind:?} danger");
+            assert_eq!(pal.disabled_ink, base.disabled_ink, "{kind:?}");
+            // Not the neutral palette: chrome is the app chrome
+            // (dark navy-teal even in Light).
+            assert_ne!(pal.chrome, base.chrome, "{kind:?} not neutral");
+            assert_ne!(pal.bg, base.bg, "{kind:?} bg not neutral");
+        }
+        // Glass translucency survives the bridge.
+        let glass = bridged(ThemeKind::Glass);
+        assert!(glass.chrome.a < 255, "glass chrome translucent");
+        assert!(glass.sidebar.a < 255, "glass sidebar translucent");
+    }
+
+    #[test]
+    fn bridge_text_tokens_meet_contrast_all_themes() {
+        for kind in KINDS {
+            let pal = bridged(kind);
+            let bg = pal.bg_bottom.with_alpha(255);
+            let content = pal.paper;
+            let card = pal.card.blend_over(content);
+            // Content-context surfaces every text ink can sit
+            // on (buttons, chips, fields, selected/hover rows).
+            let surfaces = [
+                ("bg", pal.bg_top.blend_over(bg)),
+                ("content", content),
+                ("card", card),
+                ("hover", pal.hover.blend_over(content)),
+                ("chip", pal.chip.blend_over(content)),
+                ("accent_soft", pal.accent_soft.blend_over(content)),
+                ("field", pal.field.blend_over(content)),
+                ("pressed", pal.pressed.blend_over(content)),
+            ];
+            for (ink_name, ink) in [
+                ("ink", pal.ink),
+                ("muted", pal.muted),
+                ("faint", pal.faint),
+                ("accent_ink", pal.accent_ink),
+                ("info/teal", pal.info),
+                ("good", pal.good),
+                ("warn", pal.warn),
+                ("danger", pal.danger),
+            ] {
+                for (bg_name, surface) in surfaces {
+                    assert!(
+                        contrast_ratio(ink, surface) >= 4.5,
+                        "{kind:?} {ink_name} on {bg_name} = {:.2} < 4.5",
+                        contrast_ratio(ink, surface)
+                    );
+                }
+            }
+            // Danger button: danger ink on its own soft fill.
+            let danger_soft = pal.danger.with_alpha(20).blend_over(content);
+            assert!(
+                contrast_ratio(pal.danger, danger_soft) >= 4.5,
+                "{kind:?} danger on danger_soft = {:.2}",
+                contrast_ratio(pal.danger, danger_soft)
+            );
+            // Chrome-context: title/status/sidebar text, the
+            // theme-switcher track (key_op over chrome) and
+            // its active segment (surface3 over the track).
+            let chrome = pal.chrome_bottom.blend_over(bg);
+            let sidebar = pal.sidebar.blend_over(bg);
+            let track = pal.key_op.blend_over(chrome);
+            let active = pal.surface3.blend_over(track);
+            for (bg_name, surface) in [("chrome", chrome), ("sidebar", sidebar), ("track", track)] {
+                for (ink_name, ink) in [
+                    ("on_chrome", pal.on_chrome),
+                    ("on_chrome_muted", pal.on_chrome_muted),
+                ] {
+                    assert!(
+                        contrast_ratio(ink, surface) >= 4.5,
+                        "{kind:?} {ink_name} on {bg_name} = {:.2} < 4.5",
+                        contrast_ratio(ink, surface)
+                    );
+                }
+            }
+            assert!(
+                contrast_ratio(pal.on_chrome, active) >= 4.5,
+                "{kind:?} on_chrome on active segment = {:.2}",
+                contrast_ratio(pal.on_chrome, active)
+            );
+            // Primary-action label on both accent fill steps.
+            for fill in [pal.accent, pal.accent_top] {
+                assert!(
+                    contrast_ratio(pal.on_accent, fill) >= 4.5,
+                    "{kind:?} on_accent on accent = {:.2}",
+                    contrast_ratio(pal.on_accent, fill)
+                );
+            }
+            // Focus ring reads on content and chrome alike
+            // (non-text, 3:1) — the Light navy-chrome case.
+            for (bg_name, surface) in [("content", content), ("chrome", chrome)] {
+                assert!(
+                    contrast_ratio(pal.focus, surface) >= 3.0,
+                    "{kind:?} focus on {bg_name} = {:.2} < 3",
+                    contrast_ratio(pal.focus, surface)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn app_pal_plain_is_the_bridge() {
+        let a11y = SuiteA11y::default();
+        for kind in KINDS {
+            assert_eq!(app_pal(&a11y, kind), bridged(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn app_pal_preserves_high_contrast_verbatim() {
+        use ui::{AccessibilitySettings, HighContrastTheme, SystemPreferences};
+        let settings = AccessibilitySettings {
+            contrast: ContrastMode::Theme(HighContrastTheme::NightSky),
+            ..Default::default()
+        };
+        let a11y = SuiteA11y::new(settings, SystemPreferences::default());
+        for kind in KINDS {
+            let pal = app_pal(&a11y, kind);
+            assert_eq!(pal, a11y.palette(kind), "{kind:?} HC untouched");
+            assert_ne!(pal, bridged(kind), "{kind:?} HC not tinted");
+            assert_eq!(pal.chrome.a, 255, "{kind:?} HC opaque");
+            assert!(
+                contrast_ratio(pal.ink, pal.paper) >= 7.0,
+                "{kind:?} HC ink AAA"
+            );
+        }
+    }
+
+    #[test]
+    fn app_pal_reduced_transparency_opaque_ifies_glass_bridge() {
+        use ui::{AccessibilitySettings, SystemPreferences};
+        let settings = AccessibilitySettings {
+            reduced_transparency: Preference::On,
+            ..Default::default()
+        };
+        let a11y = SuiteA11y::new(settings, SystemPreferences::default());
+        let pal = app_pal(&a11y, ThemeKind::Glass);
+        // Teal-glass surfaces retained, just solid.
+        assert_eq!(pal.bg_top, app_palette(ThemeKind::Glass).bg_top);
+        assert_eq!(pal.info, app_palette(ThemeKind::Glass).teal);
+        for c in [
+            pal.chrome,
+            pal.chrome_bottom,
+            pal.sidebar,
+            pal.bg,
+            pal.card,
+            pal.card_sel,
+            pal.paper,
+            pal.border,
+            pal.chip,
+            pal.field,
+            pal.key,
+            pal.key_op,
+            pal.hover,
+            pal.pressed,
+            pal.accent_soft,
+            pal.divider,
+            pal.selected,
+            pal.surface3,
+            pal.acrylic,
+        ] {
+            assert_eq!(c.a, 255, "reduced-transparency token translucent");
+        }
+        assert!(
+            contrast_ratio(pal.on_chrome, pal.chrome) >= 4.5,
+            "on_chrome on opaque chrome"
+        );
+        assert!(
+            contrast_ratio(pal.ink, pal.paper) >= 4.5,
+            "ink on opaque paper"
+        );
+        // Light/Dark have no translucency to reduce: bridge as-is.
+        assert_eq!(app_pal(&a11y, ThemeKind::Light), bridged(ThemeKind::Light));
     }
 }

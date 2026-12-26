@@ -11,6 +11,11 @@
 //! Env equivalents: CRABBY_NOTIFICATIONS_THEME / _RENDER / _STORE.
 //! Env CRABBY_NOTIFICATIONS_RENDER_STATE=history|apps|dnd renders
 //! those demo states for screenshots (see apply_render_state).
+//! CRABBY_NOTIFICATIONS_RENDER_SIZE=2560x1440 sizes the render
+//! frame; CRABBY_NOTIFICATIONS_STATE=empty|error|loading|dialog
+//! forces that render-only UI state for screenshot QA (never
+//! live); CRABBY_NOTIFICATIONS_ACCENT=coral|teal|navy picks the
+//! accent token.
 //!
 //! Honest limits, labelled in the window (Platform tab): Linux
 //! D-Bus is wired opt-in (`--serve-dbus`); Windows toast and
@@ -22,19 +27,269 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB};
+use chrome::{Btn, Hits, Pal, Text};
 use crabby_notifications::model::{
-    future_label, relative_label, seed_demo, Center, Delivery, FocusMode, NewNotification,
+    future_label, relative_label, seed_demo, Center, Delivery, FocusMode, Group, NewNotification,
     Notification, Source, Urgency,
 };
 use crabby_notifications::{all_bridges, encode_png_argb, LocalClock, Locale};
+use crabby_suite_ui::{app_palette, AppPalette};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const TABS: [&str; 4] = ["Inbox", "History", "Apps", "Platform"];
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent resolves from the shared
+// `AppPalette` (`color.*`, bridged into `Pal` for the chrome
+// helpers) plus suite `Pal` semantic tokens;
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            AccentChoice::Coral => AccentChoice::Teal,
+            AccentChoice::Teal => AccentChoice::Navy,
+            AccentChoice::Navy => AccentChoice::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AccentChoice::Coral => "coral",
+            AccentChoice::Teal => "teal",
+            AccentChoice::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(AccentChoice::Coral),
+            "teal" => Some(AccentChoice::Teal),
+            "navy" => Some(AccentChoice::Navy),
+            _ => None,
+        }
+    }
+    /// (fill, ink) from shared tokens only. Navy ink is the
+    /// palette ink, not the rail colour (invisible on the rail).
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            AccentChoice::Coral => (pal.accent, pal.accent_ink),
+            AccentChoice::Teal => (pal.teal, pal.teal),
+            AccentChoice::Navy => (pal.sidebar, pal.ink),
+        }
+    }
+}
+
+/// Render-only forced UI state (store refresh is synchronous,
+/// so loading never claims async progress in the live app;
+/// dialog arms the real clear-all confirmation and never
+/// clears anything).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+    Dialog,
+}
+
+/// Shared `AppPalette` bridged into `Pal`, accent choice
+/// applied to the accent roles only; semantic good/warn/
+/// danger/info stay suite tokens in every accent.
+fn notifications_pal(kind: ThemeKind, accent: AccentChoice) -> Pal {
+    let app = app_palette(kind);
+    let mut pal = Pal::from_app_palette(&app, &chrome::palette(kind));
+    let (fill, ink) = accent.tokens(&app);
+    pal.accent = fill;
+    pal.accent_ink = ink;
+    pal.focus = ink;
+    pal
+}
+
+fn accent_fill(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.kind)).0
+}
+
+/// Pending redraw flags hoisted outside the event loop: hover
+/// damage can never downgrade a pending full redraw, and a
+/// click/key coalescing inside one pacer interval cannot lose
+/// its full frame (e.g. a confirmation dialog or a toast).
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+impl PendingRedraw {
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
+    }
+}
+
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_NOTIFICATIONS_ACCENT is not valid UTF-8".to_string())?;
+            AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
+                format!("unknown CRABBY_NOTIFICATIONS_ACCENT {v:?} (coral|teal|navy)")
+            })
+        }
+    }
+}
+
+fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_NOTIFICATIONS_STATE is not valid UTF-8".to_string())?;
+            match v.as_str() {
+                "empty" => Ok(Some(UiState::Empty)),
+                "error" => Ok(Some(UiState::Error)),
+                "loading" => Ok(Some(UiState::Loading)),
+                "dialog" => Ok(Some(UiState::Dialog)),
+                _ => Err(format!(
+                    "unknown CRABBY_NOTIFICATIONS_STATE {v:?} (empty|error|loading|dialog)"
+                )),
+            }
+        }
+    }
+}
+
+fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    if w.is_empty()
+        || h.is_empty()
+        || !w.bytes().all(|b| b.is_ascii_digit())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (1000..=3840)
+        .contains(&w)
+        .then_some(())
+        .and((720..=2160).contains(&h).then_some((w, h)))
+}
+
+fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_NOTIFICATIONS_RENDER_SIZE is not valid UTF-8".to_string())?;
+            parse_render_size(&v).map(Some).ok_or_else(|| {
+                format!("invalid CRABBY_NOTIFICATIONS_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+            })
+        }
+    }
+}
+
+/// Frame geometry shared by draw and tests: deep navy rail
+/// (density `sidebar_w`, 264 at 100%) on wide windows,
+/// collapsing to a tab chip row below 1100px; content capped
+/// at 1720 and centred on desktop widths, full-frame on
+/// laptop widths.
+struct Layout {
+    rail: Option<Rect>,
+    nav: [Rect; 4],
+    content_x: f32,
+    content_w: f32,
+    content_y: f32,
+    content_h: f32,
+    accent_btn: Rect,
+    theme_btns: [Rect; 3],
+    refresh_btn: Rect,
+    footer: Rect,
+}
+
+fn layout(w: f32, h: f32) -> Layout {
+    let rail_w = if w >= 1100.0 {
+        crabby_suite_ui::density_metrics()
+            .sidebar_w
+            .clamp(232.0, 300.0)
+    } else {
+        0.0
+    };
+    let rail = (rail_w > 0.0).then(|| Rect::new(0.0, 0.0, rail_w, h));
+    let mut nav = [Rect::ZERO; 4];
+    for (i, r) in nav.iter_mut().enumerate() {
+        *r = Rect::new(
+            16.0,
+            124.0 + i as f32 * 48.0,
+            (rail_w - 32.0).max(0.0),
+            42.0,
+        );
+    }
+    let avail = (w - rail_w - 48.0).max(320.0);
+    let content_w = avail.min(1720.0);
+    let content_x = rail_w + 24.0 + (avail - content_w) / 2.0;
+    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let theme_btns = [
+        Rect::new(tx, 20.0, 64.0, 36.0),
+        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
+        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+    ];
+    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let footer = Rect::new(content_x, h - 48.0, content_w, 36.0);
+    // Collapsed rail: a tab chip row sits under the header.
+    let content_y = if rail.is_some() { 84.0 } else { 128.0 };
+    let content_h = (footer.y() - 12.0 - content_y).max(200.0);
+    Layout {
+        rail,
+        nav,
+        content_x,
+        content_w,
+        content_y,
+        content_h,
+        accent_btn,
+        theme_btns,
+        refresh_btn,
+        footer,
+    }
+}
+
+/// Draw-path derived data (counts + inbox groups), cached so
+/// hover repaints do not rescan/reallocate the whole center
+/// every frame. Invalidated explicitly on any activation or
+/// tick change, and aged out after 750ms so snooze/expiry
+/// boundaries still move counts without a mutation.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    unread: usize,
+    snoozed: usize,
+    critical: usize,
+    history: usize,
+    items: usize,
+    apps: usize,
+}
+
+struct DerivedCache {
+    at: Instant,
+    counts: Counts,
+    groups: Vec<Group>,
+}
 
 #[derive(Clone, PartialEq)]
 enum Dialog {
@@ -69,6 +324,9 @@ fn echo_bounded(v: &str) -> String {
 
 struct App {
     kind: ThemeKind,
+    accent: AccentChoice,
+    ui_state: UiState,
+    derived: Option<DerivedCache>,
     tab: usize,
     hover: Point,
     hits: Hits,
@@ -191,6 +449,9 @@ impl App {
         let store_stat = store_path.as_ref().and_then(|p| store_stat_of(p));
         Self {
             kind,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
+            derived: None,
             tab: 0,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
@@ -215,6 +476,37 @@ impl App {
             store_reload_failed: false,
             sound: crabby_notifications::SoundEngine::new(no_sound || demo),
         }
+    }
+
+    /// Cached counts/groups for the draw path (see
+    /// DerivedCache). Recomputed at most every 750ms and
+    /// immediately after `invalidate_derived`.
+    fn derived(&mut self) -> &DerivedCache {
+        let stale = self
+            .derived
+            .as_ref()
+            .map(|d| d.at.elapsed() >= Duration::from_millis(750))
+            .unwrap_or(true);
+        if stale {
+            let now = self.now();
+            self.derived = Some(DerivedCache {
+                at: Instant::now(),
+                counts: Counts {
+                    unread: self.center.unread(now),
+                    snoozed: self.center.snoozed_count(now),
+                    critical: self.center.critical_count(),
+                    history: self.center.history().len(),
+                    items: self.center.items().len(),
+                    apps: self.center.permissions.len(),
+                },
+                groups: self.center.groups(),
+            });
+        }
+        self.derived.as_ref().expect("derived just filled")
+    }
+
+    fn invalidate_derived(&mut self) {
+        self.derived = None;
     }
 
     fn now(&self) -> i64 {
@@ -324,7 +616,16 @@ impl App {
         if expired > 0 || !woken.is_empty() {
             changed = true;
             if let Some(id) = woken.first() {
-                self.toast = Some(*id);
+                // Wake unread always; banner only if current
+                // focus/permission rules would banner it.
+                if self
+                    .center
+                    .get(*id)
+                    .map(|n| self.toast_eligible(n))
+                    .unwrap_or(false)
+                {
+                    self.toast = Some(*id);
+                }
                 self.status = "A snoozed notification is back.".into();
             }
         }
@@ -364,7 +665,34 @@ impl App {
             self.persist();
         }
         let _ = self.start;
+        if changed {
+            self.invalidate_derived();
+        }
         changed
+    }
+
+    /// A banner toast may only show while current delivery
+    /// rules would banner it: snooze wake-ups, quiet-hours
+    /// toggles and external merges must not bypass focus/DND
+    /// or per-app banner permissions.
+    fn toast_eligible(&self, n: &Notification) -> bool {
+        if let Some(perm) = self.center.permission(&n.app_id) {
+            if !perm.allowed || !perm.banners {
+                return false;
+            }
+        }
+        match self.center.effective_focus() {
+            FocusMode::Off => true,
+            FocusMode::DoNotDisturb => n.urgency == Urgency::Critical,
+            FocusMode::Focus => {
+                n.urgency == Urgency::Critical
+                    || self
+                        .center
+                        .permission(&n.app_id)
+                        .map(|perm| perm.allow_in_focus)
+                        .unwrap_or(false)
+            }
+        }
     }
 
     fn click(&mut self, pt: Point) {
@@ -410,9 +738,10 @@ impl App {
         let mut new = NewNotification::new(app_id, app_name, title, body)
             .urgency(urgency)
             .action("open", "Open");
-        if self.demo {
-            new.source = Source::Demo;
-        }
+        // Test posts are sample data even in real mode:
+        // label the source so inbox/history/details never
+        // present them as genuine posts.
+        new.source = Source::Demo;
         match self.center.post(new, now) {
             Ok(outcome) => {
                 self.selected = outcome.id.or(self.selected);
@@ -443,6 +772,28 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        // Any activation may mutate the center; the next draw
+        // recomputes counts/groups instead of serving stale.
+        self.invalidate_derived();
+        if id == "accent" {
+            self.accent = self.accent.next();
+            self.status = format!("{} accent", self.accent.name());
+            return;
+        }
+        if id == "refresh" {
+            // Force the shared-store fingerprint check now
+            // instead of waiting for the periodic tick; demo
+            // data is frozen and says so.
+            if self.demo {
+                self.status = "Demo data is frozen; nothing to refresh.".into();
+            } else {
+                self.last_store_check = Instant::now() - Duration::from_secs(60);
+                if !self.tick() {
+                    self.status = "Refreshed: no shared-store changes.".into();
+                }
+            }
+            return;
+        }
         let now = self.now();
         if let Some(t) = id.strip_prefix("theme:") {
             if let Some(kind) = chrome::theme_from_str(t) {
@@ -475,6 +826,9 @@ impl App {
             "focus:focus" => self.set_focus(FocusMode::Focus),
             "quiet-toggle" => {
                 self.center.quiet_hours.enabled = !self.center.quiet_hours.enabled;
+                if self.center.effective_focus() != FocusMode::Off {
+                    self.toast = None;
+                }
                 self.status = format!(
                     "Quiet hours {} ({}).",
                     if self.center.quiet_hours.enabled {
@@ -748,17 +1102,10 @@ impl App {
 // ---------- drawing ----------
 
 fn urgency_color(u: Urgency, pal: &Pal) -> Color {
-    // Normal blue lightens on dark surfaces (ink is light there).
-    let dark_surface = pal.ink == chrome::hex(0xe9eff7) || pal.ink == chrome::hex(0xf2f6fb);
+    // Semantic suite tokens only; info is the shared teal.
     match u {
         Urgency::Low => pal.faint,
-        Urgency::Normal => {
-            if dark_surface {
-                chrome::hex(0x7fb2e8)
-            } else {
-                chrome::hex(0x2e6fb8)
-            }
-        }
+        Urgency::Normal => pal.info,
         Urgency::Critical => pal.danger,
     }
 }
@@ -774,14 +1121,27 @@ fn btn_w(text: &Text, label: &str, size: f32) -> f32 {
     text.width(label, size) + pad_x * 2.0 + 6.0
 }
 
-/// Deterministic per-app avatar color from the app id.
-fn app_color(app_id: &str) -> Color {
-    const COLORS: [u32; 6] = [0x2e6fb8, 0x1f7a4d, 0x7a4fa3, 0xb26a00, 0x0e7c86, 0xa03d63];
+/// Deterministic per-app avatar color from the app id,
+/// drawn from shared semantic tokens (no local hex fork).
+fn app_color(app_id: &str, pal: &Pal) -> Color {
+    let colors = [
+        pal.info, pal.good, pal.warn, pal.danger, pal.accent, pal.muted,
+    ];
     let hash: usize = app_id.bytes().map(|b| b as usize).sum();
-    chrome::hex(COLORS[hash % COLORS.len()])
+    colors[hash % colors.len()]
 }
 
-fn avatar(text: &Text, p: &mut Painter, app_id: &str, app_name: &str, cx: f32, cy: f32, r: f32) {
+#[allow(clippy::too_many_arguments)]
+fn avatar(
+    text: &Text,
+    p: &mut Painter,
+    app_id: &str,
+    app_name: &str,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    pal: &Pal,
+) {
     // Suite apps show their shared per-app tile icon (same as
     // the launcher); other apps keep the initial-letter disc.
     if let Some(icon) = crabby_suite_ui::icons::suite_icon_for_app_id(app_id) {
@@ -796,13 +1156,28 @@ fn avatar(text: &Text, p: &mut Painter, app_id: &str, app_name: &str, cx: f32, c
         );
         return;
     }
-    p.circle(Point::new(cx, cy), r, app_color(app_id));
+    p.circle(Point::new(cx, cy), r, app_color(app_id, pal));
     let initial = app_name.chars().next().unwrap_or('?').to_string();
     text.draw_center(p, &initial, cx, cy + r * 0.38, r * 1.05, Color::WHITE, true);
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    draw_clipped(app, text, fb, w, h, scale, None)
+}
+
+/// Full frame, optionally clipped to a damage rect (hover
+/// repaint into the retained framebuffer).
+fn draw_clipped(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
+    let app_pal = app_palette(app.kind);
+    let pal = notifications_pal(app.kind, app.accent);
     if w < 720.0 || h < 520.0 {
         // Below this, dialog buttons/toggles clip or overlap
         // and hits would be confirmable blind. Draw only an
@@ -810,104 +1185,421 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.hits.clear();
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        chrome::draw_background(&mut p, w, h, app.kind, &pal);
-        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, pal.ink);
+        if let Some(c) = clip {
+            p.push_clip(c);
+        }
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            app_pal.bg_top,
+            app_pal.bg_bottom,
+        );
+        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, app_pal.ink);
         text.draw(
             &mut p,
             "Resize to at least 720x520 to use Crabby Notifications.",
             24.0,
             76.0,
             13.0,
-            pal.muted,
+            app_pal.muted,
         );
+        if clip.is_some() {
+            p.pop_clip();
+        }
         return;
     }
     let glass = app.kind == ThemeKind::Glass;
+    let l = layout(w, h);
+    // Fill the derived cache before borrowing counts/groups.
+    let counts = app.derived().counts;
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Notifications",
-        "Inbox, focus modes, history and per-app permissions",
-        app.kind,
-        &pal,
-        &mut app.hits,
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        app_pal.bg_top,
+        app_pal.bg_bottom,
     );
-    let tabs_y = chrome::title_h() + 12.0;
-    chrome::tab_strip(
-        text,
+    if let Some(rail) = l.rail {
+        draw_sidebar(app, text, &mut p, &l, rail, counts);
+    }
+    // Header: title/subtitle clamped clear of the command pill.
+    let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
+    text.draw_bold(
         &mut p,
-        16.0,
-        tabs_y,
-        &app.locale.tabs(),
-        app.tab,
-        &pal,
-        app.hover,
-        &mut app.hits,
+        &text.fit("Notifications", 24.0, title_max),
+        l.content_x,
+        40.0,
+        24.0,
+        app_pal.ink,
     );
-    // Unread badge on the Inbox tab area + demo chip.
-    let now = app.now();
-    let unread = app.center.unread(now);
-    if unread > 0 {
-        let label = format!("{unread} {}", app.locale.t("unread"));
-        let cw = text.width(&label, 11.5) + 20.0;
-        let r = Rect::new(w - 16.0 - cw, tabs_y + 5.0, cw, 24.0);
-        p.rounded_rect(r, 12.0, CRAB);
-        text.draw_center(
+    let subtitle = if app.demo {
+        "Demo data - seeded notifications, sample only"
+    } else {
+        "Inbox, focus modes, history and per-app permissions"
+    };
+    text.draw(
+        &mut p,
+        &text.fit(subtitle, 13.0, title_max),
+        l.content_x,
+        60.0,
+        13.0,
+        app_pal.muted,
+    );
+    draw_command_pill(app, text, &mut p, &l);
+    if l.rail.is_none() {
+        // Collapsed rail: tab chips under the header.
+        let mut cx = l.content_x;
+        for (i, label) in app.locale.tabs().iter().enumerate() {
+            let cw = text.width(label, 13.0) + 36.0;
+            let r = Rect::new(cx, 76.0, cw, 36.0);
+            let active = app.tab == i;
+            if active {
+                p.rounded_rect(r, 18.0, accent_fill(app));
+            } else if r.contains(app.hover) && app.dialog == Dialog::None {
+                p.rounded_rect(r, 18.0, app_pal.teal_soft);
+            } else {
+                p.rounded_rect(r, 18.0, app_pal.content.with_alpha(255));
+                p.border(r, 18.0, 1.0, app_pal.line);
+            }
+            text.draw_center(
+                &mut p,
+                label,
+                r.center().x,
+                r.center().y + 5.0,
+                13.0,
+                if active {
+                    app_pal.on_accent
+                } else {
+                    app_pal.ink
+                },
+                active,
+            );
+            app.hits.push(r, format!("tab:{i}"));
+            cx += cw + 8.0;
+        }
+    }
+    match app.tab {
+        0 => draw_inbox(
+            app,
+            text,
             &mut p,
-            &label,
-            r.x() + cw / 2.0,
-            tabs_y + 21.5,
+            l.content_x,
+            l.content_y,
+            l.content_w,
+            l.content_h,
+            &pal,
+            glass,
+        ),
+        1 => draw_history(
+            app,
+            text,
+            &mut p,
+            l.content_x,
+            l.content_y,
+            l.content_w,
+            l.content_h,
+            &pal,
+            glass,
+        ),
+        2 => draw_apps(
+            app,
+            text,
+            &mut p,
+            l.content_x,
+            l.content_y,
+            l.content_w,
+            l.content_h,
+            &pal,
+            glass,
+        ),
+        _ => draw_platform(
+            app,
+            text,
+            &mut p,
+            l.content_x,
+            l.content_y,
+            l.content_w,
+            l.content_h,
+            &pal,
+            glass,
+        ),
+    }
+    if matches!(
+        app.ui_state,
+        UiState::Empty | UiState::Error | UiState::Loading
+    ) {
+        draw_state(app, text, &mut p, &l);
+    }
+    draw_footer(app, text, &mut p, &l, &pal);
+    draw_toast(app, text, &mut p, &l, &pal);
+    draw_dialog(app, text, &mut p, w, h, &pal);
+    if clip.is_some() {
+        p.pop_clip();
+    }
+}
+
+fn draw_sidebar(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    rail: Rect,
+    counts: Counts,
+) {
+    let app_pal = app_palette(app.kind);
+    // Deep navy rail in every theme (shared chrome tokens):
+    // small 18px crab mark, no tile, coral-active section.
+    p.rounded_rect_gradient(rail, 0.0, app_pal.chrome, app_pal.chrome_bottom);
+    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    text.draw(p, "Notifications", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        p,
+        "Crabby notification center",
+        28.0,
+        72.0,
+        12.5,
+        Color::WHITE.with_alpha(200),
+    );
+    let white_a = Color::WHITE.with_alpha(200);
+    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    let focus_label = match app.center.effective_focus() {
+        FocusMode::Off => "banners on",
+        FocusMode::DoNotDisturb => "do not disturb",
+        FocusMode::Focus => "focus on",
+    };
+    let rows: [(String, String); 4] = [
+        (
+            app.locale.tabs()[0].to_string(),
+            if counts.unread > 0 {
+                format!("{} unread", counts.unread)
+            } else {
+                format!("{}", counts.items)
+            },
+        ),
+        (
+            app.locale.tabs()[1].to_string(),
+            format!("{}", counts.history),
+        ),
+        (app.locale.tabs()[2].to_string(), format!("{}", counts.apps)),
+        (app.locale.tabs()[3].to_string(), focus_label.into()),
+    ];
+    for (i, (label, count)) in rows.iter().enumerate() {
+        let r = l.nav[i];
+        let active = app.tab == i;
+        if active {
+            p.rounded_rect(r, 12.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.dialog == Dialog::None {
+            p.rounded_rect(r, 12.0, app_pal.teal_soft);
+        }
+        let fg = if active {
+            app_pal.on_accent
+        } else {
+            Color::WHITE
+        };
+        p.circle(Point::new(r.x() + 24.0, r.center().y), 4.0, fg);
+        text.draw(p, label, r.x() + 42.0, r.center().y + 5.0, 14.0, fg);
+        text.draw_right(
+            p,
+            count,
+            r.right() - 16.0,
+            r.center().y + 5.0,
+            13.0,
+            if active { fg } else { white_a },
+            false,
+        );
+        app.hits.push(r, format!("tab:{i}"));
+    }
+    // Honest source/status list pinned to the rail foot.
+    let store_label = if app.demo {
+        "demo seed (sample)"
+    } else if app.store_reload_failed {
+        "store unreadable - retrying"
+    } else if app.store_path.is_some() {
+        "shared store"
+    } else {
+        "session only"
+    };
+    let sources: [(&str, &str); 4] = [
+        ("Store", store_label),
+        ("Focus", focus_label),
+        ("Linux D-Bus", "opt-in --serve-dbus"),
+        ("Win/macOS", "stubs (Platform)"),
+    ];
+    let base = rail.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
+    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    for (i, (label, source)) in sources.iter().enumerate() {
+        let ry = base + 20.0 + i as f32 * 18.0;
+        p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
+        text.draw(
+            p,
+            &text.fit(&format!("{label}: {source}"), 11.5, rail.width() - 56.0),
+            48.0,
+            ry,
             11.5,
             Color::WHITE,
-            true,
         );
     }
-    if app.demo {
-        let label = "DEMO DATA";
-        let cw = text.width(label, 11.0) + 42.0;
-        let unread_w = if unread > 0 {
-            text.width(&format!("{unread} {}", app.locale.t("unread")), 11.5) + 28.0
-        } else {
-            0.0
-        };
-        let r = Rect::new(w - 16.0 - unread_w - cw, tabs_y + 6.0, cw, 22.0);
-        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
-        p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
-        text.draw_center(
-            &mut p,
-            label,
-            r.x() + cw / 2.0,
-            tabs_y + 21.0,
-            11.0,
-            CRAB,
-            true,
-        );
-    }
-    let cy = tabs_y + 46.0;
-    let ch = h - chrome::status_h() - cy - 14.0;
-    match app.tab {
-        0 => draw_inbox(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
-        1 => draw_history(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
-        2 => draw_apps(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
-        _ => draw_platform(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
-    }
-    chrome::draw_statusbar(
-        text,
-        &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        "Linux D-Bus wired opt-in - see Platform tab",
-        app.kind,
-        &pal,
+}
+
+fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
+    let app_pal = app_palette(app.kind);
+    let pill_r = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        44.0,
     );
-    draw_toast(app, text, &mut p, w, &pal);
-    draw_dialog(app, text, &mut p, w, h, &pal);
+    p.rounded_rect(pill_r, 22.0, app_pal.content.with_alpha(255));
+    p.border(pill_r, 22.0, 1.0, app_pal.line);
+    p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
+    app.hits.push(l.accent_btn, "accent");
+    for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
+        let r = l.theme_btns[i];
+        let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        let active = app.kind == kind;
+        if active {
+            p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.dialog == Dialog::None {
+            p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
+        }
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if active {
+                app_pal.on_accent
+            } else {
+                app_pal.ink
+            },
+            active,
+        );
+        app.hits.push(r, format!("theme:{}", name.to_lowercase()));
+    }
+    let r = l.refresh_btn;
+    if r.contains(app.hover) && app.dialog == Dialog::None {
+        p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
+    }
+    text.draw_center(
+        p,
+        "Refresh",
+        r.center().x,
+        r.center().y + 5.0,
+        13.0,
+        app_pal.ink,
+        false,
+    );
+    app.hits.push(r, "refresh");
+}
+
+fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+    let app_pal = app_palette(app.kind);
+    p.rounded_rect(l.footer, 18.0, app_pal.content.with_alpha(255));
+    p.border(l.footer, 18.0, 1.0, app_pal.line);
+    p.circle(
+        Point::new(l.footer.x() + 20.0, l.footer.center().y),
+        4.0,
+        accent_fill(app),
+    );
+    let hint = "Linux D-Bus wired opt-in - see Platform";
+    let hint_w = text.width(hint, 12.0);
+    let show_hint = l.footer.width() > hint_w + 420.0;
+    let status_max = if show_hint {
+        l.footer.width() - hint_w - 64.0
+    } else {
+        l.footer.width() - 48.0
+    };
+    text.draw(
+        p,
+        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        l.footer.x() + 34.0,
+        l.footer.center().y + 4.5,
+        12.5,
+        pal.muted,
+    );
+    if show_hint {
+        text.draw_right(
+            p,
+            hint,
+            l.footer.right() - 18.0,
+            l.footer.center().y + 4.5,
+            12.0,
+            pal.faint,
+            false,
+        );
+    }
+}
+
+/// Empty/error/loading overlay card (render-only forced;
+/// store refresh is synchronous so loading is never claimed
+/// live).
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let app_pal = app_palette(app.kind);
+    let cx = l.content_x + l.content_w / 2.0;
+    let card = Rect::new(cx - 300.0, l.content_y + 120.0, 600.0, 220.0);
+    p.rounded_rect(card, 18.0, app_pal.content.with_alpha(255));
+    p.border(card, 18.0, 1.0, app_pal.line);
+    chrome::crab_mark(
+        p,
+        Point::new(card.center().x, card.y() + 52.0),
+        13.0,
+        accent_fill(app),
+    );
+    let (title, body) = match app.ui_state {
+        UiState::Empty => (
+            "All caught up",
+            "No live notifications are waiting. History and per-app permissions stay in the rail.",
+        ),
+        UiState::Error => (
+            "Notification store could not be read",
+            "The shared store could not be merged. Local state is kept and nothing is overwritten; press Refresh and try again.",
+        ),
+        UiState::Loading => (
+            "Refreshing notifications\u{2026}",
+            "Merging the shared store and checking expiry, snooze wake-ups and the digest queue.",
+        ),
+        UiState::Normal | UiState::Dialog => return,
+    };
+    text.draw_center(
+        p,
+        title,
+        card.center().x,
+        card.y() + 104.0,
+        19.0,
+        app_pal.ink,
+        true,
+    );
+    for (i, line) in text
+        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw_center(
+            p,
+            line,
+            card.center().x,
+            card.y() + 134.0 + i as f32 * 19.0,
+            13.5,
+            app_pal.muted,
+            false,
+        );
+    }
+    if app.ui_state == UiState::Loading {
+        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        p.rounded_rect(bar, 3.0, app_pal.line);
+        p.rounded_rect(
+            Rect::new(bar.x(), bar.y(), 88.0, 6.0),
+            3.0,
+            accent_fill(app),
+        );
+    }
 }
 
 fn toggle(
@@ -924,7 +1616,7 @@ fn toggle(
     let shown = text.fit(label, 12.5, label_w - 56.0);
     text.draw(p, &shown, x, y + 16.0, 12.5, pal.ink);
     let r = Rect::new(x + label_w - 46.0, y, 46.0, 24.0);
-    p.rounded_rect(r, 12.0, if on { CRAB } else { pal.chip });
+    p.rounded_rect(r, 12.0, if on { pal.accent } else { pal.chip });
     if !on {
         p.border(r, 12.0, 1.0, pal.border);
     }
@@ -946,7 +1638,7 @@ fn draw_inbox(
     glass: bool,
 ) {
     let now = app.now();
-    let side_w = 292.0;
+    let side_w = if w >= 1400.0 { 340.0 } else { 292.0 };
     // ---- left column: focus + summary + actions ----
     let focus_card = Rect::new(x, y, side_w, 216.0);
     chrome::card(p, focus_card, pal, glass);
@@ -1028,11 +1720,12 @@ fn draw_inbox(
     let summary = Rect::new(x, sy, side_w, 118.0);
     chrome::card(p, summary, pal, glass);
     chrome::heading(text, p, "Summary", x + 16.0, sy + 30.0, pal);
+    let counts = app.derived().counts;
     let rows = [
-        ("Unread", app.center.unread(now)),
-        ("Snoozed", app.center.snoozed_count(now)),
-        ("Critical", app.center.critical_count()),
-        ("In history", app.center.history().len()),
+        ("Unread", counts.unread),
+        ("Snoozed", counts.snoozed),
+        ("Critical", counts.critical),
+        ("In history", counts.history),
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
         let ry = sy + 52.0 + i as f32 * 17.0;
@@ -1064,7 +1757,9 @@ fn draw_inbox(
         },
         13.5,
     );
-    app.hits.push(send, "send-test");
+    if send.bottom() <= y + h {
+        app.hits.push(send, "send-test");
+    }
     let half = (side_w - 8.0) / 2.0;
     let mark = Rect::new(x, ay + 48.0, half, 36.0);
     chrome::button(
@@ -1077,7 +1772,9 @@ fn draw_inbox(
         mark.contains(app.hover),
         12.5,
     );
-    app.hits.push(mark, "mark-all-read");
+    if mark.bottom() <= y + h {
+        app.hits.push(mark, "mark-all-read");
+    }
     let clear = Rect::new(x + half + 8.0, ay + 48.0, half, 36.0);
     chrome::button(
         text,
@@ -1089,7 +1786,9 @@ fn draw_inbox(
         clear.contains(app.hover),
         12.5,
     );
-    app.hits.push(clear, "clear-all");
+    if clear.bottom() <= y + h {
+        app.hits.push(clear, "clear-all");
+    }
     // Digest card: queued silenced items, policy state and
     // a manual flush. Automatic delivery runs on the tick
     // once focus is off; this button forces it now.
@@ -1155,7 +1854,9 @@ fn draw_inbox(
             flush.contains(app.hover),
             12.5,
         );
-        app.hits.push(flush, "digest-flush");
+        if flush.bottom() <= y + h {
+            app.hits.push(flush, "digest-flush");
+        }
     }
 
     // ---- right column: grouped list ----
@@ -1195,7 +1896,15 @@ fn draw_inbox(
         );
         return;
     }
-    let groups = app.center.groups();
+    // Cached groups, taken out for the frame so hover
+    // repaints neither rescan nor reallocate them; restored
+    // below before the scrollbar.
+    app.derived();
+    let groups = app
+        .derived
+        .as_mut()
+        .map(|d| std::mem::take(&mut d.groups))
+        .unwrap_or_default();
     // Measure total height for scroll clamping.
     let card_h = 108.0;
     let group_h = 34.0;
@@ -1228,8 +1937,11 @@ fn draw_inbox(
                 lx + 13.0,
                 cy + 15.0,
                 13.0,
+                pal,
             );
-            text.draw_bold(p, &group.app_name, lx + 34.0, cy + 20.0, 14.0, pal.ink);
+            let clear_w0 = btn_w(text, "Clear", 12.0);
+            let fitted_name = text.fit(&group.app_name, 14.0, (lw - clear_w0 - 220.0).max(60.0));
+            text.draw_bold(p, &fitted_name, lx + 34.0, cy + 20.0, 14.0, pal.ink);
             let count = format!(
                 "{} notification{}",
                 group.notification_ids.len(),
@@ -1239,13 +1951,13 @@ fn draw_inbox(
                     "s"
                 }
             );
-            let name_w = text.width(&group.app_name, 14.0);
+            let name_w = text.width(&fitted_name, 14.0);
             text.draw(p, &count, lx + 42.0 + name_w, cy + 20.0, 12.0, pal.faint);
             if group.unread > 0 {
                 p.circle(
                     Point::new(lx + 50.0 + name_w + text.width(&count, 12.0), cy + 15.0),
                     4.0,
-                    CRAB,
+                    pal.accent,
                 );
             }
             // Collapse/expand chevron on the group header,
@@ -1283,8 +1995,10 @@ fn draw_inbox(
                         ink,
                     );
                 }
-                app.hits
-                    .push(chev, format!("toggle-group:{}", hit_enc(&group.app_id)));
+                if chev.y() >= y - 4.0 && chev.bottom() <= y + h + 4.0 {
+                    app.hits
+                        .push(chev, format!("toggle-group:{}", hit_enc(&group.app_id)));
+                }
             }
             let clear_r = Rect::new(lx + lw - clear_w, cy + 2.0, clear_w, 28.0);
             chrome::button(
@@ -1310,13 +2024,28 @@ fn draw_inbox(
                 continue;
             };
             if cy + card_h > y - 4.0 && cy < y + h {
-                draw_notification_card(app, text, p, &n, lx, cy, lw, card_h, pal, glass, now);
+                draw_notification_card(
+                    app,
+                    text,
+                    p,
+                    &n,
+                    lx,
+                    cy,
+                    lw,
+                    card_h,
+                    pal,
+                    glass,
+                    now,
+                    y,
+                    y + h,
+                );
             }
             cy += card_h + 8.0;
         }
         if collapsed && group.notification_ids.len() > 1 {
-            let label = format!("+{} more from {}", group.hidden_count(true), group.app_name);
-            let pill_w = text.width(&label, 11.5) + 28.0;
+            let raw_label = format!("+{} more from {}", group.hidden_count(true), group.app_name);
+            let label = text.fit(&raw_label, 11.5, (lw - 64.0).max(60.0));
+            let pill_w = (text.width(&label, 11.5) + 28.0).min(lw - 18.0);
             let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, 22.0);
             if pill.y() < y + h {
                 p.rounded_rect(pill, 11.0, pal.chip);
@@ -1330,14 +2059,19 @@ fn draw_inbox(
                     pal.muted,
                     false,
                 );
-                app.hits
-                    .push(pill, format!("toggle-group:{}", hit_enc(&group.app_id)));
+                if pill.y() >= y - 4.0 && pill.bottom() <= y + h + 4.0 {
+                    app.hits
+                        .push(pill, format!("toggle-group:{}", hit_enc(&group.app_id)));
+                }
             }
             cy += 24.0;
         }
         cy += 10.0;
     }
     p.pop_clip();
+    if let Some(d) = app.derived.as_mut() {
+        d.groups = groups;
+    }
     // Scrollbar.
     if total > h {
         let track = Rect::new(lx + lw + 2.0, y, 5.0, h);
@@ -1361,11 +2095,18 @@ fn draw_notification_card(
     pal: &Pal,
     glass: bool,
     now: i64,
+    view_top: f32,
+    view_bottom: f32,
 ) {
+    // Clipped rows must not register invisible hits.
+    let hit_visible = |r: Rect| r.y() >= view_top - 4.0 && r.bottom() <= view_bottom + 4.0;
     let r = Rect::new(x, y, w, h);
     chrome::card(p, r, pal, glass);
     if app.selected == Some(n.id) {
-        p.border(r, 10.0, 1.8, CRAB);
+        // Teal-soft selected wash + accent edge (shared tokens).
+        p.rounded_rect(r, 10.0, pal.selected);
+        p.rounded_rect(Rect::new(x, y + 10.0, 3.0, h - 20.0), 1.5, pal.accent);
+        p.border(r, 10.0, 1.8, pal.accent);
     }
     // Urgency stripe.
     p.rounded_rect(
@@ -1398,7 +2139,7 @@ fn draw_notification_card(
         if n.read { pal.muted } else { pal.ink },
     );
     if !n.read {
-        p.circle(Point::new(tx - 8.0, y + 21.0), 3.5, CRAB);
+        p.circle(Point::new(tx - 8.0, y + 21.0), 3.5, pal.accent);
     }
     let chip_r = Rect::new(x + w - 14.0 - chip_w, y + 12.0, chip_w, 20.0);
     p.rounded_rect(chip_r, 10.0, urgency_color(n.urgency, pal).with_alpha(30));
@@ -1457,8 +2198,10 @@ fn draw_notification_card(
             br.contains(app.hover),
             12.0,
         );
-        app.hits
-            .push(br, format!("action:{}:{}", n.id, hit_enc(&action.id)));
+        if hit_visible(br) {
+            app.hits
+                .push(br, format!("action:{}:{}", n.id, hit_enc(&action.id)));
+        }
         bx += bw + 8.0;
     }
     if let Some(key) = &n.group_key {
@@ -1478,7 +2221,9 @@ fn draw_notification_card(
             Btn::Normal
         };
         chrome::button(text, p, br, label, style, pal, br.contains(app.hover), 12.0);
-        app.hits.push(br, id);
+        if hit_visible(br) {
+            app.hits.push(br, id);
+        }
         rx -= 8.0;
     }
     // Whole card selects (registered last in draw order would
@@ -1488,7 +2233,9 @@ fn draw_notification_card(
     // card rect now and re-push buttons is wasteful; the title
     // area hit below covers selection.)
     let title_hit = Rect::new(x, y, w, 36.0);
-    app.hits.push(title_hit, format!("card:{}", n.id));
+    if hit_visible(title_hit) {
+        app.hits.push(title_hit, format!("card:{}", n.id));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1558,7 +2305,8 @@ fn draw_history(
     app.scroll = app.scroll.clamp(0.0, (total - list_h).max(0.0));
     p.push_clip(Rect::new(x - 4.0, list_y - 4.0, w + 8.0, list_h + 8.0));
     let mut cy = list_y - app.scroll;
-    for entry in app.center.history().to_vec() {
+    for idx in 0..app.center.history().len() {
+        let entry = &app.center.history()[idx];
         if cy + row_h > list_y - 4.0 && cy < list_y + list_h {
             let r = Rect::new(x, cy, w, row_h);
             chrome::card(p, r, pal, glass);
@@ -1575,8 +2323,9 @@ fn draw_history(
                 x + 34.0,
                 cy + row_h / 2.0,
                 15.0,
+                pal,
             );
-            let reason = entry.reason.label();
+            let reason = text.fit(&entry.reason.label(), 11.5, 200.0);
             let reason_w = text.width(&reason, 11.5) + 20.0;
             let title = text.fit(&entry.title, 14.0, w - 220.0 - reason_w);
             text.draw_bold(p, &title, x + 60.0, cy + 25.0, 14.0, pal.ink);
@@ -1661,12 +2410,12 @@ fn draw_apps(
     }
     let rows_y = list_y + 24.0;
     let row_h = 62.0;
-    let perms = app.center.permissions.clone();
-    let total = perms.len() as f32 * (row_h + 8.0);
+    let total = app.center.permissions.len() as f32 * (row_h + 8.0);
     app.scroll = app.scroll.clamp(0.0, (total - (list_h - 24.0)).max(0.0));
     p.push_clip(Rect::new(x - 4.0, rows_y - 4.0, w + 8.0, list_h - 20.0));
     let mut cy = rows_y - app.scroll;
-    for perm in &perms {
+    for idx in 0..app.center.permissions.len() {
+        let perm = &app.center.permissions[idx];
         if cy + row_h > rows_y - 4.0 && cy < rows_y + list_h {
             let r = Rect::new(x, cy, w, row_h);
             chrome::card(p, r, pal, glass);
@@ -1678,10 +2427,18 @@ fn draw_apps(
                 x + 34.0,
                 cy + row_h / 2.0,
                 16.0,
+                pal,
             );
             let name = text.fit(&perm.app_name, 14.5, cols_x - x - 76.0);
             text.draw_bold(p, &name, x + 62.0, cy + 28.0, 14.5, pal.ink);
-            text.draw(p, &perm.app_id, x + 62.0, cy + 48.0, 11.5, pal.faint);
+            text.draw(
+                p,
+                &text.fit(&perm.app_id, 11.5, (cols_x - x - 76.0).max(40.0)),
+                x + 62.0,
+                cy + 48.0,
+                11.5,
+                pal.faint,
+            );
             let values = [
                 ("allowed", perm.allowed),
                 ("banners", perm.banners),
@@ -1694,7 +2451,7 @@ fn draw_apps(
                 let tx = cols_x + i as f32 * col_w;
                 // Switch only (label is the column header).
                 let sr = Rect::new(tx + col_w - 60.0, cy + 19.0, 46.0, 24.0);
-                p.rounded_rect(sr, 12.0, if *on { CRAB } else { pal.chip });
+                p.rounded_rect(sr, 12.0, if *on { pal.accent } else { pal.chip });
                 if !on {
                     p.border(sr, 12.0, 1.0, pal.border);
                 }
@@ -1711,7 +2468,7 @@ fn draw_apps(
         cy += row_h + 8.0;
     }
     p.pop_clip();
-    if perms.is_empty() {
+    if app.center.permissions.is_empty() {
         text.draw(
             p,
             "No apps have posted yet.",
@@ -1741,6 +2498,9 @@ fn draw_platform(
     text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
     let mut cy = y + 54.0;
     for bridge in all_bridges() {
+        if cy > y + _h {
+            break;
+        }
         let summary_lines = text.wrap(bridge.summary, 12.5, w - 36.0, 2);
         let card_h = 140.0 + summary_lines.len() as f32 * 17.0;
         let r = Rect::new(x, cy, w, card_h);
@@ -1780,7 +2540,7 @@ fn draw_platform(
         for (i, step) in bridge.next_steps.iter().enumerate() {
             let sx = x + 18.0 + (i % 2) as f32 * (col_w + 12.0);
             let sy = steps_y + 22.0 + (i / 2) as f32 * 20.0;
-            p.circle(Point::new(sx + 4.0, sy - 4.0), 2.5, CRAB);
+            p.circle(Point::new(sx + 4.0, sy - 4.0), 2.5, pal.accent);
             text.draw(
                 p,
                 &text.fit(step, 12.0, col_w - 18.0),
@@ -1797,17 +2557,20 @@ fn draw_platform(
 
 /// Banner toast, top-right. Opaque navy in every theme so it
 /// reads over any content, like an OS banner.
-fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
+fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
     if app.dialog != Dialog::None || app.tab != 0 {
         return;
     }
     let Some(n) = app.toast.and_then(|id| app.center.get(id).cloned()) else {
         return;
     };
-    let tw = 384.0;
+    if !app.toast_eligible(&n) {
+        return;
+    }
+    let tw = 384.0f32.min(l.content_w);
     let th = 114.0;
-    let x = w - 16.0 - tw;
-    let y = chrome::title_h() + 56.0;
+    let x = l.content_x + l.content_w - tw;
+    let y = l.content_y + 8.0;
     let r = Rect::new(x, y, tw, th);
     p.shadow(
         r,
@@ -1816,11 +2579,22 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
         14.0,
         Color::BLACK.with_alpha(70),
     );
-    p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
-    p.border(r, 14.0, 1.4, CRAB);
-    avatar(text, p, &n.app_id, &n.app_name, x + 30.0, y + 32.0, 16.0);
+    // Opaque navy sidebar token in every theme.
+    let app_pal = app_palette(app.kind);
+    p.rounded_rect(r, 14.0, app_pal.sidebar.with_alpha(255));
+    p.border(r, 14.0, 1.4, app_pal.accent);
+    avatar(
+        text,
+        p,
+        &n.app_id,
+        &n.app_name,
+        x + 30.0,
+        y + 32.0,
+        16.0,
+        pal,
+    );
     let app_label = text.fit(&n.app_name.to_ascii_uppercase(), 10.5, tw - 120.0);
-    text.draw_bold(p, &app_label, x + 56.0, y + 24.0, 10.5, CRAB);
+    text.draw_bold(p, &app_label, x + 56.0, y + 24.0, 10.5, app_pal.accent);
     text.draw_right(
         p,
         "now",
@@ -1862,7 +2636,9 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     let fy = y + th - 42.0;
     let mut bx = x + 16.0;
     if let Some(action) = n.actions.first() {
-        let bw = btn_w(text, &action.label, 12.0);
+        // Reserve room for Open + Snooze; a long hostile
+        // action label must not overlap them.
+        let bw = btn_w(text, &action.label, 12.0).min((tw - 240.0).max(0.0));
         let br = Rect::new(bx, fy, bw, 28.0);
         chrome::button(
             text,
@@ -1933,9 +2709,18 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 18.0,
                 Color::BLACK.with_alpha(80),
             );
-            p.rounded_rect(r, 16.0, pal.paper);
+            p.rounded_rect(r, 16.0, app_palette(app.kind).content.with_alpha(255));
             p.border(r, 16.0, 1.0, pal.border);
-            avatar(text, p, &n.app_id, &n.app_name, x + 38.0, y + 40.0, 19.0);
+            avatar(
+                text,
+                p,
+                &n.app_id,
+                &n.app_name,
+                x + 38.0,
+                y + 40.0,
+                19.0,
+                pal,
+            );
             let title = text.fit(&n.title, 17.0, dw - 110.0);
             text.draw_bold(p, &title, x + 70.0, y + 38.0, 17.0, pal.ink);
             let sub = format!(
@@ -1944,7 +2729,14 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 n.urgency.label(),
                 relative_label(now, n.created_unix)
             );
-            text.draw(p, &sub, x + 70.0, y + 60.0, 12.5, pal.muted);
+            text.draw(
+                p,
+                &text.fit(&sub, 12.5, dw - 110.0),
+                x + 70.0,
+                y + 60.0,
+                12.5,
+                pal.muted,
+            );
             let body_lines = text.wrap(&n.body, 13.5, dw - 56.0, 4);
             for (i, line) in body_lines.iter().enumerate() {
                 text.draw(p, line, x + 28.0, y + 98.0 + i as f32 * 19.0, 13.5, pal.ink);
@@ -1982,13 +2774,25 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             for (i, (label, value)) in meta.iter().enumerate() {
                 let ry = my + i as f32 * 22.0;
                 text.draw(p, label, x + 28.0, ry, 12.5, pal.faint);
-                text.draw(p, value, x + 128.0, ry, 12.5, pal.ink);
+                text.draw(
+                    p,
+                    &text.fit(value, 12.5, dw - 156.0),
+                    x + 128.0,
+                    ry,
+                    12.5,
+                    pal.ink,
+                );
             }
             // Action buttons row.
             let ay = y + dh - 104.0;
             let mut bx = x + 28.0;
             for action in n.actions.iter().take(3) {
-                let bw = btn_w(text, &action.label, 12.5).min(240.0);
+                let bw = btn_w(text, &action.label, 12.5)
+                    .min(240.0)
+                    .min((x + dw - 28.0 - bx).max(0.0));
+                if bw < 48.0 {
+                    break;
+                }
                 let br = Rect::new(bx, ay, bw, 34.0);
                 chrome::button(
                     text,
@@ -2150,9 +2954,9 @@ fn confirm_dialog(
         18.0,
         Color::BLACK.with_alpha(80),
     );
-    p.rounded_rect(r, 16.0, pal.paper);
+    p.rounded_rect(r, 16.0, app_palette(app.kind).content.with_alpha(255));
     p.border(r, 16.0, 1.0, pal.border);
-    chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, CRAB);
+    chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, pal.accent);
     text.draw_bold(p, title, x + 64.0, y + 46.0, 16.5, pal.ink);
     for (i, line) in text.wrap(body, 13.0, dw - 56.0, 3).iter().enumerate() {
         text.draw(
@@ -2991,7 +3795,13 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_NOTIFICATIONS_RENDER;
                    env CRABBY_NOTIFICATIONS_RENDER_STATE=
-                   history|apps|dnd picks a screenshot state)
+                   history|apps|dnd picks a screenshot state;
+                   CRABBY_NOTIFICATIONS_RENDER_SIZE=WxH sizes it,
+                   CRABBY_NOTIFICATIONS_STATE=
+                   empty|error|loading|dialog forces that
+                   render-only UI state,
+                   CRABBY_NOTIFICATIONS_ACCENT=coral|teal|navy
+                   picks the accent token)
   --serve-dbus     Serve org.freedesktop.Notifications on the
                    session bus (headless; Ctrl-C stops). Owns
                    the name politely: if another daemon has it,
@@ -3437,6 +4247,7 @@ fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
 
 fn main() {
     platform::enable_dpi_awareness();
+    crabby_suite_ui::load_and_publish_density();
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -3488,6 +4299,37 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Strict UI env: accent is gui-or-render; state/size are
+    // render-only and must not fabricate a screenshot state
+    // or size in the live app.
+    let env_accent = match env_accent(std::env::var_os("CRABBY_NOTIFICATIONS_ACCENT")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_state = match env_ui_state(std::env::var_os("CRABBY_NOTIFICATIONS_STATE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_size = match env_render_size(std::env::var_os("CRABBY_NOTIFICATIONS_RENDER_SIZE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
+    if resolved.render.is_none() && (env_state.is_some() || env_size.is_some()) {
+        eprintln!(
+            "crabby-notifications: CRABBY_NOTIFICATIONS_STATE/RENDER_SIZE require --render: \
+             they must not fabricate a screenshot state/size in the live app"
+        );
+        std::process::exit(2);
+    }
     let clock = match crabby_notifications::discover_local_clock(
         args.offset_min,
         args.tz_name.as_deref(),
@@ -3813,6 +4655,12 @@ fn main() {
         clock
     };
     let mut app = App::new(kind, demo, store, args.focus, app_clock, args.no_sound);
+    if let Some(accent) = env_accent {
+        app.accent = accent;
+    }
+    if let Some(state) = env_state {
+        app.ui_state = state;
+    }
     app.sound.set_settings(sound_settings(&args));
     if let Some(locale) = args.locale {
         app.locale = locale;
@@ -3836,11 +4684,24 @@ fn main() {
     }
     if render.is_some() {
         apply_render_state(&mut app, resolved.render_state.as_deref());
+        if app.ui_state == UiState::Dialog {
+            // Arm the real clear-all confirmation for visual
+            // QA; never clears anything. Refuse to render a
+            // dialog that is not there.
+            if app.center.items().is_empty() {
+                eprintln!(
+                    "crabby-notifications: CRABBY_NOTIFICATIONS_STATE=dialog needs a live notification to confirm clearing"
+                );
+                std::process::exit(1);
+            }
+            app.dialog = Dialog::ClearAll(app.center.items().iter().map(|n| n.id).collect());
+            app.toast = None;
+        }
     }
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        let (w, h) = env_size.unwrap_or((1280u32, 820u32));
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -3865,18 +4726,49 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
-    let mut dirty = true;
+    // Shared frame pacing + damage: hover moves repaint/
+    // present only the damaged region into a retained
+    // framebuffer; everything else is a full frame. Pending
+    // flags live outside the loop (see PendingRedraw) so a
+    // coalesced hover can never lose a full redraw. The
+    // 250ms tick cap keeps store merge, expiry, snooze
+    // wake-ups and digest delivery live without the old
+    // full repaint + fresh framebuffer per mouse move.
+    let mut pacer = chrome::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut fb = Framebuffer::new(1, 1);
+    let mut pending = PendingRedraw::default();
+    pending.request_full();
     loop {
-        match window.next_event(Duration::from_millis(250)) {
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
+        match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
                 app.hover = Point::new(x as f32, y as f32);
-                dirty = true;
+                // Hover damage is suppressed under a modal
+                // dialog: a clipped repaint must never paint
+                // content hover over it.
+                if app.dialog == Dialog::None {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 280.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            560,
+                            96,
+                        ));
+                    }
+                    pending.request_damage();
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -3885,12 +4777,12 @@ fn main() {
                 ..
             }) => {
                 app.click(Point::new(x as f32, y as f32));
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::Wheel { delta_y, .. }) => {
                 if app.dialog == Dialog::None {
                     app.scroll = (app.scroll + delta_y * 42.0).max(0.0);
-                    dirty = true;
+                    pending.request_full();
                 }
             }
             Some(Event::Key {
@@ -3936,19 +4828,55 @@ fn main() {
                     }
                     _ => {}
                 }
-                dirty = true;
+                app.invalidate_derived();
+                pending.request_full();
             }
             _ => {}
         }
         if app.tick() {
-            dirty = true;
+            pending.request_full();
         }
-        if dirty {
+        if pending.dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) && pending.dirty {
             let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
-            let mut fb = Framebuffer::new(pw, ph);
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
-            dirty = false;
+            if fb.width() != pw || fb.height() != ph {
+                fb.resize(pw, ph);
+                pending.full = true;
+            }
+            if pending.full || damage.is_empty() {
+                draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(
+                    &mut app,
+                    &text,
+                    &mut fb,
+                    w as f32,
+                    h as f32,
+                    scale,
+                    Some(clip),
+                );
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
+            pending.clear_after_present();
         }
     }
     app.persist();
@@ -4590,5 +5518,119 @@ mod fifth_pass_tests {
             "no dir created through link"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod notifications_ui_tests {
+    use super::*;
+
+    #[test]
+    fn accent_state_and_render_size_strict() {
+        assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));
+        assert_eq!(AccentChoice::from_name("amber"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next(),
+            AccentChoice::Coral
+        );
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        for bad in [
+            "999x768", "1366x719", "3841x768", "1366", "x768", "1366x", "13a6x768", "",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad}");
+        }
+        assert!(env_accent(Some("".into())).is_err());
+        assert!(env_ui_state(Some("bogus".into())).is_err());
+        assert_eq!(
+            env_ui_state(Some("dialog".into())).unwrap(),
+            Some(UiState::Dialog)
+        );
+        assert!(env_render_size(Some("10x10".into())).is_err());
+    }
+
+    #[test]
+    fn shared_palette_mapping_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let app = app_palette(kind);
+            let pal = notifications_pal(kind, AccentChoice::Coral);
+            assert_eq!(pal.accent, app.accent);
+            assert_eq!(pal.accent_ink, app.accent_ink);
+            assert_eq!(pal.ink, app.ink);
+            assert_eq!(pal.border, app.line);
+            assert_eq!(pal.selected, app.teal_soft);
+            // Navy accent ink is palette ink, never the rail.
+            let navy = notifications_pal(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, app.sidebar);
+            assert_eq!(navy.accent_ink, app.ink);
+            let teal = notifications_pal(kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, app.teal);
+            // Rail stays deep navy in every theme.
+            assert!(app.chrome.r < 80 && app.chrome.g < 110 && app.chrome.b < 140);
+        }
+    }
+
+    #[test]
+    fn layout_caps_content_rail_and_collapse() {
+        let desktop = layout(2560.0, 1440.0);
+        assert!(desktop.rail.is_some());
+        assert!(desktop.content_w <= 1720.0);
+        assert!(desktop.content_x >= 232.0);
+        assert!(desktop.refresh_btn.right() <= desktop.content_x + desktop.content_w + 0.5);
+        assert!(desktop.content_y + desktop.content_h <= desktop.footer.y());
+        let laptop = layout(1366.0, 768.0);
+        assert!(laptop.rail.is_some());
+        assert!(laptop.content_w > 1000.0);
+        assert!(laptop.footer.bottom() <= 768.0);
+        assert!(laptop.content_y + laptop.content_h <= laptop.footer.y());
+        for r in laptop.nav {
+            assert!(r.right() <= 300.0);
+        }
+        let narrow = layout(900.0, 640.0);
+        assert!(narrow.rail.is_none());
+        assert!(narrow.content_w <= 900.0);
+        assert!(narrow.content_y > desktop.content_y);
+    }
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
+        pending.request_full();
+        pending.request_damage();
+        assert!(pending.dirty && pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+    }
+
+    #[test]
+    fn derived_cache_invalidation() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            LocalClock::FixedOffsetMin(-300),
+            true,
+        );
+        let before = app.derived().counts;
+        assert!(before.items > 0);
+        assert_eq!(
+            app.derived()
+                .groups
+                .iter()
+                .map(|g| g.notification_ids.len())
+                .sum::<usize>(),
+            before.items
+        );
+        // Activation invalidates: a test post is visible in
+        // the very next derived read, not after the TTL.
+        app.activate("send-test");
+        let after = app.derived().counts;
+        assert_eq!(after.items, before.items + 1);
+        // Accent cycling is a real activation too.
+        app.activate("accent");
+        assert_eq!(app.accent, AccentChoice::Teal);
     }
 }

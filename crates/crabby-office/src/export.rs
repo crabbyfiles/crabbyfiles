@@ -43,8 +43,8 @@ use std::collections::HashMap;
 use crabby_core::ZipWriter;
 
 use crate::sheet::{
-    excel_serial_ymd, recalc_workbook, CellAddr, CellFormat, CellValue, CfKind, CfOp, CfRule,
-    CfStyle, CfTextOp, CfThreshold, CfThresholdKind, DvErrorStyle, DvKind, DvRule,
+    excel_serial_ymd, recalc_workbook, sanitize_merges, CellAddr, CellFormat, CellValue, CfKind,
+    CfOp, CfRule, CfStyle, CfTextOp, CfThreshold, CfThresholdKind, DvErrorStyle, DvKind, DvRule,
     DynamicFilterKind, NumFmt, Sheet,
 };
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
@@ -904,14 +904,10 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     let mut sheet = sheet.clone();
     sheet.recalc();
 
-    // Merges fully inside the Excel grid; a merge reaching past
-    // it is dropped rather than written invalid.
-    let mut merges: Vec<(CellAddr, CellAddr)> = sheet
-        .merges
-        .iter()
-        .copied()
-        .filter(|(a, b)| a.col <= b.col && a.row <= b.row && b.col <= 16_383 && b.row <= 1_048_575)
-        .collect();
+    // Sanitized merges only: normalized, inside the Excel
+    // grid, non-overlapping -- an overlapping pair written
+    // here would make the whole workbook invalid to Excel.
+    let mut merges = sanitize_merges(sheet.merges());
     merges.sort_by_key(|(a, _)| (a.row, a.col));
     let covered = |addr: CellAddr| {
         merges.iter().any(|(a, b)| {
@@ -3013,14 +3009,12 @@ fn ods_table_xml(
 ) -> String {
     let mut sheet = sheet.clone();
     sheet.recalc();
-    // Merges clipped to the grid; anchors past it are dropped.
-    let merges: Vec<(CellAddr, CellAddr)> = sheet
-        .merges
-        .iter()
-        .filter(|(a, _)| a.col <= 16_383 && a.row <= 1_048_575)
-        .map(|(a, b)| (*a, CellAddr::new(b.col.min(16_383), b.row.min(1_048_575))))
-        .filter(|(a, b)| a != b)
-        .collect();
+    // Sanitized merges only (see worksheet_xml): overlapping
+    // spans are invalid ODF, and a merge reaching past the
+    // grid is dropped whole rather than clipped into a span
+    // the model never held. `add_merge` already refuses both,
+    // so this only guards internal slips.
+    let merges = sanitize_merges(sheet.merges());
     let covered = |addr: CellAddr| {
         merges.iter().any(|(a, b)| {
             addr != *a
@@ -6586,7 +6580,7 @@ mod tests {
         let (back, report) = import_xlsx_bytes(&bytes).expect("reimport merges");
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(
-            back[0].merges,
+            back[0].merges().to_vec(),
             vec![
                 // Model order is (col, row) sorted.
                 (CellAddr::new(0, 0), CellAddr::new(2, 0)),
@@ -6948,7 +6942,7 @@ mod tests {
             back.col_width(2)
         );
         assert_eq!(
-            back.merges,
+            back.merges().to_vec(),
             vec![(CellAddr::new(0, 9), CellAddr::new(2, 10))]
         );
         assert_eq!(
@@ -8406,7 +8400,7 @@ mod tests {
         );
         let (back, _) = import_ods_bytes(&bytes).expect("reimport full-grid merge");
         assert_eq!(
-            back[0].merges,
+            back[0].merges().to_vec(),
             vec![(CellAddr::new(0, 0), CellAddr::new(16_383, 1_048_575))]
         );
         assert_eq!(back[0].input(CellAddr::new(0, 0)), "x");

@@ -793,6 +793,21 @@ impl App {
     }
 }
 
+/// Whether a top-bar button shows its text label beside the
+/// glyph (pure, so the fit rule is unit-testable against the
+/// real cluster geometry). The glyph+gap take 22px; the label
+/// shows only when glyph+label fit with 2px to spare on each
+/// side, and never on a compact (<54px) button. Measuring
+/// first matters: the cluster shrinks proportionally below
+/// 834px and locale labels vary, so a fixed width threshold
+/// let e.g. "Columns" (~52px at 12.5px, 74px with glyph) spill
+/// over its neighbours in an 80px-max rect scaled down at
+/// 700-800px windows, and long locale labels spilled at every
+/// width. Icon-only keeps the full a11y name.
+pub(crate) fn top_button_shows_label(rect_w: f32, label_w: f32) -> bool {
+    rect_w >= 54.0 && label_w + 22.0 <= rect_w - 4.0
+}
+
 impl App {
     // ---- breadcrumbs -----------------------------------------------------
     /// Ancestor chain + fitted labels + overflow layout for the
@@ -1088,7 +1103,17 @@ impl App {
             // the label would not fit beside the glyph, and a
             // clipped label reads worse than a clean glyph.
             // The a11y name still carries the full label.
-            if id == "settings" || r.width() < 54.0 {
+            // Measure first: a label that does not fit beside
+            // the glyph (scaled-down cluster, long locale
+            // label) goes icon-only instead of spilling over
+            // the neighbouring buttons. Settings is always
+            // icon-only and never measured (gear glyph).
+            let tw = if id == "settings" {
+                0.0
+            } else {
+                text.width(&label, 12.5)
+            };
+            if id == "settings" || !top_button_shows_label(r.width(), tw) {
                 if let Some(g) = glyph {
                     crate::icons::glyph(
                         p,
@@ -1098,7 +1123,6 @@ impl App {
                     );
                 }
             } else {
-                let tw = text.width(&label, 12.5);
                 let total = tw + 22.0;
                 let gx = r.left() + (r.width() - total) / 2.0;
                 if let Some(g) = glyph {
@@ -3336,35 +3360,111 @@ impl App {
         }
     }
 
+    /// Nearby design tokens for this frame (cached derivation;
+    /// shared `app_palette` surfaces, AA user-accent action).
+    fn nearby_design(&self) -> design::NearbyDesign {
+        design::NearbyDesign::from_theme(&self.theme, self.settings.high_contrast)
+    }
+
+    /// Floating navy command pill header shared by the Nearby
+    /// dialog and the incoming-transfer prompt: small crab mark,
+    /// title, optional right-aligned status chip text.
+    fn draw_nearby_header(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        title: &str,
+        chip: Option<&str>,
+    ) {
+        let d = self.nearby_design();
+        let pill = Rect::new(r.left() + 12.0, r.top() + 12.0, r.width() - 24.0, 44.0);
+        p.shadow(
+            pill,
+            22.0,
+            Point::new(0.0, 3.0),
+            10.0,
+            Color::from_argb_u32(0x3300_0000),
+        );
+        p.rounded_rect_gradient(pill, 22.0, d.header_top, d.header_bottom);
+        p.border(pill, 22.0, 1.0, d.line);
+        design::draw_crab_mark(
+            p,
+            Rect::new(
+                pill.left() + 16.0,
+                pill.center().y - design::LOGO_PX / 2.0,
+                design::LOGO_PX,
+                design::LOGO_PX,
+            ),
+            d.action,
+        );
+        text.draw(
+            p,
+            title,
+            pill.left() + 46.0,
+            pill.center().y + 6.0,
+            17.0,
+            d.header_ink,
+        );
+        if let Some(chip) = chip {
+            let label = text.fit(chip, 12.0, pill.width() * 0.42);
+            let tw = text.width(&label, 12.0);
+            let chip_rect = Rect::new(
+                pill.right() - tw - 36.0,
+                pill.center().y - 13.0,
+                tw + 24.0,
+                26.0,
+            );
+            p.rounded_rect(chip_rect, 13.0, Color::WHITE.with_alpha(28));
+            p.circle(
+                Point::new(chip_rect.left() + 12.0, chip_rect.center().y),
+                3.5,
+                d.selected_edge,
+            );
+            text.draw(
+                p,
+                &label,
+                chip_rect.left() + 20.0,
+                chip_rect.center().y + 4.0,
+                12.0,
+                d.header_ink,
+            );
+        }
+    }
+
     fn draw_nearby(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         let Some(dlg) = &self.nearby else { return };
-        let t = &self.theme;
+        let d = self.nearby_design();
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
         let r = Self::nearby_rect(w, h);
         p.shadow(
             r,
-            14.0,
+            design::WINDOW_RADIUS,
             Point::new(0.0, 8.0),
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.dialog_surface());
-        p.border(r, 14.0, 1.0, t.border);
-        text.draw(
+        p.rounded_rect_gradient(r, design::WINDOW_RADIUS, d.surface_top, d.surface_bottom);
+        p.border(r, design::WINDOW_RADIUS, 1.0, d.line);
+        let receiver_on = self.nearby_net.receiver.is_some();
+        self.draw_nearby_header(
             p,
+            text,
+            r,
             &i18n::t("nearby.title"),
-            r.left() + 24.0,
-            r.top() + 42.0,
-            18.0,
-            t.text,
+            Some(&i18n::t(if receiver_on {
+                "nearby.qr_title"
+            } else {
+                "nearby.devices"
+            })),
         );
         text.draw(
             p,
             &i18n::t("nearby.devices"),
             r.left() + 24.0,
-            r.top() + 72.0,
+            r.top() + 76.0,
             13.0,
-            t.text_muted,
+            d.muted,
         );
         let list = Rect::new(
             r.left() + 24.0,
@@ -3372,16 +3472,24 @@ impl App {
             Self::nearby_left_w(r),
             98.0,
         );
-        p.rounded_rect(list, 10.0, t.background);
-        p.border(list, 10.0, 1.0, t.border);
+        p.rounded_rect(list, d.radius_card, d.card);
+        p.border(list, d.radius_card, 1.0, d.line);
         if self.nearby_net.devices.is_empty() {
+            // Searching empty state: pulsing-look radar rings
+            // (static rings; motion follows reduce-motion via
+            // the frame loop, no per-frame allocation here).
+            let c = Point::new(list.left() + 34.0, list.center().y);
+            for (radius, alpha) in [(24.0, 36u8), (16.0, 64), (8.0, 110)] {
+                p.circle_border(c, radius, 2.0, d.selected_edge.with_alpha(alpha));
+            }
+            p.circle(c, 3.5, d.action);
             text.draw(
                 p,
                 &i18n::t("nearby.searching"),
-                r.left() + 40.0,
-                r.top() + 116.0,
+                list.left() + 72.0,
+                list.top() + 40.0,
                 13.5,
-                t.text,
+                d.ink,
             );
             let note = match &self.nearby_net.discovery_error {
                 Some(e) => i18n::tf("nearby.discovery_unavailable", &[("error", e)]),
@@ -3389,20 +3497,48 @@ impl App {
             };
             text.draw(
                 p,
-                &text.fit(&note, 12.0, Self::nearby_left_w(r) - 32.0),
-                r.left() + 40.0,
-                r.top() + 140.0,
+                &text.fit(&note, 12.0, Self::nearby_left_w(r) - 88.0),
+                list.left() + 72.0,
+                list.top() + 64.0,
                 12.0,
-                t.text_muted,
+                d.muted,
             );
         } else {
             for (i, dev) in self.nearby_net.devices.iter().take(3).enumerate() {
                 let row = Self::nearby_device_row(r, i);
-                if dlg.selected_device == Some(i) {
-                    p.rounded_rect(row, 7.0, t.surface_selected);
+                let selected = dlg.selected_device == Some(i);
+                if selected {
+                    p.rounded_rect(row, d.radius_row, d.selected);
+                    p.rounded_rect(
+                        Rect::new(row.left(), row.top() + 5.0, 3.0, row.height() - 10.0),
+                        1.5,
+                        d.action,
+                    );
                 } else if row.contains(self.hover) {
-                    p.rounded_rect(row, 7.0, t.surface_hover);
+                    p.rounded_rect(row, d.radius_row, d.hover);
                 }
+                // Device avatar: initial in a teal/navy disc.
+                let avatar_c = Point::new(row.left() + 16.0, row.center().y);
+                p.circle(
+                    avatar_c,
+                    10.0,
+                    if selected { d.action } else { d.header_bottom },
+                );
+                let initial: String = dev
+                    .name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().collect())
+                    .unwrap_or_else(|| "?".to_string());
+                let iw = text.width(&initial, 11.0);
+                text.draw(
+                    p,
+                    &initial,
+                    avatar_c.x - iw / 2.0,
+                    avatar_c.y + 4.0,
+                    11.0,
+                    Color::WHITE,
+                );
                 let badge = match self.nearby_net.assess_discovered(dev) {
                     TrustAssessment::Trusted { auto_accept: true } => {
                         i18n::t("nearby.trusted_auto")
@@ -3431,11 +3567,11 @@ impl App {
                 };
                 text.draw(
                     p,
-                    &text.fit(&label, 13.5, row.width() - 20.0),
-                    row.left() + 10.0,
+                    &text.fit(&label, 13.5, row.width() - 44.0),
+                    row.left() + 34.0,
                     row.center().y + 5.0,
                     13.5,
-                    t.text,
+                    d.ink,
                 );
             }
             if self.nearby_net.devices.len() > 3 {
@@ -3451,23 +3587,42 @@ impl App {
                     r.left() + 40.0,
                     r.top() + 196.0,
                     12.0,
-                    t.text_muted,
+                    d.muted,
                 );
             }
         }
-        // Receiver toggle
+        // Receiver toggle: pill with state dot.
         let recv = Self::nearby_receiver_rect(r);
         let receiver = &self.nearby_net.receiver;
+        let recv_radius = recv.height() / 2.0;
         p.rounded_rect(
             recv,
-            9.0,
+            recv_radius,
             if receiver.is_some() {
-                t.surface_selected
+                d.selected
             } else {
-                t.surface_hover
+                d.card
             },
         );
-        p.border(recv, 9.0, 1.0, t.border);
+        p.border(
+            recv,
+            recv_radius,
+            1.0,
+            if receiver.is_some() {
+                d.selected_edge
+            } else {
+                d.line
+            },
+        );
+        p.circle(
+            Point::new(recv.left() + 16.0, recv.center().y),
+            4.5,
+            if receiver.is_some() {
+                d.selected_edge
+            } else {
+                d.muted
+            },
+        );
         let recv_label = match receiver {
             Some(state) => i18n::tf(
                 "nearby.receiving",
@@ -3480,23 +3635,23 @@ impl App {
         };
         text.draw(
             p,
-            &text.fit(&recv_label, 13.0, recv.width() - 20.0),
-            recv.left() + 12.0,
+            &text.fit(&recv_label, 13.0, recv.width() - 44.0),
+            recv.left() + 28.0,
             recv.center().y + 5.0,
             13.0,
-            t.text,
+            d.ink,
         );
+        // Fingerprint (SHA-256) computed once per frame, not per
+        // note variant.
+        let fingerprint = self.nearby_net.identity.fingerprint();
         let send_note = if dlg.paths.is_empty() {
-            i18n::tf(
-                "nearby.select_or_receive",
-                &[("fingerprint", &self.nearby_net.identity.fingerprint())],
-            )
+            i18n::tf("nearby.select_or_receive", &[("fingerprint", &fingerprint)])
         } else {
             i18n::tf(
                 "nearby.sending_note",
                 &[
                     ("count", &i18n::fmt_int(dlg.paths.len() as i64)),
-                    ("fingerprint", &self.nearby_net.identity.fingerprint()),
+                    ("fingerprint", &fingerprint),
                 ],
             )
         };
@@ -3506,7 +3661,7 @@ impl App {
             r.left() + 24.0,
             r.top() + 258.0,
             13.0,
-            t.text_muted,
+            d.muted,
         );
         self.draw_field(
             p,
@@ -3521,19 +3676,24 @@ impl App {
             r.left() + 24.0,
             r.top() + 328.0,
             12.5,
-            t.text_muted,
+            d.muted,
         );
         self.draw_field(p, text, Self::nearby_pin_rect(r), &dlg.pin, dlg.pin_focus);
         let send = Self::nearby_send_rect(r);
-        p.rounded_rect(
-            send,
-            9.0,
-            if dlg.paths.is_empty() {
-                t.surface_hover
-            } else {
-                t.accent
-            },
-        );
+        let send_radius = send.height() / 2.0;
+        if dlg.paths.is_empty() {
+            p.rounded_rect(send, send_radius, d.card);
+            p.border(send, send_radius, 1.0, d.line);
+        } else {
+            p.shadow(
+                send,
+                send_radius,
+                Point::new(0.0, 3.0),
+                10.0,
+                Color::from_argb_u32(0x3300_0000),
+            );
+            p.rounded_rect(send, send_radius, d.action);
+        }
         let send_label = i18n::t("common.send");
         text.draw(
             p,
@@ -3542,9 +3702,9 @@ impl App {
             send.center().y + 5.0,
             14.0,
             if dlg.paths.is_empty() {
-                t.text_muted
+                d.muted
             } else {
-                t.accent_text
+                d.action_ink
             },
         );
         self.draw_nearby_qr(p, text, r);
@@ -3555,49 +3715,66 @@ impl App {
             r.left() + 24.0,
             r.bottom() - 18.0,
             12.0,
-            t.text_muted,
+            d.muted,
         );
     }
 
     /// Pairing QR panel: while receiving, a QR carrying name, key
     /// fingerprint, PIN and LAN address for the sender to scan.
     fn draw_nearby_qr(&self, p: &mut Painter, text: &TextRenderer, r: Rect) {
-        let t = &self.theme;
+        let d = self.nearby_design();
         let panel = Self::nearby_qr_panel(r);
-        p.rounded_rect(panel, 10.0, t.background);
-        p.border(panel, 10.0, 1.0, t.border);
+        p.rounded_rect(panel, d.radius_card, d.card);
+        p.border(panel, d.radius_card, 1.0, d.line);
         text.draw(
             p,
             &i18n::t("nearby.qr_title"),
             panel.left() + 14.0,
             panel.top() + 26.0,
             13.0,
-            t.text_muted,
+            d.muted,
         );
         let Some(info) = self.nearby_net.pairing_info() else {
+            // Off state: dashed-look QR placeholder card.
+            let card = panel.width() - 28.0;
+            let card_rect = Rect::new(panel.left() + 14.0, panel.top() + 40.0, card, card);
+            p.rounded_rect(card_rect, d.radius_row, d.selected);
+            p.border(card_rect, d.radius_row, 1.0, d.line);
+            // Finder-pattern squares hint at a QR without
+            // pretending to be a scannable code.
+            for (fx, fy) in [(0.12, 0.12), (0.68, 0.12), (0.12, 0.68)] {
+                let sq = Rect::new(
+                    card_rect.left() + card * fx,
+                    card_rect.top() + card * fy,
+                    card * 0.20,
+                    card * 0.20,
+                );
+                p.border(sq, 4.0, 3.0, d.selected_edge.with_alpha(140));
+                p.circle(sq.center(), card * 0.045, d.selected_edge.with_alpha(140));
+            }
             text.draw(
                 p,
                 &i18n::t("nearby.qr_off_1"),
                 panel.left() + 14.0,
-                panel.top() + 64.0,
+                card_rect.bottom() + 28.0,
                 13.0,
-                t.text,
+                d.ink,
             );
             text.draw(
                 p,
                 &i18n::t("nearby.qr_off_2"),
                 panel.left() + 14.0,
-                panel.top() + 86.0,
+                card_rect.bottom() + 50.0,
                 13.0,
-                t.text,
+                d.ink,
             );
             text.draw(
                 p,
                 &i18n::t("nearby.qr_off_3"),
                 panel.left() + 14.0,
-                panel.top() + 108.0,
+                card_rect.bottom() + 72.0,
                 13.0,
-                t.text,
+                d.ink,
             );
             return;
         };
@@ -3615,7 +3792,14 @@ impl App {
         // White card with 4-module quiet zone, black modules.
         let card = panel.width() - 28.0;
         let card_rect = Rect::new(panel.left() + 14.0, panel.top() + 40.0, card, card);
-        p.rounded_rect(card_rect, 6.0, Color::from_argb_u32(0xFFFF_FFFF));
+        p.shadow(
+            card_rect,
+            d.radius_row,
+            Point::new(0.0, 3.0),
+            10.0,
+            Color::from_argb_u32(0x2a00_0000),
+        );
+        p.rounded_rect(card_rect, d.radius_row, Color::from_argb_u32(0xFFFF_FFFF));
         let module = card / (qr.size() as f32 + 8.0);
         for y in 0..qr.size() as i32 {
             for x in 0..qr.size() as i32 {
@@ -3643,7 +3827,7 @@ impl App {
             panel.left() + 14.0,
             caption_y,
             12.5,
-            t.text,
+            d.ink,
         );
         text.draw(
             p,
@@ -3658,7 +3842,7 @@ impl App {
             panel.left() + 14.0,
             caption_y + 20.0,
             11.5,
-            t.text_muted,
+            d.muted,
         );
         if let Some(addr) = &info.addr {
             text.draw(
@@ -3667,7 +3851,7 @@ impl App {
                 panel.left() + 14.0,
                 caption_y + 40.0,
                 11.5,
-                t.text_muted,
+                d.muted,
             );
         }
     }
@@ -3677,10 +3861,17 @@ impl App {
         let Some(active) = self.active_transfer() else {
             return;
         };
-        let t = &self.theme;
+        let d = self.nearby_design();
         let strip = Self::nearby_progress_rect(r);
-        p.rounded_rect(strip, 10.0, t.background);
-        p.border(strip, 10.0, 1.0, t.border);
+        p.shadow(
+            strip,
+            d.radius_card,
+            Point::new(0.0, 3.0),
+            10.0,
+            Color::from_argb_u32(0x2a00_0000),
+        );
+        p.rounded_rect(strip, d.radius_card, d.card);
+        p.border(strip, d.radius_card, 1.0, d.line);
         let progress = active.control.progress();
         let state_note = match progress.state {
             TransferState::Paused => i18n::t("nearby.paused_note"),
@@ -3701,7 +3892,7 @@ impl App {
             strip.left() + 14.0,
             strip.top() + 20.0,
             12.5,
-            t.text,
+            d.ink,
         );
         let bar = Rect::new(
             strip.left() + 14.0,
@@ -3709,14 +3900,16 @@ impl App {
             strip.width() - 240.0,
             10.0,
         );
-        p.rounded_rect(bar, 5.0, t.surface_hover);
+        p.rounded_rect(bar, 5.0, d.selected);
         let filled = Rect::new(
             bar.left(),
             bar.top(),
-            bar.width() * progress.fraction(),
+            (bar.width() * progress.fraction()).max(0.0),
             bar.height(),
         );
-        p.rounded_rect(filled, 5.0, t.accent);
+        if filled.width() > 1.0 {
+            p.rounded_rect(filled, 5.0, d.action);
+        }
         text.draw(
             p,
             &format!(
@@ -3728,11 +3921,11 @@ impl App {
             strip.left() + 14.0 + bar.width() + 10.0,
             strip.top() + 20.0,
             12.0,
-            t.text_muted,
+            d.muted,
         );
         let pause = Self::nearby_pause_rect(r);
-        p.rounded_rect(pause, 9.0, t.surface_hover);
-        p.border(pause, 9.0, 1.0, t.border);
+        p.rounded_rect(pause, pause.height() / 2.0, d.card);
+        p.border(pause, pause.height() / 2.0, 1.0, d.line);
         let pause_label = i18n::t(if progress.state == TransferState::Paused {
             "common.resume"
         } else {
@@ -3745,11 +3938,11 @@ impl App {
             pause.left() + (pause.width() - tw) / 2.0,
             pause.center().y + 5.0,
             13.0,
-            t.text,
+            d.ink,
         );
         let cancel = Self::nearby_cancel_rect(r);
-        p.rounded_rect(cancel, 9.0, t.surface_hover);
-        p.border(cancel, 9.0, 1.0, t.border);
+        p.rounded_rect(cancel, cancel.height() / 2.0, d.card);
+        p.border(cancel, cancel.height() / 2.0, 1.0, d.line);
         let cancel_label = i18n::t("common.cancel");
         let tw = text.width(&cancel_label, 13.0);
         text.draw(
@@ -3758,7 +3951,7 @@ impl App {
             cancel.left() + (cancel.width() - tw) / 2.0,
             cancel.center().y + 5.0,
             13.0,
-            t.danger,
+            d.danger,
         );
     }
 
@@ -3766,39 +3959,57 @@ impl App {
         let Some(prompt) = &self.nearby_net.incoming else {
             return;
         };
-        let t = &self.theme;
+        let d = self.nearby_design();
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x7700_0000));
         let r = Self::incoming_rect(w, h);
         p.shadow(
             r,
-            14.0,
+            design::WINDOW_RADIUS,
             Point::new(0.0, 8.0),
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.dialog_surface());
-        p.border(r, 14.0, 1.0, t.border);
+        p.rounded_rect_gradient(r, design::WINDOW_RADIUS, d.surface_top, d.surface_bottom);
+        p.border(r, design::WINDOW_RADIUS, 1.0, d.line);
+        self.draw_nearby_header(p, text, r, &i18n::t("nearby.incoming_title"), None);
+        // Sender card.
+        let sender = Rect::new(r.left() + 24.0, r.top() + 68.0, r.width() - 48.0, 52.0);
+        p.rounded_rect(sender, d.radius_card, d.card);
+        p.border(sender, d.radius_card, 1.0, d.line);
+        let avatar_c = Point::new(sender.left() + 26.0, sender.center().y);
+        p.circle(avatar_c, 15.0, d.header_bottom);
+        let initial: String = prompt
+            .sender_name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_else(|| "?".to_string());
+        let iw = text.width(&initial, 14.0);
         text.draw(
             p,
-            &i18n::t("nearby.incoming_title"),
-            r.left() + 24.0,
-            r.top() + 42.0,
-            18.0,
-            t.text,
+            &initial,
+            avatar_c.x - iw / 2.0,
+            avatar_c.y + 5.0,
+            14.0,
+            Color::WHITE,
         );
         text.draw(
             p,
-            &i18n::tf(
-                "nearby.from",
-                &[
-                    ("name", &prompt.sender_name),
-                    ("platform", &prompt.sender_platform),
-                ],
+            &text.fit(
+                &i18n::tf(
+                    "nearby.from",
+                    &[
+                        ("name", &prompt.sender_name),
+                        ("platform", &prompt.sender_platform),
+                    ],
+                ),
+                14.0,
+                sender.width() - 64.0,
             ),
-            r.left() + 24.0,
-            r.top() + 74.0,
+            sender.left() + 52.0,
+            sender.top() + 24.0,
             14.0,
-            t.text,
+            d.ink,
         );
         text.draw(
             p,
@@ -3809,28 +4020,32 @@ impl App {
                     ("size", &i18n::fmt_size(prompt.total_bytes)),
                 ],
             ),
-            r.left() + 24.0,
-            r.top() + 98.0,
+            sender.left() + 52.0,
+            sender.top() + 44.0,
             13.0,
-            t.text_muted,
+            d.muted,
         );
+        // File list card.
+        let files_card = Rect::new(r.left() + 24.0, r.top() + 128.0, r.width() - 48.0, 118.0);
+        p.rounded_rect(files_card, d.radius_card, d.card);
+        p.border(files_card, d.radius_card, 1.0, d.line);
         for (i, (name, size)) in prompt.files.iter().take(5).enumerate() {
             text.draw(
                 p,
                 &text.fit(
                     &format!("• {name} ({})", i18n::fmt_size(*size)),
                     13.0,
-                    r.width() - 48.0,
+                    files_card.width() - 28.0,
                 ),
-                r.left() + 24.0,
-                r.top() + 128.0 + i as f32 * 22.0,
+                files_card.left() + 14.0,
+                files_card.top() + 24.0 + i as f32 * 22.0,
                 13.0,
-                t.text,
+                d.ink,
             );
         }
         let (trust_line, trust_color) = match &prompt.trust {
-            TrustAssessment::Trusted { .. } => (i18n::t("nearby.trust_ok"), t.text_muted),
-            TrustAssessment::Unknown => (i18n::t("nearby.trust_new"), t.text_muted),
+            TrustAssessment::Trusted { .. } => (i18n::t("nearby.trust_ok"), d.muted),
+            TrustAssessment::Unknown => (i18n::t("nearby.trust_new"), d.muted),
             TrustAssessment::KeyMismatch {
                 known_fingerprint,
                 presented_fingerprint,
@@ -3842,7 +4057,7 @@ impl App {
                         ("presented", presented_fingerprint),
                     ],
                 ),
-                t.danger,
+                d.danger,
             ),
         };
         text.draw(
@@ -3863,30 +4078,31 @@ impl App {
         };
         text.draw(
             p,
-            &pin_line,
+            &text.fit(&pin_line, 13.0, r.width() - 48.0),
             r.left() + 24.0,
             r.bottom() - 92.0,
             13.0,
-            if prompt.pin_ok {
-                t.text_muted
-            } else {
-                t.danger
-            },
+            if prompt.pin_ok { d.muted } else { d.danger },
         );
         text.draw(
             p,
-            &i18n::tf(
-                "nearby.save_into",
-                &[("path", &self.tab_ref().current.display().to_string())],
+            &text.fit(
+                &i18n::tf(
+                    "nearby.save_into",
+                    &[("path", &self.tab_ref().current.display().to_string())],
+                ),
+                12.5,
+                r.width() - 48.0,
             ),
             r.left() + 24.0,
             r.bottom() - 68.0,
             12.5,
-            t.text_muted,
+            d.muted,
         );
         let reject = Rect::new(r.left() + 24.0, r.bottom() - 56.0, 140.0, 40.0);
         let accept = Rect::new(r.right() - 164.0, r.bottom() - 56.0, 140.0, 40.0);
-        p.rounded_rect(reject, 9.0, t.surface_hover);
+        p.rounded_rect(reject, reject.height() / 2.0, d.card);
+        p.border(reject, reject.height() / 2.0, 1.0, d.line);
         let reject_label = i18n::t("common.reject");
         text.draw(
             p,
@@ -3894,36 +4110,45 @@ impl App {
             reject.left() + (reject.width() - text.width(&reject_label, 14.0)) / 2.0,
             reject.center().y + 5.0,
             14.0,
-            t.text,
+            d.ink,
         );
         let mismatch = matches!(prompt.trust, TrustAssessment::KeyMismatch { .. });
-        p.rounded_rect(
-            accept,
-            9.0,
-            if !prompt.pin_ok {
-                t.surface_hover
-            } else if mismatch {
-                t.danger
-            } else {
-                t.accent
-            },
-        );
+        if !prompt.pin_ok {
+            p.rounded_rect(accept, accept.height() / 2.0, d.card);
+            p.border(accept, accept.height() / 2.0, 1.0, d.line);
+        } else {
+            p.shadow(
+                accept,
+                accept.height() / 2.0,
+                Point::new(0.0, 3.0),
+                10.0,
+                Color::from_argb_u32(0x3300_0000),
+            );
+            p.rounded_rect(
+                accept,
+                accept.height() / 2.0,
+                if mismatch { d.danger } else { d.action },
+            );
+        }
         let accept_label = i18n::t(if mismatch {
             "nearby.trust_new_key"
         } else {
             "common.accept"
         });
-        let label_w = text.width(&accept_label, 14.0);
+        let label = text.fit(&accept_label, 14.0, accept.width() - 16.0);
+        let label_w = text.width(&label, 14.0);
         text.draw(
             p,
-            &accept_label,
+            &label,
             accept.left() + (accept.width() - label_w) / 2.0,
             accept.center().y + 5.0,
             14.0,
-            if prompt.pin_ok {
-                t.accent_text
+            if !prompt.pin_ok {
+                d.muted
+            } else if mismatch {
+                d.danger_ink
             } else {
-                t.text_muted
+                d.action_ink
             },
         );
     }
