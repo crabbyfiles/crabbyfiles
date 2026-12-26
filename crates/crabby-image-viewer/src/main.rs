@@ -3532,7 +3532,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalet
     // At >=125% the capped toolbar leaves a narrow title slot:
     // ellipsise, and drop the title entirely rather than show
     // a stub when even that would crowd the pill tracks.
-    if ui_scale() < 1.25 || title_max >= 90.0 {
+    if ui_scale() < 1.25 || title_max >= 140.0 {
         let title = text.fit(&title, title_size, title_max.max(40.0));
         text.draw(
             p,
@@ -3577,7 +3577,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalet
             // Labels shrink sub-linearly past the toolbar
             // factor cap so they keep fitting at 150%.
             if matches!(action, Action::SetTheme(_)) {
-                12.5
+                12.5 / grown(1.0, ui_scale(), 0.5)
             } else {
                 13.5 / grown(1.0, ui_scale(), 0.35)
             },
@@ -4684,10 +4684,11 @@ fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
         panel: Rect::new(w - edit_w(), top, edit_w(), h - status_h() - top),
-        sliders_top: top + grown(124.0, ui_scale(), 0.5),
+        sliders_top: top + grown(118.0, ui_scale(), 0.5),
         // Density-token row height, clamped so filters + export
-        // options still fit the panel at large densities.
-        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(19.0, 21.0),
+        // options still fit the panel at large densities (the
+        // Export button overflowed an 800px window at 21px rows).
+        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(18.0, 20.0),
     }
 }
 
