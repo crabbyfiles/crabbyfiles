@@ -119,12 +119,14 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
         return report;
     }
     for (src, code, type_attr, nonce) in &scripts {
+        let is_module = type_attr == "module";
         match type_attr.as_str() {
             ""
             | "text/javascript"
             | "application/javascript"
             | "text/ecmascript"
-            | "application/ecmascript" => {}
+            | "application/ecmascript"
+            | "module" => {}
             _ => {
                 report.skipped += 1;
                 continue;
@@ -142,7 +144,10 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
                     continue;
                 };
                 match crate::engine::fetch_subresource(&url) {
-                    Ok(f) if f.body.len() <= 4_000_000 => f.body,
+                    Ok(f) if f.bytes.len() <= 4_500_000 => {
+                        String::from_utf8_lossy(&f.bytes).into_owned()
+                    }
+                    Ok(f) if f.body.len() <= 4_500_000 && !f.body_truncated => f.body,
                     Ok(_) => {
                         report.skipped += 1;
                         continue;
@@ -166,22 +171,36 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
                 code.clone()
             }
         };
-        if code.trim().is_empty() || code.len() > 4_000_000 {
+        if code.trim().is_empty() || code.len() > 4_500_000 {
             continue;
+        }
+        let code = if is_module {
+            crate::boa_bridge::transform_module(&code)
+        } else {
+            code
+        };
+        let label = src
+            .clone()
+            .unwrap_or_else(|| format!("inline#{}", report.ran + report.failed));
+        if std::env::var_os("CRABBY_BROWSER_DEBUG_SCRIPTS").is_some() {
+            eprintln!("[boa] script {} ({} bytes)", label, code.len());
         }
         match ctx.eval(Source::from_bytes(code.as_str())) {
             Ok(_) => report.ran += 1,
             Err(e) => {
                 report.failed += 1;
                 if report.errors.len() < 20 {
-                    report.errors.push(e.to_string());
+                    report.errors.push(format!("{label}: {e}"));
                 }
             }
         }
         let _ = ctx.run_jobs();
+        drain_dynamic(&mut ctx, doc, &mut report);
     }
     // Fire DOMContentLoaded/load + drain timers (capped in prelude).
     let _ = ctx.eval(Source::from_bytes("__cb_fire_load(); __cb_drain_timers();"));
+    drain_dynamic(&mut ctx, doc, &mut report);
+    let _ = ctx.eval(Source::from_bytes("__cb_drain_timers();"));
     let _ = ctx.run_jobs();
     if let Ok(v) = ctx.eval(Source::from_bytes("__cb_listener_count()")) {
         report.listeners = v.as_number().unwrap_or(0.0) as usize;
@@ -206,7 +225,110 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
             report.ran, report.failed, report.skipped
         ),
     );
+    if !report.errors.is_empty() {
+        doc.notes.insert(
+            1,
+            format!(
+                "Boa script errors (first {}): {}",
+                report.errors.len().min(3),
+                report
+                    .errors
+                    .iter()
+                    .take(3)
+                    .map(|e| e.chars().take(220).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+        );
+    }
     report
+}
+
+/// Minimal module transform: Boa has no module loader here.
+/// Static imports of relative/absolute URLs are dropped with
+/// their bindings stubbed by the prelude globals where possible;
+/// `export` keywords are stripped so the body still executes.
+/// Honest limit: real ESM graph semantics are not claimed.
+pub fn transform_module(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.lines() {
+        let t = line.trim_start();
+        if t.starts_with("import ")
+            || t.starts_with("import{")
+            || t.starts_with("import(") && t.ends_with(';')
+        {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("export default ") {
+            out.push_str(rest);
+        } else if let Some(rest) = t.strip_prefix("export ") {
+            if rest.starts_with('{') {
+                continue;
+            }
+            out.push_str(rest);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(feature = "boa-js")]
+fn drain_dynamic(ctx: &mut boa_engine::Context, doc: &Document, report: &mut BoaPageReport) {
+    use boa_engine::Source;
+    for _ in 0..64 {
+        let Ok(v) = ctx.eval(Source::from_bytes("__cb_take_dynamic_scripts()")) else {
+            return;
+        };
+        let raw = v
+            .to_string(ctx)
+            .map(|j| j.to_std_string_lossy())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            return;
+        }
+        for entry in raw.split('\u{2}') {
+            let Some((kind, payload)) = entry.split_once('\u{1}') else {
+                continue;
+            };
+            let code = if kind == "src" {
+                let Some(url) = crate::engine::resolve_url(&doc.base_url, payload) else {
+                    report.failed += 1;
+                    continue;
+                };
+                match crate::engine::fetch_subresource(&url) {
+                    Ok(f) if f.bytes.len() <= 4_500_000 => {
+                        String::from_utf8_lossy(&f.bytes).into_owned()
+                    }
+                    Ok(f) if f.body.len() <= 4_500_000 && !f.body_truncated => f.body,
+                    Ok(_) => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        report.failed += 1;
+                        if report.errors.len() < 20 {
+                            report.errors.push(format!("dynamic {url}: {e:?}"));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                payload.to_string()
+            };
+            match ctx.eval(Source::from_bytes(code.as_str())) {
+                Ok(_) => report.ran += 1,
+                Err(e) => {
+                    report.failed += 1;
+                    if report.errors.len() < 20 {
+                        report.errors.push(format!("dynamic: {e}"));
+                    }
+                }
+            }
+            let _ = ctx.run_jobs();
+        }
+    }
 }
 
 fn prelude_js(url: &str, _title: &str) -> String {
@@ -228,7 +350,7 @@ mod host {
         args.get(i)
             .map(|v| {
                 v.to_string(ctx)
-                    .map(|j| j.to_std_string_escaped())
+                    .map(|j| j.to_std_string_lossy())
                     .unwrap_or_default()
             })
             .unwrap_or_default()
@@ -487,6 +609,142 @@ mod host {
                 with_page(|p| p.cookie = v);
                 Ok(JsValue::undefined())
             }),
+            f!("__cb_kind", |_, a, _| Ok(JsValue::from(
+                with_page(|p| p.dom.kind_code(id(a, 0)) as f64).unwrap_or(0.0)
+            ))),
+            f!("__cb_attrs", |_, a, _| Ok(js(with_page(|p| {
+                p.dom
+                    .attrs(id(a, 0))
+                    .iter()
+                    .map(|(k, v)| format!("{k}\u{1}{v}"))
+                    .collect::<Vec<_>>()
+                    .join("\u{2}")
+            })
+            .unwrap_or_default()))),
+            f!("__cb_clone", |_, a, _| {
+                let deep = n(a, 1) != 0.0;
+                Ok(JsValue::from(
+                    with_page(|p| {
+                        p.dom
+                            .clone_node(id(a, 0), deep)
+                            .map(|i| i.0 as f64)
+                            .unwrap_or(-1.0)
+                    })
+                    .unwrap_or(-1.0),
+                ))
+            }),
+            f!("__cb_create_fragment", |_, _, _| Ok(JsValue::from(
+                with_page(|p| { p.dom.create_fragment().map(|i| i.0 as f64).unwrap_or(-1.0) })
+                    .unwrap_or(-1.0),
+            ))),
+            f!("__cb_create_comment", |_, a, c| {
+                let t = s(a, 0, c);
+                Ok(JsValue::from(
+                    with_page(|p| p.dom.create_comment(&t).map(|i| i.0 as f64).unwrap_or(-1.0))
+                        .unwrap_or(-1.0),
+                ))
+            }),
+            f!("__cb_is_connected", |_, a, _| Ok(JsValue::from(
+                with_page(|p| p.dom.is_connected(id(a, 0))).unwrap_or(false),
+            ))),
+            f!("__cb_attach_shadow", |_, a, c| {
+                let mode = s(a, 1, c);
+                Ok(JsValue::from(
+                    with_page(|p| {
+                        p.dom
+                            .attach_shadow(id(a, 0), &mode)
+                            .map(|i| i.0 as f64)
+                            .unwrap_or(-1.0)
+                    })
+                    .unwrap_or(-1.0),
+                ))
+            }),
+            f!("__cb_shadow_root", |_, a, _| Ok(JsValue::from(
+                with_page(|p| {
+                    p.dom
+                        .shadow_root(id(a, 0))
+                        .map(|i| i.0 as f64)
+                        .unwrap_or(-1.0)
+                })
+                .unwrap_or(-1.0),
+            ))),
+            f!("__cb_shadow_host", |_, a, _| Ok(JsValue::from(
+                with_page(|p| {
+                    p.dom
+                        .shadow_host(id(a, 0))
+                        .map(|i| i.0 as f64)
+                        .unwrap_or(-1.0)
+                })
+                .unwrap_or(-1.0),
+            ))),
+            f!("__cb_shadow_mode", |_, a, _| Ok(js(with_page(|p| {
+                p.dom.shadow_mode(id(a, 0))
+            })
+            .unwrap_or_default()))),
+            f!("__cb_template_content", |_, a, _| Ok(JsValue::from(
+                with_page(|p| {
+                    p.dom
+                        .template_content(id(a, 0))
+                        .map(|i| i.0 as f64)
+                        .unwrap_or(-1.0)
+                })
+                .unwrap_or(-1.0),
+            ))),
+            f!("__cb_assigned_nodes", |_, a, _| Ok(ids(with_page(|p| {
+                p.dom.assigned_nodes(id(a, 0))
+            })
+            .unwrap_or_default()))),
+            f!("__cb_matches", |_, a, c| {
+                let sel = s(a, 1, c);
+                Ok(JsValue::from(
+                    with_page(|p| p.dom.matches_simple(id(a, 0), &sel)).unwrap_or(false),
+                ))
+            }),
+            f!("__cb_fetch2", |_, a, c| {
+                // method, url, body, headers(k\u1v pairs \u2-joined), content-type
+                let (method, url, body, headers_raw, ctype) =
+                    (s(a, 0, c), s(a, 1, c), s(a, 2, c), s(a, 3, c), s(a, 4, c));
+                let base = with_page(|p| p.url.clone()).unwrap_or_default();
+                let resolved = crate::engine::resolve_url(&base, &url).unwrap_or(url);
+                let mut req = crate::engine::HttpRequest::get();
+                req.method = if method.is_empty() {
+                    "GET".into()
+                } else {
+                    method
+                };
+                req.body = body.into_bytes();
+                if !ctype.is_empty() {
+                    req.content_type = Some(ctype);
+                }
+                for pair in headers_raw.split('\u{2}') {
+                    if let Some((k, v)) = pair.split_once('\u{1}') {
+                        if k.eq_ignore_ascii_case("content-type") {
+                            req.content_type = Some(v.to_string());
+                        } else {
+                            req.headers.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+                match crate::engine::fetch_api(&resolved, &base, &req) {
+                    Ok(f) => {
+                        let headers = f
+                            .headers
+                            .iter()
+                            .map(|(k, v)| format!("{k}\u{1}{v}"))
+                            .collect::<Vec<_>>()
+                            .join("\u{2}");
+                        Ok(js(format!(
+                            "{}\u{3}{}\u{3}{}\u{3}{}\u{3}{}",
+                            f.status,
+                            f.content_type,
+                            f.final_url,
+                            headers,
+                            f.body.chars().take(2_000_000).collect::<String>()
+                        )))
+                    }
+                    Err(e) => Ok(js(format!("0\u{3}\u{3}{resolved}\u{3}\u{3}{e:?}"))),
+                }
+            }),
             f!("__cb_fetch", |_, a, c| {
                 // Synchronous fetch under Promise (honest limit).
                 let url = s(a, 0, c);
@@ -536,6 +794,39 @@ mod tests {
             doc.plain_text()
         );
         assert!(r.console.iter().any(|c| c.contains("ls=v")));
+    }
+    #[test]
+    fn boa_custom_element_shadow_template_trusted_types() {
+        let mut doc = crate::engine::parse_html(
+            "<html><body><x-card><span slot='t'>Hi</span></x-card><template id=tpl><b>Stamp</b></template><script>class XCard extends HTMLElement{connectedCallback(){const r=this.attachShadow({mode:'open'});r.innerHTML='<slot name=t></slot><p>Shadow</p>';}}customElements.define('x-card',XCard);const pol=trustedTypes.createPolicy('p',{createHTML:s=>s});const d=document.createElement('div');d.innerHTML=pol.createHTML('<i>TT</i>');document.body.appendChild(d);document.body.appendChild(document.getElementById('tpl').content.cloneNode(true));console.log('url='+new URL('https://example.com/a?b=1').hostname);</script></body></html>",
+            "https://example.com/",
+        );
+        let r = super::run_page_scripts_boa(&mut doc);
+        assert_eq!(r.ran, 1, "errors: {:?}", r.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("Hi") && text.contains("Shadow"), "{text}");
+        assert!(text.contains("TT") && text.contains("Stamp"), "{text}");
+        assert!(r.console.iter().any(|c| c.contains("url=example.com")));
+    }
+    #[test]
+    fn boa_dynamic_script_and_module_transform() {
+        assert!(
+            super::transform_module("import x from './x.js';\nexport const y=1;")
+                .contains("const y=1")
+        );
+        let mut doc = crate::engine::parse_html(
+            "<html><body><p id=x>0</p><script>const s=document.createElement('script');s.textContent=\"document.getElementById('x').textContent='dyn'\";document.body.appendChild(s);</script></body></html>",
+            "https://example.com/",
+        );
+        let r = super::run_page_scripts_boa(&mut doc);
+        assert!(
+            r.ran >= 2,
+            "ran={} errors={:?} console={:?}",
+            r.ran,
+            r.errors,
+            r.console
+        );
+        assert!(doc.plain_text().contains("dyn"), "{}", doc.plain_text());
     }
     #[test]
     fn boa_page_events_timers_fetch_shape() {
