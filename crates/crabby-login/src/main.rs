@@ -28,7 +28,7 @@
 //! See docs/LOGIN_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
 
 use std::time::{Duration, Instant};
 
@@ -2616,8 +2616,8 @@ fn draw_greeter_panel(
     p.shadow(
         field,
         radius_token(10.0),
-        Point::new(0.0, 3.0),
-        8.0,
+        elevation::FIELD.offset(),
+        elevation::FIELD.blur,
         Color::BLACK.with_alpha(36),
     );
     p.rounded_rect(field, radius_token(10.0), pal.paper);
@@ -3400,8 +3400,8 @@ fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -
     p.shadow(
         r,
         radius_token(14.0),
-        Point::new(0.0, 6.0),
-        16.0,
+        elevation::CARD_SM.offset(),
+        elevation::CARD_SM.blur,
         Color::BLACK.with_alpha(80),
     );
     p.rounded_rect(r, radius_token(14.0), pal.sidebar.with_alpha(255));
@@ -5447,5 +5447,25 @@ mod ui_overhaul_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::FIELD, 3.0, 8.0),
+            (elevation::CARD_SM, 6.0, 16.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
