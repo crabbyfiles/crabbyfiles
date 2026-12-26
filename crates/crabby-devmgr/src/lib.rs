@@ -229,8 +229,7 @@ impl Device {
         // Every field is serial-redacted, not just id/name: a
         // manufacturer/location/property quoting the serial must
         // not confirm it either.
-        let redact =
-            |f: &str| crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(f, 512));
+        let redact = |f: &str| redact_device_field(self, &sanitize_untrusted(f, 512));
         let fields = [
             redact(&self.id),
             redact(&self.name),
@@ -256,8 +255,7 @@ impl Device {
         q.split_whitespace().all(|tok| hay.contains(tok))
     }
     pub fn summary(&self) -> String {
-        let clean =
-            |f: &str| crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(f, 512));
+        let clean = |f: &str| redact_device_field(self, &sanitize_untrusted(f, 512));
         format!(
             "{} [{}] {} — driver: {}",
             clean(&self.name),
@@ -266,6 +264,27 @@ impl Device {
             clean(self.driver.as_deref().unwrap_or("none"))
         )
     }
+}
+
+/// Redact a display/export/search field for one device: the
+/// `win:` instance serial AND every sensitive-property value
+/// (serial/MAC/UUID/...) the record carries, wherever the field
+/// quotes it. Non-`win:` devices previously leaked their serial
+/// through name/location/manufacturer/search/audit/export
+/// because only the win segment was ever masked.
+pub(crate) fn redact_device_field(d: &Device, field: &str) -> String {
+    let mut out = crate::inventory::redact_win_field(&d.id, field);
+    for (k, v) in d.properties.iter().take(256) {
+        if !is_sensitive_property(k) {
+            continue;
+        }
+        let v = v.trim();
+        let n = v.chars().count();
+        if (3..=512).contains(&n) {
+            out = crate::inventory::redact_value_occurrences(v, &out);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1403,11 +1422,11 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
     match action {
         Action::Enable if device.status != Status::Disabled => Err(format!(
             "{} is not disabled",
-            sanitize_untrusted(&device.name, 256)
+            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
         )),
         Action::Disable if device.status == Status::Disabled => Err(format!(
             "{} is already disabled",
-            sanitize_untrusted(&device.name, 256)
+            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
         )),
         Action::Disable
             if matches!(
@@ -1433,7 +1452,7 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
         }
         Action::Uninstall if !matches!(device.bus.as_str(), "pci" | "usb") => Err(format!(
             "uninstall is only supported for PCI/USB devices, not {} devices",
-            sanitize_untrusted(&device.bus, 64)
+            redact_device_field(device, &sanitize_untrusted(&device.bus, 64))
         )),
         Action::Enable
             if matches!(
@@ -1924,13 +1943,35 @@ impl DeviceManager {
         device: Option<&Device>,
         result: &Result<String, ActionError>,
     ) {
+        // Pre-redact against the full record (sensitive-property
+        // values included); record_attempt only sees id/name.
+        let name = device.map(|d| redact_device_field(d, &d.name));
+        let result = result
+            .clone()
+            .map(|m| device.map_or(m.clone(), |d| redact_device_field(d, &m)))
+            .map_err(|e| {
+                // ActionError text embeds device name/bus; rebuild the
+                // free-text variants redacted, keep typed ones as-is.
+                match (device, e) {
+                    (Some(d), ActionError::NotApplicable(m)) => {
+                        ActionError::NotApplicable(redact_device_field(d, &m))
+                    }
+                    (Some(d), ActionError::Failed(m)) => {
+                        ActionError::Failed(redact_device_field(d, &m))
+                    }
+                    (Some(d), ActionError::NotImplemented(m)) => {
+                        ActionError::NotImplemented(redact_device_field(d, &m))
+                    }
+                    (_, e) => e,
+                }
+            });
         self.record_attempt(
             actor,
             permission,
             action,
             device.map(|d| d.id.as_str()),
-            device.map(|d| d.name.as_str()),
-            result,
+            name.as_deref(),
+            &result,
         );
     }
 
@@ -2132,17 +2173,25 @@ impl DeviceManager {
                         original_permission: action.required_permission(),
                         identity: device.as_ref().map(device_identity),
                         device_name: device.as_ref().map(|d| d.name.clone()),
-                        description: cap_audit_field(&crate::inventory::redact_win_field(
-                            device_id.unwrap_or(""),
-                            &format!(
+                        description: {
+                            let raw = format!(
                                 "undo {} {}",
                                 action.label(),
                                 device
                                     .as_ref()
                                     .map(|d| sanitize_untrusted(&d.name, 256))
                                     .unwrap_or_else(|| "(global)".into())
-                            ),
-                        )),
+                            );
+                            cap_audit_field(&device.as_ref().map_or_else(
+                                || {
+                                    crate::inventory::redact_win_field(
+                                        device_id.unwrap_or(""),
+                                        &raw,
+                                    )
+                                },
+                                |d| redact_device_field(d, &raw),
+                            ))
+                        },
                     });
                 }
             }
@@ -2185,9 +2234,9 @@ impl DeviceManager {
             }
         }
         let message = self.executor.execute(device, action)?;
-        let message = cap_audit_field(&crate::inventory::redact_win_field(
-            device.map(|d| d.id.as_str()).unwrap_or(""),
-            &message,
+        let message = cap_audit_field(&device.map_or_else(
+            || crate::inventory::redact_win_field("", &message),
+            |d| redact_device_field(d, &message),
         ));
         Ok(ActionOutcome {
             action,
@@ -2375,6 +2424,13 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "eui64",
         "bssid",
         "wwn",
+        "ethernetmac",
+        "physicaladdress",
+        "imsi",
+        "iccid",
+        "wwpn",
+        "wwnn",
+        "esn",
     ];
     let mut norm = String::new(); // capped; exact-match forms only
     let mut flat_tail = String::new();
@@ -2387,16 +2443,21 @@ pub fn is_sensitive_property(key: &str) -> bool {
             '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c),
             '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
             '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c),
-            '\u{0456}' | '\u{0454}' => 'i',
-            '\u{0430}' | '\u{03b1}' => 'a',
-            '\u{0435}' => 'e',
-            '\u{043e}' | '\u{03bf}' => 'o',
-            '\u{0440}' => 'p',
-            '\u{0441}' => 'c',
-            '\u{0445}' => 'x',
-            '\u{0443}' => 'y',
-            '\u{0455}' => 's',
-            '\u{03c9}' => 'w',
+            '\u{0456}' | '\u{0454}' | '\u{0406}' | '\u{0404}' => 'i',
+            '\u{0430}' | '\u{03b1}' | '\u{0410}' | '\u{0391}' => 'a',
+            '\u{0435}' | '\u{0415}' | '\u{0395}' => 'e',
+            '\u{043e}' | '\u{03bf}' | '\u{041e}' | '\u{039f}' => 'o',
+            '\u{0440}' | '\u{0420}' => 'p',
+            '\u{0441}' | '\u{0421}' => 'c',
+            '\u{0445}' | '\u{0425}' => 'x',
+            '\u{0443}' | '\u{0423}' => 'y',
+            '\u{0455}' | '\u{0405}' => 's',
+            '\u{03c9}' | '\u{03a9}' => 'w',
+            '\u{0412}' => 'b',
+            '\u{041d}' => 'h',
+            '\u{041a}' => 'k',
+            '\u{041c}' => 'm',
+            '\u{0422}' => 't',
             other => other,
         };
         if c.is_ascii_alphanumeric() {
@@ -2437,6 +2498,11 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 | "meid"
                 | "eui 64"
                 | "bssid"
+                | "device id"
+                | "physical address"
+                | "ethernet mac"
+                | "imsi"
+                | "iccid"
         )
 }
 pub fn device_to_json(d: &Device) -> String {
@@ -2452,14 +2518,14 @@ pub fn device_to_json(d: &Device) -> String {
         .filter_map(|(k, v)| {
             // Sensitivity is judged on the full key, before capping.
             let sensitive = is_sensitive_property(k);
-            let k = crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(k, 256));
+            let k = redact_device_field(d, &sanitize_untrusted(k, 256));
             if !seen.insert(k.clone()) {
                 return None;
             }
             let v = if sensitive {
                 "[redacted]".to_string()
             } else {
-                crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(v, 512))
+                redact_device_field(d, &sanitize_untrusted(v, 512))
             };
             Some(format!("\"{}\":\"{}\"", json_escape(&k), json_escape(&v)))
         })
@@ -2468,32 +2534,23 @@ pub fn device_to_json(d: &Device) -> String {
         "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"status\":\"{}\",\
          \"manufacturer\":{},\"driver\":{},\"bus\":\"{}\",\"location\":\"{}\",\
          \"properties\":{{{}}}}}",
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.id, 512),
-        )),
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.name, 512),
-        )),
+        json_escape(&redact_device_field(d, &sanitize_untrusted(&d.id, 512),)),
+        json_escape(&redact_device_field(d, &sanitize_untrusted(&d.name, 512),)),
         d.category.label(),
         d.status.label(),
         json_opt(
             &d.manufacturer
                 .as_deref()
-                .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
+                .map(|m| redact_device_field(d, &sanitize_untrusted(m, 512))),
         ),
         json_opt(
             &d.driver
                 .as_deref()
-                .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
+                .map(|m| redact_device_field(d, &sanitize_untrusted(m, 512))),
         ),
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.bus, 64),
-        )),
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
+        json_escape(&redact_device_field(d, &sanitize_untrusted(&d.bus, 64),)),
+        json_escape(&redact_device_field(
+            d,
             &sanitize_untrusted(&d.location, 512),
         )),
         props.join(",")
@@ -2782,7 +2839,9 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc_o_nonblock());
+        // No-follow: a symlink swap must not redirect this read
+        // to a credential file outside the intended tree.
+        opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2848,12 +2907,17 @@ pub(crate) struct BoundedOutput {
     pub status: std::process::ExitStatus,
     pub timed_out: bool,
     pub truncated: bool,
+    /// Capture was lost entirely (pipe held past grace), as
+    /// opposed to capped truncation of a complete drain.
+    pub capture_lost: bool,
 }
 
 #[allow(dead_code)]
 impl BoundedOutput {
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status.success()
+        // Truncated/lost capture is not success: a grandchild
+        // holding the pipes must not read as a clean run.
+        !self.timed_out && !self.capture_lost && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -2937,7 +3001,9 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     let mut child = cmd.spawn()?;
     let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
     let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -2960,16 +3026,18 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     // Bounded join: a grandchild inheriting the pipes must not hang
     // us past the deadline; held pipe = truncated capture.
     let grace = std::time::Duration::from_secs(2);
-    let (stdout, t1) = match out_thread {
-        Some(rx) => rx
-            .recv_timeout(grace)
-            .unwrap_or_else(|_| (Vec::new(), true)),
+    let (stdout, t1, lost1) = match out_thread {
+        Some(rx) => match rx.recv_timeout(grace) {
+            Ok((buf, t)) => (buf, t, false),
+            Err(_) => (Vec::new(), true, true),
+        },
         None => Default::default(),
     };
-    let (stderr, t2) = match err_thread {
-        Some(rx) => rx
-            .recv_timeout(grace)
-            .unwrap_or_else(|_| (Vec::new(), true)),
+    let (stderr, t2, lost2) = match err_thread {
+        Some(rx) => match rx.recv_timeout(grace) {
+            Ok((buf, t)) => (buf, t, false),
+            Err(_) => (Vec::new(), true, true),
+        },
         None => Default::default(),
     };
     Ok(BoundedOutput {
@@ -2978,6 +3046,7 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
         status,
         timed_out,
         truncated: t1 || t2,
+        capture_lost: lost1 || lost2,
     })
 }
 
@@ -4661,5 +4730,69 @@ mod devmgr5_tests {
         let devs = crate::winmac::parse_system_profiler(text);
         assert_eq!(devs.len(), 1, "{devs:?}");
         assert_eq!(devs[0].name, "Keyboard");
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    fn usb() -> Device {
+        Device {
+            id: "usb:1-1".into(),
+            name: "SECRET123".into(),
+            category: Category::Other,
+            status: Status::Working,
+            manufacturer: Some("SECRET123 corp".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "port SECRET123".into(),
+            sysfs_path: None,
+            properties: vec![
+                ("Serial".into(), "SECRET123".into()),
+                ("Ethernet MAC".into(), "aa:bb:cc:dd:ee:ff".into()),
+            ],
+        }
+    }
+    #[test]
+    fn non_win_serial_redacted_everywhere() {
+        let d = usb();
+        assert!(!d.matches("SECRET123"));
+        assert!(!d.summary().contains("SECRET123"));
+        let json = device_to_json(&d);
+        assert!(!json.contains("SECRET123"), "{json}");
+        assert!(!json.contains("aa:bb"), "{json}");
+        let err = can_perform(&d, Action::Enable).unwrap_err();
+        assert!(!err.contains("SECRET123"), "{err}");
+    }
+    #[test]
+    fn sensitive_key_variants() {
+        for k in [
+            "Ethernet MAC",
+            "Physical address",
+            "Device ID",
+            "IMSI",
+            "ICCID",
+            "WWPN",
+            "SERI\u{0410}L",
+        ] {
+            assert!(is_sensitive_property(k), "{k}");
+        }
+        assert!(!is_sensitive_property("PCI address"));
+        assert!(!is_sensitive_property("Vendor ID"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_refuses_symlink() {
+        let base = std::env::temp_dir().join(format!("devmgr6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("victim"), b"secret").unwrap();
+        std::os::unix::fs::symlink(base.join("victim"), base.join("link")).unwrap();
+        assert!(read_bounded_bytes(&base.join("link"), 64).is_none());
+        assert_eq!(
+            read_bounded_bytes(&base.join("victim"), 64).unwrap(),
+            b"secret"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

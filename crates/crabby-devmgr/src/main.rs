@@ -98,10 +98,27 @@ fn search_within_caps(query: &str) -> bool {
 /// caps -- the caller refuses the input and says so, rather than
 /// silently truncating the search.
 fn search_candidate(query: &str, add: &str) -> Result<String, ()> {
+    // Refuse over-cap input whole: sanitizing with a truncating
+    // cap first silently accepted the first 512 chars of a paste.
+    if add.chars().count() > SEARCH_MAX_CHARS {
+        return Err(());
+    }
     // Control/format chars become spaces, never join tokens.
     let add: String = add
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let add = sanitize_terminal(&add, SEARCH_MAX_CHARS);
     if add.is_empty() {
@@ -174,7 +191,10 @@ struct DeviceSnapshot {
     category: crabby_devmgr::Category,
     manufacturer: Option<String>,
     sysfs_path: Option<String>,
-    serial: Option<String>,
+    /// Full property set: identity-bearing rows (hardware ids,
+    /// class GUID, alternate serial keys) are bound too, not
+    /// only a property literally named `Serial`.
+    properties: Vec<(String, String)>,
 }
 
 impl DeviceSnapshot {
@@ -189,7 +209,7 @@ impl DeviceSnapshot {
             category: d.category,
             manufacturer: d.manufacturer.clone(),
             sysfs_path: d.sysfs_path.clone(),
-            serial: d.property("Serial").map(str::to_string),
+            properties: d.properties.clone(),
         }
     }
     fn matches(&self, d: &Device) -> bool {
@@ -747,17 +767,21 @@ impl App {
     /// Deadline housekeeping, run every event-loop tick: an expired
     /// confirmation cancels (no executor call) and an expired undo
     /// arm clears so the next Ctrl+Z re-arms instead of executing.
-    fn expire_pending(&mut self, now: Instant) {
+    fn expire_pending(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         if self.confirm.as_ref().is_some_and(|c| now >= c.deadline) {
             self.confirm = None;
+            changed = true;
             self.set_status(
                 "Confirmation expired; nothing was done. Request the action again.".into(),
             );
         }
         if self.undo_arm.as_ref().is_some_and(|a| now >= a.deadline) {
             self.undo_arm = None;
+            changed = true;
             self.status = "Undo confirmation expired. Press Ctrl+Z to re-arm.".into();
         }
+        changed
     }
     fn toggle_problems(&mut self) {
         self.problems_only = !self.problems_only;
@@ -1015,7 +1039,7 @@ impl App {
                         category: Category::Other,
                         manufacturer: None,
                         sysfs_path: None,
-                        serial: None,
+                        properties: Vec::new(),
                     },
                     opened_at: now,
                     deadline: now + CONFIRM_TTL,
@@ -1066,6 +1090,36 @@ impl App {
         let Some(state) = self.confirm.clone() else {
             return;
         };
+        // Cheap pre-checks first: expired/debounced/too-small
+        // attempts must not trigger re-enumeration.
+        if now >= state.deadline
+            || now < state.opened_at + CONFIRM_DEBOUNCE
+            || w < DIALOG_MIN_W
+            || h < DIALOG_MIN_H
+        {
+            let current = self.mgr.get_device(&state.snapshot.id).cloned();
+            match confirm_decision(&state, now, w, h, current.as_ref(), false) {
+                ConfirmDecision::CancelExpired => {
+                    self.confirm = None;
+                    self.set_status(
+                        "Confirmation expired; nothing was done. Request the action again.".into(),
+                    );
+                }
+                ConfirmDecision::IgnoreDebounce => {
+                    self.set_status(
+                        "Confirmation ignored: too soon after the dialog opened.".into(),
+                    );
+                }
+                ConfirmDecision::RefuseTooSmall => {
+                    self.set_status(
+                        "Window too small to show the confirmation; enlarge it, then confirm."
+                            .into(),
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
         // Re-enumerate before executing: the snapshot must match
         // current hardware, not the stale cache from dialog open.
         if !state.global {
@@ -1101,6 +1155,7 @@ impl App {
             }
             ConfirmDecision::CancelMismatch => {
                 self.confirm = None;
+                self.reconcile_selection();
                 self.set_status(
                     "Device changed since the dialog opened; cancelled, nothing was done.".into(),
                 );
@@ -2357,6 +2412,14 @@ fn print_stderr(text: &str) {
 }
 
 fn print_once(args: &Args) -> bool {
+    // Same search caps as the GUI: an over-cap query is refused,
+    // not processed at unbounded size in once/export mode.
+    if !search_within_caps(&args.search) {
+        print_stderr(&format!(
+            "crabby-devmgr: search refused: over {SEARCH_MAX_CHARS} characters or {SEARCH_MAX_TOKENS} words\n"
+        ));
+        return false;
+    }
     let mgr = DeviceManager::system();
     let filter = DeviceFilter {
         category: args.category,
@@ -2369,6 +2432,13 @@ fn print_once(args: &Args) -> bool {
         .filter(|d| !args.problems_only || is_problem(d))
         .collect();
     if let Some(kind) = &args.export {
+        if vis.len() < mgr.devices().len() {
+            print_stderr(&format!(
+                "crabby-devmgr: export is filtered: {} of {} devices\n",
+                vis.len(),
+                mgr.devices().len()
+            ));
+        }
         let owned: Vec<Device> = vis.iter().map(|d| (*d).clone()).collect();
         return print_stdout(&if kind == "csv" {
             export_csv(&owned)
@@ -2512,9 +2582,11 @@ fn main() {
     loop {
         let mut dirty = true;
         app.page = page_size(&layout(w as f32, h as f32));
-        app.expire_pending(Instant::now());
+        // Expiry with no following event must still redraw, or
+        // the cancelled dialog stays on screen indefinitely.
+        let expired = app.expire_pending(Instant::now());
         let event = window.next_event(Duration::from_millis(200));
-        if event.is_none() {
+        if event.is_none() && !expired {
             dirty = false;
         }
         match event {
@@ -3058,5 +3130,34 @@ mod resume1_tests {
         assert!(action_block_reason(&d, Action::Disable, Permission::Operator).is_none());
         #[cfg(not(any(target_os = "linux", windows)))]
         assert!(action_block_reason(&d, Action::Disable, Permission::Operator).is_some());
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    #[test]
+    fn search_paste_over_cap_refused_not_truncated() {
+        assert!(search_candidate("", &"a".repeat(600)).is_err());
+        assert_eq!(search_candidate("", "a\u{200b}b").unwrap(), "a b");
+    }
+    #[test]
+    fn snapshot_binds_all_properties() {
+        let mut d = Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: vec![("Hardware IDs".into(), "VID_1".into())],
+        };
+        let snap = DeviceSnapshot::of(&d);
+        assert!(snap.matches(&d));
+        d.properties[0].1 = "VID_2".into();
+        assert!(!snap.matches(&d));
     }
 }

@@ -545,9 +545,8 @@ pub fn export_csv(devices: &[Device]) -> String {
         String::from("id,name,category,status,manufacturer,driver,bus,location,severity\n");
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
         let f = |v: &str| {
-            csv_field(&crate::inventory::redact_win_field(
-                &d.id,
-                &crate::inventory::export_field(v),
+            csv_field(&crate::inventory::export_field(
+                &crate::redact_device_field(d, &crate::sanitize_untrusted(v, 2048)),
             ))
         };
         let fields = [
@@ -591,17 +590,16 @@ pub fn export_text(devices: &[Device]) -> String {
             problems
         )
     };
-    for (cat, n) in category_counts(devices) {
+    // Counts describe the exported rows, matching the header;
+    // counting all devices made rows sum past the exported total.
+    for (cat, n) in category_counts(&devices[..exported]) {
         out.push_str(&format!("{}: {n}\n", cat.label()));
     }
     out.push('\n');
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
         let raw_summary = d.summary();
         let truncated = raw_summary.chars().count() > 512;
-        let summary = crate::inventory::redact_win_field(
-            &d.id,
-            &crate::sanitize_untrusted(&raw_summary, 512),
-        );
+        let summary = crate::redact_device_field(d, &crate::sanitize_untrusted(&raw_summary, 512));
         let capped = crate::sanitize_untrusted(&summary, 512);
         out.push_str(&capped);
         if truncated {
@@ -650,6 +648,8 @@ pub fn accessibility_tree(
         selected: category.is_none(),
         level: 1,
     });
+    // Counts describe the exported rows, matching the header;
+    // counting all devices made rows sum past the exported total.
     for (cat, n) in category_counts(devices) {
         out.push(A11yNode {
             role: "treeitem",
@@ -676,11 +676,11 @@ pub fn accessibility_tree(
             role: "listitem",
             label: format!(
                 "{}, {}, driver {}",
-                crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256)),
+                crate::redact_device_field(d, &crate::sanitize_untrusted(&d.name, 256)),
                 locale.status(d.status),
-                crate::inventory::redact_win_field(
-                    &d.id,
-                    &crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256)
+                crate::redact_device_field(
+                    d,
+                    &crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256),
                 )
             ),
             // Duplicate ids: none is "the" selected device.
@@ -701,7 +701,7 @@ pub fn accessibility_tree(
 pub fn announcement(d: &Device, locale: Locale) -> String {
     format!(
         "{} — {}, {}",
-        crate::inventory::redact_win_field(&d.id, &crate::sanitize_untrusted(&d.name, 256)),
+        crate::redact_device_field(d, &crate::sanitize_untrusted(&d.name, 256)),
         locale.status(d.status),
         crate::sanitize_untrusted(&diagnose(d).headline, 256)
     )

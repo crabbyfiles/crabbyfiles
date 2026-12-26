@@ -354,7 +354,9 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             out.push(DuplicateGroup {
                 reason: format!(
                     "same sysfs path {} claimed by {} devices",
-                    clean(&path),
+                    clean(&claimants.iter().fold(path.clone(), |acc, d| {
+                        crate::redact_device_field(d, &acc)
+                    })),
                     raw.len()
                 ),
                 device_ids: claimants
@@ -399,13 +401,22 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
                 reason: format!(
                     "{} devices named {:?} in {} on bus {}{}",
                     raw.len(),
-                    clean(&name),
+                    clean(&claimants.iter().fold(name.clone(), |acc, d| {
+                        crate::redact_device_field(d, &acc)
+                    })),
                     category.label(),
-                    clean(&bus),
+                    clean(&claimants.iter().fold(bus.clone(), |acc, d| {
+                        crate::redact_device_field(d, &acc)
+                    })),
                     if location.is_empty() {
                         String::new()
                     } else {
-                        format!(" at {}", clean(&location))
+                        format!(
+                            " at {}",
+                            clean(&claimants.iter().fold(location.clone(), |acc, d| {
+                                crate::redact_device_field(d, &acc)
+                            }))
+                        )
                     }
                 ),
                 device_ids: unique,
@@ -896,11 +907,23 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
     };
     if field == device_id {
         let trimmed = field.trim_end_matches('\\');
-        return match trimmed.rfind('\\') {
+        let masked = match trimmed.rfind('\\') {
             Some(i) => format!("{}\\[redacted]", &trimmed[..i]),
             None => "win:[redacted]".into(),
         };
+        // The serial may also appear in an earlier segment
+        // (`win:SECRET\\VID\\SECRET`): scan the masked form too.
+        return redact_value_occurrences(seg, &masked);
     }
+    redact_value_occurrences(seg, field)
+}
+
+/// Redact every occurrence of one sensitive value from a field,
+/// alphanumeric-normalized, including a >=4-char partial left at
+/// either boundary by truncation. Non-ASCII values (no ASCII
+/// alphanumeric needle) are matched as exact text, plus a
+/// boundary partial, instead of passing through unchanged.
+pub(crate) fn redact_value_occurrences(seg: &str, field: &str) -> String {
     // Normalized (alphanumeric, lowercase) needle + field, with a
     // map back to original byte spans.
     let needle: Vec<char> = seg
@@ -909,7 +932,27 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if needle.is_empty() {
-        return field.to_string();
+        if seg.is_empty() {
+            return field.to_string();
+        }
+        let mut out = field.replace(seg, "[redacted]");
+        // Boundary partial of a non-ASCII serial (truncation).
+        let seg_chars: Vec<char> = seg.chars().collect();
+        if seg_chars.len() >= 4 {
+            for k in (4..seg_chars.len()).rev() {
+                let prefix: String = seg_chars[..k].iter().collect();
+                if let Some(head) = out.strip_suffix(&prefix) {
+                    out = format!("{head}[redacted]");
+                    break;
+                }
+                let suffix: String = seg_chars[seg_chars.len() - k..].iter().collect();
+                if let Some(tail) = out.strip_prefix(&suffix) {
+                    out = format!("[redacted]{tail}");
+                    break;
+                }
+            }
+        }
+        return out;
     }
     if needle.len() > 512 {
         // A crafted mega-serial: never scan/copy it per field.
@@ -957,20 +1000,30 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
             i += 1;
         }
     }
-    if ranges.is_empty() && needle.len() >= 4 {
-        // Truncation straddle: field ends with a >=4-char prefix of
-        // the serial, or starts with a >=4-char suffix of it.
+    if needle.len() >= 4 && !norm.is_empty() {
+        // Truncation straddle, checked even when a full occurrence
+        // was already redacted: a second, partial copy at either
+        // boundary must not survive beside the masked full one.
         let max_partial = needle.len().saturating_sub(1).min(norm.len());
         for k in (4..=max_partial).rev() {
-            if norm[norm.len() - k..] == needle[..k] {
+            if norm[norm.len() - k..] == needle[..k]
+                && !ranges
+                    .iter()
+                    .any(|&(a, b)| a < norm.len() && norm.len() - k < b)
+            {
                 ranges.push((norm.len() - k, norm.len()));
                 break;
             }
-            if norm[..k] == needle[needle.len() - k..] {
+        }
+        for k in (4..=max_partial).rev() {
+            if norm[..k] == needle[needle.len() - k..]
+                && !ranges.iter().any(|&(a, b)| a < k && 0 < b)
+            {
                 ranges.push((0, k));
                 break;
             }
         }
+        ranges.sort_unstable();
     }
     if ranges.is_empty() {
         return field.to_string();
@@ -1057,7 +1110,15 @@ fn json_escape(s: &str) -> String {
 pub fn export_inventory_csv(devices: &[Device]) -> String {
     let mut out = String::from("id,name,category,status,manufacturer,driver,bus,location\n");
     for d in devices.iter().take(EXPORT_MAX_ROWS) {
-        let f = |v: &str| csv_cell(&redact_win_field(&d.id, &export_field(v)));
+        // Redact before truncation: truncating first left a
+        // serial prefix followed by the marker, which neither
+        // full nor boundary-partial matching could see.
+        let f = |v: &str| {
+            csv_cell(&export_field(&crate::redact_device_field(
+                d,
+                &crate::sanitize_untrusted(v, 2048),
+            )))
+        };
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
             f(&d.id),
@@ -1084,9 +1145,14 @@ pub fn export_inventory_json(devices: &[Device]) -> String {
     let capped: Vec<&Device> = devices.iter().take(EXPORT_MAX_ROWS).collect();
     let truncated = devices.len() > EXPORT_MAX_ROWS;
     for (i, d) in capped.iter().enumerate() {
-        let f = |v: &str| json_escape(&redact_win_field(&d.id, &export_field(v)));
+        let f = |v: &str| {
+            json_escape(&export_field(&crate::redact_device_field(
+                d,
+                &crate::sanitize_untrusted(v, 2048),
+            )))
+        };
         out.push_str(&format!(
-            "  {{\"id\": \"{}\", \"name\": \"{}\", \"category\": \"{}\", \"status\": \"{}\", \"manufacturer\": {}, \"driver\": {}, \"bus\": \"{}\"}}{}\n",
+            "  {{\"id\": \"{}\", \"name\": \"{}\", \"category\": \"{}\", \"status\": \"{}\", \"manufacturer\": {}, \"driver\": {}, \"bus\": \"{}\", \"location\": \"{}\"}}{}\n",
             f(&d.id),
             f(&d.name),
             json_escape(d.category.label()),
@@ -1100,6 +1166,7 @@ pub fn export_inventory_json(devices: &[Device]) -> String {
                 .map(|m| format!("\"{}\"", f(m)))
                 .unwrap_or_else(|| "null".into()),
             f(&d.bus),
+            f(&d.location),
             if i + 1 == capped.len() && !truncated {
                 ""
             } else {
@@ -1639,5 +1706,68 @@ mod devmgr4_tests {
             groups.iter().all(|g| !g.reason.contains("enumerated")),
             "{groups:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    fn dev(id: &str, name: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot SECRET123".into(),
+            sysfs_path: Some("/sys/SECRET123".into()),
+            properties: vec![("Serial".into(), "SECRET123".into())],
+        }
+    }
+    #[test]
+    fn export_redacts_before_truncation_and_json_has_location() {
+        let serial = "S".repeat(100);
+        let mut d = dev(
+            &format!("win:PCI\\VID_1\\{serial}"),
+            &format!("{}{serial}", "x".repeat(450)),
+        );
+        d.properties.clear();
+        d.location = "slot".into();
+        d.sysfs_path = None;
+        let csv = export_inventory_csv(&[d.clone()]);
+        assert!(!csv.contains(&"S".repeat(20)), "{csv}");
+        let json = export_inventory_json(&[d]);
+        assert!(json.contains("\"location\""), "{json}");
+        assert!(!json.contains("SECRET123"), "{json}");
+    }
+    #[test]
+    fn redact_edges() {
+        // Serial in an earlier segment too.
+        let out = redact_win_field(
+            "win:SECRET123\\VID\\SECRET123",
+            "win:SECRET123\\VID\\SECRET123",
+        );
+        assert!(!out.contains("SECRET123"), "{out}");
+        // Non-ASCII serial exact + partial.
+        assert_eq!(
+            redact_win_field("win:PCI\\éééé", "name éééé x"),
+            "name [redacted] x"
+        );
+        // Full plus truncated partial copy.
+        let out = redact_win_field("win:PCI\\SECRET123", "SECRET123 and SECRE");
+        assert!(!out.contains("SECRE"), "{out}");
+    }
+    #[test]
+    fn duplicate_reasons_redact_serials() {
+        let a = dev("usb:1", "SECRET123");
+        let mut b = dev("usb:2", "SECRET123");
+        b.sysfs_path = a.sysfs_path.clone();
+        let groups = find_duplicates(&[a, b]);
+        assert!(!groups.is_empty());
+        for g in &groups {
+            assert!(!g.reason.contains("SECRET123"), "{}", g.reason);
+        }
     }
 }
