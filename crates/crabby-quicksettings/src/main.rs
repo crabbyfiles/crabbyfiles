@@ -2733,61 +2733,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
 
 /// Refuse a render destination written through a symlink
 /// (login/lock pattern; macOS canonical links exempt).
-fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
-            ));
-        }
-    }
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
-        }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
-                }
-            }
-            Err(_) => break,
-        }
-        cur = dir.parent();
-    }
-    Ok(())
-}
-
-fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
-    let dest = std::path::Path::new(path);
-    check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
-        }
-    }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
-}
-
 /// Collect argv as UTF-8 strings; non-UTF8 is a usage error,
 /// never the `std::env::args()` panic.
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
@@ -2960,7 +2905,7 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Err(e) = write_render_png(&path, &png) {
+        if let Err(e) = chrome::write_render_png(&path, &png) {
             eprintln!("crabby-quicksettings: {e}");
             std::process::exit(2);
         }
@@ -3166,15 +3111,20 @@ mod tests {
             std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
                 .unwrap();
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
-            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"x").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x").is_err()
+                chrome::write_render_png(base.join("link.png").to_str().unwrap(), b"x").is_err()
+            );
+            assert!(
+                chrome::write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x")
+                    .is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
                 b"keep"
             );
-            assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"x").is_ok());
+            assert!(
+                chrome::write_render_png(base.join("real/new.png").to_str().unwrap(), b"x").is_ok()
+            );
             let _ = std::fs::remove_dir_all(&base);
         }
     }
