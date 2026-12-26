@@ -73,7 +73,7 @@ pub fn normalize_url(input: &str) -> String {
             _ => q.push_str(&format!("%{b:02X}")),
         }
     }
-    format!("https://duckduckgo.com/html/?q={q}")
+    format!("https://html.duckduckgo.com/html/?q={q}")
 }
 
 /// True for `scheme:...` where scheme is a valid URI scheme and
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(normalize_url("https://a.b/c"), "https://a.b/c");
         assert_eq!(
             normalize_url("rust browser"),
-            "https://duckduckgo.com/html/?q=rust+browser"
+            "https://html.duckduckgo.com/html/?q=rust+browser"
         );
         assert_eq!(normalize_url("  "), "");
     }

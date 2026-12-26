@@ -569,7 +569,15 @@ class MainActivity : Activity() {
                 conn.connectTimeout = timeout
                 conn.readTimeout = timeout
                 conn.instanceFollowRedirects = false
-                conn.setRequestProperty("User-Agent", "CrabbyBrowser/0.1 (Android; own Rust engine)")
+                // Modern mobile UA so sites serve their current mobile HTML
+                // (old/custom-only UA got YouTube unsupported-browser and
+                // JS-only Google shells). Honest CrabbyBrowser token kept.
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; " +
+                        "${Build.MODEL}) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                        "Chrome/131.0.0.0 Mobile Safari/537.36 CrabbyBrowser/0.2"
+                )
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
                 val code = conn.responseCode
                 if (code in intArrayOf(301, 302, 303, 307, 308)) {
