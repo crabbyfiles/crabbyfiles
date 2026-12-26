@@ -15,19 +15,25 @@
 //!     (master password, then code for verify, on stdin only;
 //!     see `totp_verify` for the fail-closed contract)
 //! Env equivalents: CRABBY_SEC_THEME, CRABBY_SEC_RENDER.
+//! CRABBY_SEC_RENDER_SIZE=2560x1440|1366x768 sizes the frame;
+//! CRABBY_SEC_STATE=empty|error|loading forces that state
+//! in-frame (render/demo only); CRABBY_SEC_ACCENT=
+//! coral|teal|navy picks the accent token (command-pill dot
+//! cycles it live). All strict-validated.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_security::i18n::{category_label, status_label, tr, Locale};
 use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
+use crabby_suite_ui::{app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
 
@@ -60,12 +66,108 @@ macro_rules! out {
     }};
 }
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
-const AMBER: Color = Color::rgb(0xd9, 0x77, 0x06);
-const RED: Color = Color::rgb(0xdc, 0x26, 0x26);
-const GREY: Color = Color::rgb(0x8a, 0x94, 0xa6);
-const BLUE: Color = Color::rgb(0x25, 0x63, 0xeb);
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent below resolves from the shared
+// `AppPalette` (`color.*`) plus the suite `Pal` semantic
+// tokens (good/warn/danger/info); this app only chooses which
+// shared token fills which role.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            AccentChoice::Coral => AccentChoice::Teal,
+            AccentChoice::Teal => AccentChoice::Navy,
+            AccentChoice::Navy => AccentChoice::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AccentChoice::Coral => "coral",
+            AccentChoice::Teal => "teal",
+            AccentChoice::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(AccentChoice::Coral),
+            "teal" => Some(AccentChoice::Teal),
+            "navy" => Some(AccentChoice::Navy),
+            _ => None,
+        }
+    }
+    /// (fill, ink) from shared tokens only.
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            AccentChoice::Coral => (pal.accent, pal.accent_ink),
+            AccentChoice::Teal => (pal.teal, pal.teal),
+            AccentChoice::Navy => (pal.sidebar, pal.sidebar),
+        }
+    }
+}
+
+/// Render/demo forced UI state (live refresh is synchronous,
+/// so loading never claims async progress in the real app).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+}
+impl UiState {
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "empty" => Some(UiState::Empty),
+            "error" => Some(UiState::Error),
+            "loading" => Some(UiState::Loading),
+            _ => None,
+        }
+    }
+}
+
+/// Map the shared `AppPalette` onto the engine `Theme` roles
+/// every page/dialog already draws from, so one token change
+/// lifts the whole app. Density metrics (radius/spacing) stay
+/// the shared suite values from `theme_for`.
+fn security_theme(kind: ThemeKind, accent: AccentChoice) -> Theme {
+    let pal = app_palette(kind);
+    let suite_pal = suite::palette(kind);
+    let (accent_fill, accent_ink) = accent.tokens(&pal);
+    let mut t = suite::theme_for(kind);
+    t.background = pal.bg_bottom;
+    t.surface = pal.sidebar;
+    t.content = pal.card;
+    t.control = pal.teal_soft;
+    t.control_hover = pal.teal_soft;
+    t.control_pressed = pal.teal_soft;
+    t.surface_hover = pal.teal_soft;
+    t.surface_selected = pal.teal_soft;
+    t.border = pal.line;
+    t.text = pal.ink;
+    t.text_muted = pal.muted;
+    t.text_faint = pal.muted;
+    t.accent = accent_ink;
+    t.accent_hover = accent_fill;
+    t.accent_pressed = accent_fill;
+    t.accent_text = pal.on_accent;
+    t.focus_ring = suite_pal.focus;
+    t.divider = pal.line;
+    t.shadow = pal.shadow;
+    t.danger = suite_pal.danger;
+    t
+}
+
+/// Semantic status ink from shared suite tokens.
+fn sem(kind: ThemeKind) -> (Color, Color, Color, Color, Color) {
+    let pal = suite::palette(kind);
+    let app = app_palette(kind);
+    (pal.good, pal.warn, pal.danger, app.muted, pal.info)
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -271,6 +373,11 @@ enum Dialog {
 
 struct App {
     theme: Theme,
+    accent: AccentChoice,
+    ui_state: UiState,
+    /// Cached overview recommendations, recomputed only when
+    /// the report fingerprint changes (draw is per-frame).
+    rec_cache: RefCell<Option<(u64, Vec<Recommendation>)>>,
     locale: Locale,
     a11y: SuiteA11y,
     hits: Hits,
@@ -411,6 +518,9 @@ impl App {
             .count();
         let mut app = Self {
             theme,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
+            rec_cache: RefCell::new(None),
             locale: Locale::from_env(),
             a11y: SuiteA11y::load(),
             hits: Hits::default(),
@@ -500,6 +610,27 @@ impl App {
         let valid = self.audit.verify().is_ok();
         *self.audit_verify_cache.borrow_mut() = Some((len, head, valid));
         valid
+    }
+    /// Overview recommendations, cached by a report
+    /// fingerprint so per-frame draw never recomputes them.
+    fn recommendations_cached(&self) -> Vec<Recommendation> {
+        let mut fp: u64 = 1469598103934665603;
+        for c in &self.report.checks {
+            for b in c.title.bytes().chain(c.detail.bytes()) {
+                fp ^= b as u64;
+                fp = fp.wrapping_mul(1099511628211);
+            }
+            fp ^= c.status as u64 + 1;
+            fp = fp.wrapping_mul(1099511628211);
+        }
+        if let Some((cached, recs)) = &*self.rec_cache.borrow() {
+            if *cached == fp {
+                return recs.clone();
+            }
+        }
+        let recs = self.report.recommendations();
+        *self.rec_cache.borrow_mut() = Some((fp, recs.clone()));
+        recs
     }
     /// Wipe the generated password 120 seconds after it was
     /// generated, even if the vault page sits untouched.
@@ -1290,22 +1421,28 @@ struct Layout {
     sidebar: Rect,
     nav: [Rect; 5],
     content: Rect,
+    accent_btn: Rect,
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     about_btn: Rect,
     footer: Rect,
 }
 
+/// Content caps at 1720 and centres on desktop widths; the
+/// navy rail is fixed. Laptop widths use the full frame.
 fn layout(w: f32, h: f32) -> Layout {
-    let sidebar = Rect::new(0.0, 0.0, 236.0, h);
+    let sidebar = Rect::new(0.0, 0.0, 248.0, h);
     let nav = [
-        Rect::new(16.0, 118.0, 204.0, 44.0),
-        Rect::new(16.0, 168.0, 204.0, 44.0),
-        Rect::new(16.0, 218.0, 204.0, 44.0),
-        Rect::new(16.0, 268.0, 204.0, 44.0),
-        Rect::new(16.0, 318.0, 204.0, 44.0),
+        Rect::new(16.0, 132.0, 216.0, 46.0),
+        Rect::new(16.0, 184.0, 216.0, 46.0),
+        Rect::new(16.0, 236.0, 216.0, 46.0),
+        Rect::new(16.0, 288.0, 216.0, 46.0),
+        Rect::new(16.0, 340.0, 216.0, 46.0),
     ];
-    let content = Rect::new(260.0, 0.0, w - 260.0 - 24.0, h);
+    let avail = (w - 248.0 - 48.0).max(320.0);
+    let cw = avail.min(1720.0);
+    let cx = 248.0 + 24.0 + (avail - cw) / 2.0;
+    let content = Rect::new(cx, 0.0, cw, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
@@ -1317,20 +1454,22 @@ fn layout(w: f32, h: f32) -> Layout {
         sidebar,
         nav,
         content,
+        accent_btn: Rect::new(tx - 48.0, 20.0, 36.0, 36.0),
         theme_btns,
         refresh_btn,
-        about_btn: Rect::new(16.0, h - 116.0, 204.0, 40.0),
+        about_btn: Rect::new(16.0, h - 116.0, 216.0, 40.0),
         footer: Rect::new(content.x(), h - 40.0, content.width(), 28.0),
     }
 }
 
-fn status_color(s: Status) -> Color {
+fn status_color(kind: ThemeKind, s: Status) -> Color {
+    let (good, warn, danger, grey, _info) = sem(kind);
     match s {
-        Status::Protected => GREEN,
-        Status::Attention => AMBER,
-        Status::AtRisk => RED,
-        Status::Unknown => GREY,
-        Status::NotAvailable => GREY,
+        Status::Protected => good,
+        Status::Attention => warn,
+        Status::AtRisk => danger,
+        Status::Unknown => grey,
+        Status::NotAvailable => grey,
     }
 }
 
@@ -1375,8 +1514,8 @@ fn icon_warn(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color) {
     );
     p.circle(Point::new(cx, cy + r * 0.48), 1.6, Color::WHITE);
 }
-fn icon_status(p: &mut Painter, cx: f32, cy: f32, s: Status) {
-    let c = status_color(s);
+fn icon_status(kind: ThemeKind, p: &mut Painter, cx: f32, cy: f32, s: Status) {
+    let c = status_color(kind, s);
     match s {
         Status::Protected => {
             p.circle(Point::new(cx, cy), 11.0, c);
@@ -1567,19 +1706,14 @@ fn icon_nav(p: &mut Painter, page: Page, cx: f32, cy: f32, color: Color) {
 // ---------- drawing ----------
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     let t = &app.theme;
+    let pal = app_palette(t.kind);
     if t.is_glass() {
-        p.shadow(
-            r,
-            radius,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(90),
-        );
-        p.glass_panel(r, radius, t.content, 6.0);
+        p.shadow(r, radius, Point::new(0.0, 6.0), 18.0, pal.shadow);
+        p.glass_panel(r, radius, pal.card, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.rounded_rect(r, radius, pal.card);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, pal.line);
 }
 
 fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: Color) -> Rect {
@@ -1640,7 +1774,7 @@ fn toggle_switch(
     p.circle(Point::new(knob_x, cy), 11.0, Color::WHITE);
     if locked {
         // Tiny padlock dot on the knob: locked state is visible.
-        p.circle(Point::new(knob_x, cy), 3.2, GREY);
+        p.circle(Point::new(knob_x, cy), 3.2, track_off);
     }
 }
 
@@ -1841,6 +1975,11 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
         );
     }
     app.hits.push_semantic(
+        l.accent_btn,
+        "accent",
+        HitMeta::button(format!("Accent: {}", app.accent.name())),
+    );
+    app.hits.push_semantic(
         l.refresh_btn,
         "refresh",
         HitMeta::button(tr(app.locale, "refresh")),
@@ -1962,79 +2101,91 @@ const MIN_WINDOW_W: f32 = 1000.0;
 const MIN_WINDOW_H: f32 = 720.0;
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    draw_clipped(app, text, fb, w, h, scale, None)
+}
+
+/// Full frame, optionally clipped to a damage rect (hover
+/// repaint into the retained framebuffer).
+fn draw_clipped(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
+    let pal = app_palette(app.theme.kind);
     if w < MIN_WINDOW_W || h < MIN_WINDOW_H {
         app.hits.clear();
         app.a11y.sync_hits(&app.hits);
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        suite::draw_background(
-            &mut p,
-            w,
-            h,
-            app.theme.kind,
-            &suite::palette(app.theme.kind),
-        );
+        if let Some(c) = clip {
+            p.push_clip(c);
+        }
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
         text.draw_center(
             &mut p,
             "Window too small — enlarge it to use Crabby Security Center safely.",
             w / 2.0,
             h / 2.0,
             15.0,
-            app.theme.text,
+            pal.ink,
         );
         return;
     }
     register_a11y(app, w, h);
     let t = &app.theme;
     let l = layout(w, h);
+    let (accent_fill, accent_ink) = app.accent.tokens(&pal);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
-
-    // Sidebar.
-    if t.is_glass() {
-        p.glass_panel(Rect::new(8.0, 8.0, 220.0, h - 16.0), 16.0, t.surface, 6.0);
-        p.border(Rect::new(8.0, 8.0, 220.0, h - 16.0), 16.0, 1.0, t.border);
-    } else {
-        p.fill_rect(l.sidebar, t.surface);
-        p.line(Point::new(236.0, 0.0), Point::new(236.0, h), 1.0, t.border);
+    if let Some(c) = clip {
+        p.push_clip(c);
     }
-    // App identity lives in the navy OS header band (drawn below,
-    // over the sidebar top); the honest note stays under it.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
+
+    // Deep navy rail in every theme (shared sidebar token):
+    // small 18px crab mark, no tile, coral-active nav.
+    p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
+    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill);
+    text.draw(
+        &mut p,
+        tr(app.locale, "title"),
+        54.0,
+        42.0,
+        17.0,
+        Color::WHITE,
+    );
     text.draw(
         &mut p,
         tr(app.locale, "not_antivirus"),
         28.0,
-        92.0,
+        78.0,
         12.5,
-        t.text_faint,
+        Color::WHITE.with_alpha(175),
     );
     text.draw(
         &mut p,
         tr(app.locale, "verified_note"),
         28.0,
-        108.0,
+        96.0,
         12.5,
-        t.text_faint,
+        Color::WHITE.with_alpha(175),
     );
-
     for (i, page) in Page::ALL.into_iter().enumerate() {
         let r = l.nav[i];
         let active = app.page == page;
-        suite::list_row(
-            &mut p,
-            r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            active,
-        );
-        let col = if active && !t.is_glass() {
-            t.accent
-        } else if active {
-            Color::WHITE
+        if active {
+            p.rounded_rect(r, 12.0, accent_fill);
+        } else if r.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(r, 12.0, pal.teal_soft);
+        }
+        let col = if active {
+            pal.on_accent
         } else {
-            t.text_muted
+            Color::WHITE.with_alpha(190)
         };
         icon_nav(&mut p, page, r.x() + 26.0, r.center().y, col);
         text.draw(
@@ -2043,30 +2194,54 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.x() + 50.0,
             r.center().y + 5.0,
             14.0,
-            if active { t.text } else { t.text_muted },
+            if active { pal.on_accent } else { Color::WHITE },
         );
         if page == Page::Overview {
-            let s = app.report.score;
-            let badge = format!("{}", s.value);
+            let sc = app.report.score;
             pill(
                 text,
                 &mut p,
-                &badge,
+                &format!("{}", sc.value),
                 r.right() - 10.0,
                 r.center().y,
-                status_color(if s.at_risk > 0 {
-                    Status::AtRisk
-                } else if s.attention > 0 {
-                    Status::Attention
-                } else if s.unverified > 0 || s.missing_categories > 0 || s.total == 0 {
-                    // Unknown is not green.
-                    Status::Unknown
-                } else {
-                    Status::Protected
-                }),
+                status_color(
+                    t.kind,
+                    if sc.at_risk > 0 {
+                        Status::AtRisk
+                    } else if sc.attention > 0 {
+                        Status::Attention
+                    } else if sc.unverified > 0 || sc.missing_categories > 0 || sc.total == 0 {
+                        Status::Unknown
+                    } else {
+                        Status::Protected
+                    },
+                ),
             );
         }
     }
+    // Rail foot: host card + About.
+    let foot = Rect::new(16.0, h - 168.0, 216.0, 44.0);
+    p.rounded_rect(foot, 12.0, pal.teal_soft);
+    text.draw(
+        &mut p,
+        &text.fit(&app.report.hostname, 12.5, 188.0),
+        28.0,
+        foot.y() + 20.0,
+        12.5,
+        Color::WHITE,
+    );
+    text.draw(
+        &mut p,
+        &text.fit(
+            &format!("{} · {}", app.report.os, tr(app.locale, "read_only_probes")),
+            11.5,
+            188.0,
+        ),
+        28.0,
+        foot.y() + 37.0,
+        11.5,
+        Color::WHITE.with_alpha(175),
+    );
     button(
         app,
         text,
@@ -2076,75 +2251,63 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         false,
         true,
     );
+
+    // Title + subtitle, command pill (accent | themes | Refresh).
     text.draw(
         &mut p,
-        &text.fit(&app.report.hostname, 12.0, 200.0),
-        28.0,
-        h - 48.0,
-        12.0,
-        t.text_faint,
+        app.page.label_in(app.locale),
+        l.content.x(),
+        44.0,
+        26.0,
+        pal.ink,
     );
     text.draw(
         &mut p,
-        &format!("{} · {}", app.report.os, tr(app.locale, "read_only_probes")),
-        28.0,
-        h - 30.0,
-        12.0,
-        t.text_faint,
+        &text.fit(
+            tr(app.locale, app.page.subtitle_key()),
+            13.0,
+            (l.accent_btn.x() - l.content.x() - 24.0).max(80.0),
+        ),
+        l.content.x(),
+        66.0,
+        13.0,
+        pal.muted,
     );
+    draw_command_pill(app, text, &mut p, &l);
 
-    // Navy OS header band (shared suite chrome) across the full
-    // width, over the sidebar top; click rects unchanged.
-    let sub = tr(app.locale, app.page.subtitle_key());
-    let title = format!(
-        "{} · {}",
-        tr(app.locale, "title"),
-        app.page.label_in(app.locale)
-    );
-    suite::draw_os_header_ex(
-        &mut p,
-        w,
-        &title,
-        sub,
-        t.kind,
-        &suite::palette(t.kind),
-        l.theme_btns,
-        l.theme_btns[0].x(),
-        Some((
-            tr(app.locale, "refresh"),
-            l.refresh_btn,
-            l.refresh_btn.contains(app.hover),
-            false,
-        )),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
-    );
-
-    match app.page {
-        Page::Overview => draw_overview(app, text, &mut p, &l),
-        Page::Scan => draw_scan(app, text, &mut p, &l),
-        Page::Privacy => draw_privacy(app, text, &mut p, &l),
-        Page::Agent => draw_agent(app, text, &mut p, &l),
-        Page::Vault => draw_vault(app, text, &mut p, &l),
+    if app.ui_state == UiState::Loading {
+        draw_state(app, text, &mut p, &l);
+    } else {
+        match app.page {
+            Page::Overview => draw_overview(app, text, &mut p, &l),
+            Page::Scan => draw_scan(app, text, &mut p, &l),
+            Page::Privacy => draw_privacy(app, text, &mut p, &l),
+            Page::Agent => draw_agent(app, text, &mut p, &l),
+            Page::Vault => draw_vault(app, text, &mut p, &l),
+        }
+        if app.ui_state != UiState::Normal {
+            draw_state(app, text, &mut p, &l);
+        }
     }
-
-    // Footer status.
+    let _ = accent_ink;
+    // Footer status pill.
+    let fr = Rect::new(l.footer.x(), l.footer.y() - 2.0, l.footer.width(), 32.0);
+    p.rounded_rect(fr, 16.0, pal.card);
+    p.border(fr, 16.0, 1.0, pal.line);
+    p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
     text.draw(
         &mut p,
-        &text.fit(&sanitize_display(&app.status, 512), 12.5, l.footer.width()),
-        l.footer.x(),
-        l.footer.center().y + 4.0,
+        &text.fit(&sanitize_display(&app.status, 512), 12.5, fr.width() - 44.0),
+        fr.x() + 30.0,
+        fr.center().y + 4.0,
         12.5,
-        t.text_faint,
+        pal.muted,
     );
-
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
     }
-    // Accessibility: focus ring over everything, status changes
-    // announced once via the live region (host drains to AT).
-    let pal = suite::palette(t.kind);
-    app.a11y.draw_focus_ring(&mut p, &pal);
+    let suite_pal = suite::palette(t.kind);
+    app.a11y.draw_focus_ring(&mut p, &suite_pal);
     if app.status != app.last_announced {
         let at_ms = now_unix().saturating_mul(1000);
         app.a11y.announce(
@@ -2153,6 +2316,98 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             at_ms,
         );
         app.last_announced = app.status.clone();
+    }
+}
+
+fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pill_r = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        44.0,
+    );
+    p.rounded_rect(pill_r, 22.0, pal.card);
+    p.border(pill_r, 22.0, 1.0, pal.line);
+    p.circle(l.accent_btn.center(), 10.0, accent_fill);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
+    for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
+        let r = l.theme_btns[i];
+        let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        if active {
+            p.rounded_rect(r, r.height() / 2.0, accent_fill);
+        } else if r.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+        }
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if active { pal.on_accent } else { pal.ink },
+        );
+    }
+    let r = l.refresh_btn;
+    if r.contains(app.hover) && app.dialog.is_none() {
+        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+    }
+    text.draw_center(
+        p,
+        tr(app.locale, "refresh"),
+        r.center().x,
+        r.center().y + 5.0,
+        13.0,
+        pal.ink,
+    );
+}
+
+/// Empty/error/loading overlay card (render/demo forced;
+/// error Refresh is the real refresh click target).
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let (accent_fill, _) = app.accent.tokens(&pal);
+    let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
+    panel(app, p, card, 18.0);
+    icon_shield(p, card.center().x, card.y() + 58.0, 26.0, accent_fill);
+    let (title, body) = match app.ui_state {
+        UiState::Empty => (
+            "Nothing to show yet",
+            "No verified checks are available for this page yet. Refresh re-runs the read-only probes.",
+        ),
+        UiState::Error => (
+            "Probes could not be read",
+            "Saved state was left untouched. Refresh retries the read-only probes; nothing is guessed.",
+        ),
+        UiState::Loading => (
+            "Checking this system…",
+            "Read-only probes are running. Nothing on this system is being changed.",
+        ),
+        UiState::Normal => return,
+    };
+    text.draw_center(p, title, card.center().x, card.y() + 112.0, 19.0, pal.ink);
+    for (i, line) in text.wrap(body, 13.0, 500.0, 2).iter().enumerate() {
+        text.draw_center(
+            p,
+            line,
+            card.center().x,
+            card.y() + 140.0 + i as f32 * 19.0,
+            13.0,
+            pal.muted,
+        );
+    }
+    if app.ui_state == UiState::Loading {
+        for i in 0..3 {
+            p.circle(
+                Point::new(
+                    card.center().x - 24.0 + i as f32 * 24.0,
+                    card.bottom() - 34.0,
+                ),
+                5.0,
+                if i == 1 { accent_fill } else { pal.line },
+            );
+        }
     }
 }
 
@@ -2184,13 +2439,13 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let top = Rect::new(c.x(), 84.0, c.width(), 150.0);
     panel(app, p, top, t.radius_lg);
     let ring_color = if score.at_risk > 0 {
-        RED
+        sem(t.kind).2
     } else if score.attention > 0 {
-        AMBER
+        sem(t.kind).1
     } else if score.unverified > 0 || score.missing_categories > 0 || score.total == 0 {
-        GREY
+        sem(t.kind).3
     } else {
-        GREEN
+        sem(t.kind).0
     };
     score_ring(
         p,
@@ -2253,7 +2508,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Top recommendations on the right of the score panel.
     let rx = top.right() - 300.0;
     text.draw(p, "DO FIRST", rx, top.y() + 34.0, 11.5, t.text_faint);
-    let recs = app.report.recommendations();
+    let recs = app.recommendations_cached();
     if recs.is_empty() {
         text.draw(
             p,
@@ -2267,11 +2522,11 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, rec) in recs.iter().take(3).enumerate() {
         let y = top.y() + 58.0 + i as f32 * 30.0;
         let col = if rec.priority == 0 {
-            RED
+            sem(t.kind).2
         } else if rec.priority == 1 {
-            AMBER
+            sem(t.kind).1
         } else {
-            GREY
+            sem(t.kind).3
         };
         p.circle(Point::new(rx + 5.0, y - 4.0), 4.0, col);
         text.draw(
@@ -2296,7 +2551,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // full list always fits above the footer (14 checks on Linux).
     let list_y = top.bottom() + 16.0;
     let available = (l.footer.y() - 12.0 - list_y - 8.0).max(120.0);
-    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 64.0);
+    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 88.0);
     let compact = row_h < 52.0;
     let list = Rect::new(
         c.x(),
@@ -2319,14 +2574,14 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(
             Point::new(list.x() + 40.0, cy),
             if compact { 15.0 } else { 21.0 },
-            status_color(check.status).with_alpha(30),
+            status_color(t.kind, check.status).with_alpha(30),
         );
         icon_category(
             p,
             check.category,
             list.x() + 40.0,
             cy,
-            status_color(check.status),
+            status_color(t.kind, check.status),
         );
         let tx = list.x() + 76.0;
         let (title_size, detail_size, title_dy, detail_dy) = if row_h < 38.0 {
@@ -2357,14 +2612,14 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             detail_size,
             t.text_muted,
         );
-        icon_status(p, list.right() - 168.0, cy, check.status);
+        icon_status(t.kind, p, list.right() - 168.0, cy, check.status);
         pill(
             text,
             p,
             status_label(app.locale, check.status),
             list.right() - 18.0,
             cy,
-            status_color(check.status),
+            status_color(t.kind, check.status),
         );
     }
 }
@@ -2398,9 +2653,9 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         engine_card.x() + 44.0,
         engine_card.center().y,
         if app.engine.is_available() {
-            GREEN
+            sem(t.kind).0
         } else {
-            AMBER
+            sem(t.kind).1
         },
     );
     text.draw(
@@ -2524,7 +2779,11 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &format!("{} held", app.held_count),
         q.right() - 20.0,
         q.y() + 28.0,
-        if app.held_count == 0 { GREY } else { AMBER },
+        if app.held_count == 0 {
+            sem(t.kind).3
+        } else {
+            sem(t.kind).1
+        },
     );
     if app.quarantine.entries.is_empty() {
         text.draw(
@@ -2572,7 +2831,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         for (i, e) in app.quarantine.entries.iter().take(4).enumerate() {
             let y = q.y() + 68.0 + i as f32 * 30.0;
-            icon_status(p, q.x() + 32.0, y - 5.0, Status::Attention);
+            icon_status(t.kind, p, q.x() + 32.0, y - 5.0, Status::Attention);
             text.draw(
                 p,
                 &text.fit(
@@ -2619,7 +2878,7 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 "Locked promise",
                 r.x() + 20.0 + text.width(tog.label, 15.0) + 150.0,
                 r.y() + 22.0,
-                BLUE,
+                sem(t.kind).4,
             );
         } else if tog.source == ToggleSource::SystemModel {
             pill(
@@ -2628,7 +2887,7 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 "System model only",
                 r.x() + 20.0 + text.width(tog.label, 15.0) + 168.0,
                 r.y() + 22.0,
-                GREY,
+                sem(t.kind).3,
             );
         }
         text.draw(
@@ -2645,9 +2904,13 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.center().y,
             tog.enabled,
             tog.locked,
-            if t.is_glass() { BRAND } else { t.accent },
             if t.is_glass() {
-                Color::rgb(0x2c, 0x44, 0x63)
+                app.accent.tokens(&app_palette(t.kind)).0
+            } else {
+                t.accent
+            },
+            if t.is_glass() {
+                app_palette(t.kind).sidebar
             } else {
                 t.control_hover
             },
@@ -2670,9 +2933,9 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         head.x() + 42.0,
         head.center().y,
         if app.agent_api_enabled() {
-            AMBER
+            sem(t.kind).1
         } else {
-            GREEN
+            sem(t.kind).0
         },
     );
     text.draw(
@@ -2734,9 +2997,13 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.center().y,
             app.policy.is_granted_at(scope, now),
             !scope.delegable() || expired,
-            if t.is_glass() { BRAND } else { t.accent },
             if t.is_glass() {
-                Color::rgb(0x2c, 0x44, 0x63)
+                app.accent.tokens(&app_palette(t.kind)).0
+            } else {
+                t.accent
+            },
+            if t.is_glass() {
+                app_palette(t.kind).sidebar
             } else {
                 t.control_hover
             },
@@ -2754,7 +3021,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         if valid { "Chain valid" } else { "Chain broken" },
         audit.right() - 14.0,
         audit.y() + 24.0,
-        if valid { GREEN } else { RED },
+        if valid { sem(t.kind).0 } else { sem(t.kind).2 },
     );
     text.draw(
         p,
@@ -2786,9 +3053,9 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
         }
         let col = match e.decision.as_str() {
-            "allow" => GREEN,
-            "confirm" => AMBER,
-            _ => RED,
+            "allow" => sem(t.kind).0,
+            "confirm" => sem(t.kind).1,
+            _ => sem(t.kind).2,
         };
         p.circle(Point::new(audit.x() + 22.0, y - 4.0), 4.5, col);
         text.draw(
@@ -3081,7 +3348,11 @@ fn vault_layout(l: &Layout) -> VaultLayout {
 fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let vl = vault_layout(l);
-    let accent = if t.is_glass() { BRAND } else { t.accent };
+    let accent = if t.is_glass() {
+        app.accent.tokens(&app_palette(t.kind)).0
+    } else {
+        t.accent
+    };
 
     // ---- password vault card ----
     let card = vl.vault_card;
@@ -3107,14 +3378,14 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // read, and Create must not be offered over it.
     let vault_unavailable = app.state_load_failed || app.state_dir.is_none();
     let (pill_label, pill_color) = if vault_open {
-        ("Unlocked", GREEN)
+        ("Unlocked", sem(t.kind).0)
     } else if vault_unavailable {
-        ("State unavailable", RED)
+        ("State unavailable", sem(t.kind).2)
     } else {
         match &app.vault_header {
-            Some(Ok(_)) => ("Locked", AMBER),
-            Some(Err(_)) => ("Unreadable file", RED),
-            None => ("No vault yet", GREY),
+            Some(Ok(_)) => ("Locked", sem(t.kind).1),
+            Some(Err(_)) => ("Unreadable file", sem(t.kind).2),
+            None => ("No vault yet", sem(t.kind).3),
         }
     };
     pill(
@@ -3223,7 +3494,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "TOTP · RFC 6238",
         card.right() - 24.0,
         card.y() + 32.0,
-        BLUE,
+        sem(t.kind).4,
     );
     // The RFC 6238 Appendix B SHA-256 test secret, computed live.
     // It is a published test vector, not anyone's account.
@@ -3310,7 +3581,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Not available yet",
         card.right() - 24.0,
         card.y() + 32.0,
-        GREY,
+        sem(t.kind).3,
     );
     for (i, line) in text
         .wrap(
@@ -3359,7 +3630,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         card.right() - 24.0,
         card.y() + 32.0,
-        GREEN,
+        sem(t.kind).0,
     );
     let field = Rect::new(card.x() + 24.0, card.y() + 52.0, card.width() - 48.0, 48.0);
     p.rounded_rect(field, 10.0, t.control);
@@ -3417,7 +3688,11 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         return;
     };
     let t = &app.theme;
-    let accent = if t.is_glass() { BRAND } else { t.accent };
+    let accent = if t.is_glass() {
+        app.accent.tokens(&app_palette(t.kind)).0
+    } else {
+        t.accent
+    };
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let d = totp_dialog_rect(form.mode(), w, h);
     p.shadow(
@@ -3429,7 +3704,13 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(d, 16.0, t.dialog_surface());
     p.border(d, 16.0, 1.0, t.border);
-    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_shield(
+        p,
+        d.x() + 44.0,
+        d.y() + 44.0,
+        17.0,
+        app.accent.tokens(&app_palette(t.kind)).0,
+    );
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let title = tr(
         app.locale,
@@ -3499,7 +3780,11 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     if let Some(message) = form.message() {
-        let color = if message.is_success() { GREEN } else { RED };
+        let color = if message.is_success() {
+            sem(t.kind).0
+        } else {
+            sem(t.kind).2
+        };
         for (i, line) in text
             .wrap(&totp_message_text(message), 12.5, d.width() - 56.0, 2)
             .iter()
@@ -3539,7 +3824,11 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         return;
     };
     let t = &app.theme;
-    let accent = if t.is_glass() { BRAND } else { t.accent };
+    let accent = if t.is_glass() {
+        app.accent.tokens(&app_palette(t.kind)).0
+    } else {
+        t.accent
+    };
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let d = vault_dialog_rect(form, w, h);
     p.shadow(
@@ -3551,7 +3840,13 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(d, 16.0, t.dialog_surface());
     p.border(d, 16.0, 1.0, t.border);
-    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_shield(
+        p,
+        d.x() + 44.0,
+        d.y() + 44.0,
+        17.0,
+        app.accent.tokens(&app_palette(t.kind)).0,
+    );
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let unlocked = form.is_unlocked();
     let title = if unlocked {
@@ -3784,7 +4079,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         // Explicit confirmation, naming only the entry id.
         let bar = vault_delete_bar_rect(d);
         p.rounded_rect(bar, 10.0, t.control);
-        p.border(bar, 10.0, 1.0, RED);
+        p.border(bar, 10.0, 1.0, sem(t.kind).2);
         text.draw(
             p,
             &text.fit(
@@ -3817,7 +4112,11 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             true,
         );
     } else if let Some(message) = form.message() {
-        let color = if message.is_success() { GREEN } else { RED };
+        let color = if message.is_success() {
+            sem(t.kind).0
+        } else {
+            sem(t.kind).2
+        };
         for (i, line) in text
             .wrap(&vault_message_text(message), 12.5, d.width() - 56.0, 2)
             .iter()
@@ -3920,7 +4219,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Some(Dialog::Vault(_)) => return, // drawn by draw_vault_dialog
         None => return,
     };
-    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_shield(
+        p,
+        d.x() + 44.0,
+        d.y() + 44.0,
+        17.0,
+        app.accent.tokens(&app_palette(t.kind)).0,
+    );
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     text.draw(
         p,
@@ -4065,16 +4370,18 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     let l = layout(w, h);
+    if l.accent_btn.contains(pt) {
+        app.accent = app.accent.next();
+        app.theme = security_theme(app.theme.kind, app.accent);
+        app.status = format!("accent: {}", app.accent.name());
+        return;
+    }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .into_iter()
         .enumerate()
     {
         if l.theme_btns[i].contains(pt) {
-            app.theme = match kind {
-                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
-                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
-                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
-            };
+            app.theme = security_theme(kind, app.accent);
             return;
         }
     }
@@ -4190,11 +4497,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 }
 
 fn theme_from(choice: ThemeChoice) -> Theme {
-    match choice {
-        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
-        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
-        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
-    }
+    security_theme(
+        match choice {
+            ThemeChoice::Light => ThemeKind::Light,
+            ThemeChoice::Dark => ThemeKind::Dark,
+            ThemeChoice::Glass => ThemeKind::Glass,
+        },
+        AccentChoice::Coral,
+    )
 }
 
 /// Single-line, control/bidi-stripped text for terminal
@@ -4307,11 +4617,30 @@ fn print_json() -> i32 {
     }
 }
 
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once('x')?;
+    let w: u32 = a.parse().ok()?;
+    let h: u32 = b.parse().ok()?;
+    if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 fn render_png(app: &mut App, text: &Text, path: &str) {
     // Render never scans, hashes, audits, or persists: it
     // draws the probe state App::new_inner(render) collected.
-    let _ = app;
-    let (w, h) = (1180u32, 800u32);
+    let (w, h) = match std::env::var_os("CRABBY_SEC_RENDER_SIZE") {
+        None => (1180u32, 800u32),
+        Some(v) => match v.to_str().and_then(parse_render_size) {
+            Some(sz) => sz,
+            None => {
+                eprintln!("crabby-security: CRABBY_SEC_RENDER_SIZE must be WxH within 1000x720..3840x2160");
+                std::process::exit(2);
+            }
+        },
+    };
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -4691,6 +5020,41 @@ fn main() {
     if let Some(page) = &args.page {
         app.set_page(Page::from_id(page));
     }
+    if let Some(v) = std::env::var_os("CRABBY_SEC_ACCENT") {
+        match v.to_str().and_then(AccentChoice::from_name) {
+            Some(a) => {
+                app.accent = a;
+                app.theme = security_theme(app.theme.kind, a);
+            }
+            None => {
+                eprintln!("crabby-security: CRABBY_SEC_ACCENT must be coral|teal|navy");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(v) = std::env::var_os("CRABBY_SEC_STATE") {
+        if render_path.is_none() {
+            eprintln!("crabby-security: CRABBY_SEC_STATE is render/demo only");
+            std::process::exit(2);
+        }
+        match v.to_str().and_then(UiState::from_name) {
+            Some(st) => app.ui_state = st,
+            None => {
+                eprintln!("crabby-security: CRABBY_SEC_STATE must be empty|error|loading");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(v) = std::env::var_os("CRABBY_SEC_DIALOG") {
+        if render_path.is_none() || v.to_str() != Some("info") {
+            eprintln!("crabby-security: CRABBY_SEC_DIALOG=info is render-only");
+            std::process::exit(2);
+        }
+        app.open_dialog(Dialog::Info {
+            title: "What this tool does".into(),
+            body: "Crabby Security Center reports protection status from read-only probes and labels anything it cannot verify instead of guessing. It is not an antivirus.".into(),
+        });
+    }
     let text = Text::load();
 
     if let Some(path) = render_path {
@@ -4711,9 +5075,22 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // Shared frame pacing + damage: hover moves repaint/present
+    // only the damaged region into a retained framebuffer;
+    // everything else is a full frame.
+    let mut pacer = suite::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut retained: Option<Framebuffer> = None;
+    let mut last_tick = Instant::now();
     loop {
-        let mut dirty = true;
-        let event = window.next_event(Duration::from_millis(250));
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
+        let mut dirty = false;
+        let mut full = false;
+        let event = window.next_event(wait);
         // Expiries run before dispatch, and the event that
         // arrives on the deadline wake is swallowed: the first
         // key/click after idle auto-lock must not be routed
@@ -4723,6 +5100,11 @@ fn main() {
         let password_ticked = app.password_tick();
         if vault_ticked || password_ticked {
             dirty = true;
+            full = true;
+        }
+        if event.is_some() {
+            dirty = true;
+            full = true;
         }
         match event {
             Some(Event::Key { pressed: true, .. }) if vault_ticked => {}
@@ -4732,8 +5114,23 @@ fn main() {
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                retained = None;
             }
-            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
+                app.hover = Point::new(x as f32, y as f32);
+                if app.dialog.is_none() {
+                    full = false;
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 260.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            520,
+                            96,
+                        ));
+                    }
+                }
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -5010,12 +5407,53 @@ fn main() {
             }
             _ => dirty = false,
         }
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            last_tick = Instant::now();
+            dirty = true;
+            full = true;
+        }
         if dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) {
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let scale = if scale.is_finite() {
+                scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).clamp(1, 8192),
+                ((h as f32 * scale) as u32).clamp(1, 8192),
+            );
+            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw.max(1), ph.max(1)));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw.max(1), ph.max(1));
+                full = true;
+            }
+            if full || damage.is_empty() {
+                draw(&mut app, &text, fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(&mut app, &text, fb, w as f32, h as f32, scale, Some(clip));
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
         }
     }
 }
@@ -5178,5 +5616,53 @@ mod security7_tests {
     fn stdout_broken_pipe_tolerated() {
         stdout_write(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
         stdout_write(Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod security_ui_tests {
+    use super::*;
+    #[test]
+    fn accent_and_state_names_strict() {
+        assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));
+        assert_eq!(AccentChoice::from_name("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::from_name("amber"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next(),
+            AccentChoice::Coral
+        );
+        assert_eq!(UiState::from_name("loading"), Some(UiState::Loading));
+        assert_eq!(UiState::from_name("normal"), None);
+    }
+    #[test]
+    fn shared_palette_drives_theme() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let pal = app_palette(kind);
+            let t = security_theme(kind, AccentChoice::Coral);
+            assert_eq!(t.text, pal.ink);
+            assert_eq!(t.content, pal.card);
+            assert_eq!(t.border, pal.line);
+            assert_eq!(t.accent, pal.accent_ink);
+            let teal = security_theme(kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, pal.teal);
+        }
+    }
+    #[test]
+    fn layout_fits_laptop_and_caps_desktop() {
+        let lap = layout(1366.0, 768.0);
+        assert!(lap.content.right() <= 1366.0 - 24.0 + 0.5);
+        assert!(lap.accent_btn.x() > lap.content.x());
+        let desk = layout(2560.0, 1440.0);
+        assert_eq!(desk.content.width(), 1720.0);
+        assert!(desk.content.x() > 272.0);
+        assert!(desk.refresh_btn.right() <= desk.content.right() + 0.5);
+    }
+    #[test]
+    fn render_size_bounds() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("800x600"), None);
+        assert_eq!(parse_render_size("2560"), None);
+        assert_eq!(parse_render_size("9999x1440"), None);
     }
 }
