@@ -385,6 +385,45 @@ fn validate_link_path(link_path: &Path) -> LinkResult<()> {
             link_path.display()
         )));
     }
+    // Windows-normalized spellings name a different file
+    // there than the literal name here: Win32 strips
+    // trailing dots/spaces per component (`.. ` is the
+    // parent, `report.txt ` is `report.txt`), `:` opens
+    // an alternate data stream, and reserved device
+    // stems (`CON`, `CON.lnk`) are devices, not files.
+    // Refuse on every platform, mirroring archive
+    // extraction's component validation, so a plan made
+    // on Unix cannot aim a link elsewhere on Windows.
+    if let Some(name) = name.to_str() {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([' ', '.'])
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+                | "COM6" | "COM7" | "COM8" | "COM9"
+                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5"
+                | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+                | "COM\u{00b9}" | "COM\u{00b2}" | "COM\u{00b3}"
+                | "LPT\u{00b9}" | "LPT\u{00b2}" | "LPT\u{00b3}"
+        );
+        if name.ends_with('.')
+            || name.ends_with(' ')
+            || name
+                .chars()
+                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+            || reserved
+        {
+            return Err(LinkError::Refused(format!(
+                "invalid link name: {}",
+                link_path.display()
+            )));
+        }
+    }
     if let Some(parent) = link_path.parent() {
         if !parent.as_os_str().is_empty() {
             match fs::metadata(parent) {
@@ -2615,6 +2654,55 @@ mod tests {
         ] {
             assert!(parse_url_shortcut(text).is_err(), "accepted: {text:?}");
         }
+    }
+
+    #[test]
+    fn chief1911_link_name_rejects_windows_normalized_escape() {
+        // Win32 strips trailing dots/spaces per component, so
+        // `.. ` / `.. .` name the parent directory there, `...`
+        // and `. ` name the current one, `report.txt ` is
+        // `report.txt`, `CON` is a device, and `name:ads` is an
+        // alternate data stream — none of them is the literal
+        // new link the caller asked for. Sibling validators
+        // (rename, checksum manifest, split/join) already refuse
+        // these spellings; link creation must too, on every
+        // platform, so a plan made on Unix cannot aim a link
+        // somewhere else when executed on Windows.
+        let dir = TempDir::new("win-norm");
+        let target = dir.write("target.txt", b"t");
+        for bad in [".. ", ".. .", "...", ". ", "report.txt ", "CON", "name:ads"] {
+            let link = dir.path().join(bad);
+            assert!(
+                matches!(
+                    create_link(&target, &link, &opts(LinkKind::SymlinkFile)),
+                    Err(LinkError::Refused(_))
+                ),
+                "link name {bad:?} must be refused"
+            );
+            assert!(
+                fs::symlink_metadata(&link).is_err(),
+                "nothing may be created for {bad:?}"
+            );
+        }
+        // Shortcut files go through the same validation.
+        let shortcut = ShortcutFile {
+            target: target.to_string_lossy().into_owned(),
+            ..ShortcutFile::default()
+        };
+        assert!(matches!(
+            write_shortcut_file(
+                &dir.path().join("CON.lnk"),
+                &shortcut,
+                None,
+                false,
+                LinkConflict::Fail
+            ),
+            Err(LinkError::Refused(_))
+        ));
+        // Control: an ordinary name still creates a working link.
+        let good = dir.path().join("good link.txt");
+        create_link(&target, &good, &opts(LinkKind::SymlinkFile)).unwrap();
+        assert_eq!(fs::read(&good).unwrap(), b"t");
     }
 
     #[test]
