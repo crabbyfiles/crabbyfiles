@@ -200,7 +200,16 @@ class MainActivity : Activity() {
                 if (parsed.protocol == "http" || isPrivateHost(parsed.host)) {
                     confirmOpen(url, pushHistory)
                 } else {
-                    navigate(url, pushHistory, allowPrivate = false)
+                    // Hostname may resolve private: confirm like a
+                    // literal-private link instead of hard-blocking.
+                    thread(name = "crabby-intent-dns") {
+                        val priv = resolvesPrivate(parsed.host)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (priv) confirmOpen(url, pushHistory)
+                            else navigate(url, pushHistory, allowPrivate = false)
+                        }
+                    }
                 }
                 return true
             }
@@ -220,6 +229,15 @@ class MainActivity : Activity() {
                         (parsed.protocol == "http" || isPrivateHost(parsed.host))
                     ) {
                         confirmOpen(target, pushHistory)
+                    } else if (parsed != null) {
+                        thread(name = "crabby-intent-dns") {
+                            val priv = resolvesPrivate(parsed.host)
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                if (priv) confirmOpen(target, pushHistory)
+                                else navigate(target, pushHistory, allowPrivate = false)
+                            }
+                        }
                     } else {
                         navigate(target, pushHistory, allowPrivate = false)
                     }
@@ -284,13 +302,42 @@ class MainActivity : Activity() {
         setTextIsSelectable(true)
     }
 
-    private fun linkRow(text: String, url: String): TextView = TextView(this).apply {
+    private fun linkRow(
+        text: String,
+        url: String,
+        confirmRisky: Boolean = false
+    ): TextView = TextView(this).apply {
         this.text = text
         textSize = 16f
         setTextColor(accent)
         setPadding(0, dp(10), 0, dp(10))
         isClickable = true
-        setOnClickListener { navigate(url, pushHistory = true) }
+        setOnClickListener {
+            // Reader links show text only, not the destination:
+            // confirm before following one to a private/http target.
+            val parsed = try { URL(url) } catch (_: Exception) { null }
+            if (confirmRisky && parsed != null &&
+                (parsed.protocol == "http" || isPrivateHost(parsed.host))
+            ) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Open this link?")
+                    .setMessage(
+                        "This link points at a " +
+                            if (isPrivateHost(parsed.host)) {
+                                "private/local network address"
+                            } else {
+                                "unencrypted http address"
+                            } + ":\n\n$url"
+                    )
+                    .setPositiveButton("Open") { _, _ ->
+                        navigate(url, pushHistory = true)
+                    }
+                    .setNegativeButton("Cancel") { _, _ -> }
+                    .show()
+            } else {
+                navigate(url, pushHistory = true)
+            }
+        }
     }
 
     private fun showHome() {
@@ -348,7 +395,7 @@ class MainActivity : Activity() {
         }
         if (links.isNotEmpty()) {
             content.addView(heading("Links", 20f))
-            links.forEach { (text, url) -> content.addView(linkRow(text, url)) }
+            links.forEach { (text, url) -> content.addView(linkRow(text, url, confirmRisky = true)) }
         }
         scroll.scrollTo(0, 0)
     }
@@ -510,10 +557,33 @@ class MainActivity : Activity() {
                 addr.startsWith("fea") || addr.startsWith("feb") ||
                 addr.startsWith("fc") || addr.startsWith("fd") ||
                 addr.startsWith("ff") ||
-                addr.startsWith("::ffff:127.") || addr.startsWith("::ffff:10.") ||
-                addr.startsWith("::ffff:192.168.") || addr.startsWith("::ffff:172.")
+                isPrivateMappedIpv4(addr)
         }
         return false
+    }
+
+    /** IPv4-mapped IPv6 (::ffff:a.b.c.d or ::ffff:7f00:1). */
+    private fun isPrivateMappedIpv4(addr: String): Boolean {
+        if (!addr.startsWith("::ffff:")) return false
+        val rest = addr.removePrefix("::ffff:")
+        val octets: List<Int> = if (rest.contains('.')) {
+            rest.split(".").map { it.toIntOrNull() ?: return false }
+        } else {
+            val groups = rest.split(":")
+            if (groups.size != 2) return false
+            val hi = groups[0].toIntOrNull(16) ?: return false
+            val lo = groups[1].toIntOrNull(16) ?: return false
+            listOf(hi shr 8, hi and 0xff, lo shr 8, lo and 0xff)
+        }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return false
+        val o = octets
+        return o[0] == 0 || o[0] == 10 || o[0] == 127 ||
+            (o[0] == 172 && o[1] in 16..31) ||
+            (o[0] == 192 && o[1] == 168) ||
+            (o[0] == 169 && o[1] == 254) ||
+            (o[0] == 100 && o[1] in 64..127) ||
+            (o[0] == 192 && o[1] == 0) ||
+            o[0] >= 224
     }
 
     private fun resolvesPrivate(host: String): Boolean = try {
@@ -599,7 +669,16 @@ class MainActivity : Activity() {
                                 "Type the http address yourself to accept cleartext."
                         )
                     }
-                    if (!isPrivateHost(parsed.host) && isPrivateHost(next.host)) {
+                    // Public -> private redirect blocked regardless of
+                    // allowPrivate, hostname form included: a typed/
+                    // confirmed public page must not 302 into the LAN
+                    // via a name resolving private. A private start
+                    // (typed/confirmed LAN) may redirect within LAN.
+                    val currentPrivate = isPrivateHost(parsed.host) ||
+                        resolvesPrivate(parsed.host)
+                    if (!currentPrivate &&
+                        (isPrivateHost(next.host) || resolvesPrivate(next.host))
+                    ) {
                         return FetchResult.Err(
                             "Blocked redirect from a public page to a " +
                                 "private/local address (${next.host})."
@@ -622,6 +701,10 @@ class MainActivity : Activity() {
                         if (remainingMs() <= 0) {
                             return FetchResult.Err("Timed out loading page.")
                         }
+                        // Re-clamp per read so a drip-feed cannot block
+                        // one final read past the total deadline.
+                        conn.readTimeout = minOf(PER_READ_TIMEOUT_MS, remainingMs())
+                            .toInt().coerceAtLeast(1)
                         val n = input.read(buf, total, buf.size - total)
                         if (n < 0) break
                         total += n
