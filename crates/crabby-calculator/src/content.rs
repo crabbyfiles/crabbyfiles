@@ -1014,7 +1014,12 @@ pub(crate) fn draw_graph_tab(
     );
     end_surface_card(p, field, ctx);
     // Selected-slot colour ring over the field card edge.
-    p.border(field, ctx.design.radius_card, 1.6, sel_color.with_alpha(170));
+    p.border(
+        field,
+        ctx.design.radius_card,
+        1.6,
+        sel_color.with_alpha(170),
+    );
     for (i, (label, id)) in [
         ("-", "graph-zoom-out"),
         ("+", "graph-zoom-in"),
@@ -1100,11 +1105,7 @@ pub(crate) fn draw_graph_tab(
         let f = app.graph.functions[i].clone();
         let color = graph_color(pal, i);
         let selected = i == sel;
-        let fill = if selected {
-            pal.card_sel
-        } else {
-            pal.paper
-        };
+        let fill = if selected { pal.card_sel } else { pal.paper };
         p.rounded_rect(r, ctx.design.radius_control, fill);
         p.border(
             r,
@@ -1403,7 +1404,12 @@ pub(crate) fn draw_graph_tab(
         60.0,
     );
     p.rounded_rect(panel, ctx.design.radius_control, pal.paper.with_alpha(215));
-    p.border(panel, ctx.design.radius_control, 1.0, pal.border.with_alpha(160));
+    p.border(
+        panel,
+        ctx.design.radius_control,
+        1.0,
+        pal.border.with_alpha(160),
+    );
     for (row, line) in lines.iter().enumerate() {
         if line.trim().ends_with(':') {
             continue;
@@ -1456,7 +1462,15 @@ pub(crate) fn draw_date_stats_tab(
             bx += 44.0;
             for (sign, delta) in [("-", -1i64), ("+", 1i64)] {
                 let r = Rect::new(bx, cy, 34.0, 30.0);
-                crate::chrome::small_button(text, p, r, sign, Btn::Normal, pal, r.contains(app.hover));
+                crate::chrome::small_button(
+                    text,
+                    p,
+                    r,
+                    sign,
+                    Btn::Normal,
+                    pal,
+                    r.contains(app.hover),
+                );
                 app.hits.push_semantic(
                     r,
                     format!("date-step:{which}:{part}:{delta}"),

@@ -244,7 +244,11 @@ pub(crate) fn draw_title_bar(app: &mut App, text: &Text, p: &mut Painter, ctx: &
     let (band, ink, muted) = if ctx.high_contrast {
         (pal.chrome, pal.on_chrome, pal.on_chrome_muted)
     } else {
-        (design.surface_chrome, design.chrome_ink, design.chrome_muted)
+        (
+            design.surface_chrome,
+            design.chrome_ink,
+            design.chrome_muted,
+        )
     };
     if design.is_glass() && band.a < 255 && !ctx.high_contrast {
         p.glass_panel(Rect::new(0.0, 0.0, w, th), 0.0, band, 7.0);
@@ -355,13 +359,7 @@ pub(crate) fn draw_title_bar(app: &mut App, text: &Text, p: &mut Painter, ctx: &
 /// Navy status band (translucent in Glass), teal status
 /// dot, message left, hint right (right capped at 45% so
 /// the two never overlap). Same band as Paint.
-pub(crate) fn draw_status_bar(
-    app: &App,
-    text: &Text,
-    p: &mut Painter,
-    ctx: &DrawCtx,
-    right: &str,
-) {
+pub(crate) fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, ctx: &DrawCtx, right: &str) {
     let design = &ctx.design;
     let pal = &ctx.pal;
     let (w, h) = (ctx.w, ctx.h);
@@ -369,7 +367,11 @@ pub(crate) fn draw_status_bar(
     let (band, ink, muted) = if ctx.high_contrast {
         (pal.chrome, pal.on_chrome, pal.on_chrome_muted)
     } else {
-        (design.surface_chrome, design.chrome_ink, design.chrome_muted)
+        (
+            design.surface_chrome,
+            design.chrome_ink,
+            design.chrome_muted,
+        )
     };
     if design.is_glass() && band.a < 255 && !ctx.high_contrast {
         p.glass_panel(Rect::new(0.0, h - sh, w, sh), 0.0, band, 7.0);
@@ -390,5 +392,13 @@ pub(crate) fn draw_status_bar(
     );
     let baseline = h - sh / 2.0 + text.scaled(12.0) * 0.36;
     text.draw(p, &left_fit, suite::space::lg() + 14.0, baseline, 12.0, ink);
-    text.draw_right(p, &right_fit, w - suite::space::lg(), baseline, 12.0, muted, false);
+    text.draw_right(
+        p,
+        &right_fit,
+        w - suite::space::lg(),
+        baseline,
+        12.0,
+        muted,
+        false,
+    );
 }

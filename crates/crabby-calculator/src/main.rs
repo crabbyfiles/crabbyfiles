@@ -2672,7 +2672,7 @@ mod gui_wiring_tests {
         let mut full = DamageSet::new();
         full.add_rect(DamageRect::new(0, 0, 100, 100));
         assert_eq!(partial_present_region(&full, 100, 100), None);
-        // Identical frames damage nothing; a hover move
+        // Identical frames damage nothing; a status change
         // damages only a partial region.
         let text = Text::load();
         let mut app = App::new(ThemeKind::Light, true);
@@ -2681,7 +2681,7 @@ mod gui_wiring_tests {
         draw(&mut app, &text, &mut a, 1280.0, 820.0, 1.0);
         draw(&mut app, &text, &mut b, 1280.0, 820.0, 1.0);
         assert!(b.compute_damage(&a).is_empty());
-        app.hover = Point::new(200.0, 200.0);
+        app.status = "damage probe".into();
         draw(&mut app, &text, &mut b, 1280.0, 820.0, 1.0);
         let dmg = b.compute_damage(&a);
         assert!(!dmg.is_empty());
