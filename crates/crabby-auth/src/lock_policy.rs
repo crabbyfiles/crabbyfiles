@@ -53,7 +53,7 @@ impl PreviewMode {
         match self {
             PreviewMode::HideAll => NotificationPrivacy::HideAll,
             // Sender-only still hides title/body on the card.
-            PreviewMode::ShowSenderOnly => NotificationPrivacy::HideBody,
+            PreviewMode::ShowSenderOnly => NotificationPrivacy::HideAll,
             PreviewMode::ShowAll => NotificationPrivacy::ShowAll,
         }
     }
