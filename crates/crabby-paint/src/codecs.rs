@@ -1831,6 +1831,12 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     return Err("PNG sPLT entries are truncated".into());
                 }
                 let mut previous_freq: Option<u32> = None;
+                // Distinct colours, and a palette that
+                // suggests something (proof35): the same
+                // RGBA twice (at two frequencies) or every
+                // frequency zero is not a suggested palette.
+                let mut colours: Vec<&[u8]> = Vec::new();
+                let mut any_frequency = false;
                 for chunk in entries.chunks_exact(entry) {
                     let freq = u32::from_be_bytes([
                         chunk[entry - 4],
@@ -1842,6 +1848,15 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                         return Err("PNG sPLT frequencies are not decreasing".into());
                     }
                     previous_freq = Some(freq);
+                    any_frequency |= freq > 0;
+                    let colour = &chunk[..entry - 4];
+                    if colours.contains(&colour) {
+                        return Err("PNG sPLT lists a colour twice".into());
+                    }
+                    colours.push(colour);
+                }
+                if !any_frequency {
+                    return Err("PNG sPLT frequencies are all zero".into());
                 }
             }
             b"cICP" if len == 4 => {
