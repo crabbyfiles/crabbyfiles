@@ -28,8 +28,8 @@ use crabby_suite_ui::{
     wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, stroke,
-    HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
+    row_pitch_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -122,7 +122,7 @@ fn accent_ink(app: &App) -> Color {
 }
 /// Density-scaled (was const 42.0 at 100%).
 fn row_h() -> f32 {
-    42.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::SERVICE)
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn header_h() -> f32 {
@@ -1108,7 +1108,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 6];
     for i in 0..6 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * row_pitch::NAV_WIDE, 232.0, 48.0);
     }
     let avail = (w - 264.0 - 48.0).max(320.0);
     let cw = avail.min(content::STANDARD);
@@ -3654,5 +3654,20 @@ mod panel_token_tests {
         assert_eq!(panel_size::DETAIL_W, 368.0);
         assert_eq!(panel_size::STATE_W, 600.0);
         assert_eq!(panel_size::STATE_H, 220.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV_WIDE, 54.0);
+        assert_eq!(row_pitch::SERVICE, 42.0);
     }
 }
