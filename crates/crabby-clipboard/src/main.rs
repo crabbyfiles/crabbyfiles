@@ -37,7 +37,7 @@
 //! preview only. Not yet verified with a real screen reader.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y};
+use crabby_suite_ui::{app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -69,10 +69,9 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330;
 /// (danger/good/warn/focus) come from the a11y palette
 /// (`SuiteA11y::palette`) so high contrast owns them too.
 ///
-/// TODO(shared): when the suite-ui bridge deriving a `Pal`
-/// from `AppPalette` lands, this wrapper should shrink to
-/// that bridge plus the clipboard-only extras; the call
-/// sites already read AppPalette tokens directly.
+/// The shared `app_pal` bridge (suite-ui) supplies the
+/// `Pal` for shared helpers; this wrapper keeps only the
+/// clipboard-only extras on top of `AppPalette`.
 #[derive(Clone, Copy)]
 struct ClipPalette {
     base: AppPalette,
@@ -1751,7 +1750,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // a11y semantics/HC); the suite Pal is still resolved
     // for the shared focus-ring helper.
     let cp = clip_palette(&app.a11y, app.kind);
-    let pal = app.a11y.palette(app.kind);
+    let pal = app_pal(&app.a11y, app.kind);
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
