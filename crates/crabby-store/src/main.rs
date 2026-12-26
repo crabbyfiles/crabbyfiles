@@ -8913,6 +8913,7 @@ impl App {
         let home = self.home.clone();
         let channel = self.channel.clone();
         let last_seen = self.state.last_seen_manifest_epoch;
+        let last_digest = self.state.last_seen_manifest_digest.clone();
         std::thread::spawn(move || {
             let client = crabby_core::net::HttpClient::default();
             let now = std::time::SystemTime::now()
@@ -8922,13 +8923,14 @@ impl App {
             // Same gated path as the CLI: signature, channel,
             // freshness and anti-rollback (cache + persisted
             // clock) all pass before any offer is shown.
-            let result = check_remote_updates_gated(
+            let result = check_remote_updates_gated_with_digest(
                 &client,
                 &config,
                 &installed,
                 &home.join("cache"),
                 &channel,
                 last_seen,
+                last_digest.as_deref(),
                 now,
             )
             .map_err(|e| e.to_string());
@@ -8989,7 +8991,8 @@ impl App {
                     self.catalog =
                         merge_remote_catalog(&self.catalog, &manifest, "Remote store catalog");
                     if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
-                        self.state.note_accepted_manifest(epoch);
+                        self.state
+                            .note_accepted_manifest_digest(epoch, &manifest.digest_hex());
                         self.persist();
                     }
                     self.status = if offers.is_empty() && held.is_empty() {
@@ -15208,13 +15211,14 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let installed = installed_set(args)?;
-            let report = check_remote_updates_gated_report(
+            let report = check_remote_updates_gated_report_with_digest(
                 &client,
                 &config,
                 &installed,
                 &home.join("cache"),
                 &state.channel.clone(),
                 state.last_seen_manifest_epoch,
+                state.last_seen_manifest_digest.as_deref(),
                 now,
             )
             .map_err(|e| e.to_string())?;
@@ -15226,7 +15230,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 state.ensure_device_id();
             }
             if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
-                state.note_accepted_manifest(epoch);
+                state.try_note_accepted_manifest_digest(epoch, &manifest.digest_hex())?;
                 save_state(&home, &state)?;
             }
             println!(

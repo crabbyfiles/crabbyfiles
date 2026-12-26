@@ -219,7 +219,7 @@ pub fn signed_install_blockers(
 ) -> Vec<String> {
     let mut blockers = Vec::new();
     for dep in &entry.depends_on {
-        match installed.iter().find(|(id, _)| id == &dep.app_id) {
+        match installed.iter().find(|(id, _)| id.eq_ignore_ascii_case(&dep.app_id)) {
             None => blockers.push(match &dep.min_version {
                 Some(min) => format!(
                     "{} requires {} v{min} or newer, which is not installed; install it first (or resolve the set together)",
@@ -243,7 +243,10 @@ pub fn signed_install_blockers(
         }
     }
     for conflict in &entry.conflicts_with {
-        if installed.iter().any(|(id, _)| id == conflict) {
+        if installed
+            .iter()
+            .any(|(id, _)| id.eq_ignore_ascii_case(conflict))
+        {
             blockers.push(format!(
                 "{} conflicts with installed {conflict}; uninstall it first (nothing is removed automatically)",
                 entry.app_id

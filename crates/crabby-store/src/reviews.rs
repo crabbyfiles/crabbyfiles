@@ -485,6 +485,12 @@ pub fn load_reviews(home: &Path) -> Result<Option<Reviews>, String> {
 
 pub fn save_reviews(home: &Path, reviews: &Reviews) -> Result<PathBuf, String> {
     let encoded = reviews.encode();
+    if encoded.len() > MAX_REVIEWS_BYTES {
+        return Err(format!(
+            "reviews encode to {} bytes, over the {MAX_REVIEWS_BYTES} load cap; refusing to save a file the loader would reject",
+            encoded.len()
+        ));
+    }
     match Reviews::decode(&encoded) {
         Ok(round_trip) if round_trip == *reviews => {}
         Ok(_) => return Err("reviews do not round-trip; refusing to save".into()),

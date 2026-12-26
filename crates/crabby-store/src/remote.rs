@@ -1676,6 +1676,15 @@ pub fn accept_fetched_manifest(
     if !freshness.acceptable() {
         return invalid(format!("remote manifest refused: {}", freshness.label()));
     }
+    if let Some(cached) = cached {
+        if generated_at_epoch(&fetched.generated_at) == generated_at_epoch(&cached.generated_at)
+            && fetched.digest_hex() != cached.digest_hex()
+        {
+            return invalid(
+                "remote manifest is a different manifest with the same generated_at as the cached manifest; refusing replay variant",
+            );
+        }
+    }
     generated_at_epoch(&fetched.generated_at)
         .ok_or_else(|| RemoteError::Invalid("manifest generated-at unparseable".into()))
 }
@@ -1690,6 +1699,18 @@ pub fn gate_fetched_manifest(
     fetched: &Manifest,
     cached: Option<&Manifest>,
     last_seen_epoch: Option<i64>,
+    channel: &Channel,
+    now_epoch: i64,
+) -> Result<ManifestFreshness> {
+    gate_fetched_manifest_with_digest(fetched, cached, last_seen_epoch, None, channel, now_epoch)
+}
+
+/// [`gate_fetched_manifest`] plus persisted digest binding.
+pub fn gate_fetched_manifest_with_digest(
+    fetched: &Manifest,
+    cached: Option<&Manifest>,
+    last_seen_epoch: Option<i64>,
+    last_seen_digest: Option<&str>,
     channel: &Channel,
     now_epoch: i64,
 ) -> Result<ManifestFreshness> {
@@ -1712,6 +1733,15 @@ pub fn gate_fetched_manifest(
             return invalid(
                 "remote manifest is older than the last manifest accepted on this device (rollback refused)",
             );
+        }
+        if generated == last {
+            if let Some(digest) = last_seen_digest {
+                if fetched.digest_hex() != digest {
+                    return invalid(
+                        "remote manifest is a different manifest with the same generated_at as the accepted manifest; refusing replay variant",
+                    );
+                }
+            }
         }
     }
     Ok(assess_manifest_freshness(
@@ -1777,6 +1807,31 @@ pub fn check_remote_updates_gated(
     Ok((report.manifest, report.offers, report.freshness))
 }
 
+/// [`check_remote_updates_gated`] with digest binding.
+#[allow(clippy::too_many_arguments)]
+pub fn check_remote_updates_gated_with_digest(
+    client: &HttpClient,
+    config: &RemoteConfig,
+    installed: &[(String, Version)],
+    cache_dir: &Path,
+    channel: &Channel,
+    last_seen_epoch: Option<i64>,
+    last_seen_digest: Option<&str>,
+    now_epoch: i64,
+) -> Result<(Manifest, Vec<UpdateOffer>, ManifestFreshness)> {
+    let report = check_remote_updates_gated_report_with_digest(
+        client,
+        config,
+        installed,
+        cache_dir,
+        channel,
+        last_seen_epoch,
+        last_seen_digest,
+        now_epoch,
+    )?;
+    Ok((report.manifest, report.offers, report.freshness))
+}
+
 /// [`check_remote_updates_gated`] with source reporting,
 /// conditional fetch and mirror fallback (Leap-18).
 ///
@@ -1799,6 +1854,30 @@ pub fn check_remote_updates_gated_report(
     last_seen_epoch: Option<i64>,
     now_epoch: i64,
 ) -> Result<GatedCheckReport> {
+    check_remote_updates_gated_report_with_digest(
+        client,
+        config,
+        installed,
+        cache_dir,
+        channel,
+        last_seen_epoch,
+        None,
+        now_epoch,
+    )
+}
+
+/// [`check_remote_updates_gated_report`] with digest binding.
+#[allow(clippy::too_many_arguments)]
+pub fn check_remote_updates_gated_report_with_digest(
+    client: &HttpClient,
+    config: &RemoteConfig,
+    installed: &[(String, Version)],
+    cache_dir: &Path,
+    channel: &Channel,
+    last_seen_epoch: Option<i64>,
+    last_seen_digest: Option<&str>,
+    now_epoch: i64,
+) -> Result<GatedCheckReport> {
     let urls: Vec<&str> = std::iter::once(config.manifest_url.as_str())
         .chain(config.mirror_urls.iter().map(|m| m.as_str()))
         .collect();
@@ -1812,6 +1891,7 @@ pub fn check_remote_updates_gated_report(
             cache_dir,
             channel,
             last_seen_epoch,
+            last_seen_digest,
             now_epoch,
         ) {
             Ok(mut report) => {
@@ -1837,6 +1917,7 @@ fn check_one_url(
     cache_dir: &Path,
     channel: &Channel,
     last_seen_epoch: Option<i64>,
+    last_seen_digest: Option<&str>,
     now_epoch: i64,
 ) -> Result<GatedCheckReport> {
     // An expired or tampered cache must not brick the check: the
@@ -1872,10 +1953,11 @@ fn check_one_url(
                     // Rebuild the signed envelope view from
                     // the verified cache manifest; gates
                     // below still run in full.
-                    let freshness = gate_fetched_manifest(
+                    let freshness = gate_fetched_manifest_with_digest(
                         &cached.manifest,
                         None,
                         effective_last_seen,
+                        last_seen_digest,
                         channel,
                         now_epoch,
                     )?;
@@ -1900,10 +1982,11 @@ fn check_one_url(
             }
         }
     };
-    let freshness = gate_fetched_manifest(
+    let freshness = gate_fetched_manifest_with_digest(
         &signed.manifest,
         cached.as_ref().map(|c| &c.manifest),
         effective_last_seen,
+        last_seen_digest,
         channel,
         now_epoch,
     )?;
