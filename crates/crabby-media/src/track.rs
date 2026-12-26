@@ -72087,4 +72087,259 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "CFA pattern agreement placement");
     }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Entries state (tag, type,
+    // value bytes), sorted within each IFD.
+    fn proof355_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let second_at = 8 + size(main.len() + usize::from(place == 3)) + external_len(main);
+        let mut ifd0 = main.to_vec();
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+            ifd0.sort_by_key(|e| e.0);
+        }
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    fn proof355_gray_profile() -> Vec<u8> {
+        p236_profile(
+            b"mntr",
+            b"GRAY",
+            &p236_joined(&[p236_base(), vec![(b"kTRC", p236_curv0())]]),
+        )
+    }
+
+    fn proof355_cmyk_profile() -> Vec<u8> {
+        p236_profile(
+            b"prtr",
+            b"CMYK",
+            &p236_joined(&[
+                p236_base(),
+                vec![
+                    (b"A2B0", p236_mft2(4, 3)),
+                    (b"B2A0", p236_mft2(3, 4)),
+                    (b"gamt", p236_mft2(4, 1)),
+                ],
+            ]),
+        )
+    }
+
+    fn proof355_photo(value: u16) -> (u16, u16, Vec<u8>) {
+        (0x0106, 3, value.to_le_bytes().to_vec())
+    }
+
+    fn proof355_prof(profile: &[u8]) -> (u16, u16, Vec<u8>) {
+        (0x8773, 7, profile.to_vec())
+    }
+
+    #[test]
+    fn proof355_png_exif_intercolor_profile_photometric() {
+        // InterColorProfile states the image's ICC
+        // profile, whose data colour space states
+        // the colour model of that image's samples,
+        // as PhotometricInterpretation states it in
+        // the same IFD: a grayscale photometric
+        // (0/1) states gray samples, so its profile
+        // states GRAY, and an RGB photometric (2)
+        // states RGB samples, so its profile states
+        // RGB. A palette photometric states indices
+        // into its ColorMap and a YCbCr photometric
+        // states YCbCr samples a profile may state
+        // in RGB (as a JPEG's does), so neither
+        // states the profile's space here; either
+        // tag alone, and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |photo: u16, profile: &[u8]| {
+            proof355_case(0, &[proof355_photo(photo), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(0, &gray), true, "pin: WhiteIsZero GRAY profile"),
+            (pair(1, &gray), true, "pin: BlackIsZero GRAY profile"),
+            (pair(2, &rgb), true, "pin: RGB photometric RGB profile"),
+            (pair(3, &rgb), true, "pin: palette RGB profile"),
+            (pair(3, &gray), true, "pin: palette GRAY profile"),
+            (pair(6, &rgb), true, "pin: YCbCr RGB profile"),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no photometric",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no photometric",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no photometric",
+            ),
+            (
+                proof355_case(0, &[proof355_photo(0)], &[]),
+                true,
+                "pin: grayscale photometric alone",
+            ),
+            (
+                proof355_case(0, &[proof355_photo(2)], &[]),
+                true,
+                "pin: RGB photometric alone",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: profile absent"),
+            (pair(0, &rgb), false, "WhiteIsZero RGB profile"),
+            (pair(1, &rgb), false, "BlackIsZero RGB profile"),
+            (pair(0, &cmyk), false, "WhiteIsZero CMYK profile"),
+            (pair(2, &gray), false, "RGB photometric GRAY profile"),
+            (pair(2, &cmyk), false, "RGB photometric CMYK profile"),
+        ];
+        proof351_run(&cases, "InterColorProfile photometric");
+    }
+
+    #[test]
+    fn proof355_png_exif_intercolor_profile_photometric_placement() {
+        // The profile and the photometric state one
+        // image's colour model in that image's IFD,
+        // so a thumbnail (IFD1) or SubIFD image's
+        // pair answers likewise, while a profile in
+        // one IFD beside a photometric in another
+        // states that other image's model and
+        // states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |place: u8, photo: u16, profile: &[u8]| {
+            proof355_case(place, &[], &[proof355_photo(photo), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[proof355_photo(2), proof355_prof(&rgb)], &[]),
+                true,
+                "pin: IFD0 RGB photometric RGB profile",
+            ),
+            (pair(1, 0, &gray), true, "pin: IFD1 grayscale GRAY profile"),
+            (
+                pair(1, 2, &rgb),
+                true,
+                "pin: IFD1 RGB photometric RGB profile",
+            ),
+            (
+                pair(3, 0, &gray),
+                true,
+                "pin: SubIFD grayscale GRAY profile",
+            ),
+            (
+                pair(3, 2, &rgb),
+                true,
+                "pin: SubIFD RGB photometric RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_photo(0)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 grayscale beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[proof355_photo(0)]),
+                true,
+                "pin: IFD1 grayscale beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[proof355_photo(0)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 grayscale beside SubIFD RGB profile",
+            ),
+            (
+                proof355_case(3, &[proof355_photo(2)], &[proof355_prof(&gray)]),
+                true,
+                "pin: IFD0 RGB beside SubIFD GRAY profile",
+            ),
+            (pair(1, 0, &rgb), false, "IFD1 grayscale RGB profile"),
+            (
+                pair(1, 2, &gray),
+                false,
+                "IFD1 RGB photometric GRAY profile",
+            ),
+            (pair(3, 0, &rgb), false, "SubIFD grayscale RGB profile"),
+            (
+                pair(3, 2, &cmyk),
+                false,
+                "SubIFD RGB photometric CMYK profile",
+            ),
+        ];
+        proof351_run(&cases, "InterColorProfile photometric placement");
+    }
 }
