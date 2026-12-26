@@ -74,6 +74,8 @@ use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
+mod design;
+
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
@@ -308,7 +310,6 @@ impl Text {
 struct Pal {
     chrome: Color,
     sidebar: Color,
-    list_bg: Color,
     card: Color,
     paper: Color,
     ink: Color,
@@ -324,37 +325,86 @@ struct Pal {
     hover: Color,
     accent: Color,
     accent_ink: Color,
-    accent_soft: Color,
     border_strong: Color,
+    chrome_bottom: Color,
+    sidebar_bottom: Color,
+    canvas: Color,
+    canvas_bottom: Color,
+    teal: Color,
+    teal_soft: Color,
+    shadow: Color,
+    on_accent: Color,
+    active_pill: Color,
 }
 fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
-/// Local tokens from a suite palette, so the accessibility
-/// surface's high-contrast / reduced-transparency palette is
-/// what actually paints (see `SuiteA11y::palette`).
-fn palette_from(pal: suite::Pal) -> Pal {
+/// Local tokens: unified Crabby surfaces from the shared
+/// `app_palette` single owner, unless the accessibility surface
+/// resolved a different palette (high contrast / reduced
+/// transparency) — that always wins, verbatim.
+fn palette_from(kind: ThemeKind, pal: suite::Pal) -> Pal {
+    let base = suite::palette(kind);
+    if pal.chrome != base.chrome || pal.ink != base.ink || pal.bg != base.bg {
+        return Pal {
+            chrome: pal.chrome,
+            sidebar: pal.sidebar,
+            card: pal.card,
+            paper: pal.paper,
+            ink: pal.ink,
+            muted: pal.muted,
+            faint: pal.faint,
+            border: pal.border,
+            chip: pal.chip,
+            code_bg: pal.surface1,
+            field: pal.field,
+            on_chrome: pal.on_chrome,
+            on_chrome_muted: pal.on_chrome_muted,
+            divider: pal.divider,
+            hover: pal.hover,
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            border_strong: pal.border_strong,
+            chrome_bottom: pal.chrome_bottom,
+            sidebar_bottom: pal.sidebar_bottom,
+            canvas: pal.bg_top,
+            canvas_bottom: pal.bg_bottom,
+            teal: pal.accent_ink,
+            teal_soft: pal.accent_soft,
+            shadow: pal.shadow,
+            on_accent: pal.on_accent,
+            active_pill: design::active_pill(pal.accent),
+        };
+    }
+    let app = crabby_suite_ui::app_palette(kind);
     Pal {
-        chrome: pal.chrome,
-        sidebar: pal.sidebar,
-        list_bg: pal.bg,
-        card: pal.card,
-        paper: pal.paper,
-        ink: pal.ink,
-        muted: pal.muted,
-        faint: pal.faint,
-        border: pal.border,
-        chip: pal.chip,
-        code_bg: pal.surface1,
-        field: pal.field,
-        on_chrome: pal.on_chrome,
-        on_chrome_muted: pal.on_chrome_muted,
-        divider: pal.divider,
-        hover: pal.hover,
-        accent: pal.accent,
-        accent_ink: pal.accent_ink,
-        accent_soft: pal.accent_soft,
-        border_strong: pal.border_strong,
+        chrome: app.chrome,
+        sidebar: app.sidebar,
+        card: app.card,
+        paper: app.content,
+        ink: app.ink,
+        muted: app.muted,
+        faint: app.muted.lerp(app.content, 0.25),
+        border: app.line,
+        chip: app.teal_soft,
+        code_bg: app.teal_soft,
+        field: app.card,
+        on_chrome: Color::WHITE,
+        on_chrome_muted: Color::WHITE.lerp(app.sidebar, 0.38),
+        divider: Color::WHITE.with_alpha(36),
+        hover: Color::WHITE.with_alpha(20),
+        accent: app.accent,
+        accent_ink: app.accent_ink,
+        border_strong: app.line,
+        chrome_bottom: app.chrome_bottom,
+        sidebar_bottom: app.chrome_bottom,
+        canvas: app.bg_top,
+        canvas_bottom: app.bg_bottom,
+        teal: app.teal,
+        teal_soft: app.teal_soft,
+        shadow: app.shadow,
+        on_accent: app.on_accent,
+        active_pill: design::active_pill(app.accent),
     }
 }
 
@@ -3191,7 +3241,13 @@ fn theme_from(kind: ThemeKind) -> Theme {
 // ---------- drawing ----------
 fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) -> f32 {
     let w = text.width(label, 11.5) + 18.0;
-    p.rounded_rect(Rect::new(x, y, w, 22.0), 11.0, pal.chip);
+    p.rounded_rect(Rect::new(x, y, w, 22.0), design::RADIUS_PILL, pal.chip);
+    p.border(
+        Rect::new(x, y, w, 22.0),
+        design::RADIUS_PILL,
+        1.0,
+        pal.border,
+    );
     text.draw(p, label, x + 9.0, y + 15.5, 11.5, pal.muted);
     w
 }
@@ -3581,7 +3637,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let kind = app.theme.kind;
     // Accessibility settings (high contrast, reduced
     // transparency) resolve through the shared surface.
-    let pal = palette_from(app.a11y.palette(kind));
+    let pal = palette_from(kind, app.a11y.palette(kind));
     app.win_w = w;
     app.win_h = h;
     let glass = kind == ThemeKind::Glass;
@@ -3589,12 +3645,26 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    // Background.
+    // Unified canvas (cream Light / navy Dark / sea Glass),
+    // whole frame clipped to the window radius: no square
+    // background corners inside a rounded host window.
+    p.push_rounded_clip(
+        Rect::new(0.0, 0.0, w, h),
+        render::CornerRadii::uniform(design::WINDOW_RADIUS),
+    );
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        design::WINDOW_RADIUS,
+        pal.canvas,
+        pal.canvas_bottom,
+    );
     if glass {
-        let spal = app.a11y.palette(kind);
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, spal.bg_top, spal.bg_bottom);
-    } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), pal.list_bg);
+        p.circle(
+            Point::new(w * 0.92, h * 0.05),
+            150.0,
+            pal.teal.with_alpha(26),
+        );
+        p.circle(Point::new(w * 0.03, h * 0.97), 120.0, CRAB.with_alpha(18));
     }
 
     draw_titlebar(app, text, &mut p, &l, &pal, glass, w);
@@ -3606,9 +3676,21 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_panel(app, text, &mut p, &l, &pal);
     }
 
-    // Status bar: flat chrome + hairline divider.
-    p.fill_rect(l.status, pal.chrome);
-    p.fill_rect(Rect::new(0.0, l.status.y(), w, 1.0), pal.divider);
+    // Status bar: floating navy pill.
+    let status_pill = Rect::new(8.0, l.status.y() + 3.0, w - 16.0, l.status.height() - 6.0);
+    p.shadow(
+        status_pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 2.0),
+        8.0,
+        pal.shadow,
+    );
+    p.rounded_rect_gradient(
+        status_pill,
+        design::RADIUS_PILL,
+        pal.chrome,
+        pal.chrome_bottom,
+    );
     let status = text.fit(&app.status, 12.0, (w - 470.0).max(80.0));
     text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
     let right = if app.demo {
@@ -3636,29 +3718,31 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if let (Some(node), _issues) = app.a11y.publish("Crabby Notes", Rect::new(0.0, 0.0, w, h)) {
         app.a11y_shared.set(node);
     }
-}
-
-fn chrome_panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
-    if glass {
-        p.glass_panel(r, 0.0, fill, 7.0);
-    } else {
-        p.fill_rect(r, fill);
-    }
+    p.pop_clip();
 }
 
 fn draw_titlebar(
     app: &App,
     text: &Text,
     p: &mut Painter,
-    l: &Layout,
+    _l: &Layout,
     pal: &Pal,
     glass: bool,
     w: f32,
 ) {
-    chrome_panel(p, l.title, pal.chrome, glass);
-    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.divider);
+    let _ = glass;
+    let pill = Rect::new(8.0, 6.0, w - 16.0, title_h() - 12.0);
+    p.shadow(
+        pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 3.0),
+        10.0,
+        pal.shadow,
+    );
+    p.rounded_rect_gradient(pill, design::RADIUS_PILL, pal.chrome, pal.chrome_bottom);
+    p.border(pill, design::RADIUS_PILL, 1.0, pal.divider);
     let cy = title_h() / 2.0;
-    crab_mark(p, Point::new(38.0, cy), 11.0);
+    crab_mark(p, Point::new(38.0, cy), design::LOGO_PX / 2.0);
     text.draw_styled(p, "Crabby Notes", 66.0, cy + 6.0, 16.0, pal.on_chrome, true);
     let mut x = 66.0 + text.width("Crabby Notes", 16.0) + 14.0;
     if app.demo {
@@ -3678,8 +3762,8 @@ fn draw_titlebar(
     }
     // Theme segmented control.
     let track = Rect::new(w - 254.0, cy - 17.0, 240.0, 34.0);
-    p.rounded_rect(track, 8.0, pal.chip);
-    p.border(track, 8.0, 1.0, pal.divider);
+    p.rounded_rect(track, design::RADIUS_PILL, pal.chip);
+    p.border(track, design::RADIUS_PILL, 1.0, pal.divider);
     for (i, (label, kind)) in [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -3691,10 +3775,9 @@ fn draw_titlebar(
         let r = theme_seg_rect(i, w);
         let active = app.theme.kind == *kind;
         if active {
-            p.rounded_rect(r, 6.0, pal.paper);
-            p.border(r, 6.0, 1.0, pal.border_strong);
+            p.rounded_rect(r, design::RADIUS_PILL, pal.active_pill);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 6.0, pal.hover);
+            p.rounded_rect(r, design::RADIUS_PILL, pal.hover);
         }
         let tw = text.width(label, 13.0);
         text.draw_styled(
@@ -3704,7 +3787,7 @@ fn draw_titlebar(
             r.center().y + 4.5,
             13.0,
             if active {
-                pal.on_chrome
+                pal.on_accent
             } else {
                 pal.on_chrome_muted
             },
@@ -3734,17 +3817,17 @@ fn nav_row(
     );
     let active = app.view == view && app.query.trim().is_empty();
     if active {
-        // Explorer nav selection: soft tint + accent bar,
-        // not a full saturated fill.
-        p.rounded_rect(r, 6.0, pal.accent_soft);
-        p.rounded_rect(
-            Rect::new(r.x() + 3.0, r.y() + 7.0, 3.0, (r.height() - 14.0).max(4.0)),
-            1.5,
-            pal.accent_ink,
-        );
+        p.shadow(r, design::RADIUS_ROW, Point::new(0.0, 2.0), 6.0, pal.shadow);
+        p.rounded_rect(r, design::RADIUS_ROW, pal.active_pill);
     } else if r.contains(app.hover) {
-        p.rounded_rect(r, 6.0, pal.hover);
+        p.rounded_rect(r, design::RADIUS_ROW, pal.hover);
     }
+    let row_ink = if active { pal.on_accent } else { pal.on_chrome };
+    let row_muted = if active {
+        pal.on_accent
+    } else {
+        pal.on_chrome_muted
+    };
     if let Some(dot) = dot {
         p.circle(Point::new(r.x() + 20.0, r.center().y), 6.0, dot);
         p.circle_border(
@@ -3759,7 +3842,7 @@ fn nav_row(
             kind,
             Point::new(r.x() + 20.0, r.center().y),
             8.0,
-            pal.on_chrome,
+            row_ink,
         );
     }
     let label = text.fit(label, 13.5, r.width() - 84.0);
@@ -3769,7 +3852,7 @@ fn nav_row(
         r.x() + 38.0,
         r.center().y + 4.5,
         13.5,
-        pal.on_chrome,
+        row_ink,
         active,
     );
     let count_s = count.to_string();
@@ -3780,7 +3863,7 @@ fn nav_row(
         r.right() - cw - 12.0,
         r.center().y + 4.0,
         12.0,
-        pal.on_chrome_muted,
+        row_muted,
     );
     app.nav_rects.push((r, view));
 }
@@ -3790,16 +3873,22 @@ fn section_label(text: &Text, p: &mut Painter, pal: &Pal, x: f32, y: f32, label:
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
-    chrome_panel(p, l.sidebar, pal.sidebar, glass);
-    p.fill_rect(
-        Rect::new(
-            l.sidebar.right() - 1.0,
-            l.sidebar.y(),
-            1.0,
-            l.sidebar.height(),
-        ),
-        pal.divider,
+    let _ = glass;
+    let card = Rect::new(
+        l.sidebar.x() + 8.0,
+        l.sidebar.y() + 4.0,
+        l.sidebar.width() - 12.0,
+        l.sidebar.height() - 8.0,
     );
+    p.shadow(
+        card,
+        design::RADIUS_CARD,
+        Point::new(0.0, 3.0),
+        10.0,
+        pal.shadow,
+    );
+    p.rounded_rect_gradient(card, design::RADIUS_CARD, pal.sidebar, pal.sidebar_bottom);
+    p.border(card, design::RADIUS_CARD, 1.0, pal.divider);
     app.nav_rects.clear();
     let x = l.sidebar.x() + 20.0;
     let mut y = l.sidebar.y() + 16.0;
@@ -3831,14 +3920,14 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     app.new_notebook_rect = Some(nb_rect);
     p.rounded_rect(
         nb_rect,
-        6.0,
+        design::RADIUS_PILL,
         if nb_rect.contains(app.hover) {
             pal.hover
         } else {
             pal.chip
         },
     );
-    p.border(nb_rect, 6.0, 1.0, pal.divider);
+    p.border(nb_rect, design::RADIUS_PILL, 1.0, pal.divider);
     text.draw_styled(
         p,
         app.tr(ChromeKey::NewNotebook),
@@ -3969,11 +4058,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
 }
 
 fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
-    chrome_panel(p, l.list, pal.list_bg, glass);
-    p.fill_rect(
-        Rect::new(l.list.right() - 1.0, l.list.y(), 1.0, l.list.height()),
-        pal.border,
-    );
+    let _ = glass; // note cards float on the canvas
     app.card_rects.clear();
 
     let searching = !app.query.trim().is_empty();
@@ -4045,9 +4130,16 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
 
     // New Note button.
     let nr = new_note_rect(l.list);
+    p.shadow(
+        nr,
+        design::RADIUS_PILL,
+        Point::new(0.0, 2.0),
+        6.0,
+        pal.shadow,
+    );
     p.rounded_rect(
         nr,
-        8.0,
+        design::RADIUS_PILL,
         if nr.contains(app.hover) {
             pal.accent_ink
         } else {
@@ -4073,10 +4165,10 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
 
     // Search field.
     let sr = search_rect(l.list);
-    p.rounded_rect(sr, 9.0, pal.field);
+    p.rounded_rect(sr, design::RADIUS_PILL, pal.field);
     p.border(
         sr,
-        9.0,
+        design::RADIUS_PILL,
         if app.focus == Focus::Search { 2.0 } else { 1.0 },
         if app.focus == Focus::Search {
             CRAB
@@ -4139,6 +4231,17 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         return;
     }
     let now = now_unix();
+    // Perf: resolve search hits once per frame, not per card
+    // (was a full index search + palette resolve per card).
+    let hits: std::collections::HashMap<Id, _> = if searching {
+        app.index
+            .search(&app.query)
+            .into_iter()
+            .map(|h| (h.note_id, h))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
     for (slot, id) in ids.iter().skip(app.list_scroll).take(visible).enumerate() {
         let Some(note) = app.store.note(*id).cloned() else {
             continue;
@@ -4150,11 +4253,27 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             card_h,
         );
         let selected = app.selected == Some(*id);
-        let spal = app.a11y.palette(app.theme.kind);
+        p.shadow(
+            r,
+            design::RADIUS_CARD,
+            Point::new(0.0, 2.0),
+            7.0,
+            pal.shadow,
+        );
+        p.rounded_rect(
+            r,
+            design::RADIUS_CARD,
+            if selected { pal.teal_soft } else { pal.card },
+        );
         if selected {
-            suite::card_selected(p, r, &spal, glass);
+            p.border(r, design::RADIUS_CARD, 1.5, pal.teal);
+            p.rounded_rect(
+                Rect::new(r.x() + 4.0, r.y() + 10.0, 3.5, (r.height() - 20.0).max(6.0)),
+                1.75,
+                pal.active_pill,
+            );
         } else {
-            suite::card(p, r, &spal, glass);
+            p.border(r, design::RADIUS_CARD, 1.0, pal.border);
         }
         if note.pinned {
             icon(
@@ -4182,14 +4301,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         // Searching shows the ranked hit snippet (centred on the
         // match) instead of the generic excerpt, plus its score
         // in the meta row below.
-        let hit = if searching {
-            app.index
-                .search(&app.query)
-                .into_iter()
-                .find(|h| h.note_id == note.id)
-        } else {
-            None
-        };
+        let hit = hits.get(&note.id);
         let excerpt = match &hit {
             Some(h) if !h.snippet.trim().is_empty() => h.snippet.clone(),
             _ => note.excerpt(150),
@@ -4301,8 +4413,22 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
 }
 
 fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
-    // Editor paper is opaque in every theme, Glass included.
-    p.fill_rect(l.editor, pal.paper);
+    // Editor paper card, opaque in every theme, Glass included.
+    let paper_card = Rect::new(
+        l.editor.x() + 4.0,
+        l.editor.y() + 4.0,
+        l.editor.width() - 12.0,
+        l.editor.height() - 8.0,
+    );
+    p.shadow(
+        paper_card,
+        design::RADIUS_CARD,
+        Point::new(0.0, 3.0),
+        10.0,
+        pal.shadow,
+    );
+    p.rounded_rect(paper_card, design::RADIUS_CARD, pal.paper);
+    p.border(paper_card, design::RADIUS_CARD, 1.0, pal.border);
     app.checkbox_rects.clear();
     app.add_tag_rect = None;
     let Some(note) = app.selected.and_then(|id| app.store.note(id).cloned()) else {
@@ -4384,14 +4510,14 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         let danger = i == 2;
         p.rounded_rect(
             r,
-            8.0,
+            design::RADIUS_PILL,
             if r.contains(app.hover) {
-                pal.chip
+                pal.teal_soft
             } else {
                 pal.card
             },
         );
-        p.border(r, 8.0, 1.0, pal.border);
+        p.border(r, design::RADIUS_PILL, 1.0, pal.border);
         let color = if danger { hex(0xdc2626) } else { pal.muted };
         if r.width() < 64.0 {
             // Icon-only at the narrowest widths; the semantic
@@ -6977,10 +7103,19 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_NOTES_RENDER").ok())
     {
         app.apply_render_state(std::env::var("CRABBY_NOTES_RENDER_STATE").ok().as_deref());
-        let (w, h) = app
-            .window_size
-            .map(|s| (s.width, s.height))
-            .unwrap_or((1440, 900));
+        let (w, h) = match std::env::var("CRABBY_NOTES_RENDER_SIZE") {
+            Ok(v) => match design::parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!("invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)");
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => app
+                .window_size
+                .map(|s| (s.width, s.height))
+                .unwrap_or((1440, 900)),
+        };
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             // Warm draw registers the controls; Tab through to
