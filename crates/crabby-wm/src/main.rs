@@ -348,10 +348,14 @@ impl App {
         self.wm.primary_monitor().map(|m| m.id).unwrap_or(0)
     }
     fn active_workspace(&self) -> u64 {
+        // No monitor/workspace in a forged/synced model:
+        // 0 is the missing sentinel, never an index panic
+        // (wm5).
         self.wm
             .primary_monitor()
             .map(|m| m.workspace)
-            .unwrap_or_else(|| self.wm.workspaces[0].id)
+            .or_else(|| self.wm.workspaces.first().map(|w| w.id))
+            .unwrap_or(0)
     }
 
     fn begin_alt_tab(&mut self) {
@@ -695,21 +699,30 @@ fn app_color(app: &str) -> Color {
     ];
     let hash = app
         .bytes()
-        .fold(0usize, |a, b| a.wrapping_mul(31) + b as usize);
+        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
     chrome::hex(COLORS[hash % COLORS.len()])
 }
 
 /// Map a model rect into a canvas rect for a monitor.
 fn map_rect(rect: Geo, work: Geo, canvas: Rect) -> Rect {
-    let sx = canvas.width() / work.w as f32;
-    let sy = canvas.height() / work.h as f32;
+    // Degenerate work/canvas geometry must not divide by
+    // zero or invert clamp bounds (wm5: tiny resizes
+    // panicked in f32::clamp).
+    let sx = canvas.width() / work.w.max(1) as f32;
+    let sy = canvas.height() / work.h.max(1) as f32;
     let x = canvas.x() + (rect.x - work.x) as f32 * sx;
     let y = canvas.y() + (rect.y - work.y) as f32 * sy;
     let w = rect.w as f32 * sx;
     let h = rect.h as f32 * sy;
     // Clamp into the canvas (fullscreen covers the panel area too).
-    let x = x.clamp(canvas.x(), canvas.x() + canvas.width() - 8.0);
-    let y = y.clamp(canvas.y(), canvas.y() + canvas.height() - 8.0);
+    let x = x.clamp(
+        canvas.x(),
+        (canvas.x() + canvas.width() - 8.0).max(canvas.x()),
+    );
+    let y = y.clamp(
+        canvas.y(),
+        (canvas.y() + canvas.height() - 8.0).max(canvas.y()),
+    );
     Rect::new(
         x,
         y,
@@ -923,12 +936,17 @@ fn draw_canvas(
     glass: bool,
     interactive: bool,
 ) {
-    let primary = app.wm.primary_monitor().cloned().expect("primary");
-    let ws = app
-        .wm
-        .workspace(primary.workspace)
-        .cloned()
-        .expect("workspace");
+    // Forged/synced model without a primary monitor or
+    // its workspace: draw the empty canvas honestly
+    // instead of panicking (wm5).
+    let Some(primary) = app.wm.primary_monitor().cloned() else {
+        p.rounded_rect(outer, 14.0, chrome::hex(0x0d1c30));
+        return;
+    };
+    let Some(ws) = app.wm.workspace(primary.workspace).cloned() else {
+        p.rounded_rect(outer, 14.0, chrome::hex(0x0d1c30));
+        return;
+    };
     // Bezel + label bar.
     p.rounded_rect(outer, 14.0, chrome::hex(0x0d1c30));
     let label = format!(
@@ -2897,56 +2915,57 @@ fn resolve_env(
             Some(Err(())) => return Err(format!("invalid {name} (not valid UTF-8)")),
         }
     }
-    let kind = match args.theme {
-        Some(k) => k,
-        None => match get("CRABBY_WM_THEME") {
-            None => ThemeKind::Light,
-            Some(Ok(v)) => chrome::theme_from_str(&v).ok_or_else(|| {
+    // Env values overridden by a CLI flag are still
+    // validated (wm5): a typo'd/invalid env value is a
+    // usage error, not silently ignored until the flag
+    // is dropped. The CLI value still wins when valid.
+    let env_theme = match get("CRABBY_WM_THEME") {
+        None => ThemeKind::Light,
+        Some(Ok(v)) => chrome::theme_from_str(&v).ok_or_else(|| {
+            format!(
+                "invalid CRABBY_WM_THEME {} (light|dark|glass)",
+                arg_shape(&v)
+            )
+        })?,
+        Some(Err(())) => {
+            return Err("invalid CRABBY_WM_THEME (not valid UTF-8)".into());
+        }
+    };
+    let kind = args.theme.unwrap_or(env_theme);
+    let (env_view, env_dialog) = match get("CRABBY_WM_VIEW") {
+        None => (View::Tiling, args.dialog),
+        Some(Ok(v)) if v == "dialog" => (View::Tiling, true),
+        Some(Ok(v)) => (
+            View::from_str(&v).ok_or_else(|| {
                 format!(
-                    "invalid CRABBY_WM_THEME {} (light|dark|glass)",
+                    "invalid CRABBY_WM_VIEW {} (tiling|overview|alttab|snap|dialog)",
                     arg_shape(&v)
                 )
             })?,
-            Some(Err(())) => {
-                return Err("invalid CRABBY_WM_THEME (not valid UTF-8)".into());
-            }
-        },
+            args.dialog,
+        ),
+        Some(Err(())) => {
+            return Err("invalid CRABBY_WM_VIEW (not valid UTF-8)".into());
+        }
     };
     let (view, dialog) = match args.view {
         Some(v) => (v, args.dialog),
-        None => match get("CRABBY_WM_VIEW") {
-            None => (View::Tiling, args.dialog),
-            Some(Ok(v)) if v == "dialog" => (View::Tiling, true),
-            Some(Ok(v)) => (
-                View::from_str(&v).ok_or_else(|| {
-                    format!(
-                        "invalid CRABBY_WM_VIEW {} (tiling|overview|alttab|snap|dialog)",
-                        arg_shape(&v)
-                    )
-                })?,
-                args.dialog,
-            ),
-            Some(Err(())) => {
-                return Err("invalid CRABBY_WM_VIEW (not valid UTF-8)".into());
-            }
-        },
+        None => (env_view, env_dialog),
     };
-    let render = match &args.render {
-        Some(r) => Some(r.clone()),
-        None => match get("CRABBY_WM_RENDER") {
-            None => None,
-            Some(Ok(v)) if !v.is_empty() && !v.chars().any(char::is_control) => Some(v),
-            Some(Ok(v)) => {
-                return Err(format!(
-                    "invalid CRABBY_WM_RENDER {} (empty or control characters)",
-                    arg_shape(&v)
-                ));
-            }
-            Some(Err(())) => {
-                return Err("invalid CRABBY_WM_RENDER (not valid UTF-8)".into());
-            }
-        },
+    let env_render = match get("CRABBY_WM_RENDER") {
+        None => None,
+        Some(Ok(v)) if !v.is_empty() && !v.chars().any(char::is_control) => Some(v),
+        Some(Ok(v)) => {
+            return Err(format!(
+                "invalid CRABBY_WM_RENDER {} (empty or control characters)",
+                arg_shape(&v)
+            ));
+        }
+        Some(Err(())) => {
+            return Err("invalid CRABBY_WM_RENDER (not valid UTF-8)".into());
+        }
     };
+    let render = args.render.clone().or(env_render);
     if render.is_some() && args.render.is_none() && args.non_gui_mode() {
         return Err(
             "CRABBY_WM_RENDER conflicts with the list/control/publish modes              (like --render, it is mutually exclusive with them)"
@@ -3095,6 +3114,27 @@ fn main() {
         let _ = write!(std::io::stdout().lock(), "{HELP}");
         return;
     }
+    // Unknown CRABBY_WM_* names are usage errors (wm5):
+    // a typo like CRABBY_WM_RENDR must not silently launch
+    // the GUI instead of rendering.
+    const KNOWN_WM_ENV: [&str; 5] = [
+        "CRABBY_WM_THEME",
+        "CRABBY_WM_VIEW",
+        "CRABBY_WM_RENDER",
+        "CRABBY_WM_EWMH_CONTROL",
+        "CRABBY_WM_WAYLAND_CONTROL",
+    ];
+    for (name, _) in std::env::vars_os() {
+        if let Some(name) = name.to_str() {
+            if name.starts_with("CRABBY_WM_") && !KNOWN_WM_ENV.contains(&name) {
+                errln!(
+                    "crabby-wm: unknown environment variable {}",
+                    clean_label(name)
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     // Validate all CRABBY_WM_* env before dispatching any
     // mode, so invalid values error in list/control/
     // publish modes too and an env render path cannot
@@ -3114,13 +3154,10 @@ fn main() {
                     outln!("active: 0x{active:x}");
                 }
                 for win in snap.windows.iter().take(MAX_LIST_ROWS) {
-                    let desktop = win.desktop.map(|d| (d + 1).to_string()).unwrap_or_else(|| {
-                        if win.sticky {
-                            "all".into()
-                        } else {
-                            "?".into()
-                        }
-                    });
+                    let desktop = win
+                        .desktop
+                        .map(|d| d.saturating_add(1).to_string())
+                        .unwrap_or_else(|| if win.sticky { "all".into() } else { "?".into() });
                     let rect = win
                         .rect
                         .map(|r| format!("{}x{}+{}+{}", r.w, r.h, r.x, r.y))
@@ -3879,5 +3916,46 @@ mod wm4_tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    #[test]
+    fn wm5_map_rect_tiny_canvas_and_env_override_validated() {
+        // Tiny/degenerate canvases must not panic in clamp.
+        for (w, h) in [(0.0, 0.0), (4.0, 4.0), (7.0, 100.0), (100.0, 7.0)] {
+            let r = map_rect(
+                Geo::new(0, 0, 800, 600),
+                Geo::new(0, 0, 1920, 1080),
+                Rect::new(0.0, 0.0, w, h),
+            );
+            assert!(r.width() >= 8.0 && r.height() >= 8.0);
+        }
+        let _ = app_color(&"z".repeat(4096));
+        // Invalid env still errors when a CLI flag overrides it.
+        let args = parse_args_from(
+            ["--theme", "dark", "--view", "overview", "--render", "x.png"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        let get = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |name: &str| {
+                owned
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| Ok(v.clone()))
+            }
+        };
+        assert!(resolve_env(&args, get(&[("CRABBY_WM_THEME", "bogus")])).is_err());
+        assert!(resolve_env(&args, get(&[("CRABBY_WM_VIEW", "bogus")])).is_err());
+        assert!(resolve_env(&args, get(&[("CRABBY_WM_RENDER", "")])).is_err());
+        assert!(resolve_env(&args, get(&[("CRABBY_WM_THEME", "light")])).is_ok());
     }
 }

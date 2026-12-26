@@ -151,8 +151,11 @@ pub use wayland_toplevels::{
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {
+    // Clamp to the agent ceiling (2100) instead of
+    // wrapping a far-future clock negative (wm5), which
+    // would distort confirmation expiry/freshness.
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_secs().min(4_102_444_800) as i64)
         .unwrap_or(0)
 }

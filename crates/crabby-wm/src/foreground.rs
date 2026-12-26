@@ -101,6 +101,12 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
     if !snap.supported {
         return None;
     }
+    // Over-cap snapshot is partial (wm5): a duplicate
+    // active entry past the cap would be invisible, so
+    // identity from the prefix is ambiguous.
+    if snap.windows.len() > crate::ewmh::MAX_EWMH_WINDOWS {
+        return None;
+    }
     let active = snap.active_window.filter(|id| *id != 0)?;
     // Duplicate client-list entries for the active id are
     // ambiguous evidence: first-wins would let a planted twin

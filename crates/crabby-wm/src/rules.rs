@@ -623,6 +623,40 @@ pub struct ResolvedPlacement {
     /// placement. (Full set identity is verified by
     /// [`RuleSet::apply_to_window`] / `mark_fired`.)
     action_seal: u64,
+    /// Fingerprint of the (app, title) subject this
+    /// placement was resolved for (wm5): applying a
+    /// resolution minted for one window to another is
+    /// refused whole, and once-rules are not consumed by
+    /// a mismatched apply. 0 = unbound (empty/default);
+    /// `SEAL_REFUSED` = subject over the fingerprint cap.
+    subject: u64,
+}
+
+/// Bounded fingerprint of a resolve subject. Over-cap
+/// subjects are refused rather than hashed whole or
+/// truncated into a prefix another window could share.
+fn subject_fingerprint(app: &str, title: &str) -> u64 {
+    const MAX_SUBJECT_BYTES: usize = 16_384;
+    if app.len() > MAX_SUBJECT_BYTES || title.len() > MAX_SUBJECT_BYTES {
+        return SEAL_REFUSED;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&app.len().to_le_bytes());
+    mix(app.as_bytes());
+    mix(&[0xff]);
+    mix(&title.len().to_le_bytes());
+    mix(title.as_bytes());
+    if hash == 0 || hash == SEAL_REFUSED {
+        1
+    } else {
+        hash
+    }
 }
 
 /// Seal value for a placement whose strings exceed the
@@ -768,6 +802,7 @@ fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlaceme
         mix(&[0xfe]);
     }
     mix(&[u8::from(resolved.truncated)]);
+    mix(&resolved.subject.to_le_bytes());
     if hash == 0 || hash == SEAL_REFUSED {
         1
     } else {
@@ -828,6 +863,7 @@ fn action_seal(resolved: &ResolvedPlacement) -> u64 {
         mix(&[0xfe]);
     }
     mix(&[u8::from(resolved.truncated)]);
+    mix(&resolved.subject.to_le_bytes());
     if hash == 0 || hash == SEAL_REFUSED {
         1
     } else {
@@ -857,6 +893,11 @@ pub struct RuleSet {
     /// Identity bound into resolution seals (proof14).
     /// Clones share identity; independently built sets differ.
     set_id: u64,
+    /// Rules dropped by the `new` caps (wm5): surfaced by
+    /// `resolve` (truncated) and `validate_all`, never
+    /// silent. Forged pub-vec growth is caught by the
+    /// scan caps in those methods instead.
+    dropped_rules: usize,
 }
 
 impl Default for RuleSet {
@@ -866,6 +907,7 @@ impl Default for RuleSet {
             fired_once: Vec::new(),
             fired_once_idx: Vec::new(),
             set_id: next_set_id(),
+            dropped_rules: 0,
         }
     }
 }
@@ -876,6 +918,7 @@ impl RuleSet {
         // truncating the raw list let disabled junk crowd
         // out an enabled rule past the cap.
         let (mut enabled, mut disabled) = (0usize, 0usize);
+        let mut dropped_rules = 0usize;
         let rules: Vec<WindowRule> = rules
             .into_iter()
             .filter(|r| {
@@ -885,7 +928,12 @@ impl RuleSet {
                     &mut disabled
                 };
                 *count += 1;
-                *count <= MAX_RULES
+                if *count > MAX_RULES {
+                    dropped_rules += 1;
+                    false
+                } else {
+                    true
+                }
             })
             .collect();
         RuleSet {
@@ -893,6 +941,7 @@ impl RuleSet {
             fired_once: Vec::new(),
             fired_once_idx: Vec::new(),
             set_id: next_set_id(),
+            dropped_rules,
         }
     }
 
@@ -929,6 +978,15 @@ impl RuleSet {
             .iter()
             .flat_map(|&i| validate_rule(i, &self.rules[i]))
             .collect();
+        if self.dropped_rules > 0 {
+            out.push(RuleDiagnostic {
+                rule_index: self.rules.len(),
+                message: format!(
+                    "{} rule(s) were dropped at construction past the {MAX_RULES} enabled / {MAX_RULES} disabled caps and never fire",
+                    self.dropped_rules
+                ),
+            });
+        }
         if let Some(i) = first_omitted {
             out.push(RuleDiagnostic {
                 rule_index: i,
@@ -975,7 +1033,7 @@ impl RuleSet {
         // (validation flags them), keeping seal hashing
         // over bounded strings.
         let fired: std::collections::HashSet<usize> = self.fired_once_idx.iter().copied().collect();
-        let mut truncated = self.rules.len() > MAX_RULES_SCANNED;
+        let mut truncated = self.rules.len() > MAX_RULES_SCANNED || self.dropped_rules > 0;
         let mut considered = 0usize;
         let mut matching: Vec<(usize, &WindowRule)> = Vec::new();
         for (i, r) in self.rules.iter().enumerate().take(MAX_RULES_SCANNED) {
@@ -999,6 +1057,7 @@ impl RuleSet {
         matching.sort_by_key(|(_, r)| r.priority);
         let mut out = ResolvedPlacement {
             truncated,
+            subject: subject_fingerprint(app, title),
             ..Default::default()
         };
         if truncated {
@@ -1261,6 +1320,11 @@ pub struct ApplyReport {
     /// An initial state was requested but the model
     /// refused the transition.
     pub state_failed: bool,
+    /// Resolution did not consider every rule (scan/cap
+    /// truncation, including rules dropped at
+    /// construction): the apply is partial knowledge and
+    /// once-rule consumption should be weighed as such.
+    pub truncated: bool,
 }
 
 /// Apply a resolved placement to a model window. Workspace /
@@ -1315,6 +1379,7 @@ pub fn apply_to_window(
         };
     }
     let mut report = ApplyReport {
+        truncated: resolved.truncated,
         want_focus: resolved.focus_on_open.unwrap_or(false),
         want_follow: resolved.follow_on_open.unwrap_or(false),
         // Forged pub fields clamp like merge_rule (proof22):
@@ -1332,6 +1397,21 @@ pub fn apply_to_window(
             ..Default::default()
         };
     };
+    // Subject binding (wm5): a placement resolved for a
+    // different (app, title) — or an over-cap subject —
+    // is refused whole before any mutation. A completely
+    // empty placement (subject 0, noop above) stays a
+    // no-op for any window.
+    if !noop
+        && (resolved.subject == SEAL_REFUSED
+            || resolved.subject != subject_fingerprint(&window.app, &window.title))
+    {
+        return ApplyReport {
+            refused: true,
+            truncated: resolved.truncated,
+            ..Default::default()
+        };
+    }
     let (win_state, win_prev_state, win_monitor) =
         (window.state, window.prev_state, window.monitor);
     // Prevalidate the snap/state combination before any
@@ -1490,6 +1570,33 @@ pub fn apply_to_window(
     if report.workspace_missing || resolved.workspace.is_none() {
         report.want_follow = false;
     }
+    // A missing move target drops focus too (wm5): the
+    // window did not land where the rule intended, so
+    // stealing focus for it is not what was resolved.
+    if report.workspace_missing || report.monitor_missing {
+        report.want_focus = false;
+        report.want_follow = false;
+    }
+    // Sticky/always-on-top were assigned directly above:
+    // repair the invariants the model methods maintain —
+    // un-stickying must not strand focus on a now-hidden
+    // window, and always-on-top changes restack (wm5).
+    if resolved.always_on_top == Some(true) {
+        wm.z_order.retain(|x| *x != window_id);
+        wm.z_order.push(window_id);
+    } else if resolved.always_on_top == Some(false) {
+        wm.z_order.retain(|x| *x != window_id);
+        let insert_at = wm
+            .z_order
+            .iter()
+            .rposition(|x| !wm.window(*x).is_some_and(|w| w.always_on_top))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        wm.z_order.insert(insert_at, window_id);
+    }
+    if resolved.sticky == Some(false) {
+        wm.repair_focus_if_invisible();
+    }
     // Clamp an explicit rect into the final monitor work
     // area, unless a fullscreen/maximized state owns the
     // geometry (clamping would shrink it back).
@@ -1542,7 +1649,7 @@ mod tests {
             initial_state: Some(WindowState::Fullscreen),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(wm.window(id).unwrap().state, WindowState::Fullscreen);
         assert_eq!(wm.window(id).unwrap().rect, mon_rect);
@@ -1552,7 +1659,7 @@ mod tests {
             workspace: Some(WorkspaceTarget::Index(1)),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, 999_999, &resolved, None);
         assert!(!report.want_focus && !report.want_follow);
     }
@@ -1704,7 +1811,7 @@ mod tests {
                 ..Default::default()
             },
         )])
-        .resolve("anything", "t");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.want_focus);
         assert!(!report.workspace_missing);
@@ -1723,7 +1830,7 @@ mod tests {
             workspace: Some(WorkspaceTarget::Name("no such place".into())),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.workspace_missing);
         assert_eq!(wm.workspaces.len(), before);
@@ -1793,7 +1900,7 @@ mod tests {
             floating: Some(true),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(
             wm.window(id).unwrap().placement,
@@ -2167,7 +2274,7 @@ mod proof22_tests {
             opacity_milli: Some(u32::MAX),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(!report.refused);
         assert_eq!(wm.window(id).unwrap().min_w, 16384);
@@ -2189,7 +2296,7 @@ mod proof23_tests {
             follow_on_open: Some(true),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.workspace_missing);
         assert!(!report.want_follow, "follow claimed to a missing workspace");
@@ -2210,7 +2317,7 @@ mod proof24_tests {
             initial_state: Some(WindowState::Normal),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(
             wm.window(id).unwrap().placement,
@@ -2384,13 +2491,13 @@ mod wm3_tests {
             sticky: Some(!sticky_before),
             ..Default::default()
         })]);
-        let mut resolved = set.resolve("a", "b");
+        let mut resolved = set.resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         resolved.sticky = Some(sticky_before);
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.refused);
         assert_eq!(wm.window(id).unwrap().sticky, sticky_before);
         // Cross-set resolution refused by the set method.
-        let resolved = set.resolve("a", "b");
+        let resolved = set.resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let other = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
             sticky: Some(!sticky_before),
             ..Default::default()
@@ -2412,7 +2519,7 @@ mod wm3_tests {
             monitor: Some(MonitorTarget::Pointer),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.monitor_missing);
         assert_eq!(wm.window(id).unwrap().monitor, mon_before);
@@ -2425,7 +2532,7 @@ mod wm3_tests {
             snap: Some(SnapZone::LeftHalf),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.refused);
         assert_eq!(wm.window(id).unwrap().sticky, sticky_before);
@@ -2484,7 +2591,7 @@ mod wm3_tests {
             sticky: Some(true),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         apply_to_window(&mut wm, id, &resolved, None);
         assert_eq!(wm.window(id).unwrap().min_w, 16384);
         assert_eq!(wm.window(id).unwrap().min_h, 16384);
@@ -2528,7 +2635,7 @@ mod wm4_tests {
             workspace: Some(WorkspaceTarget::Name("no such place".into())),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.workspace_missing);
         assert_eq!(report.monitor, None);
@@ -2547,7 +2654,7 @@ mod wm4_tests {
             workspace: Some(WorkspaceTarget::Current),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(!report.workspace_missing && !report.monitor_missing);
         assert_eq!(report.workspace, Some(target_ws));
@@ -2566,7 +2673,7 @@ mod wm4_tests {
             initial_state: Some(WindowState::Normal),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(!report.refused && !report.snap_failed && !report.state_failed);
         // A snap that cannot apply refuses whole (with the
@@ -2578,8 +2685,59 @@ mod wm4_tests {
             workspace: Some(WorkspaceTarget::Name("no such place".into())),
             ..Default::default()
         })])
-        .resolve("a", "b");
+        .resolve("Crabby Text Editor", "main.rs — Crabby Text Editor");
         let report = apply_to_window(&mut wm, id, &resolved, None);
         assert!(report.refused && report.workspace_missing);
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn wm5_resolution_bound_to_subject() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let (app, title) = (wm.windows[0].app.clone(), wm.windows[0].title.clone());
+        let set = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            sticky: Some(true),
+            ..Default::default()
+        })]);
+        // Resolved for another window: refused whole.
+        let other = set.resolve("Chat", "general");
+        let report = apply_to_window(&mut wm, id, &other, None);
+        assert!(report.refused && !wm.window(id).unwrap().sticky);
+        // Resolved for this window: applies.
+        let mine = set.resolve(&app, &title);
+        let report = apply_to_window(&mut wm, id, &mine, None);
+        assert!(!report.refused && wm.window(id).unwrap().sticky);
+    }
+    #[test]
+    fn wm5_dropped_rules_reported_truncated() {
+        let rules: Vec<WindowRule> = (0..MAX_RULES + 1)
+            .map(|i| WindowRule::new(&format!("r{i}")))
+            .collect();
+        let set = RuleSet::new(rules);
+        assert!(set.resolve("a", "b").truncated);
+        assert!(set
+            .validate_all()
+            .iter()
+            .any(|d| d.message.contains("dropped at construction")));
+    }
+    #[test]
+    fn wm5_missing_move_drops_focus_and_report_truncated() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let (app, title) = (wm.windows[0].app.clone(), wm.windows[0].title.clone());
+        let resolved = RuleSet::new(vec![WindowRule::new("r").actions(RuleActions {
+            workspace: Some(WorkspaceTarget::Name("no such place".into())),
+            focus_on_open: Some(true),
+            follow_on_open: Some(true),
+            ..Default::default()
+        })])
+        .resolve(&app, &title);
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.workspace_missing && !report.want_focus && !report.want_follow);
     }
 }

@@ -795,16 +795,19 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
             format!("{dupes} duplicate {what} id(s)"),
         );
     }
-    let all_ids: Vec<u64> = win_ids
-        .iter()
-        .chain(ws_ids.iter())
-        .chain(mon_ids.iter())
-        .copied()
-        .collect();
-    let cross = duplicate_count(&all_ids)
-        - duplicate_count(&win_ids)
-        - duplicate_count(&ws_ids)
-        - duplicate_count(&mon_ids);
+    // Cross-kind duplicates counted directly from the
+    // per-kind id sets (wm5): subtracting per-kind counts
+    // from a capped combined count underflowed when the
+    // combined prefix held only windows (8,192 windows +
+    // a duplicated workspace panicked in debug).
+    let cross = {
+        let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
+        let ws_set2: std::collections::HashSet<u64> = ws_ids.iter().copied().collect();
+        let mon_set2: std::collections::HashSet<u64> = mon_ids.iter().copied().collect();
+        win_set.intersection(&ws_set2).count()
+            + win_set.intersection(&mon_set2).count()
+            + ws_set2.intersection(&mon_set2).count()
+    };
     partial_count_diag(
         &mut out,
         DiagnosticSeverity::Error,
@@ -1599,5 +1602,25 @@ mod wm4_tests {
         assert!(diagnose(&wm)
             .iter()
             .any(|d| d.code == "invalid-layout-config"));
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    #[test]
+    fn wm5_diagnose_cross_kind_no_underflow() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        for i in 0..8192u64 {
+            let mut w = base.clone();
+            w.id = 900_000 + i;
+            wm.windows.push(w);
+        }
+        let dup_ws = wm.workspaces[0].clone();
+        wm.workspaces.push(dup_ws);
+        // Must not panic (debug) or wrap (release).
+        let diags = diagnose(&wm);
+        assert!(diags.iter().any(|d| d.code == "duplicate-workspace-id"));
     }
 }

@@ -607,6 +607,15 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 if rect.sanitized() != rect || work.sanitized() != work {
                     report.clamped_values += 1;
                 }
+                // A work area wholly/partially outside its
+                // monitor restores placement into invisible
+                // space while reporting clean (wm5): clamp
+                // it inside the monitor and count the repair.
+                let clamped_work = work.sanitized().clamped_inside(rect.sanitized());
+                if clamped_work != work.sanitized() {
+                    report.clamped_values += 1;
+                }
+                let work = clamped_work;
                 if scale.clamp(250, 4000) != scale {
                     report.clamped_values += 1;
                 }
@@ -1213,6 +1222,12 @@ fn validate_for_save(wm: &Wm) -> std::io::Result<()> {
             || !(250..=4000).contains(&m.scale_milli)
         {
             return refuse("monitor geometry/scale is outside restore ranges");
+        }
+        // Work area must lie inside its monitor (wm5): a
+        // disjoint work area round-tripped clean and
+        // restored placement into invisible space.
+        if m.work_area.clamped_inside(m.rect) != m.work_area {
+            return refuse("monitor work area lies outside the monitor");
         }
     }
     for w in &wm.windows {
@@ -2372,5 +2387,23 @@ mod wm4_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    #[test]
+    fn wm5_work_area_outside_monitor_repaired_and_save_refused() {
+        let mut wm = crate::model::demo_wm();
+        wm.monitors[0].work_area = Geo::new(100_000, 100_000, 1920, 1040);
+        // Save refuses the disjoint work area.
+        assert!(validate_for_save(&wm).is_err());
+        // Restore repairs it inside the monitor and counts it.
+        let text = serialize_wm(&wm);
+        let (back, report) = deserialize_wm(&text);
+        let m = &back.monitors[0];
+        assert_eq!(m.work_area.clamped_inside(m.rect), m.work_area);
+        assert!(report.clamped_values > 0);
     }
 }
