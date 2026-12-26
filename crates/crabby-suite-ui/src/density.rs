@@ -451,6 +451,39 @@ pub fn metrics() -> Metrics {
     current().metrics()
 }
 
+/// `radius.*` token-plus-offset helper: resolve a nominal
+/// corner radius to a density-scaled token, preserving its
+/// offset from the band base. App corner radii sit above the
+/// shared WinUI scale (sm/md/lg/xl = 4/6/8/12 at 100%
+/// density), so a nominal radius resolves as the nearest
+/// shared token at or below it plus its offset, with the
+/// offset scaled by the same factor as the token.
+/// Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+pub fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(metrics(), nominal)
+}
+
+/// [`radius_token`] against explicit [`Metrics`] (see its
+/// docs for the band/offset semantics).
+pub fn radius_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Load the full slider set from the shared settings file and
 /// publish it as current. Call once at suite-app startup.
 pub fn load_and_publish() -> UiDensity {
@@ -527,6 +560,57 @@ mod density_tests {
         assert!(tx.row_h >= 14.0 * 2.25 * 1.9);
         // (Global current is process-wide; parallel tests may
         // also set it, so only smoke the setter here.)
+        set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals
+        // (ported from the identical per-app copies).
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(radius_token_with(at(100), f32::NAN), 0.0);
+        // Band boundaries and just below each band resolve
+        // through the lower band with the offset preserved.
+        for nominal in [3.5, 4.0, 5.5, 6.0, 7.5, 8.0, 11.5, 12.0] {
+            assert_eq!(radius_token_with(at(100), nominal), nominal);
+            assert_eq!(radius_token_with(at(200), nominal), nominal * 2.0);
+            assert_eq!(radius_token_with(at(50), nominal), nominal / 2.0);
+        }
+        // Sub-4 nominals take the sm band with a negative
+        // offset, exactly as the per-app copies did (call
+        // sites still keep such detail radii literal).
+        for nominal in [1.0, 2.0] {
+            assert_eq!(radius_token_with(at(100), nominal), nominal);
+            assert_eq!(radius_token_with(at(200), nominal), nominal * 2.0);
+            assert_eq!(radius_token_with(at(50), nominal), nominal / 2.0);
+            assert_eq!(radius_token_with(at(0), nominal), 0.0);
+        }
+        // Non-finite / zero / negative are square.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -4.0] {
+            assert_eq!(radius_token_with(at(100), nominal), 0.0);
+        }
+        // The current-metrics wrapper reads the global density.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(radius_token(16.0), 16.0);
+        set_current(UiDensity {
+            radius_pct: 200,
+            ..Default::default()
+        });
+        assert_eq!(radius_token(16.0), 32.0);
         set_current(UiDensity::default());
     }
 
