@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn proof11_png_text_iccp_malformed_not_dropped() {
-        let idat = png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]);
+        let idat = png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false));
         let iend = png_chunk(b"IEND", &[]);
         for (kind, data) in [
             (b"tEXt" as &[u8; 4], b"NoNulHere".as_slice()),
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn proof11_png_structure_idat_plte_critical() {
-        let idat = png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]);
+        let idat = png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 3, false));
         let iend = png_chunk(b"IEND", &[]);
         // No IDAT: nothing a decoder can render.
         let png = png_with(&[ihdr(6), iend.clone()]);

@@ -144,7 +144,10 @@ mod tests {
         for (kind, data) in extra {
             png.extend(png_chunk(kind, data));
         }
-        png.extend(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        png.extend(png_chunk(
+            b"IDAT",
+            &crate::codecs::png_test_idat(4, 4, 8, color_type, false),
+        ));
         png.extend(png_chunk(b"IEND", &[]));
         png
     }

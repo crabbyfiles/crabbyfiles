@@ -1068,7 +1068,10 @@ mod tests {
 
     fn png_with(chunks: &[Vec<u8>]) -> Vec<u8> {
         let mut all: Vec<Vec<u8>> = chunks.to_vec();
-        all.push(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        all.push(png_chunk(
+            b"IDAT",
+            &crate::codecs::png_test_idat(1, 1, 8, 6, false),
+        ));
         all.push(png_chunk(b"IEND", &[]));
         png(6, &all)
     }
@@ -1106,7 +1109,7 @@ mod tests {
         let late = png(
             6,
             &[
-                png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+                png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
                 ok,
                 png_chunk(b"IEND", &[]),
             ],
@@ -1166,7 +1169,7 @@ mod tests {
         let late = png(
             6,
             &[
-                png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+                png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
                 ok,
                 png_chunk(b"IEND", &[]),
             ],
@@ -1203,7 +1206,7 @@ mod tests {
         let late = png(
             6,
             &[
-                png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+                png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
                 exif_chunk,
                 png_chunk(b"IEND", &[]),
             ],

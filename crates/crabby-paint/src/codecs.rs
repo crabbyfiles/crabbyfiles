@@ -58,6 +58,12 @@ pub const MAX_PNG_TEXT_CHARS: usize = 1024;
 /// Most PNG chunks walked before the inspector stops
 /// (a real PNG has dozens; thousands is a hostile file).
 pub const MAX_PNG_CHUNKS: usize = 4096;
+/// Largest inflated `zTXt`/compressed-`iTXt` payload the
+/// inspector will expand (proof34). Retained text is
+/// capped at [`MAX_PNG_TEXT_CHARS`] chars either way;
+/// this bound keeps a tiny chunk from expanding without
+/// limit (zip bomb) while leaving real text ample room.
+pub const MAX_PNG_TEXT_INFLATED_BYTES: usize = 256 * 1024;
 
 fn check_canvas(canvas: &Canvas) -> Result<(), String> {
     if !is_consistent_canvas(canvas) {
@@ -968,7 +974,7 @@ pub fn decode_netpbm(bytes: &[u8]) -> Result<Canvas, String> {
 
 // --------------------------------------------------------- PNG metadata
 
-/// One sanitised PNG text entry (`tEXt`/`iTXt`).
+/// One sanitised PNG text entry (`tEXt`/`zTXt`/`iTXt`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PngTextEntry {
     pub key: String,
@@ -1027,16 +1033,6 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-/// A zlib stream header: CM=8, check bits divide by 31,
-/// no preset dictionary (proof24 IDAT rule, proof29 for
-/// compressed iCCP/zTXt/iTXt payloads).
-fn zlib_header_ok(data: &[u8]) -> bool {
-    data.len() >= 2
-        && data[0] & 0x0f == 8
-        && (data[0] as u16 * 256 + data[1] as u16) % 31 == 0
-        && data[1] & 0x20 == 0
 }
 
 /// Bounded zlib inflater (proof33): stored, fixed- and
@@ -1330,6 +1326,179 @@ pub(crate) fn iccp_test_payload() -> Vec<u8> {
     payload
 }
 
+/// Stored-zlib stream wrapping `data`, for fixtures.
+#[cfg(test)]
+pub(crate) fn zlib_test_stream(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    if data.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    let mut chunks = data.chunks(65535).peekable();
+    while let Some(chunk) = chunks.next() {
+        out.push(if chunks.peek().is_none() { 1 } else { 0 });
+        out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Honest IDAT payload for fixtures (proof34): stored
+/// zlib of zero scanlines (filter 0) at exactly the
+/// geometry IHDR declares, Adam7 passes included.
+#[cfg(test)]
+pub(crate) fn png_test_idat(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlaced: bool,
+) -> Vec<u8> {
+    let raw = vec![0u8; png_scanline_bytes(width, height, bit_depth, color_type, interlaced)];
+    zlib_test_stream(&raw)
+}
+
+/// Pass dimensions of a PNG image: one pass, or the
+/// seven Adam7 passes (empty passes contribute no rows).
+fn png_passes(width: u32, height: u32, interlaced: bool) -> Vec<(u32, u32)> {
+    if !interlaced {
+        return vec![(width, height)];
+    }
+    // (x start, y start, x step, y step)
+    const ADAM7: [(u32, u32, u32, u32); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+    ADAM7
+        .iter()
+        .map(|&(x0, y0, dx, dy)| {
+            (
+                width.saturating_sub(x0).div_ceil(dx),
+                height.saturating_sub(y0).div_ceil(dy),
+            )
+        })
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .collect()
+}
+
+fn png_channels(color_type: u8) -> usize {
+    match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        _ => 4, // 6; IHDR validation admits no others
+    }
+}
+
+/// Bytes in one scanline row (without its filter byte).
+fn png_row_bytes(width: u32, bit_depth: u8, color_type: u8) -> usize {
+    let bits = width as usize * png_channels(color_type) * bit_depth as usize;
+    bits.div_ceil(8)
+}
+
+/// Exact inflated IDAT size IHDR geometry implies.
+fn png_scanline_bytes(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlaced: bool,
+) -> usize {
+    png_passes(width, height, interlaced)
+        .iter()
+        .map(|&(w, h)| (1 + png_row_bytes(w, bit_depth, color_type)) * h as usize)
+        .sum()
+}
+
+/// Validate inflated IDAT scanlines (proof34): every
+/// filter byte is 0..=4, and palette indices (after
+/// unfiltering — filters transform the bytes) name PLTE
+/// entries. Length equality is the caller's check.
+fn png_scanlines_ok(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlaced: bool,
+    plte_entries: usize,
+) -> bool {
+    let mut at = 0usize;
+    for (pass_w, pass_h) in png_passes(width, height, interlaced) {
+        let row_bytes = png_row_bytes(pass_w, bit_depth, color_type);
+        // Palette images are 1 channel, depth <= 8, so the
+        // filter byte distance is one byte.
+        let mut previous = vec![0u8; row_bytes];
+        for _ in 0..pass_h {
+            let Some(&filter) = raw.get(at) else {
+                return false;
+            };
+            if filter > 4 {
+                return false;
+            }
+            let Some(row) = raw.get(at + 1..at + 1 + row_bytes) else {
+                return false;
+            };
+            if color_type == 3 {
+                // Unfilter (bpp = 1) to recover indices.
+                let mut recon = vec![0u8; row_bytes];
+                for i in 0..row_bytes {
+                    let left = if i == 0 { 0 } else { recon[i - 1] };
+                    let up = previous[i];
+                    let up_left = if i == 0 { 0 } else { previous[i - 1] };
+                    let predictor = match filter {
+                        0 => 0,
+                        1 => left,
+                        2 => up,
+                        3 => ((left as u16 + up as u16) / 2) as u8,
+                        _ => {
+                            let p = left as i32 + up as i32 - up_left as i32;
+                            let (pa, pb, pc) = (
+                                (p - left as i32).abs(),
+                                (p - up as i32).abs(),
+                                (p - up_left as i32).abs(),
+                            );
+                            if pa <= pb && pa <= pc {
+                                left
+                            } else if pb <= pc {
+                                up
+                            } else {
+                                up_left
+                            }
+                        }
+                    };
+                    recon[i] = row[i].wrapping_add(predictor);
+                }
+                // Unpack indices, most-significant first.
+                let per_byte = 8 / bit_depth as usize;
+                let mask = (1u16 << bit_depth) - 1;
+                for pixel in 0..pass_w as usize {
+                    let byte = recon[pixel / per_byte];
+                    let shift = 8 - bit_depth as usize * (pixel % per_byte + 1);
+                    let index = (byte as u16 >> shift) & mask;
+                    if index as usize >= plte_entries {
+                        return false;
+                    }
+                }
+                previous = recon;
+            }
+            at += 1 + row_bytes;
+        }
+    }
+    at == raw.len()
+}
+
 fn sanitize_utf8_text(raw: &str) -> String {
     // iTXt text is UTF-8 by spec (proof24): decode it as
     // such instead of mapping each byte through Latin-1.
@@ -1361,10 +1530,11 @@ fn sanitize_text(raw: &[u8]) -> String {
 
 /// Walk PNG chunks and report metadata. Requires the PNG
 /// signature and a leading `IHDR`; stops at `IEND`.
-/// Compressed text (`zTXt`, compressed `iTXt`) is reported
-/// by key only with an empty value note — this inspector
-/// does not inflate (no dependency, and zip-bomb surface
-/// stays closed); the key still tells the caller it exists.
+/// Compressed text (`zTXt`, compressed `iTXt`) and the
+/// IDAT stream are really inflated (bounded, proof34):
+/// text reports its real value, and IDAT must expand to
+/// exactly the scanlines IHDR declares — an `Ok` means a
+/// decoder could render the file, not just frame it.
 pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     check_input(bytes)?;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -1388,8 +1558,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     // sPLT palette names seen (proof30): the chunk may
     // repeat under distinct names, never the same name.
     let mut splt_names: Vec<Vec<u8>> = Vec::new();
-    let mut idat_bytes = 0usize;
-    let mut idat_head: Vec<u8> = Vec::new();
+    let mut idat_data: Vec<u8> = Vec::new();
     let mut idat_ended = false;
     for _ in 0..MAX_PNG_CHUNKS {
         if pos + 8 > bytes.len() {
@@ -1505,10 +1674,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 return Err("PNG palette image has no PLTE chunk".into());
             }
             seen_idat = true;
-            idat_bytes += len;
-            if idat_head.len() < 2 {
-                idat_head.extend_from_slice(&data[..(2 - idat_head.len()).min(len)]);
-            }
+            idat_data.extend_from_slice(data);
         } else if seen_idat {
             idat_ended = true;
         }
@@ -1910,10 +2076,13 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     if data.len() < nul + 3 || data[nul + 1] != 0 {
                         return Err("PNG zTXt compression method/payload is invalid".into());
                     }
-                    if !zlib_header_ok(&data[nul + 2..]) {
-                        return Err("PNG zTXt payload is not a zlib stream".into());
-                    }
-                    String::new() // compressed; key only
+                    // Really inflate (proof34, bounded): a
+                    // zlib header over garbage is not text,
+                    // and present text reported empty is a
+                    // false report.
+                    let inflated = inflate_zlib(&data[nul + 2..], MAX_PNG_TEXT_INFLATED_BYTES)
+                        .ok_or("PNG zTXt payload does not inflate")?;
+                    sanitize_text(&inflated)
                 };
                 push_text(&mut meta, sanitize_text(&data[..nul]), value);
             }
@@ -1976,10 +2145,12 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     if translated_end + 1 >= rest.len() {
                         return Err("PNG iTXt compressed payload is empty".into());
                     }
-                    if !zlib_header_ok(&rest[translated_end + 1..]) {
-                        return Err("PNG iTXt payload is not a zlib stream".into());
-                    }
-                    String::new()
+                    let inflated =
+                        inflate_zlib(&rest[translated_end + 1..], MAX_PNG_TEXT_INFLATED_BYTES)
+                            .ok_or("PNG iTXt payload does not inflate")?;
+                    let raw = std::str::from_utf8(&inflated)
+                        .map_err(|_| "PNG iTXt text is not valid UTF-8".to_string())?;
+                    sanitize_utf8_text(raw)
                 };
                 push_text(&mut meta, sanitize_text(&data[..nul]), value);
             }
@@ -1987,22 +2158,43 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if !seen_ihdr {
                     return Err("PNG has no IHDR".into());
                 }
-                if !seen_idat || idat_bytes == 0 {
+                if !seen_idat || idat_data.is_empty() {
                     // An empty IDAT carries no image data a
                     // decoder could render (proof round 13).
                     return Err("PNG has no IDAT image data".into());
                 }
-                // The IDAT stream is zlib: at minimum its
-                // 2-byte header must be a valid deflate
-                // header (CM=8, check bits, no preset
-                // dictionary), or no decoder could render
-                // the file this inspector certifies (proof24).
-                if idat_head.len() < 2
-                    || idat_head[0] & 0x0f != 8
-                    || (idat_head[0] as u16 * 256 + idat_head[1] as u16) % 31 != 0
-                    || idat_head[1] & 0x20 != 0
+                // The IDAT stream must really inflate
+                // (proof34) to exactly the scanline
+                // geometry IHDR declares — row sizes from
+                // colour type/bit depth (sub-byte packing
+                // included), Adam7 passes when interlaced,
+                // filter bytes 0..=4, palette indices
+                // naming PLTE entries. The inflater cap is
+                // that exact size, so over-expansion and
+                // trailing bytes refuse too. (Geometry is
+                // already bounded by the IHDR dimension /
+                // pixel caps.)
+                let expected = png_scanline_bytes(
+                    meta.width,
+                    meta.height,
+                    meta.bit_depth,
+                    meta.color_type,
+                    meta.interlaced,
+                );
+                let raw = inflate_zlib(&idat_data, expected)
+                    .ok_or("PNG IDAT does not inflate to the IHDR geometry")?;
+                if raw.len() != expected
+                    || !png_scanlines_ok(
+                        &raw,
+                        meta.width,
+                        meta.height,
+                        meta.bit_depth,
+                        meta.color_type,
+                        meta.interlaced,
+                        plte_entries,
+                    )
                 {
-                    return Err("PNG IDAT is not a zlib stream".into());
+                    return Err("PNG IDAT scanlines do not match the IHDR geometry".into());
                 }
                 if len != 0 {
                     return Err("PNG IEND chunk is not empty".into());
@@ -2236,7 +2428,7 @@ mod tests {
         // Proof round 11 (chief-call): the inspector now
         // requires a structurally renderable file, so the
         // fixture carries an IDAT like a real PNG.
-        png.extend(png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]));
+        png.extend(png_chunk(b"IDAT", &png_test_idat(640, 480, 8, 6, false)));
         png.extend(png_chunk(b"IEND", &[]));
         let meta = parse_png_metadata(&png).unwrap();
         assert_eq!((meta.width, meta.height, meta.bit_depth), (640, 480, 8));

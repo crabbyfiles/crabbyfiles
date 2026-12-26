@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn proof13_png_empty_idat_and_invalid_ancillary_refuse() {
-        let idat = png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]);
+        let idat = png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 2, false));
         let iend = png_chunk(b"IEND", &[]);
         // Zero-length IDAT: nothing a decoder can render.
         let png = png_with(&[ihdr(6), png_chunk(b"IDAT", &[]), iend.clone()]);

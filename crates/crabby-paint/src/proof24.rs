@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn proof24_png_inspector_refuses_huge_dims_and_garbage_idat() {
-        let idat = png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]);
+        let idat = png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false));
         let iend = png_chunk(b"IEND", &[]);
         for (w, h) in [(8193, 1), (1, 8193), (2_147_483_647, 2_147_483_647)] {
             let png = png_with(&[ihdr(w, h), idat.clone(), iend.clone()]);
@@ -454,7 +454,7 @@ mod tests {
         let png = png_with(&[
             ihdr(1, 1),
             png_chunk(b"iTXt", &data),
-            png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+            png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
             png_chunk(b"IEND", &[]),
         ]);
         let meta = parse_png_metadata(&png).unwrap();
@@ -467,7 +467,7 @@ mod tests {
         let png = png_with(&[
             ihdr(1, 1),
             png_chunk(b"iTXt", &bad),
-            png_chunk(b"IDAT", &[0x78, 0x9c, 0x00]),
+            png_chunk(b"IDAT", &crate::codecs::png_test_idat(1, 1, 8, 6, false)),
             png_chunk(b"IEND", &[]),
         ]);
         assert!(parse_png_metadata(&png).is_err(), "invalid iTXt UTF-8");
