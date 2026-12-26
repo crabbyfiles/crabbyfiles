@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
+    row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -203,11 +203,11 @@ fn on_fill(fill: Color) -> Color {
 
 /// density.row.device: device card row, shared density metrics.
 fn row_h() -> f32 {
-    54.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::DEVICE)
 }
 /// density.row.category: sidebar row, shared density metrics.
 fn cat_row_h() -> f32 {
-    38.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::CATEGORY)
 }
 fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     let (a, b) = v.split_once('x')?;
@@ -4431,5 +4431,20 @@ mod panel_token_tests {
         assert_eq!(panel_size::DETAIL_W_MIN, 308.0);
         assert_eq!(panel_size::DETAIL_W_MAX, 392.0);
         assert_eq!(panel_size::CONTENT_MAX_H, 1080.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::DEVICE, 54.0);
+        assert_eq!(row_pitch::CATEGORY, 38.0);
     }
 }
