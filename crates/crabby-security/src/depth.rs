@@ -133,6 +133,20 @@ fn ancestor_problem(path: &Path) -> Option<String> {
 
 // ------------------------------------------------------------ SSH server
 
+/// Split one sshd directive line into keyword and raw value.
+/// OpenSSH grammar: keyword, then whitespace and/or exactly
+/// one `=`, then the value. A second `=` (`Key==no`,
+/// `Key = = no`) is part of the value token, never trimmed
+/// away — judging it as `no` would mint Protected from a
+/// malformed directive sshd itself rejects/misreads.
+fn sshd_split(line: &str) -> Option<(&str, &str)> {
+    let idx = line.find(['=', ' ', '\t'])?;
+    let (k, rest) = line.split_at(idx);
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest.strip_prefix('=').unwrap_or(rest);
+    Some((k, rest.trim_start_matches([' ', '\t'])))
+}
+
 fn sshd_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     // sshd_config: first obtained value wins; `Match` blocks end
     // the global section for our purposes. Keywords are
@@ -142,8 +156,8 @@ fn sshd_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (k, v) = match line.split_once(['=', ' ', '\t']) {
-            Some((k, v)) => (k, v.trim_start_matches(['=', ' ', '\t'])),
+        let (k, v) = match sshd_split(line) {
+            Some(pair) => pair,
             None => continue,
         };
         if k.eq_ignore_ascii_case("match") {
@@ -162,8 +176,8 @@ fn sshd_value_any<'a>(text: &'a str, keys: &[&str]) -> Option<&'a str> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (k, v) = match line.split_once(['=', ' ', '\t']) {
-            Some((k, v)) => (k, v.trim_start_matches(['=', ' ', '\t'])),
+        let (k, v) = match sshd_split(line) {
+            Some(pair) => pair,
             None => continue,
         };
         if k.eq_ignore_ascii_case("match") {
@@ -257,7 +271,7 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once(['=', ' ', '\t']) else {
+            let Some((k, v)) = sshd_split(line) else {
                 if keys.iter().any(|key| line.eq_ignore_ascii_case(key)) {
                     malformed_relevant = true;
                 }
@@ -268,11 +282,7 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             }
             if keys.iter().any(|key| k.eq_ignore_ascii_case(key)) {
                 seen += 1;
-                if v.trim_start_matches(['=', ' ', '\t'])
-                    .split_whitespace()
-                    .count()
-                    != 1
-                {
+                if v.split_whitespace().count() != 1 {
                     malformed_relevant = true;
                 }
             }
@@ -369,19 +379,14 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once(['=', ' ', '\t']) else {
+            let Some((k, v)) = sshd_split(line) else {
                 continue;
             };
             if k.eq_ignore_ascii_case("match") {
                 break;
             }
             if k.eq_ignore_ascii_case(key) {
-                out.push(
-                    v.trim_start_matches(['=', ' ', '\t'])
-                        .split([' ', '\t'])
-                        .filter(|t| !t.is_empty())
-                        .collect(),
-                );
+                out.push(v.split([' ', '\t']).filter(|t| !t.is_empty()).collect());
             }
         }
         out
@@ -389,7 +394,11 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
     let key_file_rows = directive_tokens("AuthorizedKeysFile");
     let key_files_unverified = key_file_rows.len() > 1
         || key_file_rows.iter().any(|tokens| {
-            tokens.is_empty()
+            // Only two standard paths exist; more tokens is
+            // unverified outright, and capping here keeps the
+            // duplicate scan below off hostile 500k-token rows.
+            tokens.len() > 2
+                || tokens.is_empty()
                 || tokens.iter().any(|t| {
                     !standard_key_files.contains(t)
                         && !standard_key_files.iter().any(|f| *t == format!("%h/{f}"))
@@ -1052,6 +1061,7 @@ fn dangerous_defaults(line: &str, dangerous: &mut Vec<String>) {
 /// ordinary passworded sudo and records nothing.
 fn apply_sudo_spec(
     grants: &mut Vec<SudoGrant>,
+    index: &mut std::collections::HashMap<(String, String, String), usize>,
     principal: &str,
     host: &str,
     runas: &str,
@@ -1061,41 +1071,66 @@ fn apply_sudo_spec(
     if commands.is_empty() {
         return;
     }
+    // Indexed by (principal, host, runas): a hostile sudoers
+    // with 100k distinct specs must not force a linear grant
+    // scan (and per-command contains scan) per spec.
+    let key = (principal.to_string(), host.to_string(), runas.to_string());
     match tag {
         Some(true) => {
             let all = commands.iter().any(|c| c == "ALL");
-            match grants
-                .iter_mut()
-                .find(|g| g.principal == principal && g.host == host && g.runas == runas)
-            {
-                Some(grant) => {
+            match index.get(&key).copied() {
+                Some(pos) => {
+                    let grant = &mut grants[pos];
                     grant.all |= all;
+                    let mut seen: std::collections::HashSet<String> =
+                        grant.commands.iter().cloned().collect();
                     for command in commands {
-                        if !grant.commands.contains(&command) {
+                        if seen.insert(command.clone()) {
                             grant.commands.push(command);
                         }
                     }
                 }
-                None => grants.push(SudoGrant {
-                    principal: principal.to_string(),
-                    host: host.to_string(),
-                    runas: runas.to_string(),
-                    commands,
-                    all,
-                }),
+                None => {
+                    index.insert(key, grants.len());
+                    grants.push(SudoGrant {
+                        principal: principal.to_string(),
+                        host: host.to_string(),
+                        runas: runas.to_string(),
+                        commands,
+                        all,
+                    });
+                }
             }
         }
         Some(false) => {
-            if let Some(pos) = grants
-                .iter()
-                .position(|g| g.principal == principal && g.host == host && g.runas == runas)
-            {
+            if let Some(pos) = index.get(&key).copied() {
                 if commands.iter().any(|c| c == "ALL") {
-                    grants.remove(pos);
+                    index.remove(&key);
+                    grants.swap_remove(pos);
+                    if pos < grants.len() {
+                        // The element now at pos is the former last.
+                        let cur = &grants[pos];
+                        index.insert(
+                            (cur.principal.clone(), cur.host.clone(), cur.runas.clone()),
+                            pos,
+                        );
+                    }
                 } else if !grants[pos].all {
-                    grants[pos].commands.retain(|c| !commands.contains(c));
+                    let remove: std::collections::HashSet<&str> =
+                        commands.iter().map(|c| c.as_str()).collect();
+                    grants[pos]
+                        .commands
+                        .retain(|c| !remove.contains(c.as_str()));
                     if grants[pos].commands.is_empty() {
-                        grants.remove(pos);
+                        index.remove(&key);
+                        grants.swap_remove(pos);
+                        if pos < grants.len() {
+                            let cur = &grants[pos];
+                            index.insert(
+                                (cur.principal.clone(), cur.host.clone(), cur.runas.clone()),
+                                pos,
+                            );
+                        }
                     }
                 }
             }
@@ -1130,6 +1165,8 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
         );
     }
     let mut grants: Vec<SudoGrant> = Vec::new();
+    let mut grant_index: std::collections::HashMap<(String, String, String), usize> =
+        std::collections::HashMap::new();
     let mut dangerous: Vec<String> = Vec::new();
     let mut has_include = false;
     let mut incomplete = false;
@@ -1263,6 +1300,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                 if Some(new_tag) != tag {
                                     apply_sudo_spec(
                                         &mut grants,
+                                        &mut grant_index,
                                         principal,
                                         &cur_host,
                                         &cur_runas,
@@ -1274,6 +1312,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                             } else {
                                 apply_sudo_spec(
                                     &mut grants,
+                                    &mut grant_index,
                                     principal,
                                     &cur_host,
                                     &cur_runas,
@@ -1290,6 +1329,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                             pending.push(command.to_string());
                             apply_sudo_spec(
                                 &mut grants,
+                                &mut grant_index,
                                 principal,
                                 &cur_host,
                                 &cur_runas,
@@ -1305,6 +1345,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                         {
                             apply_sudo_spec(
                                 &mut grants,
+                                &mut grant_index,
                                 principal,
                                 &cur_host,
                                 &cur_runas,
@@ -1356,6 +1397,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                 if new_tag != tag {
                                     apply_sudo_spec(
                                         &mut grants,
+                                        &mut grant_index,
                                         principal,
                                         &cur_host,
                                         &cur_runas,
@@ -1387,6 +1429,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                 if !user.is_empty() {
                                     apply_sudo_spec(
                                         &mut grants,
+                                        &mut grant_index,
                                         principal,
                                         &cur_host,
                                         &cur_runas,
@@ -1399,16 +1442,45 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                 if rest.is_empty() {
                                     continue;
                                 }
-                                if let Some(cmd) = rest
-                                    .strip_prefix("NOPASSWD:")
-                                    .map(|c| (true, c))
-                                    .or_else(|| rest.strip_prefix("PASSWD:").map(|c| (false, c)))
-                                {
-                                    tag = Some(cmd.0);
-                                    if !cmd.1.is_empty() {
-                                        pending.push(cmd.1.to_string());
+                                // Attached tag chains parse exactly
+                                // like bare ones: `(root)NOEXEC:
+                                // NOPASSWD:/bin/ls` is a grant, not
+                                // a token to drop. An unrecognized
+                                // attached remainder is incomplete
+                                // evidence, never silently discarded.
+                                let mut chain = rest;
+                                let mut saw_tag = false;
+                                while let Some((head, tail)) = chain.split_once(':') {
+                                    if head.is_empty()
+                                        || !head
+                                            .bytes()
+                                            .all(|b| b.is_ascii_uppercase() || b == b'_')
+                                    {
+                                        break;
                                     }
-                                    continue;
+                                    saw_tag = true;
+                                    match head {
+                                        "NOPASSWD" => tag = Some(true),
+                                        "PASSWD" => tag = Some(false),
+                                        "NOEXEC" | "EXEC" | "SETENV" | "NOSETENV" | "FOLLOW"
+                                        | "NOFOLLOW" | "MAIL" | "NOMAIL" | "INTERCEPT"
+                                        | "NOINTERCEPT" | "LOG_INPUT" | "NOLOG_INPUT"
+                                        | "LOG_OUTPUT" | "NOLOG_OUTPUT" => {}
+                                        _ => incomplete = true,
+                                    }
+                                    chain = tail;
+                                    if chain.is_empty() {
+                                        break;
+                                    }
+                                }
+                                if saw_tag {
+                                    if !chain.is_empty() {
+                                        pending.push(chain.to_string());
+                                    }
+                                } else if chain.starts_with('/') || chain == "ALL" {
+                                    pending.push(chain.to_string());
+                                } else {
+                                    incomplete = true;
                                 }
                                 continue;
                             }
@@ -1440,6 +1512,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                 // the next segment cannot relabel these commands.
                 apply_sudo_spec(
                     &mut grants,
+                    &mut grant_index,
                     principal,
                     &cur_host,
                     &cur_runas,
@@ -2684,6 +2757,9 @@ impl PersistedState {
             }
             AgentPolicy::parse_serialized(&self.policy.serialize())
                 .map_err(|e| format!("refusing to save incoherent agent policy: {e}"))?;
+            self.quarantine
+                .validate_serializable()
+                .map_err(|e| format!("refusing to save incoherent quarantine registry: {e}"))?;
             QuarantineStore::parse(&self.quarantine.serialize())
                 .map_err(|e| format!("refusing to save incoherent quarantine registry: {e}"))?;
             // Held bytes must live in this state dir's
@@ -4188,6 +4264,53 @@ mod security6_tests {
         assert_eq!(
             check_from_sudoers(text, "sudoers").status,
             Status::Attention
+        );
+    }
+}
+
+#[cfg(test)]
+mod security7_tests {
+    use super::*;
+    #[test]
+    fn sshd_double_equals_never_protected_and_sudo_attached_chain() {
+        let good = "PermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\n";
+        assert_eq!(
+            check_from_sshd_config(Some(good), "sshd").status,
+            Status::Protected
+        );
+        for bad in [
+            good.replace("PasswordAuthentication no", "PasswordAuthentication==no"),
+            good.replace("PasswordAuthentication no", "PasswordAuthentication = = no"),
+            good.replace(
+                "PermitRootLogin prohibit-password",
+                "PermitRootLogin==prohibit-password",
+            ),
+        ] {
+            assert_ne!(
+                check_from_sshd_config(Some(&bad), "sshd").status,
+                Status::Protected,
+                "{bad}"
+            );
+        }
+        // Single = with spaces is still canonical grammar.
+        let spaced = good.replace("PasswordAuthentication no", "PasswordAuthentication = no");
+        assert_eq!(
+            check_from_sshd_config(Some(&spaced), "sshd").status,
+            Status::Protected
+        );
+        for text in [
+            "alice ALL=(root)NOEXEC:NOPASSWD:/bin/ls\n",
+            "alice ALL=(root)SETENV:NOPASSWD:ALL\n",
+        ] {
+            assert_eq!(
+                check_from_sudoers(text, "sudoers").status,
+                Status::Attention,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            check_from_sudoers("alice ALL=(root)GARBAGE:/bin/ls\n", "sudoers").status,
+            Status::Unknown
         );
     }
 }

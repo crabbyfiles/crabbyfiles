@@ -31,22 +31,32 @@ use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
 
-/// Broken-pipe-safe stdout: `outln!` panics on EPIPE
-/// (`--once | head -1`); these swallow write errors instead.
+/// Broken-pipe-safe stdout: `println!` panics on EPIPE
+/// (`--once | head -1`). EPIPE is tolerated; any other write
+/// error (ENOSPC on a redirected file, EIO) exits nonzero —
+/// a `--json` that wrote nothing must not report success.
+fn stdout_write(result: std::io::Result<()>) {
+    if let Err(e) = result {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("crabby-security: cannot write to stdout: {e}");
+            std::process::exit(1);
+        }
+    }
+}
 macro_rules! outln {
     () => {{
         use std::io::Write;
-        let _ = writeln!(std::io::stdout().lock());
+        stdout_write(writeln!(std::io::stdout().lock()));
     }};
     ($($arg:tt)*) => {{
         use std::io::Write;
-        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+        stdout_write(writeln!(std::io::stdout().lock(), $($arg)*));
     }};
 }
 macro_rules! out {
     ($($arg:tt)*) => {{
         use std::io::Write;
-        let _ = write!(std::io::stdout().lock(), $($arg)*);
+        stdout_write(write!(std::io::stdout().lock(), $($arg)*));
     }};
 }
 
@@ -244,7 +254,7 @@ enum Dialog {
     /// Write-scope grant confirmation, expiring 120 seconds
     /// after it was opened (unix seconds): a dialog left open
     /// must not become a standing approval.
-    ConfirmGrant(AgentScope, u64),
+    ConfirmGrant(AgentScope, u64, u64),
     /// In-window TOTP enroll/verify entry (see `totp_gui`):
     /// masked fields, wiped on submit/cancel/drop, verified
     /// through the same core as the headless path.
@@ -495,7 +505,7 @@ impl App {
     /// generated, even if the vault page sits untouched.
     fn password_tick(&mut self) -> bool {
         if let Some(at) = self.generated_password_at {
-            if now_unix() >= at.saturating_add(120) {
+            if now_unix() < at || now_unix() >= at.saturating_add(120) {
                 self.clear_generated_password();
                 self.status =
                     "Generated password wiped after 120 seconds. Generate a new one if needed."
@@ -923,7 +933,7 @@ impl App {
             // Granting (or re-granting an expired) write access
             // always goes through an opaque confirmation dialog
             // first, expiring in 120 seconds.
-            self.open_dialog(Dialog::ConfirmGrant(scope, now_unix() + 120));
+            self.open_dialog(Dialog::ConfirmGrant(scope, now_unix() + 120, now_unix()));
         } else {
             match self.policy.set_granted(scope, true) {
                 Ok(()) => {
@@ -1161,8 +1171,11 @@ impl App {
         self.vault_header = read_vault_header(self.state_dir.as_deref());
     }
     fn confirm_dialog(&mut self) {
-        if let Some(Dialog::ConfirmGrant(scope, expires_at)) = self.dialog.take() {
-            if now_unix() >= expires_at {
+        if let Some(Dialog::ConfirmGrant(scope, expires_at, issued_at)) = self.dialog.take() {
+            // Future issued stamp = clock rolled back after the
+            // dialog was presented; the 120s window must not
+            // stretch by the rollback amount.
+            if now_unix() < issued_at || now_unix() >= expires_at {
                 self.status = format!(
                     "Grant confirmation for {} expired after 120 seconds; nothing was granted. Click the scope again to retry.",
                     scope.id()
@@ -3895,7 +3908,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(d, 16.0, 1.0, t.border);
     let (title, body, confirm_label) = match &app.dialog {
         Some(Dialog::Info { title, body }) => (title.clone(), body.clone(), "Got it"),
-        Some(Dialog::ConfirmGrant(scope, _expires_at)) => (
+        Some(Dialog::ConfirmGrant(scope, _expires_at, _issued_at)) => (
             format!("Grant {}?", scope.label()),
             format!(
                 "This is a write scope ({}). Agents will still need your confirmation for every single action, and each decision is audit-logged. You can revoke it here at any time. This confirmation expires in 120 seconds.",
@@ -3932,7 +3945,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     let (cancel, confirm) = dialog_buttons(w, h);
-    if matches!(app.dialog, Some(Dialog::ConfirmGrant(_, _))) {
+    if matches!(app.dialog, Some(Dialog::ConfirmGrant(_, _, _))) {
         button(app, text, p, cancel, "Cancel", false, true);
     }
     button(app, text, p, confirm, confirm_label, true, true);
@@ -4410,13 +4423,44 @@ fn totp_code_shape_ok(code: &str) -> bool {
     (6..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Secret reader over the raw stdin descriptor, never
+/// `StdinLock`: its internal buffer reads ahead and would
+/// retain the next secret (password + TOTP code) in an
+/// unwiped heap buffer, defeating read_secret_line's
+/// byte-at-a-time design. Unix dups fd 0; other platforms
+/// fall back to the buffered handle (documented limit).
+#[cfg(unix)]
+fn secret_stdin() -> Result<std::fs::File, String> {
+    use std::os::unix::io::FromRawFd;
+    extern "C" {
+        fn dup(fd: i32) -> i32;
+    }
+    // SAFETY: dup(0) duplicates the stdin descriptor; the
+    // returned fd is owned by the File and closed on drop.
+    let fd = unsafe { dup(0) };
+    if fd < 0 {
+        return Err("cannot open stdin for secret input".into());
+    }
+    // SAFETY: fd is a fresh owned descriptor from dup.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+#[cfg(not(unix))]
+fn secret_stdin() -> Result<std::io::Stdin, String> {
+    Ok(std::io::stdin())
+}
+
 fn run_totp_enroll(entry_id: u64) -> i32 {
     let Some(dir) = state_dir() else {
         eprintln!("crabby-security: no state directory found; cannot enroll TOTP");
         return 1;
     };
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
+    let mut reader = match secret_stdin() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("crabby-security: {}", term(&e.to_string()));
+            return 2;
+        }
+    };
     let mut password = match read_secret_line(&mut reader, "master password") {
         Ok(p) => p,
         Err(e) => {
@@ -4443,8 +4487,13 @@ fn run_totp_verify(entry_id: u64) -> i32 {
         eprintln!("crabby-security: no state directory found; cannot verify TOTP");
         return 1;
     };
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
+    let mut reader = match secret_stdin() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("crabby-security: {}", term(&e.to_string()));
+            return 2;
+        }
+    };
     let mut password = match read_secret_line(&mut reader, "master password") {
         Ok(p) => p,
         Err(e) => {
@@ -4592,10 +4641,12 @@ fn main() {
         Some(theme) => theme,
         None => match std::env::var_os("CRABBY_SEC_THEME") {
             Some(v) if !v.is_empty() => match v.to_str().and_then(|v| {
-                if v.trim().is_empty() {
-                    Some(ThemeChoice::Glass)
+                // Set-but-whitespace is invalid, like any other
+                // bad value — never silently Glass.
+                if v.trim().is_empty() || v.trim() != v {
+                    None
                 } else {
-                    parse_theme(v.trim())
+                    parse_theme(v)
                 }
             }) {
                 Some(theme) => theme,
@@ -4617,8 +4668,13 @@ fn main() {
             None => None,
             Some(v) if v.is_empty() => None,
             Some(v) => match v.to_str() {
-                Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-                Some(_) => None,
+                // Whitespace-only or padded paths are invalid,
+                // not a GUI launch or a trimmed different file.
+                Some(v) if v.trim().is_empty() || v.trim() != v => {
+                    eprintln!("crabby-security: CRABBY_SEC_RENDER is set but whitespace-padded");
+                    std::process::exit(2);
+                }
+                Some(v) => Some(v.to_string()),
                 // Non-UTF-8 render request must not silently
                 // launch the GUI (which persists audit state).
                 None => {
@@ -4657,7 +4713,21 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         let mut dirty = true;
-        match window.next_event(Duration::from_millis(250)) {
+        let event = window.next_event(Duration::from_millis(250));
+        // Expiries run before dispatch, and the event that
+        // arrives on the deadline wake is swallowed: the first
+        // key/click after idle auto-lock must not be routed
+        // into the freshly locked form (typed into the master
+        // password field, Enter submitting an empty unlock).
+        let vault_ticked = app.vault_tick();
+        let password_ticked = app.password_tick();
+        if vault_ticked || password_ticked {
+            dirty = true;
+        }
+        match event {
+            Some(Event::Key { pressed: true, .. }) if vault_ticked => {}
+            Some(Event::MouseDown { .. }) if vault_ticked => {}
+            Some(Event::DropFiles { .. }) if vault_ticked => {}
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -4940,15 +5010,6 @@ fn main() {
             }
             _ => dirty = false,
         }
-        // Vault reveal re-mask / idle auto-lock, driven on
-        // every wake (the 250ms event timeout included) so
-        // both fire even if the dialog is left untouched.
-        if app.vault_tick() {
-            dirty = true;
-        }
-        if app.password_tick() {
-            dirty = true;
-        }
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
@@ -5107,5 +5168,15 @@ mod security6_tests {
             read_secret_line(&mut &b"pw\r\n"[..], "password").unwrap(),
             "pw"
         );
+    }
+}
+
+#[cfg(test)]
+mod security7_tests {
+    use super::*;
+    #[test]
+    fn stdout_broken_pipe_tolerated() {
+        stdout_write(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
+        stdout_write(Ok(()));
     }
 }

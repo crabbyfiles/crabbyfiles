@@ -113,6 +113,9 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
     }
     let text = bounded(text);
     let mut states: Vec<(String, Option<bool>)> = Vec::new();
+    // Indexed duplicate check: a linear scan per header over
+    // long common-prefix names is quadratic within the caps.
+    let mut seen_profiles: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Evidence past the parse caps, duplicate profiles/State
     // lines, and malformed State lines are conflicting evidence,
     // not last-wins: they bar every claim except a verified OFF
@@ -126,7 +129,10 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
         let lower = line.to_ascii_lowercase();
         if lower.ends_with("profile settings:") {
             let name = line.trim_end_matches(':').trim().to_string();
-            if states.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            if name.len() > 256 {
+                conflict = Some("profile header exceeds the bounded name length".into());
+            }
+            if !seen_profiles.insert(name.to_ascii_lowercase()) {
                 conflict = Some(format!(
                     "duplicate profile header {}",
                     crate::sanitize_display(&name, 64)
@@ -854,8 +860,17 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
         {
             return None;
         }
-        if (i > 0 && bytes[i - 1].is_ascii_digit())
-            || (i + 10 < bytes.len() && bytes[i + 10].is_ascii_digit())
+        // The date must be the whole token: a digit or letter
+        // glued to either end (`2026-12-20abc`) is not a date
+        // value, it is a longer string that contains one.
+        if (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
+            || (i + 10 < bytes.len()
+                && bytes[i + 10].is_ascii_alphanumeric()
+                // ISO datetime separator with a time after it
+                // is still the date value, not glued junk.
+                && !(matches!(bytes[i + 10], b'T' | b't')
+                    && i + 11 < bytes.len()
+                    && bytes[i + 11].is_ascii_digit()))
         {
             return None;
         }
@@ -931,6 +946,14 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
             let ms_epoch = rest
                 .strip_prefix("\\/date(")
                 .and_then(|r| r.split_once(')'))
+                .filter(|(ms, tail)| {
+                    // Canonical unsigned milliseconds only, and
+                    // the exact `\/` close: `\/Date(+…)` or a
+                    // junk tail is not PowerShell output.
+                    !ms.is_empty()
+                        && ms.bytes().all(|b| b.is_ascii_digit())
+                        && tail.starts_with("\\/")
+                })
                 .and_then(|(ms, _)| ms.parse::<i64>().ok())
                 .map(|ms| ms.div_euclid(1000))
                 .filter(|epoch| (946_684_800..4_102_444_800).contains(epoch));
@@ -2532,5 +2555,19 @@ mod security6_tests {
             Some("C:\\Windows")
         );
         assert_eq!(system_dir_root("C:\\Windows\\Temp"), None);
+    }
+}
+
+#[cfg(test)]
+mod security7_tests {
+    use super::*;
+    #[test]
+    fn netsh_duplicate_and_hotfix_junk() {
+        let long = "A".repeat(300);
+        let text = format!("{long} Profile Settings:\nState ON\n");
+        assert_ne!(check_from_netsh_profiles(&text).status, Status::Protected);
+        assert!(latest_hotfix_epoch("{\"InstalledOn\": \"2026-12-20abc\"}").is_none());
+        assert!(latest_hotfix_epoch("{\"InstalledOn\": \"\\/Date(+1766000000000)\\/\"}").is_none());
+        assert!(latest_hotfix_epoch("{\"InstalledOn\": \"2026-12-20\"}").is_some());
     }
 }
