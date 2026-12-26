@@ -78,14 +78,17 @@
 //! back into history; CRABBY_TERMINAL_ZOOM=1 seeds 20pt font
 //! zoom; CRABBY_TERMINAL_PROFILE_MISSING=1 opens and activates
 //! a PowerShell tab (explanatory where pwsh is not installed).
+//! CRABBY_TERMINAL_RENDER_SIZE=2560x1440 sizes the headless
+//! render (1000x720..3840x2160); a .png render path writes
+//! PNG via the shared suite encoder, anything else PPM.
+//! CRABBY_TERMINAL_ACCENT=coral|teal|navy|#rrggbb overrides
+//! the shared appearance.accent family for screenshot QA.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
+use crabby_suite_ui::chrome::{self as suite, Btn, HitMeta, Hits, Pal, Text};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, SuiteA11y};
 use crabby_terminal::color_scheme::{load_scheme, ColorScheme, Rgb};
 use crabby_terminal::i18n::{tr, trf, Locale};
 use crabby_terminal::input::{MouseButtonKind, MouseEvent, MouseEventKind};
@@ -111,110 +114,54 @@ use crabby_terminal::session::{TabSession, TabSnapshot};
 use crabby_terminal::tabs::MAX_TAB_TITLE_CHARS;
 use crabby_terminal::tabs::{sanitize_tab_title, ClosedTabs, TabSet, MAX_TABS};
 use crabby_terminal::{CELL_H, FONT_SIZE};
-use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Role, Theme, ThemeKind};
 
-// ---------- text (same pattern as crabby-shell / the explorer) ----------
-struct Text {
-    font: Option<Font>,
-    mono: Option<Font>,
-    cache: RefCell<HashMap<(char, u32, bool), AlphaBitmap>>,
+mod chrome;
+mod command_bar;
+mod content;
+mod dialogs;
+mod theme;
+
+use content::MonoText;
+use theme::TerminalDesign;
+
+/// Per-frame draw context: design tokens + shared palette +
+/// engine theme, resolved once per frame (Paint/Text Editor
+/// pattern). Region modules draw from this, never from
+/// hard-coded colours.
+pub(crate) struct DrawCtx {
+    pub design: TerminalDesign,
+    pub pal: Pal,
+    pub theme: Theme,
+    pub w: f32,
+    pub h: f32,
+    pub high_contrast: bool,
 }
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            mono: crabby_text::load_mono_font(),
-            cache: RefCell::new(HashMap::new()),
+
+impl DrawCtx {
+    /// Accent as a mark on navy chrome / the dark pane
+    /// (AAA palette accent in high contrast).
+    fn accent_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent_mark
         }
     }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
+    /// Teal secondary mark (AAA info token in high contrast).
+    fn teal_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.info
+        } else {
+            self.design.teal
         }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let mut pen = x;
-        for ch in s.chars() {
-            let adv = font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
-            self.glyph(p, font, ch, pen, baseline, size, color, false);
-            pen += adv;
-        }
-        let _ = k;
-    }
-    fn mono_cell_w(&self, size: f32) -> f32 {
-        self.mono
-            .as_ref()
-            .or(self.font.as_ref())
-            .map(|f| f.advance(f.glyph_id('M')) * size / f.units_per_em() as f32)
-            .unwrap_or(size * 0.6)
-            .max(4.0)
-    }
-    fn draw_mono(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let Some(font) = self.mono.as_ref().or(self.font.as_ref()) else {
-            return;
-        };
-        let cell = self.mono_cell_w(size);
-        let mut pen = x;
-        for ch in s.chars() {
-            self.glyph(p, font, ch, pen, baseline, size, color, true);
-            pen += cell;
-        }
-    }
-    fn glyph(
-        &self,
-        p: &mut Painter,
-        font: &Font,
-        ch: char,
-        x: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-        mono: bool,
-    ) {
-        let k = p.scale();
-        let ds = size * k;
-        let key = (ch, (ds * 16.0).round() as u32, mono);
-        let mut cache = self.cache.borrow_mut();
-        if !cache.contains_key(&key) {
-            cache.insert(key, font.rasterize(font.glyph_id(ch), ds));
-        }
-        let bmp = &cache[&key];
-        p.glyph_at(
-            bmp,
-            x + bmp.left as f32 / k,
-            baseline - bmp.top as f32 / k,
-            color,
-        );
     }
 }
 
+// ---------- text: shared suite Text (UI) + MonoText (grid) ----------
 // ---------- app ----------
 /// Density-scaled (was const 46.0 at 100%).
 fn tab_bar_h() -> f32 {
@@ -224,8 +171,11 @@ fn tab_bar_h() -> f32 {
 fn status_h() -> f32 {
     28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
 }
-const BODY_BG: Color = Color::rgb(13, 17, 23);
-const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
+/// Command-pill row height + gap below the tab band; the
+/// pane card and dialogs sit below it.
+fn chrome_bottom() -> f32 {
+    tab_bar_h() + command_bar::COMMAND_H + 12.0
+}
 
 /// The title chrome shows for a tab: OSC title sanitized at
 /// the display boundary, profile label as fallback. Every
@@ -260,6 +210,8 @@ fn theme_label(locale: Locale, kind: ThemeKind) -> &'static str {
 struct App {
     locale: Locale,
     theme: Theme,
+    /// User accent family (shared appearance.accent loader).
+    accent: AccentChoice,
     tabs: TabSet<TabSession>,
     /// Optional second pane (own PTY session) beside/below the
     /// active tab. Two panes max — see panes.rs for the model.
@@ -369,7 +321,25 @@ struct App {
     pointer_shape_seen: Option<String>,
 }
 
+/// Naming-standard alias (PaintState/TextEditorState
+/// pattern): region modules take `TerminalState`.
+type TerminalState = App;
+
 impl App {
+    /// Design tokens for the current theme/accent/a11y
+    /// preferences (cached derivation in `theme`).
+    fn design(&self) -> TerminalDesign {
+        let settings = self.a11y.settings();
+        TerminalDesign::derive(
+            self.theme.kind,
+            self.accent,
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
+    }
     fn new(cwd: PathBuf, initial: ProfileKind) -> Self {
         let a11y = SuiteA11y::load();
         let kind = match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
@@ -382,6 +352,7 @@ impl App {
         let mut app = Self {
             locale,
             theme: a11y.theme(kind),
+            accent: theme::load_accent(),
             tabs: TabSet::new(),
             split: None,
             dragging_divider: false,
@@ -949,7 +920,7 @@ impl App {
                     );
                 }
                 self.tabs.activate(8);
-                self.tab_scroll = 4;
+                self.tab_scroll = 2;
                 self.tab_scroll_anchor = 8;
                 self.notice = Some(
                     "12 tabs \u{b7} tab bar windows with earlier/later buttons \u{b7} Ctrl+Tab cycles every tab"
@@ -1600,8 +1571,8 @@ impl App {
     /// Push the renderer's current cell size (font zoom
     /// included) into every pane, so XTWINOPS 14/16 answers
     /// and PTY winsize pixel fields match what is drawn.
-    fn sync_cell_px(&mut self, text: &Text) {
-        let w = text.mono_cell_w(self.font_size).round().max(1.0) as usize;
+    fn sync_cell_px(&mut self, mono: &MonoText) {
+        let w = mono.cell_w(self.font_size).round().max(1.0) as usize;
         let h = cell_h(self.font_size).round().max(1.0) as usize;
         for tab in self.tabs.iter_mut() {
             tab.set_cell_pixel_size(w, h);
@@ -1777,7 +1748,7 @@ impl App {
 const TAB_MIN_W: f32 = 104.0;
 const TAB_MAX_W: f32 = 220.0;
 const TAB_GAP: f32 = 6.0;
-const TAB_STRIP_LEFT: f32 = 10.0;
+const TAB_STRIP_LEFT: f32 = 40.0;
 const TAB_OVERFLOW_BTN_W: f32 = 28.0;
 const NEW_TAB_BTN_W: f32 = 34.0;
 
@@ -1839,11 +1810,11 @@ fn tab_strip_layout(
     scroll: usize,
     follow_active: bool,
 ) -> TabStrip {
-    // Split buttons start at w-472; keep the whole strip
-    // (tabs + overflow + new-tab) left of them. On very
-    // narrow windows the launchers already overlap the
-    // strip's home; keep at least one minimum tab usable.
-    let strip_right = (w - 482.0).max(TAB_STRIP_LEFT + TAB_MIN_W + TAB_GAP + NEW_TAB_BTN_W);
+    // The command cluster moved to the floating pill below
+    // the band, so the strip owns the full band width right
+    // of the crab mark. Keep at least one minimum tab usable
+    // on very narrow windows.
+    let strip_right = (w - 10.0).max(TAB_STRIP_LEFT + TAB_MIN_W + TAB_GAP + NEW_TAB_BTN_W);
     let avail_tabs = (strip_right - TAB_STRIP_LEFT - TAB_GAP - NEW_TAB_BTN_W).max(TAB_MIN_W);
     if count == 0 {
         return TabStrip {
@@ -1912,22 +1883,18 @@ fn tab_strip_layout(
     }
 }
 fn profile_rect(i: usize, w: f32) -> Rect {
-    // Right-aligned PowerShell / bash launchers.
-    Rect::new(w - 252.0 + i as f32 * 122.0, 8.0, 114.0, 32.0)
+    // Right-aligned PowerShell / bash launchers in the
+    // command pill.
+    Rect::new(w - 252.0 + i as f32 * 122.0, tab_bar_h() + 9.0, 114.0, 32.0)
 }
-/// Pane background per theme: the grid stays a dark terminal
-/// surface in every theme (Windows Terminal does the same in
-/// light mode); Glass gets a deep-blue tint under its
-/// translucent chrome.
-fn pane_bg(app: &App) -> Color {
+/// Pane background: a loaded colour scheme wins, else the
+/// design token (dark navy-teal in every theme — the grid
+/// stays a dark terminal surface even in Light chrome).
+fn pane_bg(app: &App, design: &TerminalDesign) -> Color {
     if app.scheme_loaded {
         return rgb_color(app.scheme.background);
     }
-    match app.theme.kind {
-        ThemeKind::Glass => Color::rgb(0x0e, 0x1e, 0x36),
-        ThemeKind::Light => Color::rgb(0x10, 0x14, 0x1b),
-        ThemeKind::Dark => BODY_BG,
-    }
+    design.surface_pane
 }
 
 /// Scheme `Rgb` as a renderer colour.
@@ -1954,7 +1921,7 @@ fn scheme_color(app: &App, color: Color) -> Color {
 /// close) — three toggles (Aa / W / .*) then stepping.
 fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
     let cw = 544.0f32.min(w - 24.0);
-    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 48.0);
+    let card = Rect::new(w - cw - 12.0, chrome_bottom() + 10.0, cw, 48.0);
     let btn = |i: f32| {
         Rect::new(
             card.right() - 12.0 - (6.0 - i) * 38.0,
@@ -1978,18 +1945,18 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
 /// slot as the find card (the two never show together).
 fn rename_layout(w: f32) -> (Rect, Rect, Rect) {
     let cw = 420.0f32.min(w - 24.0);
-    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 48.0);
+    let card = Rect::new(w - cw - 12.0, chrome_bottom() + 10.0, cw, 48.0);
     let close = Rect::new(card.right() - 44.0, card.y() + 8.0, 32.0, 32.0);
     let field = Rect::new(card.x() + 10.0, card.y() + 8.0, cw - 64.0, 32.0);
     (card, field, close)
 }
 
-fn split_rect(i: usize, w: f32) -> Rect {
-    // Split buttons sit left of Settings + the profile launchers.
-    Rect::new(w - 584.0 + i as f32 * 110.0, 8.0, 104.0, 32.0)
+fn split_rect(i: usize, _w: f32) -> Rect {
+    // Split buttons lead the command pill.
+    Rect::new(20.0 + i as f32 * 110.0, tab_bar_h() + 9.0, 104.0, 32.0)
 }
-fn settings_button_rect(w: f32) -> Rect {
-    Rect::new(w - 364.0, 8.0, 104.0, 32.0)
+fn settings_button_rect(_w: f32) -> Rect {
+    Rect::new(240.0, tab_bar_h() + 9.0, 104.0, 32.0)
 }
 
 /// Settings card geometry: (card, decrease, increase, reset,
@@ -1997,7 +1964,7 @@ fn settings_button_rect(w: f32) -> Rect {
 /// under the tab bar, like the find card.
 fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
     let cw = 360.0f32.min(w - 24.0);
-    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 280.0);
+    let card = Rect::new(w - cw - 12.0, chrome_bottom() + 10.0, cw, 280.0);
     let btn_y = card.y() + 62.0;
     let decrease = Rect::new(card.x() + 16.0, btn_y, 44.0, 36.0);
     let increase = Rect::new(card.x() + 68.0, btn_y, 44.0, 36.0);
@@ -2020,1118 +1987,87 @@ fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
 }
 const PANE_HEADER_H: f32 = 28.0;
 fn body_area(w: f32, h: f32) -> Rect {
-    Rect::new(0.0, tab_bar_h(), w, (h - tab_bar_h() - status_h()).max(0.0))
+    // Pane card inset on the canvas surround, below the
+    // command pill and above the status band.
+    let top = chrome_bottom();
+    Rect::new(
+        10.0,
+        top,
+        (w - 20.0).max(0.0),
+        (h - top - status_h() - 8.0).max(0.0),
+    )
 }
 /// Row height at the current zoom (CELL_H is the 100% value).
 fn cell_h(font_size: f32) -> f32 {
     CELL_H * font_size / FONT_SIZE
 }
-fn grid_size(text: &Text, w: f32, h: f32, font_size: f32) -> (usize, usize) {
-    grid_size_in(text, body_area(w, h), false, font_size)
+fn grid_size(mono: &MonoText, w: f32, h: f32, font_size: f32) -> (usize, usize) {
+    grid_size_in(mono, body_area(w, h), false, font_size)
 }
-fn grid_size_in(text: &Text, rect: Rect, header: bool, font_size: f32) -> (usize, usize) {
-    let cell_w = text.mono_cell_w(font_size);
+fn grid_size_in(mono: &MonoText, rect: Rect, header: bool, font_size: f32) -> (usize, usize) {
+    let cell_w = mono.cell_w(font_size);
     let cols = (((rect.width() - 24.0) / cell_w).floor() as usize).max(10);
     let head = if header { PANE_HEADER_H } else { 0.0 };
     let rows = (((rect.height() - head - 12.0) / cell_h(font_size)).floor() as usize).max(3);
     (cols, rows)
 }
 /// (primary cols/rows, secondary cols/rows when split).
-fn pane_sizes(text: &Text, app: &App, w: f32, h: f32) -> ((usize, usize), Option<(usize, usize)>) {
+fn pane_sizes(
+    mono: &MonoText,
+    app: &App,
+    w: f32,
+    h: f32,
+) -> ((usize, usize), Option<(usize, usize)>) {
     let area = body_area(w, h);
     match &app.split {
         Some((layout, _)) => {
             let (primary, secondary, _) = layout.rects(area);
             (
-                grid_size_in(text, primary, true, app.font_size),
-                Some(grid_size_in(text, secondary, true, app.font_size)),
+                grid_size_in(mono, primary, true, app.font_size),
+                Some(grid_size_in(mono, secondary, true, app.font_size)),
             )
         }
-        None => (grid_size_in(text, area, false, app.font_size), None),
+        None => (grid_size_in(mono, area, false, app.font_size), None),
     }
 }
 fn pane_close_rect(rect: Rect) -> Rect {
     Rect::new(rect.right() - 34.0, rect.y() + 4.0, 26.0, 20.0)
 }
 
-fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw(
+    app: &mut App,
+    text: &Text,
+    mono: &MonoText,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+) {
     app.hits.clear();
     // Before borrowing the theme: layout mutates scroll state.
     let strip = app.strip_layout(w);
-    let t = &app.theme;
+    let design = app.design();
+    let high_contrast = app.high_contrast();
+    let pal = design.pal(&app.a11y);
+    let theme = design.theme(app.theme, high_contrast);
+    let ctx = DrawCtx {
+        design,
+        pal,
+        theme,
+        w,
+        h,
+        high_contrast,
+    };
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), pane_bg(app));
-    if t.kind == ThemeKind::Glass {
-        // Soft accent glow so translucent chrome has something
-        // to composite over (opaque framebuffer, no real blur).
-        p.circle(Point::new(w * 0.82, -120.0), 300.0, ACCENT.with_alpha(14));
-        p.circle(
-            Point::new(w * 0.08, h + 140.0),
-            280.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(12),
-        );
-    }
-    // Tab bar: flat shared chrome + hairline divider.
-    let pal = suite::palette(t.kind);
-    suite::panel(
-        &mut p,
-        Rect::new(0.0, 0.0, w, tab_bar_h()),
-        pal.chrome,
-        t.is_glass(),
-    );
-    p.fill_rect(Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0), pal.divider);
-    for (i, tab) in app
-        .tabs
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| (strip.start..strip.end).contains(i))
-    {
-        let r = strip.rect(i);
-        let active = i == app.tabs.active_index();
-        let hov = r.contains(app.hover);
-        if active {
-            p.rounded_rect(r, 8.0, pane_bg(app));
-        } else {
-            p.rounded_rect(r, 6.0, if hov { pal.hover } else { pal.chip });
-        }
-        if active {
-            p.fill_rect(
-                Rect::new(r.x() + 10.0, r.bottom() - 3.0, r.width() - 20.0, 3.0),
-                ACCENT,
-            );
-        }
-        // Profile dot: orange PowerShell, green bash; hollow when exited.
-        let dot = match tab.kind {
-            ProfileKind::PowerShell => ACCENT,
-            ProfileKind::Bash => Color::rgb(0x3f, 0xb9, 0x50),
-        };
-        if tab.exited {
-            p.circle_border(
-                Point::new(r.x() + 16.0, r.center().y),
-                5.0,
-                1.5,
-                dot.with_alpha(140),
-            );
-        } else {
-            p.circle(Point::new(r.x() + 16.0, r.center().y), 5.0, dot);
-        }
-        // Background activity/bell badge: a small dot left of
-        // the close button (accent for output, brighter with a
-        // ring for a bell). The active tab never badges — its
-        // output is being seen.
-        if !active && (tab.has_unseen_bell() || tab.has_unseen_output()) {
-            let badge = Point::new(r.right() - 36.0, r.y() + 12.0);
-            p.circle(badge, 4.0, ACCENT);
-            if tab.has_unseen_bell() {
-                p.circle_border(badge, 6.5, 1.5, ACCENT);
-            }
-        }
-        // OSC 9;4 progress: bar along the tab's bottom edge
-        // (red on error, amber paused, accent otherwise;
-        // indeterminate shows a third-width segment).
-        if let Some(progress) = tab.progress {
-            use crabby_terminal::host_osc::ProgressState;
-            let frac = match progress.state {
-                ProgressState::Remove => 0.0,
-                ProgressState::Indeterminate => 0.34,
-                _ => progress.percent as f32 / 100.0,
-            };
-            let color = match progress.state {
-                ProgressState::Remove => ACCENT,
-                ProgressState::Error => Color::rgb(0xf8, 0x51, 0x49),
-                ProgressState::Paused => Color::rgb(0xf2, 0xc9, 0x4c),
-                _ => ACCENT,
-            };
-            p.fill_rect(
-                Rect::new(
-                    r.x() + 8.0,
-                    r.bottom() - 4.0,
-                    (r.width() - 16.0) * frac,
-                    2.5,
-                ),
-                color,
-            );
-        }
-        let shown_title = display_title(tab);
-        // Narrow tabs reclaim padding so the label keeps a
-        // readable run of characters beside dot and close.
-        let (label_x, label_room) = if r.width() < 130.0 {
-            (24.0, r.width() - 54.0)
-        } else {
-            (28.0, r.width() - 62.0)
-        };
-        let label = text.fit(&shown_title, 13.5, label_room.max(0.0));
-        text.draw(
-            &mut p,
-            &label,
-            r.x() + label_x,
-            r.center().y + 5.0,
-            13.5,
-            if active {
-                // Active tab merges with the dark pane below.
-                Color::rgb(0xe6, 0xed, 0xf3)
-            } else {
-                pal.on_chrome_muted
-            },
-        );
-        let mut meta = HitMeta::button(format!(
-            "{}{}",
-            trf(
-                app.locale,
-                "tab_label",
-                &[("profile", tab.kind.label()), ("title", &shown_title)]
-            ),
-            if tab.exited {
-                tr(app.locale, "exited_suffix")
-            } else if tab.progress.is_some() {
-                // Progress label is program-state, not chrome
-                // text; leak-free via a static-ish suffix is
-                // not possible, so it rides the status bar and
-                // the bar itself; name stays localized.
-                tr(app.locale, "activity_suffix")
-            } else if !active && tab.has_unseen_bell() {
-                tr(app.locale, "bell_suffix")
-            } else if !active && tab.has_unseen_output() {
-                tr(app.locale, "activity_suffix")
-            } else {
-                ""
-            }
-        ))
-        .role(Role::Tab)
-        .group(tr(app.locale, "terminal_tabs"))
-        .selected(active);
-        if i < 9 {
-            meta = meta.shortcut(format!("Alt+{}", i + 1));
-        }
-        app.hits.push_semantic(r, format!("tab:{i}"), meta);
-        let cr = strip.close_rect(i);
-        app.hits.push_semantic(
-            cr,
-            format!("tab-close:{i}"),
-            HitMeta::button(trf(app.locale, "close_tab", &[("title", &shown_title)])),
-        );
-        if cr.contains(app.hover) {
-            p.rounded_rect(cr, 5.0, t.surface_hover);
-        }
-        text.draw(
-            &mut p,
-            "×",
-            cr.center().x - 4.0,
-            cr.center().y + 5.0,
-            15.0,
-            Color::rgb(0x9d, 0xb0, 0xc6),
-        );
-    }
-    // Overflow paging buttons (windowed strip only). Both
-    // stay registered; the exhausted direction is disabled
-    // and dimmed, and labels carry the hidden-tab count.
-    for (rect, id, glyph, hidden, what) in [
-        (
-            strip.prev,
-            "tabs-prev",
-            "\u{2039}",
-            strip.hidden_before(),
-            ("show_earlier", "no_earlier"),
-        ),
-        (
-            strip.next,
-            "tabs-next",
-            "\u{203a}",
-            strip.hidden_after(),
-            ("show_later", "no_later"),
-        ),
-    ] {
-        let Some(r) = rect else { continue };
-        let enabled = hidden > 0;
-        app.hits.push_semantic(
-            r,
-            id,
-            HitMeta::button(if enabled {
-                trf(app.locale, what.0, &[("hidden", &hidden.to_string())])
-            } else {
-                tr(app.locale, what.1).to_string()
-            })
-            .disabled(!enabled),
-        );
-        suite::button_surface(
-            &mut p,
-            r,
-            if enabled {
-                suite::Btn::Normal
-            } else {
-                suite::Btn::Disabled
-            },
-            &suite::palette(t.kind),
-            suite::BtnState {
-                hover: enabled && r.contains(app.hover),
-                ..Default::default()
-            },
-        );
-        text.draw(
-            &mut p,
-            glyph,
-            r.center().x - 4.0,
-            r.center().y + 6.0,
-            17.0,
-            if enabled {
-                t.text
-            } else {
-                Color::rgb(0x7d, 0x8d, 0xa3)
-            },
-        );
-    }
-    // New-tab (+ = default profile) and profile launchers.
-    // The strip layout always leaves room for it; at the tab
-    // cap it stays clickable so the refusal notice explains
-    // itself instead of the button silently vanishing.
-    let nr = strip.new_tab;
-    {
-        let at_cap = app.tabs.len() >= MAX_TABS;
-        app.hits.push_semantic(
-            nr,
-            "new-tab",
-            HitMeta::button(if at_cap {
-                trf(
-                    app.locale,
-                    "new_tab_limit",
-                    &[("max", &MAX_TABS.to_string())],
-                )
-            } else {
-                tr(app.locale, "new_tab").to_string()
-            })
-            .access_key('n')
-            .shortcut("Ctrl+Shift+T"),
-        );
-        suite::button_surface(
-            &mut p,
-            nr,
-            if at_cap {
-                suite::Btn::Disabled
-            } else {
-                suite::Btn::Normal
-            },
-            &suite::palette(t.kind),
-            suite::BtnState {
-                hover: nr.contains(app.hover),
-                ..Default::default()
-            },
-        );
-        text.draw(
-            &mut p,
-            "+",
-            nr.center().x - 5.0,
-            nr.center().y + 6.0,
-            18.0,
-            if at_cap {
-                Color::rgb(0x7d, 0x8d, 0xa3)
-            } else {
-                t.text
-            },
-        );
-    }
-    for (i, orientation) in [SplitOrientation::SideBySide, SplitOrientation::Stacked]
-        .iter()
-        .enumerate()
-    {
-        let r = split_rect(i, w);
-        let active_split = matches!(&app.split, Some((l, _)) if l.orientation == *orientation);
-        suite::button_surface(
-            &mut p,
-            r,
-            if active_split {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            },
-            &suite::palette(t.kind),
-            suite::BtnState {
-                hover: r.contains(app.hover),
-                focused: active_split,
-                ..Default::default()
-            },
-        );
-        app.hits.push_semantic(
-            r,
-            match orientation {
-                SplitOrientation::SideBySide => "split-right",
-                SplitOrientation::Stacked => "split-down",
-            },
-            HitMeta::button(tr(
-                app.locale,
-                match orientation {
-                    SplitOrientation::SideBySide => "split_right",
-                    SplitOrientation::Stacked => "split_down",
-                },
-            ))
-            .role(Role::ToggleButton)
-            .checked(active_split)
-            .access_key(match orientation {
-                SplitOrientation::SideBySide => 'r',
-                SplitOrientation::Stacked => 'd',
-            })
-            .shortcut(match orientation {
-                SplitOrientation::SideBySide => "Alt+Shift+=",
-                SplitOrientation::Stacked => "Alt+Shift+-",
-            }),
-        );
-        let label = tr(
-            app.locale,
-            match orientation {
-                SplitOrientation::SideBySide => "split_right",
-                SplitOrientation::Stacked => "split_down",
-            },
-        );
-        let label = text.fit(label, 13.0, r.width() - 10.0);
-        text.draw(
-            &mut p,
-            &label,
-            r.center().x - text.width(&label, 13.0) / 2.0,
-            r.center().y + 4.5,
-            13.0,
-            if active_split { Color::WHITE } else { t.text },
-        );
-    }
-    {
-        let r = settings_button_rect(w);
-        suite::button_surface(
-            &mut p,
-            r,
-            if app.settings_open {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            },
-            &suite::palette(t.kind),
-            suite::BtnState {
-                hover: r.contains(app.hover),
-                focused: app.settings_open,
-                ..Default::default()
-            },
-        );
-        app.hits.push_semantic(
-            r,
-            "settings",
-            HitMeta::button(tr(app.locale, "settings"))
-                .role(Role::ToggleButton)
-                .checked(app.settings_open)
-                .access_key('s')
-                .shortcut("Ctrl+,"),
-        );
-        let settings_label = tr(app.locale, "settings");
-        text.draw(
-            &mut p,
-            settings_label,
-            r.center().x - text.width(settings_label, 13.0) / 2.0,
-            r.center().y + 4.5,
-            13.0,
-            if app.settings_open {
-                Color::WHITE
-            } else {
-                t.text
-            },
-        );
-    }
-    for (i, kind) in ProfileKind::all().iter().enumerate() {
-        let r = profile_rect(i, w);
-        let installed = resolve_current(*kind).is_some();
-        let style = if installed {
-            suite::Btn::Normal
-        } else {
-            suite::Btn::Disabled
-        };
-        suite::button_surface(
-            &mut p,
-            r,
-            style,
-            &suite::palette(t.kind),
-            suite::BtnState {
-                hover: r.contains(app.hover) && installed,
-                ..Default::default()
-            },
-        );
-        p.border(r, 8.0, 1.0, t.border);
-        app.hits.push_semantic(
-            r,
-            match kind {
-                ProfileKind::PowerShell => "profile:powershell",
-                ProfileKind::Bash => "profile:bash",
-            },
-            HitMeta::button(trf(
-                app.locale,
-                if installed {
-                    "new_profile_tab"
-                } else {
-                    "new_profile_tab_missing"
-                },
-                &[("profile", kind.label())],
-            ))
-            .access_key(match kind {
-                ProfileKind::PowerShell => 'p',
-                ProfileKind::Bash => 'b',
-            }),
-        );
-        let label = format!("+ {}", kind.label());
-        let color = if installed {
-            t.text
-        } else {
-            Color::rgb(0xb9, 0xc7, 0xda)
-        };
-        text.draw(
-            &mut p,
-            &label,
-            r.center().x - text.width(&label, 13.5) / 2.0,
-            r.center().y + 5.0,
-            13.5,
-            color,
-        );
-    }
-    // Body: one pane, or two split panes with headers + divider.
-    let area = body_area(w, h);
-    if let Some(tab) = app.tabs.active() {
-        match &app.split {
-            Some((layout, secondary)) => {
-                let (primary_rect, secondary_rect, divider) = layout.rects(area);
-                app.hits.push_semantic(
-                    primary_rect,
-                    "pane:primary",
-                    HitMeta::button(format!(
-                        "Pane 1 terminal: {} \u{2014} {}{}",
-                        tab.kind.label(),
-                        display_title(tab),
-                        if layout.focus == PaneFocus::Primary {
-                            " (focused)"
-                        } else {
-                            ""
-                        }
-                    ))
-                    .role(Role::Group)
-                    .selected(layout.focus == PaneFocus::Primary),
-                );
-                app.hits.push_semantic(
-                    secondary_rect,
-                    "pane:secondary",
-                    HitMeta::button(format!(
-                        "Pane 2 terminal: {} \u{2014} {}{}",
-                        secondary.kind.label(),
-                        display_title(secondary),
-                        if layout.focus == PaneFocus::Secondary {
-                            " (focused)"
-                        } else {
-                            ""
-                        }
-                    ))
-                    .role(Role::Group)
-                    .selected(layout.focus == PaneFocus::Secondary),
-                );
-                app.hits.push_semantic(
-                    pane_close_rect(secondary_rect),
-                    "pane-close",
-                    HitMeta::button("Close pane 2").shortcut("Ctrl+Shift+X"),
-                );
-                draw_pane(
-                    &mut p,
-                    app,
-                    text,
-                    tab,
-                    primary_rect,
-                    layout.focus == PaneFocus::Primary,
-                    true,
-                    "Pane 1",
-                    false,
-                    true,
-                    PaneId::Primary,
-                );
-                draw_pane(
-                    &mut p,
-                    app,
-                    text,
-                    secondary,
-                    secondary_rect,
-                    layout.focus == PaneFocus::Secondary,
-                    true,
-                    "Pane 2",
-                    true,
-                    false,
-                    PaneId::Secondary,
-                );
-                // Divider with grip dots.
-                p.fill_rect(
-                    divider,
-                    if app.dragging_divider || divider.contains(app.hover) {
-                        ACCENT
-                    } else {
-                        Color::rgb(0x2d, 0x3a, 0x4d)
-                    },
-                );
-                for i in -1..=1 {
-                    let c = divider.center();
-                    let pt = match layout.orientation {
-                        SplitOrientation::SideBySide => Point::new(c.x, c.y + i as f32 * 14.0),
-                        SplitOrientation::Stacked => Point::new(c.x + i as f32 * 14.0, c.y),
-                    };
-                    p.circle(pt, 2.0, Color::rgb(0xc9, 0xd6, 0xe6));
-                }
-            }
-            None => {
-                app.hits.push_semantic(
-                    area,
-                    "pane:primary",
-                    HitMeta::button(format!(
-                        "Terminal: {} \u{2014} {}",
-                        tab.kind.label(),
-                        display_title(tab)
-                    ))
-                    .role(Role::Group)
-                    .selected(true),
-                );
-                draw_pane(
-                    &mut p,
-                    app,
-                    text,
-                    tab,
-                    area,
-                    true,
-                    false,
-                    "",
-                    false,
-                    true,
-                    PaneId::Primary,
-                )
-            }
-        }
-        // Find card (Windows Terminal style, top-right).
-        if app.find_open {
-            let (card, case_btn, word_btn, regex_btn, prev, next, close) = find_layout(w);
-            p.shadow(
-                card,
-                10.0,
-                Point::new(0.0, 4.0),
-                14.0,
-                Color::BLACK.with_alpha(90),
-            );
-            p.rounded_rect(card, 10.0, t.dialog_surface());
-            p.border(card, 10.0, 1.0, t.border);
-            let field = Rect::new(
-                card.x() + 10.0,
-                card.y() + 8.0,
-                case_btn.x() - card.x() - 18.0,
-                32.0,
-            );
-            p.rounded_rect(field, 6.0, t.content);
-            p.border(field, 6.0, 2.0, ACCENT);
-            let shown = if app.find_query.is_empty() {
-                tr(app.locale, "find_placeholder").to_string()
-            } else {
-                text.fit(&app.find_query, 13.5, field.width() - 92.0)
-            };
-            text.draw(
-                &mut p,
-                &shown,
-                field.x() + 10.0,
-                field.center().y + 4.5,
-                13.5,
-                if app.find_query.is_empty() {
-                    t.text_faint
-                } else {
-                    t.text
-                },
-            );
-            if app.blink_on {
-                let cx = field.x() + 11.0 + text.width(&shown, 13.5);
-                if cx < field.right() - 86.0 {
-                    p.fill_rect(
-                        Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                        ACCENT,
-                    );
-                }
-            }
-            let count = if let Some(error) = &app.find_error {
-                // Pattern error, not "no results": say what is
-                // wrong with the regex (engine diagnostic).
-                text.fit(
-                    &trf(app.locale, "invalid_regex", &[("error", error)]),
-                    12.0,
-                    field.width() - 120.0,
-                )
-            } else if app.find_query.is_empty()
-                || (!app.find_regex && app.find_query.trim().is_empty())
-            {
-                String::new()
-            } else if app.find_matches.is_empty() {
-                tr(app.locale, "no_results").to_string()
-            } else {
-                trf(
-                    app.locale,
-                    "match_of",
-                    &[
-                        (
-                            "current",
-                            &app.find_current.map(|i| i + 1).unwrap_or(0).to_string(),
-                        ),
-                        ("total", &app.find_matches.len().to_string()),
-                    ],
-                )
-            };
-            let cw2 = text.width(&count, 12.0);
-            text.draw(
-                &mut p,
-                &count,
-                field.right() - cw2 - 10.0,
-                field.center().y + 4.0,
-                12.0,
-                t.text_muted,
-            );
-            app.hits.push_semantic(
-                field,
-                "find-query",
-                HitMeta::button(if app.find_query.is_empty() {
-                    tr(app.locale, "find_placeholder").to_string()
-                } else {
-                    trf(
-                        app.locale,
-                        "find_query_label",
-                        &[("query", &app.find_query)],
-                    )
-                })
-                .role(Role::TextField)
-                .access_key('f')
-                .shortcut("Ctrl+Shift+F"),
-            );
-            for (r, id, name_key) in [
-                (prev, "find-prev", "prev_match"),
-                (next, "find-next", "next_match"),
-                (close, "find-close", "close_find"),
-            ] {
-                app.hits
-                    .push_semantic(r, id, HitMeta::button(tr(app.locale, name_key)));
-            }
-            app.hits.push_semantic(
-                case_btn,
-                "find-case",
-                HitMeta::button(trf(
-                    app.locale,
-                    "find_case",
-                    &[("mode", app.find_case.label())],
-                ))
-                .role(Role::ToggleButton)
-                .checked(app.find_case == CaseMode::Sensitive)
-                .shortcut("Alt+C"),
-            );
-            app.hits.push_semantic(
-                word_btn,
-                "find-word",
-                HitMeta::button(tr(app.locale, "whole_word"))
-                    .role(Role::ToggleButton)
-                    .checked(app.find_whole_word)
-                    .shortcut("Alt+W"),
-            );
-            app.hits.push_semantic(
-                regex_btn,
-                "find-regex",
-                HitMeta::button(tr(app.locale, "find_regex"))
-                    .role(Role::ToggleButton)
-                    .checked(app.find_regex)
-                    .shortcut("Alt+R"),
-            );
-            // Toggle buttons: accent fill when active (sensitive
-            // case / whole word); smart case shows muted Aa.
-            for (r, label, active) in [
-                (case_btn, "Aa", app.find_case == CaseMode::Sensitive),
-                (word_btn, "W", app.find_whole_word),
-                (regex_btn, ".*", app.find_regex),
-            ] {
-                if active {
-                    p.rounded_rect(r, 6.0, ACCENT);
-                } else if r.contains(app.hover) {
-                    p.rounded_rect(r, 6.0, t.surface_hover);
-                }
-                let size = if label == "Aa" { 12.0 } else { 13.0 };
-                let tw = text.width(label, size);
-                text.draw(
-                    &mut p,
-                    label,
-                    r.center().x - tw / 2.0,
-                    r.center().y + 4.5,
-                    size,
-                    if active {
-                        Color::WHITE
-                    } else if label == "Aa" && app.find_case == CaseMode::Insensitive {
-                        t.text_faint
-                    } else {
-                        t.text
-                    },
-                );
-            }
-            for (r, label) in [(prev, "\u{2039}"), (next, "\u{203a}"), (close, "\u{d7}")] {
-                if r.contains(app.hover) {
-                    p.rounded_rect(r, 6.0, t.surface_hover);
-                }
-                text.draw(
-                    &mut p,
-                    label,
-                    r.center().x - 4.0,
-                    r.center().y + 6.0,
-                    17.0,
-                    t.text,
-                );
-            }
-        }
-        // Rename card (Ctrl+Shift+R / double-click tab): one
-        // text field, Enter commits (empty clears), Esc or ×
-        // cancels. Same slot as the find card.
-        if app.rename_open {
-            let (card, field, close) = rename_layout(w);
-            p.shadow(
-                card,
-                10.0,
-                Point::new(0.0, 4.0),
-                14.0,
-                Color::BLACK.with_alpha(90),
-            );
-            p.rounded_rect(card, 10.0, t.dialog_surface());
-            p.border(card, 10.0, 1.0, t.border);
-            p.rounded_rect(field, 6.0, t.content);
-            p.border(field, 6.0, 2.0, ACCENT);
-            let shown = if app.rename_query.is_empty() {
-                tr(app.locale, "rename_placeholder").to_string()
-            } else {
-                text.fit(&app.rename_query, 13.5, field.width() - 20.0)
-            };
-            text.draw(
-                &mut p,
-                &shown,
-                field.x() + 10.0,
-                field.center().y + 4.5,
-                13.5,
-                if app.rename_query.is_empty() {
-                    t.text_faint
-                } else {
-                    t.text
-                },
-            );
-            if app.blink_on && !app.rename_query.is_empty() {
-                let cx = field.x() + 11.0 + text.width(&shown, 13.5);
-                if cx < field.right() - 6.0 {
-                    p.fill_rect(
-                        Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                        ACCENT,
-                    );
-                }
-            }
-            let target_title = if app.rename_secondary {
-                app.split
-                    .as_ref()
-                    .map(|(_, session)| display_title(session))
-                    .unwrap_or_default()
-            } else {
-                app.tabs.active().map(display_title).unwrap_or_default()
-            };
-            app.hits.push_semantic(
-                field,
-                "rename-query",
-                HitMeta::button(trf(app.locale, "rename_label", &[("title", &target_title)]))
-                    .role(Role::TextField)
-                    .shortcut("Ctrl+Shift+R"),
-            );
-            app.hits.push_semantic(
-                close,
-                "rename-close",
-                HitMeta::button(tr(app.locale, "close_rename")),
-            );
-            if close.contains(app.hover) {
-                p.rounded_rect(close, 6.0, t.surface_hover);
-            }
-            text.draw(
-                &mut p,
-                "\u{d7}",
-                close.center().x - 4.0,
-                close.center().y + 6.0,
-                17.0,
-                t.text,
-            );
-        }
-        // Settings card: the persisted settings (font size,
-        // theme). Buttons route through App::activate ->
-        // set_font_size / cycle_theme, the keyboard paths.
-        if app.settings_open {
-            let (card, decrease, increase, reset, theme_btn, blink_btn, notify_btn, close) =
-                settings_layout(w);
-            p.shadow(
-                card,
-                10.0,
-                Point::new(0.0, 4.0),
-                14.0,
-                Color::BLACK.with_alpha(90),
-            );
-            p.rounded_rect(card, 10.0, t.dialog_surface());
-            p.border(card, 10.0, 1.0, t.border);
-            app.hits.push_semantic(
-                card,
-                "settings-dialog",
-                HitMeta::button(trf(
-                    app.locale,
-                    "settings_dialog",
-                    &[
-                        ("size", &format!("{:.0}", app.font_size)),
-                        ("theme", theme_label(app.locale, app.theme.kind)),
-                    ],
-                ))
-                .role(Role::Dialog)
-                .disabled(true),
-            );
-            text.draw(
-                &mut p,
-                tr(app.locale, "settings"),
-                card.x() + 16.0,
-                card.y() + 28.0,
-                16.0,
-                t.text,
-            );
-            let size_label = trf(
-                app.locale,
-                "font_size_label",
-                &[
-                    ("size", &format!("{:.0}", app.font_size)),
-                    ("min", &format!("{:.0}", MIN_FONT_SIZE)),
-                    ("max", &format!("{:.0}", MAX_FONT_SIZE)),
-                    ("default", &format!("{:.0}", FONT_SIZE)),
-                ],
-            );
-            text.draw(
-                &mut p,
-                &size_label,
-                card.x() + 16.0,
-                card.y() + 52.0,
-                13.5,
-                t.text,
-            );
-            let theme_btn_label = trf(
-                app.locale,
-                "theme_button",
-                &[("theme", theme_label(app.locale, app.theme.kind))],
-            );
-            for (r, id, name, label, shortcut) in [
-                (
-                    decrease,
-                    "settings-font-decrease",
-                    "decrease_font",
-                    "-",
-                    "Ctrl+-",
-                ),
-                (
-                    increase,
-                    "settings-font-increase",
-                    "increase_font",
-                    "+",
-                    "Ctrl+=",
-                ),
-                (
-                    reset,
-                    "settings-font-reset",
-                    "reset_font",
-                    tr(app.locale, "reset"),
-                    "Ctrl+0",
-                ),
-                (
-                    theme_btn,
-                    "settings-theme-cycle",
-                    "cycle_theme",
-                    theme_btn_label.as_str(),
-                    "Ctrl+Shift+L",
-                ),
-                (
-                    blink_btn,
-                    "settings-cursor-blink",
-                    if app.cursor_blink {
-                        "cursor_blink_on"
-                    } else {
-                        "cursor_blink_off"
-                    },
-                    tr(
-                        app.locale,
-                        if app.cursor_blink {
-                            "cursor_blink_on"
-                        } else {
-                            "cursor_blink_off"
-                        },
-                    ),
-                    "",
-                ),
-                (
-                    notify_btn,
-                    "settings-notifications",
-                    if app.notifications_enabled {
-                        "notifications_on"
-                    } else {
-                        "notifications_off"
-                    },
-                    tr(
-                        app.locale,
-                        if app.notifications_enabled {
-                            "notifications_on"
-                        } else {
-                            "notifications_off"
-                        },
-                    ),
-                    "",
-                ),
-                (close, "settings-close", "close_settings", "\u{d7}", "Esc"),
-            ] {
-                let at_limit = (id == "settings-font-decrease" && app.font_size <= MIN_FONT_SIZE)
-                    || (id == "settings-font-increase" && app.font_size >= MAX_FONT_SIZE)
-                    || (id == "settings-font-reset" && app.font_size == FONT_SIZE);
-                suite::button_surface(
-                    &mut p,
-                    r,
-                    if at_limit {
-                        suite::Btn::Disabled
-                    } else {
-                        suite::Btn::Normal
-                    },
-                    &suite::palette(t.kind),
-                    suite::BtnState {
-                        hover: r.contains(app.hover) && !at_limit,
-                        ..Default::default()
-                    },
-                );
-                app.hits.push_semantic(
-                    r,
-                    id,
-                    HitMeta::button(tr(app.locale, name))
-                        .shortcut(shortcut)
-                        .disabled(at_limit),
-                );
-                let label = text.fit(label, 14.0, r.width() - 8.0);
-                text.draw(
-                    &mut p,
-                    &label,
-                    r.center().x - text.width(&label, 14.0) / 2.0,
-                    r.center().y + 5.0,
-                    14.0,
-                    if at_limit { t.text_faint } else { t.text },
-                );
-            }
-            text.draw(
-                &mut p,
-                tr(app.locale, "saved_note"),
-                card.x() + 16.0,
-                card.y() + 252.0,
-                12.0,
-                t.text_muted,
-            );
-            text.draw(
-                &mut p,
-                "CRABBY_TERMINAL_SESSION=off disables persistence.",
-                card.x() + 16.0,
-                card.y() + 270.0,
-                12.0,
-                t.text_muted,
-            );
-        }
-        // Status bar: flat chrome, focused pane's session.
-        let pal = suite::palette(t.kind);
-        suite::panel(
-            &mut p,
-            Rect::new(0.0, h - status_h(), w, status_h()),
-            pal.chrome,
-            t.is_glass(),
-        );
-        p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), pal.divider);
-        let (status_text, cols, rows, focus_label) = match &app.split {
-            Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => (
-                secondary.status.clone(),
-                secondary.cols(),
-                secondary.rows(),
-                tr(app.locale, "pane_focused_2"),
-            ),
-            Some(_) => (
-                tab.status.clone(),
-                tab.cols(),
-                tab.rows(),
-                tr(app.locale, "pane_focused_1"),
-            ),
-            None => (tab.status.clone(), tab.cols(), tab.rows(), ""),
-        };
-        let status = text.fit(
-            &match &app.notice {
-                Some(notice) => notice.clone(),
-                None => format!("{status_text}{focus_label}"),
-            },
-            12.0,
-            (w - 560.0).max(80.0),
-        );
-        text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, pal.on_chrome);
-        let focused_tab = match &app.split {
-            Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => secondary,
-            _ => tab,
-        };
-        let exit_note = match focused_tab.shell.last_exit_code() {
-            Some(code) => trf(app.locale, "last_exit", &[("code", &code.to_string())]),
-            None => String::new(),
-        };
-        let link_count: usize = (0..focused_tab.rows())
-            .filter_map(|row| focused_tab.visible_line(focused_tab.scroll_offset, row))
-            .map(|line| {
-                let text: String = line.iter().map(|c| c.ch).collect();
-                find_links(text.trim_end()).len()
-            })
-            .sum();
-        let link_note = if link_count > 0 {
-            trf(
-                app.locale,
-                "links_count",
-                &[("count", &link_count.to_string())],
-            )
-        } else {
-            String::new()
-        };
-        let progress_note = match focused_tab.progress {
-            Some(progress) => format!(" \u{b7} {}", progress.label()),
-            None => String::new(),
-        };
-        let bookmark_note = if focused_tab.bookmarks.is_empty() {
-            String::new()
-        } else {
-            format!(" \u{b7} {} bookmark(s)", focused_tab.bookmarks.len())
-        };
-        let right = if app.split.is_some() {
-            format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note}{progress_note}{bookmark_note} \u{b7} {}",
-                tr(app.locale, "status_hints")
-            )
-        } else {
-            format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note}{progress_note}{bookmark_note} \u{b7} {}",
-                tr(app.locale, "status_hints_find")
-            )
-        };
-        let rw = text.width(&right, 12.0);
-        text.draw(
-            &mut p,
-            &right,
-            w - rw - 18.0,
-            h - 9.0,
-            12.0,
-            pal.on_chrome_muted,
-        );
-        app.hits.push_semantic(
-            Rect::new(0.0, h - status_h(), w, status_h()),
-            "status",
-            HitMeta::button(status).role(Role::StatusBar).disabled(true),
-        );
-        // Live-region announcement (announce.rs queue drained
-        // in poll_all): published for the AT bridge.
-        if let Some(announcement) = &app.announcement {
-            app.hits.push_semantic(
-                Rect::new(0.0, h - status_h(), w, status_h()),
-                "announcement",
-                HitMeta::button(announcement.clone())
-                    .role(Role::StatusBar)
-                    .disabled(true),
-            );
-        }
-    }
+    chrome::draw_background(&mut p, &ctx);
+    chrome::draw_tab_bar(app, text, &mut p, &ctx, &strip);
+    command_bar::draw_command_bar(app, text, &mut p, &ctx);
+    content::draw_body(app, text, mono, &mut p, &ctx);
+    dialogs::draw_find_card(app, text, &mut p, &ctx);
+    dialogs::draw_rename_card(app, text, &mut p, &ctx);
+    dialogs::draw_settings_card(app, text, &mut p, &ctx);
+    chrome::draw_status_bar(app, text, &mut p, &ctx);
     app.a11y.sync_hits(&app.hits);
     let pal = app.a11y.palette(app.theme.kind);
     app.a11y.draw_focus_ring(&mut p, &pal);
@@ -3140,403 +2076,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         .publish("Crabby Terminal", Rect::new(0.0, 0.0, w, h))
     {
         app.a11y_shared.set(node);
-    }
-}
-
-/// Draw one terminal image placement (sixel native pixels or
-/// a kitty cell box) with nearest-neighbour sampling,
-/// run-length merged per destination row and clipped to the
-/// pane, so sampling work is bounded by the visible area
-/// however large the declared display box is.
-#[allow(clippy::too_many_arguments)]
-fn draw_term_image(
-    p: &mut Painter,
-    ix: f32,
-    iy: f32,
-    dest_w: f32,
-    dest_h: f32,
-    width: usize,
-    height: usize,
-    pixels: &[Option<Color>],
-    clip: Rect,
-) {
-    if width == 0 || height == 0 || dest_w <= 0.0 || dest_h <= 0.0 {
-        return;
-    }
-    let x0 = ix.floor().max(clip.left().floor()) as i32;
-    let x1 = (ix + dest_w).ceil().min(clip.right().ceil()) as i32;
-    let y0 = iy.floor().max(clip.top().floor()) as i32;
-    let y1 = (iy + dest_h).ceil().min(clip.bottom().ceil()) as i32;
-    let src = |dx: i32, dy: i32| -> Option<Color> {
-        let sx = (((dx as f32 - ix) / dest_w) * width as f32)
-            .floor()
-            .clamp(0.0, (width - 1) as f32) as usize;
-        let sy = (((dy as f32 - iy) / dest_h) * height as f32)
-            .floor()
-            .clamp(0.0, (height - 1) as f32) as usize;
-        pixels.get(sy * width + sx).copied().flatten()
-    };
-    for dy in y0..y1 {
-        let mut dx = x0;
-        while dx < x1 {
-            let Some(color) = src(dx, dy) else {
-                dx += 1;
-                continue;
-            };
-            let start = dx;
-            while dx < x1 && src(dx, dy) == Some(color) {
-                dx += 1;
-            }
-            p.fill_rect(
-                Rect::new(start as f32, dy as f32, (dx - start) as f32, 1.0),
-                color,
-            );
-        }
-    }
-}
-
-/// One terminal pane: optional header strip (split mode), VT grid,
-/// cursor (focused pane only), scrollbar and scrollback badge.
-#[allow(clippy::too_many_arguments)]
-fn draw_pane(
-    p: &mut Painter,
-    app: &App,
-    text: &Text,
-    tab: &TabSession,
-    rect: Rect,
-    focused: bool,
-    header: bool,
-    label: &str,
-    closable: bool,
-    show_find: bool,
-    pane_id: PaneId,
-) {
-    let t = &app.theme;
-    let head = if header { PANE_HEADER_H } else { 0.0 };
-    if header {
-        let hr = Rect::new(rect.x(), rect.y(), rect.width(), PANE_HEADER_H);
-        p.fill_rect(
-            hr,
-            if focused {
-                Color::rgb(0x1c, 0x27, 0x3a)
-            } else {
-                Color::rgb(0x13, 0x1a, 0x26)
-            },
-        );
-        if focused {
-            p.fill_rect(
-                Rect::new(hr.x(), hr.bottom() - 2.0, hr.width(), 2.0),
-                ACCENT,
-            );
-        }
-        let dot = match tab.kind {
-            ProfileKind::PowerShell => ACCENT,
-            ProfileKind::Bash => Color::rgb(0x3f, 0xb9, 0x50),
-        };
-        if tab.exited {
-            p.circle_border(
-                Point::new(hr.x() + 16.0, hr.center().y),
-                4.5,
-                1.5,
-                dot.with_alpha(140),
-            );
-        } else {
-            p.circle(Point::new(hr.x() + 16.0, hr.center().y), 4.5, dot);
-        }
-        let title = format!("{label} · {} — {}", tab.kind.label(), display_title(tab));
-        let shown = text.fit(
-            &title,
-            12.5,
-            (hr.width() - if closable { 84.0 } else { 44.0 }).max(40.0),
-        );
-        text.draw(
-            p,
-            &shown,
-            hr.x() + 28.0,
-            hr.center().y + 4.5,
-            12.5,
-            if focused {
-                Color::rgb(0xe6, 0xed, 0xf3)
-            } else {
-                Color::rgb(0x8d, 0x9f, 0xb5)
-            },
-        );
-        if closable {
-            let cr = pane_close_rect(rect);
-            if cr.contains(app.hover) {
-                p.rounded_rect(cr, 5.0, t.surface_hover);
-            }
-            text.draw(
-                p,
-                "×",
-                cr.center().x - 4.0,
-                cr.center().y + 5.0,
-                15.0,
-                Color::rgb(0x9d, 0xb0, 0xc6),
-            );
-        }
-    }
-    let cell_w = text.mono_cell_w(app.font_size);
-    let cell_h = cell_h(app.font_size);
-    let origin_x = rect.x() + 12.0;
-    let origin_y = rect.y() + head + 6.0;
-    let clip = Rect::new(
-        rect.x(),
-        rect.y() + head,
-        rect.width(),
-        rect.height() - head,
-    );
-    p.push_clip(clip);
-    // Images (sixel + kitty, z-sorted): negative z under text.
-    let images = tab.visible_images(tab.scroll_offset);
-    let draw_images = |p: &mut Painter, under: bool| {
-        for v in images.iter().filter(|v| (v.z < 0) == under) {
-            draw_term_image(
-                p,
-                origin_x + v.col as f32 * cell_w + v.offset_x as f32,
-                origin_y + v.row as f32 * cell_h + v.offset_y as f32,
-                v.disp_cols
-                    .map(|c| c as f32 * cell_w)
-                    .unwrap_or(v.width as f32),
-                v.disp_rows
-                    .map(|r| r as f32 * cell_h)
-                    .unwrap_or(v.height as f32),
-                v.width,
-                v.height,
-                &v.pixels,
-                clip,
-            );
-        }
-    };
-    draw_images(p, true);
-    for row in 0..tab.rows() {
-        let Some(line) = tab.visible_line(tab.scroll_offset, row) else {
-            continue;
-        };
-        let y = origin_y + row as f32 * cell_h;
-        if y > rect.bottom() {
-            break;
-        }
-        // Selection highlight under the glyphs.
-        if let Some(sel) = &app.selection {
-            if sel.pane == pane_id {
-                let abs_line = tab.top_line() + row;
-                if let Some((from, to)) = sel.cols_on_line(abs_line, line.len()) {
-                    let sx = origin_x + from as f32 * cell_w;
-                    p.fill_rect(
-                        Rect::new(sx, y, (to - from + 1) as f32 * cell_w, cell_h),
-                        if app.scheme_loaded {
-                            rgb_color(app.scheme.selection_background).with_alpha(220)
-                        } else {
-                            Color::rgba(0x26, 0x4f, 0x78, 200)
-                        },
-                    );
-                }
-            }
-        }
-        // Find highlights under the glyphs (primary pane only;
-        // matches are computed against the active tab).
-        if show_find && app.find_open {
-            let abs_line = tab.top_line() + row;
-            for (mi, m) in app.find_matches.iter().enumerate() {
-                if m.line != abs_line {
-                    continue;
-                }
-                let hx = origin_x + m.col as f32 * cell_w;
-                if hx > rect.right() - 12.0 {
-                    continue;
-                }
-                let current = app.find_current == Some(mi);
-                p.rounded_rect(
-                    Rect::new(hx - 1.0, y + 1.0, m.len as f32 * cell_w + 2.0, cell_h - 2.0),
-                    3.0,
-                    if current {
-                        Color::rgb(0xf0, 0x64, 0x23)
-                    } else {
-                        Color::rgba(0xf2, 0xc9, 0x4c, 110)
-                    },
-                );
-            }
-        }
-        // Shell-integration gutter dot: green/red for finished
-        // commands, accent while running (only with OSC 133).
-        {
-            let abs_line = tab.top_line() + row;
-            if let Some(block) = tab
-                .shell
-                .blocks()
-                .iter()
-                .find(|b| b.prompt_line == abs_line)
-            {
-                let color = match block.succeeded() {
-                    Some(true) => Color::rgb(0x3f, 0xb9, 0x50),
-                    Some(false) => Color::rgb(0xf8, 0x51, 0x49),
-                    None => ACCENT,
-                };
-                p.circle(Point::new(rect.x() + 6.0, y + cell_h / 2.0), 3.0, color);
-            }
-        }
-        // Bookmark gutter mark: amber diamond at the left
-        // edge (shell-integration dot sits inside it).
-        if tab.bookmarks.contains(tab.top_line() + row) {
-            let cx = rect.x() + 6.0;
-            let cy = y + cell_h / 2.0;
-            p.fill_rect(
-                Rect::new(cx - 1.0, cy - 5.0, 2.0, 10.0),
-                Color::rgb(0xf2, 0xc9, 0x4c),
-            );
-            p.fill_rect(
-                Rect::new(cx - 5.0, cy - 1.0, 10.0, 2.0),
-                Color::rgb(0xf2, 0xc9, 0x4c),
-            );
-        }
-        // Link underlines (URLs, paths, e-mails).
-        {
-            let text_line: String = line.iter().map(|c| c.ch).collect();
-            for link in find_links(text_line.trim_end()) {
-                let lx = origin_x + link.col as f32 * cell_w;
-                if lx > rect.right() - 12.0 {
-                    continue;
-                }
-                p.fill_rect(
-                    Rect::new(lx, y + cell_h - 2.5, link.len as f32 * cell_w, 1.4),
-                    Color::rgba(0x4c, 0xc2, 0xff, 190),
-                );
-            }
-        }
-        for (col, cell) in line.iter().enumerate() {
-            let x = origin_x + col as f32 * cell_w;
-            if x > rect.right() - 12.0 {
-                break;
-            }
-            if cell.bg.a != 0 {
-                p.fill_rect(
-                    Rect::new(x, y, cell_w + 0.5, cell_h),
-                    scheme_color(app, cell.bg),
-                );
-            }
-            if cell.ch != ' ' {
-                let mut buf = [0u8; 4];
-                let s = cell.ch.encode_utf8(&mut buf);
-                let on_current = show_find
-                    && app.find_open
-                    && app
-                        .find_current
-                        .and_then(|i| app.find_matches.get(i))
-                        .is_some_and(|m| {
-                            m.line == tab.top_line() + row && col >= m.col && col < m.col + m.len
-                        });
-                let fg = if on_current {
-                    Color::WHITE
-                } else {
-                    scheme_color(app, cell.fg)
-                };
-                text.draw_mono(p, s, x, y + cell_h - 4.0, app.font_size, fg);
-                if cell.bold {
-                    text.draw_mono(p, s, x + 0.7, y + cell_h - 4.0, app.font_size, fg);
-                }
-            }
-        }
-    }
-    draw_images(p, false);
-    if focused && app.blink_on && tab.scroll_offset == 0 && tab.cursor().2 && !tab.exited {
-        let x = origin_x + tab.cursor().0 as f32 * cell_w;
-        let y = origin_y + tab.cursor().1 as f32 * cell_h;
-        p.fill_rect(
-            Rect::new(x, y, cell_w, cell_h),
-            if app.scheme_loaded {
-                rgb_color(app.scheme.cursor).with_alpha(200)
-            } else {
-                Color::rgba(214, 222, 235, 200)
-            },
-        );
-        if let Some(cell) = tab
-            .visible_line(0, tab.cursor().1)
-            .and_then(|l| l.get(tab.cursor().0).copied())
-        {
-            if cell.ch != ' ' {
-                let mut buf = [0u8; 4];
-                text.draw_mono(
-                    p,
-                    cell.ch.encode_utf8(&mut buf),
-                    x,
-                    y + cell_h - 4.0,
-                    app.font_size,
-                    pane_bg(app),
-                );
-            }
-        }
-    }
-    // IME preedit: composition text underlined at the cursor
-    // in the focused pane (commit arrives separately as
-    // Text and goes to the shell; nothing is sent yet).
-    if focused {
-        if let Some(preedit) = &app.preedit {
-            if !preedit.is_empty() && tab.scroll_offset == 0 {
-                let x = origin_x + tab.cursor().0 as f32 * cell_w;
-                let y = origin_y + tab.cursor().1 as f32 * cell_h;
-                let shown: String = preedit.chars().take(64).collect();
-                let w = (shown.chars().count() as f32 * cell_w).min(rect.width() - 24.0);
-                p.fill_rect(Rect::new(x, y, w.max(cell_w), cell_h), pane_bg(app));
-                text.draw_mono(
-                    p,
-                    &shown,
-                    x,
-                    y + cell_h - 4.0,
-                    app.font_size,
-                    scheme_color(app, Color::rgb(214, 222, 235)),
-                );
-                p.fill_rect(Rect::new(x, y + cell_h - 2.0, w.max(cell_w), 2.0), ACCENT);
-            }
-        }
-    }
-    p.pop_clip();
-    if header && !focused {
-        // Dim the unfocused pane so focus is unambiguous.
-        p.fill_rect(
-            Rect::new(
-                rect.x(),
-                rect.y() + head,
-                rect.width(),
-                rect.height() - head,
-            ),
-            Color::BLACK.with_alpha(52),
-        );
-    }
-    let total = tab.scrollback_len() + tab.rows();
-    if total > tab.rows() {
-        let track_h = rect.height() - head - 12.0;
-        let thumb_h = (track_h * tab.rows() as f32 / total as f32).max(24.0);
-        let frac = 1.0 - tab.scroll_offset as f32 / tab.scrollback_len().max(1) as f32;
-        let thumb_y = rect.y() + head + 6.0 + (track_h - thumb_h) * frac;
-        p.rounded_rect(
-            Rect::new(rect.right() - 8.0, thumb_y, 4.0, thumb_h),
-            2.0,
-            Color::rgba(171, 178, 191, 130),
-        );
-        // Bookmark ticks on the scrollbar track.
-        for bookmark in tab.bookmarks.iter() {
-            let frac = bookmark.line as f32 / total.max(1) as f32;
-            let tick_y = rect.y() + head + 6.0 + track_h * frac;
-            p.fill_rect(
-                Rect::new(rect.right() - 11.0, tick_y, 10.0, 2.0),
-                Color::rgb(0xf2, 0xc9, 0x4c),
-            );
-        }
-    }
-    if tab.scroll_offset > 0 {
-        let label = format!(
-            "{} lines back — Shift+PageDown to return",
-            tab.scroll_offset
-        );
-        let tw = text.width(&label, 11.5);
-        let bx = (rect.right() - tw - 36.0).max(rect.x() + 8.0);
-        p.rounded_rect(
-            Rect::new(bx, rect.y() + head + 8.0, tw + 20.0, 22.0),
-            6.0,
-            t.surface_selected,
-        );
-        text.draw(p, &label, bx + 10.0, rect.y() + head + 23.0, 11.5, t.text);
     }
 }
 
@@ -3554,7 +2093,7 @@ fn pane_rects(app: &App, w: f32, h: f32) -> (Rect, Option<Rect>) {
 
 /// Map a point inside a pane to an absolute cell position.
 fn cell_at(
-    text: &Text,
+    mono: &MonoText,
     app: &App,
     tab: &TabSession,
     rect: Rect,
@@ -3562,7 +2101,7 @@ fn cell_at(
     pt: Point,
 ) -> CellPos {
     let head = if header { PANE_HEADER_H } else { 0.0 };
-    let cell_w = text.mono_cell_w(app.font_size);
+    let cell_w = mono.cell_w(app.font_size);
     let col = (((pt.x - rect.x() - 12.0) / cell_w).floor() as isize)
         .clamp(0, tab.cols().saturating_sub(1) as isize) as usize;
     let row = (((pt.y - rect.y() - head - 6.0) / cell_h(app.font_size)).floor() as isize)
@@ -3825,7 +2364,7 @@ fn config_path(env_key: &str, session_path: &Option<PathBuf>, file_name: &str) -
 /// clamp into the grid via `cell_at`.
 fn report_mouse(
     app: &mut App,
-    text: &Text,
+    mono: &MonoText,
     w: f32,
     h: f32,
     pt: Point,
@@ -3864,7 +2403,7 @@ fn report_mouse(
         if !tab.wants_mouse() {
             return None;
         }
-        let pos = cell_at(text, app, tab, rect, header, pt);
+        let pos = cell_at(mono, app, tab, rect, header, pt);
         MouseEvent {
             button,
             kind,
@@ -3888,7 +2427,7 @@ fn report_mouse(
 
 fn click(
     app: &mut App,
-    text: &Text,
+    mono: &MonoText,
     x: f32,
     y: f32,
     w: f32,
@@ -4084,7 +2623,7 @@ fn click(
             PaneId::Secondary => app.split.as_ref().map(|(_, t)| t),
         };
         let Some(tab) = tab else { return true };
-        let pos = cell_at(text, app, tab, rect, header, pt);
+        let pos = cell_at(mono, app, tab, rect, header, pt);
         let row = pos.line - tab.top_line();
         let line_text = tab
             .visible_line(tab.scroll_offset, row)
@@ -4105,7 +2644,7 @@ fn click(
             app.selection = None;
             let reported = report_mouse(
                 app,
-                text,
+                mono,
                 w,
                 h,
                 pt,
@@ -4342,6 +2881,19 @@ fn save_session(app: &App, session_path: &Option<PathBuf>) {
     }
 }
 
+/// `CRABBY_TERMINAL_RENDER_SIZE` grammar: canonical
+/// `WxH`, 1000x720..3840x2160 (screenshot QA sizes sit
+/// inside; hostile values refuse instead of allocating).
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    if w.is_empty() || h.is_empty() || w.starts_with('0') || h.starts_with('0') {
+        return None;
+    }
+    let w: u32 = w.parse().ok()?;
+    let h: u32 = h.parse().ok()?;
+    ((1000..=3840).contains(&w) && (720..=2160).contains(&h)).then_some((w, h))
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = raw_args.iter().position(|a| a == "--import-profiles") {
@@ -4358,9 +2910,13 @@ fn main() {
         // --locale beats env; publish before App::new reads it.
         std::env::set_var("CRABBY_TERMINAL_LOCALE", locale.code());
     }
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once).
+    crabby_suite_ui::load_and_publish_density();
     let text = Text::load();
+    let mono = MonoText::load();
     let (w0, h0) = (1100u32, 700u32);
-    let (mut cols, mut rows) = grid_size(&text, w0 as f32, h0 as f32, FONT_SIZE);
+    let (mut cols, mut rows) = grid_size(&mono, w0 as f32, h0 as f32, FONT_SIZE);
     let mut app = App::new(cwd, profile);
     // Session restore (layout + cwd + font size; shells respawn).
     // On by default in the per-OS config dir; the env var
@@ -4395,7 +2951,7 @@ fn main() {
             Ok(state) => {
                 app.restore_state(state, cols, rows);
                 // Restored font zoom changes the grid geometry.
-                (cols, rows) = grid_size(&text, w0 as f32, h0 as f32, app.font_size);
+                (cols, rows) = grid_size(&mono, w0 as f32, h0 as f32, app.font_size);
             }
             Err(e) if path.exists() => {
                 eprintln!("crabby-terminal: ignoring session file: {e}");
@@ -4494,7 +3050,7 @@ fn main() {
             SplitOrientation::SideBySide
         };
         app.toggle_split(orientation, cols, rows);
-        let (primary, secondary) = pane_sizes(&text, &app, 1280.0, 800.0);
+        let (primary, secondary) = pane_sizes(&mono, &app, 1280.0, 800.0);
         let warm = Instant::now() + Duration::from_millis(700);
         while Instant::now() < warm {
             app.poll_all(primary, secondary);
@@ -4992,26 +3548,40 @@ fn main() {
         app.tabs.activate(last);
         app.blink_on = true;
     }
-    app.sync_cell_px(&text);
+    app.sync_cell_px(&mono);
     if let Ok(state) = std::env::var("CRABBY_TERMINAL_RENDER_STATE") {
         app.apply_render_state(&state);
     }
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
-        let (w, h) = (1280u32, 800u32);
-        let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
+        // Screenshot QA sizes (2560x1440 desktop, 1440x900
+        // laptop); bounds keep a hostile env value from
+        // allocating an unbounded framebuffer.
+        let (w, h) = match std::env::var("CRABBY_TERMINAL_RENDER_SIZE") {
+            Err(_) => (1280u32, 800u32),
+            Ok(v) => match parse_render_size(&v) {
+                Some(sz) => sz,
+                None => {
+                    eprintln!(
+                        "crabby-terminal: CRABBY_TERMINAL_RENDER_SIZE must be WxH within 1000x720..3840x2160"
+                    );
+                    std::process::exit(2);
+                }
+            },
+        };
+        let (primary, secondary) = pane_sizes(&mono, &app, w as f32, h as f32);
         app.poll_all(primary, secondary);
         // XTWINOPS numbers must match the final render
         // geometry, not the startup size: re-seed (the state
         // clears the screen first, so this is idempotent).
         if std::env::var("CRABBY_TERMINAL_RENDER_STATE").as_deref() == Ok("xtwinops") {
-            app.sync_cell_px(&text);
+            app.sync_cell_px(&mono);
             app.apply_render_state("xtwinops");
         }
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_TERMINAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             // Warm draw registers controls; F6 into chrome focus
             // and Tab to the split-right toggle so the ring shows.
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            draw(&mut app, &text, &mono, &mut fb, w as f32, h as f32, 1.0);
             app.handle_a11y_key(Key::F(6), Modifiers::NONE, primary.0, primary.1);
             for _ in 0..24 {
                 if app.a11y.focused_id() == Some("split-right") {
@@ -5022,17 +3592,29 @@ fn main() {
             app.notice =
                 Some("Chrome focus (F6): Tab/arrows move, Enter activates, Esc returns".into());
         }
-        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for px in fb.pixels() {
-            ppm.extend_from_slice(&[
-                ((px >> 16) & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                (px & 0xff) as u8,
-            ]);
-        }
-        std::fs::write(&path, ppm).expect("write render");
-        println!("rendered {path}");
+        draw(&mut app, &text, &mono, &mut fb, w as f32, h as f32, 1.0);
+        // .png paths write PNG via the shared suite encoder;
+        // anything else keeps the historical PPM output.
+        let bytes = if path.to_ascii_lowercase().ends_with(".png") {
+            let png = crabby_suite_ui::encode_png_argb(fb.pixels(), w, h);
+            if png.is_empty() {
+                eprintln!("crabby-terminal: render encoding failed; nothing written");
+                std::process::exit(1);
+            }
+            png
+        } else {
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in fb.pixels() {
+                ppm.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                ]);
+            }
+            ppm
+        };
+        std::fs::write(&path, bytes).expect("write render");
+        println!("rendered {path} ({w}x{h})");
         return;
     }
 
@@ -5059,11 +3641,31 @@ fn main() {
         None
     };
     let mut shown_window_title = config.title.clone();
+    // Shared damage + pacing (same pickup as Paint/Text
+    // Editor): two retained framebuffers swapped after each
+    // present. draw() repaints every region over an opaque
+    // background, so the back buffer needs no clearing;
+    // `compute_damage` against the previously presented
+    // frame gives exact device-pixel damage (empty = skip
+    // the present). Exact pixel-diff damage cannot be
+    // downgraded by hover/coalescing, and the pacer only
+    // ever delays a present — `dirty` is never cleared
+    // without presenting, so a pending full redraw survives
+    // pacer deferral.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
+    let mut dirty = true;
+    // True when this iteration's redraw was triggered by
+    // pointer motion alone (hover/drag/selection): those
+    // presents are paced to display rate; discrete actions
+    // (keys, clicks, PTY output, blink) present immediately.
+    let mut pointer_dirty = false;
     loop {
-        let (cols, rows) = grid_size(&text, w as f32, h as f32, app.font_size);
-        let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
-        app.sync_cell_px(&text);
-        let mut dirty = app.poll_all(primary, secondary);
+        let (cols, rows) = grid_size(&mono, w as f32, h as f32, app.font_size);
+        let (primary, secondary) = pane_sizes(&mono, &app, w as f32, h as f32);
+        app.sync_cell_px(&mono);
+        dirty |= app.poll_all(primary, secondary);
         // OS window title follows the focused pane's
         // sanitized OSC title; only touch the window when
         // it actually changed.
@@ -5113,7 +3715,7 @@ fn main() {
                     let hover = app.hover;
                     report_mouse(
                         &mut app,
-                        &text,
+                        &mono,
                         w as f32,
                         h as f32,
                         hover,
@@ -5140,13 +3742,14 @@ fn main() {
                             PaneId::Primary => app.tabs.active(),
                             PaneId::Secondary => app.split.as_ref().map(|(_, t)| t),
                         };
-                        tab.map(|tab| cell_at(&text, &app, tab, rect, header, app.hover))
+                        tab.map(|tab| cell_at(&mono, &app, tab, rect, header, app.hover))
                     };
                     if let (Some(pos), Some(sel)) = (pos, &mut app.selection) {
                         sel.extend_to(pos);
                     }
                 }
                 dirty = true;
+                pointer_dirty = true;
             }
             Some(Event::MouseUp {
                 x,
@@ -5168,7 +3771,7 @@ fn main() {
                     if let Some(pane) = take_mouse_report(&mut app.mouse_report_panes, kind) {
                         report_mouse(
                             &mut app,
-                            &text,
+                            &mono,
                             w as f32,
                             h as f32,
                             Point::new(x as f32, y as f32),
@@ -5204,7 +3807,7 @@ fn main() {
                 modifiers,
             }) => {
                 if !click(
-                    &mut app, &text, x as f32, y as f32, w as f32, h as f32, cols, rows, modifiers,
+                    &mut app, &mono, x as f32, y as f32, w as f32, h as f32, cols, rows, modifiers,
                 ) {
                     save_session(&app, &session_path);
                     break;
@@ -5234,7 +3837,7 @@ fn main() {
                     if matches!(button, MouseButton::Middle | MouseButton::Right) {
                         let reported = report_mouse(
                             &mut app,
-                            &text,
+                            &mono,
                             w as f32,
                             h as f32,
                             Point::new(x as f32, y as f32),
@@ -5339,7 +3942,7 @@ fn main() {
                     for _ in 0..lines {
                         if report_mouse(
                             &mut app,
-                            &text,
+                            &mono,
                             w as f32,
                             h as f32,
                             pt,
@@ -5573,11 +4176,46 @@ fn main() {
             _ => {}
         }
         if dirty {
+            // Frame pacing (shared pacer, suite motion
+            // token): cap pointer-motion presents at display
+            // rate instead of pointer-event rate. The wait
+            // only delays; the redraw below still happens in
+            // full, so no damage is lost or downgraded.
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
+            draw(&mut app, &text, &mono, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            // The just-drawn frame is now the presented one
+            // (also when damage was empty: it is identical);
+            // the old presented buffer becomes the next back
+            // buffer and is fully repainted next frame.
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
+            dirty = false;
+            pointer_dirty = false;
         }
     }
 }
@@ -5593,8 +4231,9 @@ mod a11y_wiring_tests {
         app.find_open = true;
         app.find_query = "error".into();
         let text = Text::load();
+        let mono = MonoText::load();
         let mut fb = Framebuffer::new(1280, 800);
-        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        draw(&mut app, &text, &mono, &mut fb, 1280.0, 800.0, 1.0);
         (app, text, fb)
     }
 
@@ -5654,6 +4293,7 @@ mod a11y_wiring_tests {
     #[test]
     fn f6_chrome_focus_traversal_and_activation() {
         let (mut app, text, mut fb) = test_app();
+        let mono = MonoText::load();
         // Plain Tab is not consumed outside chrome focus.
         assert!(!app.handle_a11y_key(Key::Tab, Modifiers::NONE, 100, 30));
         assert!(app.handle_a11y_key(Key::F(6), Modifiers::NONE, 100, 30));
@@ -5668,7 +4308,7 @@ mod a11y_wiring_tests {
                 break;
             }
             app.handle_a11y_key(Key::Tab, Modifiers::NONE, 100, 30);
-            draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+            draw(&mut app, &text, &mono, &mut fb, 1280.0, 800.0, 1.0);
         }
         assert_eq!(app.a11y.focused_id(), Some("split-right"));
         assert!(app.handle_a11y_key(Key::Enter, Modifiers::NONE, 100, 30));
@@ -5725,6 +4365,7 @@ mod tests {
         App {
             locale: Locale::En,
             theme: Theme::dark(),
+            accent: AccentChoice::Coral,
             tabs,
             split: None,
             dragging_divider: false,
@@ -5959,8 +4600,9 @@ mod tests {
         app.settings_open = true;
         app.font_size = MAX_FONT_SIZE;
         let text = Text::load();
+        let mono = MonoText::load();
         let mut fb = Framebuffer::new(1280, 800);
-        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        draw(&mut app, &text, &mono, &mut fb, 1280.0, 800.0, 1.0);
         let meta = |id: &str| {
             app.hits
                 .entries()
@@ -6033,41 +4675,48 @@ mod tests {
 
     #[test]
     fn tab_strip_shrinks_then_windows_inside_strip() {
-        // Few tabs: full width, no overflow buttons.
+        // Few tabs: full width, no overflow buttons. The
+        // strip starts right of the crab mark and owns the
+        // band (the command cluster lives in the pill below).
         let strip = tab_strip_layout(1280.0, 2, 0, 0, true);
         assert_eq!((strip.start, strip.end), (0, 2));
         assert_eq!(strip.width, TAB_MAX_W);
+        assert!(strip.rect(0).x() >= TAB_STRIP_LEFT);
         assert!(strip.prev.is_none() && strip.next.is_none());
-        // Six tabs shrink below the old 120px floor instead
-        // of running over the split/profile launchers.
+        // Six tabs shrink below the max instead of running
+        // off the band; all stay visible.
         let strip = tab_strip_layout(1280.0, 6, 5, 0, true);
         assert_eq!((strip.start, strip.end), (0, 6));
-        assert!(strip.width < 120.0 && strip.width >= TAB_MIN_W, "{strip:?}");
-        assert!(strip.new_tab.right() <= 1280.0 - 482.0, "{strip:?}");
+        assert!(
+            strip.width < TAB_MAX_W && strip.width >= TAB_MIN_W,
+            "{strip:?}"
+        );
+        assert!(strip.new_tab.right() <= 1280.0 - 10.0, "{strip:?}");
         // Twelve tabs window: overflow buttons present, every
         // rect inside the strip, new-tab still reachable.
         let strip = tab_strip_layout(1280.0, 12, 8, 4, true);
-        assert_eq!((strip.start, strip.end), (4, 10), "{strip:?}");
-        assert_eq!(strip.hidden_before(), 4);
-        assert_eq!(strip.hidden_after(), 2);
+        assert_eq!((strip.start, strip.end), (2, 12), "{strip:?}");
+        assert_eq!(strip.hidden_before(), 2);
+        assert_eq!(strip.hidden_after(), 0);
         for i in strip.start..strip.end {
-            assert!(strip.rect(i).right() <= 1280.0 - 482.0, "{strip:?}");
+            assert!(strip.rect(i).right() <= 1280.0 - 10.0, "{strip:?}");
             assert!(strip.close_rect(i).right() <= strip.rect(i).right());
         }
-        assert!(strip.new_tab.right() <= 1280.0 - 482.0, "{strip:?}");
+        assert!(strip.new_tab.right() <= 1280.0 - 10.0, "{strip:?}");
         // Following the active tab adjusts minimally...
         let strip = tab_strip_layout(1280.0, 12, 11, 0, true);
-        assert_eq!((strip.start, strip.end), (6, 12), "{strip:?}");
+        assert_eq!((strip.start, strip.end), (2, 12), "{strip:?}");
         let strip = tab_strip_layout(1280.0, 12, 0, 5, true);
         assert_eq!(strip.start, 0, "{strip:?}");
         // ...but paging without follow may leave it off-strip,
         // and scroll clamps at both ends.
         let strip = tab_strip_layout(1280.0, 12, 0, 99, false);
-        assert_eq!((strip.start, strip.end), (6, 12), "{strip:?}");
-        // At the 64-tab cap the strip still fits its bounds.
+        assert_eq!((strip.start, strip.end), (2, 12), "{strip:?}");
+        // At the 64-tab cap the strip still fits its bounds
+        // and follows the active tab into view.
         let strip = tab_strip_layout(1280.0, MAX_TABS, 63, 0, true);
         assert_eq!(strip.end, MAX_TABS);
-        assert!(strip.new_tab.right() <= 1280.0 - 482.0, "{strip:?}");
+        assert!(strip.new_tab.right() <= 1280.0 - 10.0, "{strip:?}");
         // Empty set is inert but keeps the new-tab button.
         let strip = tab_strip_layout(1280.0, 0, 0, 0, true);
         assert_eq!(strip.capacity(), 0);
@@ -6108,22 +4757,24 @@ mod tests {
             "Crabby Terminal \u{2014} release2026 candidate"
         );
         let strip = app.strip_layout(1280.0);
-        assert_eq!((strip.start, strip.end), (4, 10), "{strip:?}");
-        // Paging earlier scrolls without snapping back to the
-        // active tab on the next layout.
+        assert_eq!((strip.start, strip.end), (2, 12), "{strip:?}");
+        // Paging earlier scrolls without snapping back to
+        // the active tab on the next layout; paging later
+        // returns to the last window.
         app.activate("tabs-prev", 100, 30);
         let strip = app.strip_layout(1280.0);
         assert_eq!(strip.start, 0, "{strip:?}");
         app.activate("tabs-next", 100, 30);
         let strip = app.strip_layout(1280.0);
-        assert_eq!(strip.start, 6, "{strip:?}");
+        assert_eq!((strip.start, strip.end), (2, 12), "{strip:?}");
         assert!(app.notice.as_deref().unwrap().contains("12 tabs"));
         // Draw registers only visible tabs plus the paging
         // buttons, with hidden counts in their names.
-        app.tab_scroll = 4;
+        app.tab_scroll = 2;
         let text = Text::load();
+        let mono = MonoText::load();
         let mut fb = Framebuffer::new(1280, 800);
-        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        draw(&mut app, &text, &mono, &mut fb, 1280.0, 800.0, 1.0);
         let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
         assert!(
             ids.contains(&"tabs-prev") && ids.contains(&"tabs-next"),
@@ -6136,7 +4787,7 @@ mod tests {
             .find(|(_, id, _)| *id == "tabs-prev")
             .unwrap()
             .2;
-        assert_eq!(prev.label, "Show earlier tabs (4 hidden)");
+        assert_eq!(prev.label, "Show earlier tabs (2 hidden)");
     }
 
     #[test]
@@ -6342,11 +4993,11 @@ mod tests {
             Some(42)
         );
         // Mouse reporting gate: only when program asked.
-        let text = Text::load();
+        let mono = MonoText::load();
         let pt = Point::new(100.0, 200.0);
         assert!(report_mouse(
             &mut app,
-            &text,
+            &mono,
             1280.0,
             800.0,
             pt,
@@ -6361,7 +5012,7 @@ mod tests {
         }
         assert!(report_mouse(
             &mut app,
-            &text,
+            &mono,
             1280.0,
             800.0,
             pt,
@@ -6409,7 +5060,7 @@ mod tests {
         if let Some((_, session)) = &mut app.split {
             session.feed_output(b"\x1b[?1002h\x1b[?1006h");
         }
-        let text = Text::load();
+        let mono = MonoText::load();
         let (primary, secondary) = pane_rects(&app, 1280.0, 800.0);
         let secondary = secondary.unwrap();
         let in_primary = Point::new(primary.x() + 40.0, primary.y() + 80.0);
@@ -6418,7 +5069,7 @@ mod tests {
         assert_eq!(
             report_mouse(
                 &mut app,
-                &text,
+                &mono,
                 1280.0,
                 800.0,
                 in_primary,
@@ -6435,7 +5086,7 @@ mod tests {
             assert_eq!(
                 report_mouse(
                     &mut app,
-                    &text,
+                    &mono,
                     1280.0,
                     800.0,
                     in_secondary,
@@ -6453,7 +5104,7 @@ mod tests {
         assert_eq!(
             report_mouse(
                 &mut app,
-                &text,
+                &mono,
                 1280.0,
                 800.0,
                 in_secondary,
@@ -6473,6 +5124,70 @@ mod tests {
         assert!(!app.find_open);
         assert!(app.notice.is_none());
     }
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        // The shared policy the present loop wires in:
+        // empty damage presents nothing, small damage
+        // presents its region, full-frame damage falls back
+        // to a full present (never downgraded).
+        assert!(DamageSet::new().is_empty());
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 10, 20, 20))
+        );
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        // Identical frames diff to empty damage; a status
+        // notice change diffs to a partial region.
+        let text = Text::load();
+        let mono = MonoText::load();
+        let mut app = test_app();
+        let mut a = Framebuffer::new(1280, 800);
+        let mut b = Framebuffer::new(1280, 800);
+        draw(&mut app, &text, &mono, &mut a, 1280.0, 800.0, 1.0);
+        draw(&mut app, &text, &mono, &mut b, 1280.0, 800.0, 1.0);
+        assert!(b.compute_damage(&a).is_empty());
+        app.notice = Some("damage probe".into());
+        draw(&mut app, &text, &mono, &mut b, 1280.0, 800.0, 1.0);
+        let dmg = b.compute_damage(&a);
+        assert!(!dmg.is_empty());
+        assert!(partial_present_region(&dmg, 1280, 800).is_some());
+    }
+
+    #[test]
+    fn frame_pacer_is_the_shared_motion_token() {
+        assert_eq!(
+            suite::motion::frame_pacer().interval(),
+            suite::motion::FRAME_INTERVAL
+        );
+    }
+
+    #[test]
+    fn render_size_grammar_is_canonical_and_bounded() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1440x900"), Some((1440, 900)));
+        for bad in [
+            "2560",
+            "2560X1440",
+            "02560x1440",
+            "2560x",
+            "x1440",
+            "999x720",
+            "3841x1440",
+            "2560x719",
+            "2560x2161",
+            "2560x1440x1",
+            "",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn o_nonblock_flag_matches_target_os() {
         // Pin the per-OS value: a regression to one unix-wide
