@@ -29,7 +29,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
     shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
@@ -3513,8 +3513,10 @@ fn dialog_button(
 }
 
 fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let dw = 560.0f32.min((w - 48.0).max(200.0));
-    let r = opaque_dialog(p, w, h, dw, 300.0, pal);
+    let dw = dialog::STANDARD
+        .width
+        .min((w - dialog::EDGE_MARGIN).max(200.0));
+    let r = opaque_dialog(p, w, h, dw, dialog::STANDARD.height, pal);
     chrome::crab_mark(
         p,
         Point::new(r.x() + 52.0, r.y() + 58.0),
@@ -3568,8 +3570,10 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
 }
 
 fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let dw = 560.0f32.min((w - 48.0).max(200.0));
-    let r = opaque_dialog(p, w, h, dw, 344.0, pal);
+    let dw = dialog::POWER
+        .width
+        .min((w - dialog::EDGE_MARGIN).max(200.0));
+    let r = opaque_dialog(p, w, h, dw, dialog::POWER.height, pal);
     let (action, confirming) = match app.power.phase {
         PowerPhase::Confirming(a) => (a, true),
         PowerPhase::PlannedNotExecuted(a) => (a, false),
@@ -5631,5 +5635,21 @@ mod breakpoint_token_tests {
         // adoption; nominal logical pixels.
         assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
         assert_eq!(breakpoint::SHORT_H, 720.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::STANDARD.width, 560.0);
+        assert_eq!(dialog::STANDARD.height, 300.0);
+        assert_eq!(dialog::POWER.height, 344.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
