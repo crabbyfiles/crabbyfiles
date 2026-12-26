@@ -1024,11 +1024,10 @@ impl NotificationSurface {
         // or block startup; valid head rows still load.
         fn read_prefix(path: &Path, max: u64) -> Option<String> {
             use std::io::Read;
-            match std::fs::metadata(path) {
-                Ok(m) if m.is_file() => {}
-                _ => return None,
-            }
-            let mut f = std::fs::File::open(path).ok()?;
+            // Non-blocking regular-only single open: a
+            // metadata-then-open pair lets a swap to a FIFO
+            // block startup.
+            let mut f = crate::core::open_regular_nonblocking(path, true).ok()?;
             let mut buf = Vec::new();
             f.by_ref().take(max).read_to_end(&mut buf).ok()?;
             Some(String::from_utf8_lossy(&buf).into_owned())
@@ -1638,19 +1637,14 @@ impl ProgressSurface {
         // file. Legit seam: <=1024 short lines, well under cap.
         const MAX_SEAM_BYTES: u64 = 1024 * 1024;
         let text = {
-            use std::io::Read;
-            let Ok(mut f) = std::fs::File::open(progress_path(dir)) else {
+            // Non-blocking regular-only single open: a FIFO
+            // planted at the seam path must not hang the
+            // shell tick that reloads it.
+            let Some(buf) =
+                crate::core::read_bytes_bounded(&progress_path(dir), MAX_SEAM_BYTES, true)
+            else {
                 return 0;
             };
-            let mut buf = Vec::new();
-            if f.by_ref()
-                .take(MAX_SEAM_BYTES + 1)
-                .read_to_end(&mut buf)
-                .is_err()
-                || buf.len() as u64 > MAX_SEAM_BYTES
-            {
-                return 0;
-            }
             let Ok(text) = String::from_utf8(buf) else {
                 return 0;
             };

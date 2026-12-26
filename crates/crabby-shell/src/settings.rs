@@ -844,7 +844,12 @@ pub fn load_config_file_checked() -> Result<Config, String> {
 
 fn load_config_file_checked_at(path: &Path) -> Result<Config, String> {
     use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
+    // Non-blocking regular-only open: a FIFO/device planted
+    // at the settings path refuses promptly instead of
+    // hanging every checked load (and is never treated as
+    // an empty document a write may replace). Symlinks to
+    // regular files still load (dotfile setups).
+    let mut f = match crate::core::open_regular_nonblocking(path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::new()),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
@@ -7724,6 +7729,42 @@ mod tests {
         assert!(load_config_file_checked_at(&path).is_err());
         assert!(load_config_file_checked_at(&base.join("missing.toml")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_config_loader_fifo_refuses_promptly() {
+        // A FIFO at the settings path must refuse, never hang
+        // the checked loader (or read as empty-and-overwritable).
+        let base =
+            std::env::temp_dir().join(format!("crabby-settings-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fifo = base.join("settings.toml");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc_mkfifo(c.as_ptr()) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((
+                load_config_file_checked_at(&probe).is_err(),
+                load_config_file_at(&probe).get_string("theme").is_none(),
+            ));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok((true, true)),
+            "FIFO settings file hung or loaded as empty document"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    unsafe fn libc_mkfifo(path: *const std::os::raw::c_char) -> i32 {
+        extern "C" {
+            fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
+        }
+        unsafe { mkfifo(path, 0o644) }
     }
 
     #[test]

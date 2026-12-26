@@ -1594,13 +1594,10 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
 fn read_history_tail(path: &std::path::Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_HISTORY_BYTES: u64 = 256 * 1024;
-    // Regular files only: opening a planted FIFO would
-    // block the Settings panel forever.
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => {}
-        _ => return String::new(),
-    }
-    let Ok(mut f) = std::fs::File::open(path) else {
+    // Non-blocking regular-only single open: opening a
+    // planted FIFO would block the Settings panel forever,
+    // and a metadata-then-open pair lets a swap slip one in.
+    let Ok(mut f) = crate::core::open_regular_nonblocking(path, true) else {
         return String::new();
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);

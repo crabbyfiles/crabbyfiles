@@ -3161,7 +3161,8 @@ pub fn ipp_attrs_roundtrip() -> Result<(IppParsedAttrs, IppParsedAttrs), String>
             .and_then(|_| stream.write_all(&request_body))
             .map_err(|e| format!("ipp localhost write: {e}"))?;
         let mut raw = Vec::new();
-        stream
+        // Cap enforced while reading, not after slurping.
+        std::io::Read::take(&mut stream, 1024 * 1024 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| format!("ipp localhost read: {e}"))?;
         if raw.len() > 1024 * 1024 {

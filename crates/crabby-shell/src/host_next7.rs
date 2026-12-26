@@ -1245,9 +1245,14 @@ pub fn ipp_finish_roundtrip() -> Result<(usize, usize), String> {
         .write_all(&request)
         .map_err(|e| format!("fake ipp write failed: {e}"))?;
     let mut response = Vec::new();
-    stream
+    // Bounded while reading: the canned reply is tens of
+    // bytes; anything past the cap is refused below.
+    std::io::Read::take(&mut stream, 64 * 1024 + 1)
         .read_to_end(&mut response)
         .map_err(|e| format!("fake ipp read failed: {e}"))?;
+    if response.len() > 64 * 1024 {
+        return Err("fake ipp response over cap".into());
+    }
     let received = server
         .join()
         .map_err(|_| "fake ipp server panicked".to_string())?

@@ -2003,24 +2003,13 @@ impl ApplyJournal {
         // not block the status read and an oversized file
         // must not be slurped whole (512 capped lines fit
         // well under this).
-        use std::io::Read;
         const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_file() && m.len() <= MAX_JOURNAL_BYTES => {}
-            _ => return ApplyJournal::default(),
-        }
-        let Ok(mut f) = std::fs::File::open(path) else {
+        // Single non-blocking regular-only open: the old
+        // metadata-then-open pair let a swap to a FIFO
+        // between check and open block the status read.
+        let Some(buf) = crate::core::read_bytes_bounded(path, MAX_JOURNAL_BYTES, true) else {
             return ApplyJournal::default();
         };
-        let mut buf = Vec::new();
-        if f.by_ref()
-            .take(MAX_JOURNAL_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || buf.len() as u64 > MAX_JOURNAL_BYTES
-        {
-            return ApplyJournal::default();
-        }
         String::from_utf8(buf)
             .map(|t| ApplyJournal::from_text(&t))
             .unwrap_or_default()

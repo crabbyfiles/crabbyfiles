@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2261,7 +2261,12 @@ fn draw_clipped(
             "Power",
         ];
         for (i, label) in sections.iter().enumerate() {
-            let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, sidebar_w - 28.0, 36.0);
+            let row = Rect::new(
+                14.0,
+                96.0 + i as f32 * row_pitch::NAV_COMPACT,
+                sidebar_w - 28.0,
+                36.0,
+            );
             // No instant hover fill existed here; fade in the
             // same white wash the active row uses (without its
             // accent bar), gated like MouseMove damage.
@@ -2347,7 +2352,7 @@ fn draw_clipped(
     let cy = 84.0;
     let ch = (h - cy - 56.0).max(200.0);
     let avail = cw - 32.0;
-    let left_w = 560.0f32
+    let left_w = panel_size::CREDENTIAL_W
         .min((avail * 0.44).max(300.0))
         .min((avail - 220.0).max(160.0));
     draw_greeter_panel(app, text, &mut p, x0 + 16.0, cy, left_w, ch, &pal, glass);
@@ -2480,7 +2485,12 @@ fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, p
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::SOFT),
     );
-    let card = Rect::new((w - 460.0) / 2.0, (h - 200.0) / 2.0, 460.0, 200.0);
+    let card = Rect::new(
+        (w - panel_size::STATE_COMPACT_W) / 2.0,
+        (h - panel_size::STATE_COMPACT_H) / 2.0,
+        panel_size::STATE_COMPACT_W,
+        panel_size::STATE_COMPACT_H,
+    );
     p.rounded_rect(card, radius_token(16.0), pal.paper);
     p.border(card, radius_token(16.0), stroke::FINE, pal.border);
     chrome::crab_mark(
@@ -2851,7 +2861,12 @@ fn draw_greeter_panel(
         }
     } else {
         let panel_h = (h - 146.0 - 378.0 - 12.0).clamp(60.0, 181.0);
-        let panel = Rect::new(cx - 164.0, pad_y, 328.0, panel_h);
+        let panel = Rect::new(
+            cx - panel_size::PIN_PANEL_W / 2.0,
+            pad_y,
+            panel_size::PIN_PANEL_W,
+            panel_h,
+        );
         p.rounded_rect(panel, radius_token(10.0), pal.chip);
         p.border(panel, radius_token(10.0), stroke::HAIRLINE, pal.border);
         let session_name = app
@@ -2943,7 +2958,7 @@ fn draw_greeter_panel(
         }
     }
     let remaining = app.controller.current_lockout().remaining_secs(now);
-    let signin_w = 328.0f32.min((w - 32.0).max(140.0));
+    let signin_w = panel_size::PIN_PANEL_W.min((w - 32.0).max(140.0));
     let signin = Rect::new(cx - signin_w / 2.0, y + h - 104.0, signin_w, 46.0);
     if remaining > 0 {
         p.rounded_rect(signin, radius_token(9.0), pal.chip);
@@ -3100,7 +3115,11 @@ fn draw_side_cards(
             );
         }
         app.hits.push(row, format!("user:{i}"));
-        ry += if h < breakpoint::SHORT_H { 40.0 } else { 50.0 };
+        ry += if h < breakpoint::SHORT_H {
+            row_pitch::USER_COMPACT
+        } else {
+            row_pitch::USER
+        };
     }
     if app.controller.users.len() > 3 {
         text.draw(
@@ -3216,7 +3235,11 @@ fn draw_side_cards(
             false,
         );
         app.hits.push(row, format!("session:{i}"));
-        ry += if h < breakpoint::SHORT_H { 36.0 } else { 40.0 };
+        ry += if h < breakpoint::SHORT_H {
+            row_pitch::SESSION_COMPACT
+        } else {
+            row_pitch::SESSION
+        };
     }
 
     if app.controller.sessions.len() > 3 {
@@ -5651,5 +5674,39 @@ mod dialog_token_tests {
         assert_eq!(dialog::STANDARD.height, 300.0);
         assert_eq!(dialog::POWER.height, 344.0);
         assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::CREDENTIAL_W, 560.0);
+        assert_eq!(panel_size::STATE_COMPACT_W, 460.0);
+        assert_eq!(panel_size::STATE_COMPACT_H, 200.0);
+        assert_eq!(panel_size::PIN_PANEL_W, 328.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV_COMPACT, 44.0);
+        assert_eq!(row_pitch::USER, 50.0);
+        assert_eq!(row_pitch::USER_COMPACT, 40.0);
+        assert_eq!(row_pitch::SESSION, 40.0);
+        assert_eq!(row_pitch::SESSION_COMPACT, 36.0);
     }
 }

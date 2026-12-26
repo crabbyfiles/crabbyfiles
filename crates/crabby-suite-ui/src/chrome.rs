@@ -43,6 +43,16 @@ pub fn status_h() -> f32 {
     crate::density::metrics().status_h
 }
 
+/// App measure scaled by density: `value` is the app's
+/// height at 100% density, `canonical` the shared metric's
+/// 100% value, `metric` its current density-resolved value.
+/// Preserves the exact `(value / canonical) * metric`
+/// arithmetic apps spelled locally (status/title/row
+/// heights in archive, notes, store, pdf, task-manager).
+pub fn density_scaled(value: f32, canonical: f32, metric: f32) -> f32 {
+    value / canonical * metric
+}
+
 /// Typography scale (`type.*` tokens, logical px): `DISPLAY` =
 /// `type.display`, `TITLE` = `type.title`, `SUBTITLE` =
 /// `type.subtitle`, `HEADING` = `type.heading`, `BODY` =
@@ -2769,6 +2779,21 @@ impl DamagePresenter {
 mod tests {
     use super::*;
     use render::Framebuffer;
+
+    #[test]
+    fn density_scaled_preserves_local_arithmetic() {
+        // (value / canonical) * metric, bit-exact vs the
+        // local spellings it replaces.
+        assert_eq!(density_scaled(30.0, 32.0, 32.0), 30.0);
+        assert_eq!(
+            density_scaled(52.0, 56.0, 63.0).to_bits(),
+            (52.0f32 / 56.0 * 63.0).to_bits()
+        );
+        assert_eq!(
+            density_scaled(34.0, 40.0, 44.0).to_bits(),
+            (34.0f32 / 40.0 * 44.0).to_bits()
+        );
+    }
 
     #[test]
     fn active_pill_aa_any_accent() {

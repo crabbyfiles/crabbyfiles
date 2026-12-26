@@ -1681,7 +1681,10 @@ impl LayoutStore {
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         // Bounded while reading: an oversized file is an
         // error, never a whole-file slurp then a cap check.
-        match std::fs::File::open(path) {
+        // Non-blocking regular-only open: a FIFO/device at
+        // the store path is an error promptly, never a hang.
+        // Symlinks to regular files still load.
+        match crate::core::open_regular_nonblocking(path, true) {
             Ok(mut f) => {
                 use std::io::Read;
                 let mut buf = Vec::new();
@@ -2601,6 +2604,36 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         assert!(LayoutStore::load_from_path(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_path_fifo_refuses_promptly() {
+        let dir = std::env::temp_dir().join(format!("crabby-layouts-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("layouts.txt");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc_mkfifo(c.as_ptr()) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(LayoutStore::load_from_path(&probe).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "FIFO layout store hung or loaded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    unsafe fn libc_mkfifo(path: *const std::os::raw::c_char) -> i32 {
+        extern "C" {
+            fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
+        }
+        unsafe { mkfifo(path, 0o644) }
     }
 }
 

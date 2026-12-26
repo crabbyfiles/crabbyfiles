@@ -149,6 +149,57 @@ pub use writer::{
     Pagination, Paragraph, Run, Table,
 };
 
+/// Open an existing sidecar book without following a final
+/// symlink and without blocking on a FIFO/device swapped in
+/// after a loader's metadata check. The regular-file check is
+/// on the opened handle, so the inode checked is the inode
+/// read; loaders keep their own `take(cap + 1)` bound and
+/// error vocabulary. Shared by every Office sidecar loader,
+/// mirroring the Backup/Store posture.
+pub(crate) fn open_regular_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular non-symlink file; refusing",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
+    }
+    let file = options.open(path)?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => Ok(file),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file (FIFO/device/directory refused)",
+        )),
+    }
+}
+
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).
 pub(crate) fn esc(s: &str) -> String {
@@ -370,4 +421,56 @@ pub(crate) fn own_unseal<'a>(
         ));
     }
     Ok((prefix, true))
+}
+
+#[cfg(test)]
+mod open_regular_no_follow_tests {
+    use super::open_regular_no_follow;
+    use std::io::Read as _;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-open-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn regular_file_opens_and_directory_refuses() {
+        let dir = temp_dir("regular");
+        let file = dir.join("book.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let mut opened = open_regular_no_follow(&file).unwrap();
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello");
+        assert!(open_regular_no_follow(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_fifo_refuse_promptly() {
+        let dir = temp_dir("hostile");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"secret").unwrap();
+        let link = dir.join("book.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_regular_no_follow(&link).is_err());
+
+        let fifo = dir.join("fifo.txt");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if matches!(made, Ok(status) if status.success()) {
+            // The non-blocking open must refuse here, not hang
+            // waiting for a writer that will never appear.
+            assert!(open_regular_no_follow(&fifo).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

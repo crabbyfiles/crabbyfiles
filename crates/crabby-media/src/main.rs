@@ -110,14 +110,6 @@ fn media_palette(kind: ThemeKind) -> MediaPalette {
     app_palette(kind)
 }
 
-/// WCAG contrast ratio between two opaque colors.
-#[cfg(test)]
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
 /// Card corner radius from density tokens, clamped to the
 /// unified 10-14px card language.
 fn card_radius() -> f32 {
@@ -5418,23 +5410,23 @@ mod tests {
             } else {
                 mp.content.blend_over(mp.bg_bottom)
             };
-            assert!(contrast_ratio(mp.ink, content) >= 7.0, "ink {kind:?}");
+            assert!(mp.ink.contrast_ratio(content) >= 7.0, "ink {kind:?}");
             assert!(
-                contrast_ratio(mp.muted, content) >= 4.5,
+                mp.muted.contrast_ratio(content) >= 4.5,
                 "muted {kind:?} {}",
-                contrast_ratio(mp.muted, content)
+                mp.muted.contrast_ratio(content)
             );
             assert!(
-                contrast_ratio(mp.teal, content) >= 3.0,
+                mp.teal.contrast_ratio(content) >= 3.0,
                 "teal {kind:?} {}",
-                contrast_ratio(mp.teal, content)
+                mp.teal.contrast_ratio(content)
             );
             assert!(
-                contrast_ratio(mp.on_accent, mp.accent) >= 4.5,
+                mp.on_accent.contrast_ratio(mp.accent) >= 4.5,
                 "on_accent {kind:?}"
             );
             assert!(
-                contrast_ratio(mp.accent_ink, content) >= 3.0,
+                mp.accent_ink.contrast_ratio(content) >= 3.0,
                 "accent_ink {kind:?}"
             );
         }

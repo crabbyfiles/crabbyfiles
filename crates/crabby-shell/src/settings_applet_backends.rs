@@ -254,34 +254,13 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW|O_NONBLOCK: even if the path was swapped
-        // for a symlink or fifo after the stat, the open
-        // refuses the link and cannot block. Values are
-        // platform-specific (Linux vs macOS/BSD), mirroring
-        // crabby-compat's open_no_follow.
-        #[cfg(target_os = "linux")]
-        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(not(target_os = "linux"))]
-        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
-        opts.custom_flags(FLAGS);
-    }
-    let mut f = opts
-        .open(path)
+    // Shared no-follow non-blocking regular-only open: even
+    // if the path was swapped for a symlink or fifo after
+    // the stat above, the open refuses the link and cannot
+    // block. The stat keeps the steady-state wording; a
+    // swapped-in non-regular file reads "could not open".
+    let mut f = crate::core::open_regular_nonblocking(path, false)
         .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    let md = f
-        .metadata()
-        .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
-    if !md.is_file() {
-        return Err(format!(
-            "{} is not a regular file; refusing",
-            path.display()
-        ));
-    }
     let mut buf = Vec::new();
     f.by_ref()
         .take(MAX_STATE_BYTES + 1)

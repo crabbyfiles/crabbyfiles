@@ -1738,7 +1738,9 @@ pub fn ipp_localhost_roundtrip() -> Result<(u16, usize, usize), String> {
         .and_then(|_| stream.write_all(&request_body))
         .map_err(|e| format!("ipp localhost write: {e}"))?;
     let mut raw = Vec::new();
-    stream
+    // Cap enforced while reading, not after slurping: a
+    // runaway loopback reply must not be read whole first.
+    std::io::Read::take(&mut stream, 1024 * 1024 + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("ipp localhost read: {e}"))?;
     if raw.len() > 1024 * 1024 {

@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
-    stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
+    row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -203,11 +203,11 @@ fn on_fill(fill: Color) -> Color {
 
 /// density.row.device: device card row, shared density metrics.
 fn row_h() -> f32 {
-    54.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::DEVICE)
 }
 /// density.row.category: sidebar row, shared density metrics.
 fn cat_row_h() -> f32 {
-    38.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::CATEGORY)
 }
 fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     let (a, b) = v.split_once('x')?;
@@ -1646,7 +1646,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let m = crabby_suite_ui::density_metrics();
     let content_w = w.min(content::COMPACT);
     let ox = (w - content_w) / 2.0;
-    let content_h = h.min(1080.0);
+    let content_h = h.min(panel_size::CONTENT_MAX_H);
     let oy = (h - content_h) / 2.0;
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
@@ -1674,7 +1674,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let search = Rect::new(ox + pad, toolbar_y, search_w, 42.0);
     // Stat cards.
     let card_y = toolbar_y + 42.0 + gap;
-    let card_h = 84.0;
+    let card_h = panel_size::STAT_H_SM;
     let card_w = (content_w - pad * 2.0 - gap * 3.0) / 4.0;
     let cards = [
         Rect::new(ox + pad, card_y, card_w, card_h),
@@ -1687,7 +1687,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let body_y = card_y + card_h + gap;
     let body_h = (status_bar.y() - gap - body_y).max(200.0);
     let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
-    let detail_w = (content_w * 0.26).clamp(308.0, 392.0);
+    let detail_w = (content_w * 0.26).clamp(panel_size::DETAIL_W_MIN, panel_size::DETAIL_W_MAX);
     let sidebar = Rect::new(ox + pad, body_y, sidebar_w, body_h);
     let detail = Rect::new(ox + content_w - pad - detail_w, body_y, detail_w, body_h);
     let list = Rect::new(
@@ -4415,5 +4415,36 @@ mod dialog_token_tests {
         assert_eq!(dialog::STANDARD_SM.height, 300.0);
         assert_eq!(super::DIALOG_MIN_W, 520.0);
         assert_eq!(super::DIALOG_MIN_H, 320.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::STAT_H_SM, 84.0);
+        assert_eq!(panel_size::DETAIL_W_MIN, 308.0);
+        assert_eq!(panel_size::DETAIL_W_MAX, 392.0);
+        assert_eq!(panel_size::CONTENT_MAX_H, 1080.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::DEVICE, 54.0);
+        assert_eq!(row_pitch::CATEGORY, 38.0);
     }
 }

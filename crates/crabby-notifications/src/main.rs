@@ -24,8 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -220,7 +220,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     for (i, r) in nav.iter_mut().enumerate() {
         *r = Rect::new(
             16.0,
-            124.0 + i as f32 * 48.0,
+            124.0 + i as f32 * row_pitch::NAV,
             (sidebar_w - 32.0).max(0.0),
             42.0,
         );
@@ -1553,7 +1553,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
-    let card = Rect::new(cx - 300.0, l.content_y + 120.0, 600.0, 220.0);
+    let card = Rect::new(
+        cx - panel_size::STATE_W / 2.0,
+        l.content_y + 120.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
     p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
     chrome::crab_mark(
@@ -1653,12 +1658,12 @@ fn draw_inbox(
 ) {
     let now = app.now();
     let side_w = if w >= breakpoint::SIDE_PANEL_WIDE_W {
-        340.0
+        panel_size::SIDE_W_WIDE
     } else {
-        292.0
+        panel_size::SIDE_W
     };
     // ---- left column: focus + summary + actions ----
-    let focus_card = Rect::new(x, y, side_w, 216.0);
+    let focus_card = Rect::new(x, y, side_w, panel_size::FOCUS_CARD_H);
     chrome::card(p, focus_card, pal, glass);
     chrome::heading(text, p, "Focus", x + 16.0, y + 30.0, pal);
     let effective = app.center.effective_focus();
@@ -1735,7 +1740,7 @@ fn draw_inbox(
     }
     // Summary counts.
     let sy = y + 228.0;
-    let summary = Rect::new(x, sy, side_w, 118.0);
+    let summary = Rect::new(x, sy, side_w, panel_size::SUMMARY_H);
     chrome::card(p, summary, pal, glass);
     chrome::heading(text, p, "Summary", x + 16.0, sy + 30.0, pal);
     let counts = app.derived().counts;
@@ -1812,7 +1817,7 @@ fn draw_inbox(
     // once focus is off; this button forces it now.
     let dy = ay + 96.0;
     if dy + 150.0 <= y + h {
-        let dcard = Rect::new(x, dy, side_w, 150.0);
+        let dcard = Rect::new(x, dy, side_w, panel_size::DND_CARD_H);
         chrome::card(p, dcard, pal, glass);
         chrome::heading(text, p, &app.locale.t("digest"), x + 16.0, dy + 30.0, pal);
         let status = app.center.digest_status(now);
@@ -1881,7 +1886,7 @@ fn draw_inbox(
     let lx = x + side_w + 16.0;
     let lw = w - side_w - 16.0;
     if app.center.items().is_empty() {
-        let r = Rect::new(lx, y, lw, 180.0);
+        let r = Rect::new(lx, y, lw, panel_size::EMPTY_CARD_H);
         chrome::card(p, r, pal, glass);
         // Drawn bell: dome, clapper, slash-free (empty, not muted).
         let c = Point::new(lx + lw / 2.0, y + 62.0);
@@ -1924,7 +1929,7 @@ fn draw_inbox(
         .map(|d| std::mem::take(&mut d.groups))
         .unwrap_or_default();
     // Measure total height for scroll clamping.
-    let card_h = 108.0;
+    let card_h = panel_size::INBOX_CARD_H;
     let group_h = 34.0;
     let total: f32 = groups
         .iter()
@@ -2322,8 +2327,8 @@ fn draw_history(
         );
         return;
     }
-    let row_h = 58.0;
-    let total = app.center.history().len() as f32 * (row_h + 8.0);
+    let row_h = row_pitch::HISTORY_ROW_H;
+    let total = app.center.history().len() as f32 * (row_h + row_pitch::GAP);
     app.scroll = app.scroll.clamp(0.0, (total - list_h).max(0.0));
     p.push_clip(Rect::new(x - 4.0, list_y - 4.0, w + 8.0, list_h + 8.0));
     let mut cy = list_y - app.scroll;
@@ -2377,7 +2382,7 @@ fn draw_history(
                 false,
             );
         }
-        cy += row_h + 8.0;
+        cy += row_h + row_pitch::GAP;
     }
     p.pop_clip();
 }
@@ -2431,8 +2436,8 @@ fn draw_apps(
         );
     }
     let rows_y = list_y + 24.0;
-    let row_h = 62.0;
-    let total = app.center.permissions.len() as f32 * (row_h + 8.0);
+    let row_h = row_pitch::PERMISSION_ROW_H;
+    let total = app.center.permissions.len() as f32 * (row_h + row_pitch::GAP);
     app.scroll = app.scroll.clamp(0.0, (total - (list_h - 24.0)).max(0.0));
     p.push_clip(Rect::new(x - 4.0, rows_y - 4.0, w + 8.0, list_h - 20.0));
     let mut cy = rows_y - app.scroll;
@@ -2491,7 +2496,7 @@ fn draw_apps(
                 }
             }
         }
-        cy += row_h + 8.0;
+        cy += row_h + row_pitch::GAP;
     }
     p.pop_clip();
     if app.center.permissions.is_empty() {
@@ -5876,5 +5881,42 @@ mod dialog_token_tests {
         assert_eq!(dialog::TOAST.width, 384.0);
         assert_eq!(dialog::TOAST.height, 114.0);
         assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::SIDE_W, 292.0);
+        assert_eq!(panel_size::SIDE_W_WIDE, 340.0);
+        assert_eq!(panel_size::FOCUS_CARD_H, 216.0);
+        assert_eq!(panel_size::SUMMARY_H, 118.0);
+        assert_eq!(panel_size::DND_CARD_H, 150.0);
+        assert_eq!(panel_size::EMPTY_CARD_H, 180.0);
+        assert_eq!(panel_size::INBOX_CARD_H, 108.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV, 48.0);
+        assert_eq!(row_pitch::HISTORY_ROW_H, 58.0);
+        assert_eq!(row_pitch::PERMISSION_ROW_H, 62.0);
+        assert_eq!(row_pitch::GAP, 8.0);
     }
 }

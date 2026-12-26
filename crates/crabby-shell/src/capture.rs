@@ -398,22 +398,11 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
     // Extension is not proof of content: the magic bytes must
     // match the claimed format, so a secret renamed .png (or
     // JPEG bytes mislabelled .png) is refused, not copied
-    // into Pictures. Open no-follow where available so a
-    // swap after the stat cannot redirect the check.
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const FLAGS: i32 = 0o400000 | 0o4000;
-        #[cfg(not(target_os = "linux"))]
-        const FLAGS: i32 = 0x0100 | 0x0004;
-        opts.custom_flags(FLAGS);
-    }
+    // into Pictures. Shared no-follow non-blocking
+    // regular-only open, so a swap after the stat cannot
+    // redirect or stall the check.
     let mut head = [0u8; 12];
-    let read = opts
-        .open(src)
+    let read = crate::core::open_regular_nonblocking(src, false)
         .and_then(|mut f| {
             use std::io::Read;
             let mut n = 0;

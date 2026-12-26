@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -231,7 +231,7 @@ struct ViewCache {
 }
 /// Density-scaled (was const 36.0 at 100%).
 fn row_h() -> f32 {
-    36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::RULE)
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -1199,9 +1199,9 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(tx + 124.0, 24.0, 62.0, 36.0),
     ];
     let accent_btn = Rect::new(tx - 8.0 - 36.0, 24.0, 36.0, 36.0);
-    let hero = Rect::new(content.x(), 86.0, content.width(), 132.0);
+    let hero = Rect::new(content.x(), 86.0, content.width(), panel_size::HERO_H);
     let card_y = hero.bottom() + 16.0;
-    let card_h = 118.0;
+    let card_h = panel_size::PROFILE_CARD_H;
     let card_w = (content.width() - 16.0) / 2.0;
     let cards = [
         Rect::new(content.x(), card_y, card_w, card_h),
@@ -4056,5 +4056,33 @@ mod dialog_token_tests {
         assert_eq!(dialog::CONFIRM_TALL.height, 340.0);
         assert_eq!(dialog::FORM_TALL.height, 560.0);
         assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::HERO_H, 132.0);
+        assert_eq!(panel_size::PROFILE_CARD_H, 118.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::RULE, 36.0);
     }
 }
