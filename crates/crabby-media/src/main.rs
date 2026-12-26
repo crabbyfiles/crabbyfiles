@@ -63,7 +63,6 @@
 //!     default 1280x800; layout adapts, UI scale still applies)
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,8 +87,7 @@ use crabby_media::{
     RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{app_palette, AppPalette, CRAB};
-use crabby_text::{AlphaBitmap, Font};
+use crabby_suite_ui::{app_palette, AppPalette, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -128,104 +126,8 @@ fn control_radius() -> f32 {
     crabby_suite_ui::density_metrics().radius_md + 2.0 * layout_s()
 }
 
-// ---------- text (same approach as crabby-shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        // Incremental measure: O(n) char widths instead of
-        // re-measuring the growing prefix per character.
-        let ellipsis = self.width("…", size);
-        let mut out = String::new();
-        let mut used = 0.0f32;
-        let mut buf = [0u8; 4];
-        for ch in s.chars() {
-            let cw = self.width(ch.encode_utf8(&mut buf), size);
-            if used + cw + ellipsis > max {
-                break;
-            }
-            used += cw;
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    fn draw_fit(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        x: f32,
-        baseline: f32,
-        size: f32,
-        max: f32,
-        color: Color,
-    ) {
-        let s = self.fit(s, size, max);
-        self.draw(p, &s, x, baseline, size, color);
-    }
-    fn draw_right(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        right: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        let w = self.width(s, size);
-        self.draw(p, s, right - w, baseline, size, color);
-    }
-}
+// Text: shared `crabby_suite_ui::Text` (glyph cache, density-
+// scaled widths, fit/draw_fit/draw_right) — no local copy.
 
 // ---------- app state ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1614,38 +1516,6 @@ fn cover_gradient(title: &str) -> (Color, Color) {
 }
 
 // ---------- icons (vector, no emoji) ----------
-fn crab_mark(p: &mut Painter, cx: f32, cy: f32, s: f32) {
-    // Legs
-    for (dx, dy) in [(-1.0, 0.55), (-1.05, 0.15), (1.0, 0.55), (1.05, 0.15)] {
-        p.line(
-            Point::new(cx + dx * s * 0.55, cy + dy * s * 0.4),
-            Point::new(cx + dx * s, cy + dy * s + s * 0.28),
-            s * 0.14,
-            CRAB,
-        );
-    }
-    // Claws
-    p.circle(Point::new(cx - s * 0.85, cy - s * 0.55), s * 0.34, CRAB);
-    p.circle(Point::new(cx + s * 0.85, cy - s * 0.55), s * 0.34, CRAB);
-    // Body
-    p.rounded_rect(
-        Rect::new(cx - s * 0.72, cy - s * 0.48, s * 1.44, s * 0.96),
-        s * 0.48,
-        CRAB,
-    );
-    // Eyes
-    p.circle(
-        Point::new(cx - s * 0.28, cy - s * 0.12),
-        s * 0.11,
-        Color::WHITE,
-    );
-    p.circle(
-        Point::new(cx + s * 0.28, cy - s * 0.12),
-        s * 0.11,
-        Color::WHITE,
-    );
-}
-
 fn icon_note(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
     p.circle(Point::new(cx - s * 0.32, cy + s * 0.42), s * 0.30, color);
     p.circle(Point::new(cx + s * 0.42, cy + s * 0.28), s * 0.30, color);
@@ -1930,7 +1800,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         mp.chrome_bottom,
     );
     // Small crab mark (16-20px), no app-icon tile.
-    crab_mark(p, 26.0 * v, title_h() / 2.0, 9.5 * v);
+    suite::crab_mark(p, Point::new(26.0 * v, title_h() / 2.0), 9.5 * v, CRAB);
     text.draw(
         p,
         "Crabby Media",
@@ -2166,6 +2036,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, glass: 
             r.y() + r.height() / 2.0 + 5.0 * v,
             12.5,
             fg.with_alpha(180),
+            false,
         );
     }
 
@@ -2321,6 +2192,7 @@ fn draw_media_card(
             cover.y() + 30.0 * v,
             24.0,
             Color::WHITE.with_alpha(235),
+            false,
         );
     }
     if playing {
@@ -2622,6 +2494,7 @@ fn draw_main(
                     main.y() + 66.0 * v,
                     12.0,
                     muted,
+                    false,
                 );
             }
         }
@@ -2644,7 +2517,15 @@ fn draw_main(
     ] {
         text.draw(p, label, cx, head_y, 11.5, muted);
     }
-    text.draw_right(p, app.locale.tr("time"), col_time, head_y, 11.5, muted);
+    text.draw_right(
+        p,
+        app.locale.tr("time"),
+        col_time,
+        head_y,
+        11.5,
+        muted,
+        false,
+    );
     p.line(
         Point::new(x, head_y + 10.0 * v),
         Point::new(main.right() - 24.0 * v, head_y + 10.0 * v),
@@ -2781,7 +2662,15 @@ fn draw_main(
             col_time - col_album - text.width(&track.duration_label(), 13.5) - 16.0 * v,
             muted,
         );
-        text.draw_right(p, &track.duration_label(), col_time, base, 13.5, muted);
+        text.draw_right(
+            p,
+            &track.duration_label(),
+            col_time,
+            base,
+            13.5,
+            muted,
+            false,
+        );
     }
     if visible.is_empty() {
         draw_empty_state(
@@ -2829,6 +2718,7 @@ fn draw_main(
             main.y() + 66.0 * v,
             12.0,
             muted,
+            false,
         );
     }
     if panel_h > 0.0 {
@@ -3114,6 +3004,7 @@ fn draw_settings(
             } else {
                 media_palette(app.theme.kind).teal
             },
+            false,
         );
         p.line(
             Point::new(x, r.bottom()),
@@ -3185,6 +3076,7 @@ fn draw_smart(
             r.y() + 26.0 * v,
             16.0,
             CRAB,
+            false,
         );
         // Rule summary, wrapped by hand into two fitted lines.
         let desc = playlist.describe();
@@ -3233,6 +3125,7 @@ fn draw_smart(
         list_top,
         12.5,
         muted,
+        false,
     );
     let spec_h = 118.0 * v;
     let rows_area_bottom = main.bottom() - spec_h - 16.0 * v;
@@ -3281,6 +3174,7 @@ fn draw_smart(
             ry + 20.0 * v,
             12.0,
             muted,
+            false,
         );
         text.draw_right(
             p,
@@ -3289,6 +3183,7 @@ fn draw_smart(
             ry + 20.0 * v,
             12.5,
             muted,
+            false,
         );
     }
     if visible.is_empty() {
@@ -3340,6 +3235,7 @@ fn draw_smart(
             strip.y() + 22.0 * v,
             11.5,
             Color::WHITE.with_alpha(200),
+            false,
         );
     }
     let plot = Rect::new(
@@ -3402,6 +3298,7 @@ fn draw_smart(
             plot.bottom() + 12.0 * v,
             10.0,
             Color::WHITE.with_alpha(160),
+            false,
         );
     } else {
         text.draw(
@@ -3486,7 +3383,15 @@ fn draw_right(
                 fit_w,
                 muted,
             );
-            text.draw_right(p, &dur, right.right() - 20.0 * v, y + 15.0 * v, 12.5, muted);
+            text.draw_right(
+                p,
+                &dur,
+                right.right() - 20.0 * v,
+                y + 15.0 * v,
+                12.5,
+                muted,
+                false,
+            );
         }
         y += pitch;
     }
@@ -3516,7 +3421,15 @@ fn draw_right(
             fit_w,
             muted,
         );
-        text.draw_right(p, &dur, right.right() - 20.0 * v, y + 15.0 * v, 12.5, muted);
+        text.draw_right(
+            p,
+            &dur,
+            right.right() - 20.0 * v,
+            y + 15.0 * v,
+            12.5,
+            muted,
+            false,
+        );
         y += pitch;
     }
 
@@ -3832,6 +3745,7 @@ fn draw_nowbar(
         prog.y() + 30.0 * v,
         12.0,
         bar_muted,
+        false,
     );
     // Active lyric line, centered in the progress column;
     // size honours the subtitle/lyric scale setting.
