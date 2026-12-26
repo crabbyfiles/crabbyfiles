@@ -12,6 +12,10 @@
 //!   drawing and standalone SVG generation for every suite app.
 //! * [`png`] — zero-dependency PNG encoder (per-row filters +
 //!   fixed-Huffman DEFLATE) for screenshot QA and image export.
+//! * [`hover`] — shared hover-fade state ([`HoverFades`] over
+//!   `ui::HoverMap`, reduced-motion snap) and [`hover_fill`]
+//!   alpha scaling; the single owner replacing the per-app
+//!   `hover_fade` / `hover_fill` copies.
 //!
 //! Glass rule (suite-wide): only chrome is translucent. Content
 //! surfaces that carry reading material (paper, canvas, display,
@@ -51,6 +55,7 @@
 pub mod a11y;
 pub mod chrome;
 pub mod density;
+pub mod hover;
 pub mod icons;
 pub mod os;
 pub mod palette;
@@ -69,6 +74,7 @@ pub use density::{
     metrics as density_metrics, radius_token, radius_token_with, set_current as set_density,
     Metrics, UiDensity,
 };
+pub use hover::{hover_fill, HoverFades, HoverSlot};
 pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, SUITE_ICONS};
 pub use os::{default_tokens, tokens, OsTokens};
 pub use palette::{
