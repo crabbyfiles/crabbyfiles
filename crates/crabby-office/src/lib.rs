@@ -70,6 +70,7 @@ pub mod lint;
 pub mod mail_merge;
 pub mod master_document;
 pub mod math_funcs;
+pub mod office_ui;
 pub mod pdf_options;
 pub mod pivot;
 pub mod presenter_view;
