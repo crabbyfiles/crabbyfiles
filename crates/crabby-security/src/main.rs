@@ -35,7 +35,7 @@ use crabby_suite_ui::{
 };
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    stroke, HoverFades,
+    row_pitch, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1426,13 +1426,10 @@ struct Layout {
 /// navy sidebar is fixed. Laptop widths use the full frame.
 fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 248.0, h);
-    let nav = [
-        Rect::new(16.0, 132.0, 216.0, 46.0),
-        Rect::new(16.0, 184.0, 216.0, 46.0),
-        Rect::new(16.0, 236.0, 216.0, 46.0),
-        Rect::new(16.0, 288.0, 216.0, 46.0),
-        Rect::new(16.0, 340.0, 216.0, 46.0),
-    ];
+    let mut nav = [Rect::ZERO; 5];
+    for (i, r) in nav.iter_mut().enumerate() {
+        *r = Rect::new(16.0, 132.0 + i as f32 * row_pitch::NAV_TALL, 216.0, 46.0);
+    }
     let avail = (w - 248.0 - 48.0).max(320.0);
     let cw = avail.min(content::STANDARD);
     let cx = 248.0 + 24.0 + (avail - cw) / 2.0;
@@ -2570,7 +2567,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     for (i, rec) in recs.iter().take(3).enumerate() {
-        let y = top.y() + 58.0 + i as f32 * 30.0;
+        let y = top.y() + 58.0 + i as f32 * row_pitch::RECOMMENDATION;
         let col = if rec.priority == 0 {
             sem(t.kind).2
         } else if rec.priority == 1 {
@@ -2601,7 +2598,8 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // full list always fits above the status_bar (14 checks on Linux).
     let list_y = top.bottom() + 16.0;
     let available = (l.status_bar.y() - 12.0 - list_y - 8.0).max(120.0);
-    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 88.0);
+    let row_h = (available / app.report.checks.len().max(1) as f32)
+        .clamp(row_pitch::CHECK_MIN, row_pitch::CHECK_MAX);
     let compact = row_h < 52.0;
     let list = Rect::new(
         c.x(),
@@ -2880,7 +2878,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     } else {
         for (i, e) in app.quarantine.entries.iter().take(4).enumerate() {
-            let y = q.y() + 68.0 + i as f32 * 30.0;
+            let y = q.y() + 68.0 + i as f32 * row_pitch::QUARANTINE;
             icon_status(t.kind, p, q.x() + 32.0, y - 5.0, Status::Attention);
             text.draw(
                 p,
@@ -2909,7 +2907,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn privacy_row(l: &Layout, i: usize) -> Rect {
     Rect::new(
         l.content.x(),
-        84.0 + i as f32 * 76.0,
+        84.0 + i as f32 * row_pitch::PRIVACY,
         l.content.width(),
         68.0,
     )
@@ -2969,7 +2967,12 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 fn agent_scope_row(l: &Layout, i: usize) -> Rect {
-    Rect::new(l.content.x(), 212.0 + i as f32 * 58.0, 470.0, 50.0)
+    Rect::new(
+        l.content.x(),
+        212.0 + i as f32 * row_pitch::AGENT_SCOPE,
+        470.0,
+        50.0,
+    )
 }
 
 fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -3062,7 +3065,12 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     // Audit viewer.
     let ax = c.x() + 486.0;
-    let audit = Rect::new(ax, 212.0, c.right() - ax, 58.0 * 7.0 - 8.0);
+    let audit = Rect::new(
+        ax,
+        212.0,
+        c.right() - ax,
+        row_pitch::AGENT_SCOPE * 7.0 - 8.0,
+    );
     panel(app, p, audit, t.radius_md);
     let valid = app.audit_chain_valid();
     pill(
@@ -3093,7 +3101,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     for (i, e) in entries.iter().enumerate() {
-        let y = audit.y() + 66.0 + i as f32 * 50.0;
+        let y = audit.y() + 66.0 + i as f32 * row_pitch::AUDIT;
         if i > 0 {
             p.line(
                 Point::new(audit.x() + 16.0, y - 18.0),
@@ -3300,7 +3308,7 @@ fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect
                 entry.id,
                 Rect::new(
                     d.x() + 20.0,
-                    d.y() + 140.0 + i as f32 * 26.0,
+                    d.y() + 140.0 + i as f32 * row_pitch::VAULT_ENTRY,
                     d.width() - 40.0,
                     24.0,
                 ),
@@ -6072,5 +6080,27 @@ mod panel_token_tests {
         assert_eq!(panel_size::TOTP_CARD_H, 232.0);
         assert_eq!(panel_size::GENERATOR_CARD_H, 168.0);
         assert_eq!(panel_size::STATE_W, 600.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV_TALL, 52.0);
+        assert_eq!(row_pitch::RECOMMENDATION, 30.0);
+        assert_eq!(row_pitch::QUARANTINE, 30.0);
+        assert_eq!(row_pitch::PRIVACY, 76.0);
+        assert_eq!(row_pitch::AGENT_SCOPE, 58.0);
+        assert_eq!(row_pitch::AUDIT, 50.0);
+        assert_eq!(row_pitch::CHECK_MIN, 30.0);
+        assert_eq!(row_pitch::CHECK_MAX, 88.0);
+        assert_eq!(row_pitch::VAULT_ENTRY, 26.0);
     }
 }
