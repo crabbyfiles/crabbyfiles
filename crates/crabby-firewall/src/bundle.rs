@@ -1679,7 +1679,26 @@ pub fn audit_preflight(
         let mut probe = parent;
         loop {
             match std::fs::metadata(probe) {
-                Ok(m) if m.is_dir() => break,
+                Ok(m) if m.is_dir() => {
+                    #[cfg(unix)]
+                    if probe != parent {
+                        use std::os::unix::fs::MetadataExt as _;
+                        let writable = if euid() == 0 {
+                            true
+                        } else if m.uid() == euid() {
+                            m.mode() & 0o200 != 0
+                        } else {
+                            m.mode() & 0o002 != 0
+                        };
+                        if !writable {
+                            return Err(format!(
+                                "audit parent {} cannot be created under a read-only ancestor; changes are disabled",
+                                parent.display()
+                            ));
+                        }
+                    }
+                    break;
+                }
                 Ok(_) => {
                     return Err(format!(
                         "audit parent {} is not a directory; changes are disabled",
@@ -1697,9 +1716,36 @@ pub fn audit_preflight(
     if entries.len() > crate::AUDIT_CAP {
         return Err("audit log exceeds the entry cap; changes are disabled".into());
     }
+    if entries.is_empty() && anchor_seq > 0 {
+        return Err("audit checkpoint-only log; changes are disabled".into());
+    }
     let proposed = audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash);
-    verify_audit_text(&proposed)
+    let (parsed, p_dropped, p_anchor_seq, p_anchor_hash) = verify_audit_text(&proposed)
         .map_err(|e| format!("audit log would not verify ({e}); changes are disabled"))?;
+    if parsed != entries
+        || p_dropped != dropped
+        || p_anchor_seq != anchor_seq
+        || p_anchor_hash != anchor_hash
+    {
+        return Err("audit log would not round-trip exactly; changes are disabled".into());
+    }
+    // Existing destination must pass save's identity checks
+    // (hardlink / group-world access / foreign owner), or the
+    // mutation would execute and only then fail to audit.
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.is_file()
+            && (meta.nlink() > 1
+                || meta.mode() & 0o077 != 0
+                || (euid() != 0 && meta.uid() != euid()))
+        {
+            return Err(
+                "existing audit log is hardlinked, group/world-accessible, or owned by another user; changes are disabled"
+                    .into(),
+            );
+        }
+    }
     // Existing log must verify and not diverge/be newer.
     match read_text_bounded(path, 16 * 1024 * 1024) {
         Ok(raw) => {
@@ -2261,14 +2307,28 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
             clean_text(&snap.status.detail, 300)
         ));
     }
+    let mut rule_warnings = 0usize;
+    let mut rule_warnings_total = 0usize;
     for r in snap.rules.iter().take(crate::analysis::MAX_ANALYZE_RULES) {
-        for w in r.warnings() {
-            out.push(format!(
-                "{}: {}",
-                clean_text(&r.name, 128),
-                clean_text(&w, 300)
-            ));
+        if !r.enabled {
+            continue; // disabled rules expose nothing
         }
+        for w in r.warnings() {
+            rule_warnings_total += 1;
+            if rule_warnings < 64 {
+                rule_warnings += 1;
+                out.push(format!(
+                    "{}: {}",
+                    clean_text(&r.name, 128),
+                    clean_text(&w, 300)
+                ));
+            }
+        }
+    }
+    if rule_warnings_total > rule_warnings {
+        out.push(format!(
+            "…[truncated: showing {rule_warnings} of {rule_warnings_total} rule warnings]"
+        ));
     }
     // Duplicate/shadowed/conflicting rules are exposure-relevant:
     // analysis must not report a clean set while they exist.
@@ -3173,5 +3233,48 @@ mod firewall6_tests {
         // Non-hex hash refused by the bundle parser alone.
         let text = "1\t42\ta\tfirewall.status\t-\tread\td\tgenesis\tabc\n";
         assert!(audit_from_text(text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod firewall7_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_mirrors_save_and_analyze_skips_disabled() {
+        let dir = std::env::temp_dir().join(format!("cfw7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("audit.log");
+        // Forged anchor, absent file: preflight must refuse.
+        assert!(audit_preflight(&path, &[], 0, 0, "forged").is_err());
+        audit_preflight(&path, &[], 0, 0, "genesis").unwrap();
+        // Group/world-accessible existing log: save would refuse.
+        save_audit(&path, &[]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(audit_preflight(&path, &[], 0, 0, "genesis").is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("link.log");
+            std::fs::hard_link(&path, &link).unwrap();
+            assert!(audit_preflight(&path, &[], 0, 0, "genesis").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Disabled exposure is not present-tense analyze output.
+        let mut snap = crate::demo_snapshot();
+        snap.status.available = true;
+        snap.status.enabled = Some(true);
+        for r in &mut snap.rules {
+            r.enabled = false;
+        }
+        let out = analyze(&snap);
+        assert!(!out.iter().any(|l| l.contains("opens SSH")), "{out:?}");
     }
 }
