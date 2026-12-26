@@ -1451,7 +1451,15 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// each sequence's row bytes over its stated
 /// strip rows, every plane's row bytes stating
 /// the one unstated width at its stated depth
-/// (a chroma plane over its subsampled width).
+/// (a chroma plane over its subsampled width),
+/// and a strip beside a stated ImageWidth but
+/// neither length nor RowsPerStrip still states
+/// its sequence's shape: whole rows a strip,
+/// every strip but the last the same whole
+/// number and the last no more, one row
+/// sequence in every planar plane's block (a
+/// chroma plane's rows stating a range of image
+/// rows the planes' heights must meet in).
 /// GPS references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -5431,6 +5439,84 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         }
                     }
                 }
+                // Beside a stated ImageWidth but
+                // neither a stated ImageLength nor
+                // RowsPerStrip the same non-YCbCr
+                // strips still state their shape:
+                // every strip a whole number of
+                // rows, every strip but the last
+                // the same whole number, the last
+                // no more, and planar strips that
+                // one row sequence in every plane's
+                // consecutive block; a count
+                // stating no whole strips a plane
+                // states each strip a whole number
+                // of some stated plane's rows. Any
+                // side alone states as before.
+                if compression == Some(1)
+                    && matches!(photometric, Some(0 | 1 | 2 | 3))
+                    && planar.is_some()
+                    && image_length.is_none()
+                    && rows_per_strip.is_none()
+                {
+                    if let (Some(width), Some(bps), Some(spp)) =
+                        (image_width, &bps_values, spp_value)
+                    {
+                        if bps.len() == usize::from(spp) && width > 0 {
+                            let sequences: Vec<u128> = if planar == Some(2) {
+                                bps.iter()
+                                    .map(|depth| {
+                                        (u128::from(width) * u128::from(*depth)).div_ceil(8)
+                                    })
+                                    .collect()
+                            } else {
+                                vec![(u128::from(width)
+                                    * bps.iter().map(|v| u128::from(*v)).sum::<u128>())
+                                .div_ceil(8)]
+                            };
+                            let planes = sequences.len();
+                            let packed = planes == 0
+                                || sequences.iter().any(|row_bytes| *row_bytes == 0)
+                                || if counts.len() % planes == 0 {
+                                    let per_plane = counts.len() / planes;
+                                    let row_counts: Vec<Vec<u128>> = sequences
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(plane, row_bytes)| {
+                                            counts[plane * per_plane..(plane + 1) * per_plane]
+                                                .iter()
+                                                .map(|count| {
+                                                    if u128::from(*count) % row_bytes == 0 {
+                                                        u128::from(*count) / row_bytes
+                                                    } else {
+                                                        0
+                                                    }
+                                                })
+                                                .collect()
+                                        })
+                                        .collect();
+                                    per_plane > 0
+                                        && row_counts.iter().all(|rows| {
+                                            rows.iter().all(|count| *count > 0)
+                                                && rows[..per_plane - 1]
+                                                    .iter()
+                                                    .all(|count| *count == rows[0])
+                                                && rows[per_plane - 1] <= rows[0]
+                                        })
+                                        && row_counts.iter().all(|rows| rows == &row_counts[0])
+                                } else {
+                                    counts.iter().all(|count| {
+                                        sequences
+                                            .iter()
+                                            .any(|row_bytes| u128::from(*count) % row_bytes == 0)
+                                    })
+                                };
+                            if !packed {
+                                return false;
+                            }
+                        }
+                    }
+                }
                 // Chunky YCbCr strips state data
                 // units instead: beside the same
                 // stated uncompressed Compression, a
@@ -5852,6 +5938,140 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                             }
                                         }
                                 };
+                                if !packed {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Beside a stated ImageWidth but
+                // neither a stated ImageLength nor
+                // RowsPerStrip the same YCbCr
+                // strips still state their shape:
+                // every strip but the last the same
+                // whole number of chunky unit rows,
+                // or of plane rows per plane in
+                // turn (luma and extra planes
+                // whole, chroma subsampled), the
+                // last no more, and the image-row
+                // heights those rows state -- a
+                // subsampled row count states a
+                // range of image rows -- meet in
+                // one strip height and last-strip
+                // height across planes, the last
+                // no taller; a count stating no
+                // whole strips a plane states each
+                // strip a whole number of some
+                // stated plane's rows. Any side
+                // alone states as before.
+                if compression == Some(1)
+                    && photometric == Some(6)
+                    && image_length.is_none()
+                    && rows_per_strip.is_none()
+                    && spp_value.is_some_and(|spp| spp >= 3)
+                {
+                    if let (Some(width), Some(bps), Some(spp), Some((h, v))) =
+                        (image_width, &bps_values, spp_value, ycbcr_subsampling)
+                    {
+                        if bps.len() == usize::from(spp) && width > 0 {
+                            let sequences: Option<Vec<(u128, bool)>> = match planar {
+                                Some(1) => {
+                                    let unit_bits = u128::from(h)
+                                        * u128::from(v)
+                                        * (u128::from(bps[0])
+                                            + bps[3..]
+                                                .iter()
+                                                .map(|v| u128::from(*v))
+                                                .sum::<u128>())
+                                        + u128::from(bps[1])
+                                        + u128::from(bps[2]);
+                                    Some(vec![(
+                                        (u128::from(width.div_ceil(u64::from(h))) * unit_bits)
+                                            .div_ceil(8),
+                                        true,
+                                    )])
+                                }
+                                Some(2) => Some(
+                                    bps.iter()
+                                        .enumerate()
+                                        .map(|(plane, depth)| {
+                                            let subsampled = matches!(plane, 1 | 2);
+                                            let samples = if subsampled {
+                                                width.div_ceil(u64::from(h))
+                                            } else {
+                                                width
+                                            };
+                                            (
+                                                (u128::from(samples) * u128::from(*depth))
+                                                    .div_ceil(8),
+                                                subsampled,
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                                _ => None,
+                            };
+                            if let Some(sequences) = sequences {
+                                let planes = sequences.len();
+                                let packed = planes == 0
+                                    || sequences.iter().any(|(row_bytes, _)| *row_bytes == 0)
+                                    || if counts.len() % planes == 0 {
+                                        let per_plane = counts.len() / planes;
+                                        let range = |rows: i128, subsampled: bool| {
+                                            if subsampled {
+                                                (
+                                                    (rows - 1) * i128::from(v) + 1,
+                                                    rows * i128::from(v),
+                                                )
+                                            } else {
+                                                (rows, rows)
+                                            }
+                                        };
+                                        let mut heights = (1i128, i128::MAX);
+                                        let mut lasts = (1i128, i128::MAX);
+                                        per_plane > 0
+                                            && sequences.iter().enumerate().all(
+                                                |(plane, (row_bytes, subsampled))| {
+                                                    let rows: Vec<i128> = counts[plane * per_plane
+                                                        ..(plane + 1) * per_plane]
+                                                        .iter()
+                                                        .map(|count| {
+                                                            if u128::from(*count) % row_bytes == 0 {
+                                                                (u128::from(*count) / row_bytes)
+                                                                    as i128
+                                                            } else {
+                                                                0
+                                                            }
+                                                        })
+                                                        .collect();
+                                                    if rows.iter().any(|count| *count <= 0)
+                                                        || rows[..per_plane - 1]
+                                                            .iter()
+                                                            .any(|count| *count != rows[0])
+                                                        || rows[per_plane - 1] > rows[0]
+                                                    {
+                                                        return false;
+                                                    }
+                                                    if per_plane > 1 {
+                                                        let (lo, hi) = range(rows[0], *subsampled);
+                                                        heights =
+                                                            (heights.0.max(lo), heights.1.min(hi));
+                                                    }
+                                                    let (lo, hi) =
+                                                        range(rows[per_plane - 1], *subsampled);
+                                                    lasts = (lasts.0.max(lo), lasts.1.min(hi));
+                                                    heights.0 <= heights.1 && lasts.0 <= lasts.1
+                                                },
+                                            )
+                                            && (per_plane == 1 || lasts.0 <= heights.1)
+                                    } else {
+                                        counts.iter().all(|count| {
+                                            sequences.iter().any(|(row_bytes, _)| {
+                                                u128::from(*count) % row_bytes == 0
+                                            })
+                                        })
+                                    };
                                 if !packed {
                                     return false;
                                 }
@@ -58925,13 +59145,13 @@ mod proof223b_tests {
                 Some(4),
                 None,
                 &[8],
-                Some(1),
+                None,
                 Some(1),
                 Some(1),
                 Some(1),
                 None,
                 &[7, 4],
-                "pin: short strip, no rows per strip stated, no length",
+                "pin: short strip, no rows per strip, length, or compression stated",
             ),
             (
                 Some(2),
@@ -59540,14 +59760,14 @@ mod proof223b_tests {
                 Some(4),
                 None,
                 &[8, 8, 8],
-                Some(1),
+                None,
                 Some(6),
                 3,
                 Some(1),
                 None,
                 Some((2, 2)),
                 &[13, 12],
-                "pin: chunky YCbCr short strip, no rows per strip stated, no length",
+                "pin: chunky YCbCr short strip, no rows per strip, length, or compression stated",
             ),
             (
                 Some(4),
@@ -60122,13 +60342,13 @@ mod proof223b_tests {
                 Some(4),
                 None,
                 &[8],
-                Some(1),
+                None,
                 Some(1),
                 Some(1),
                 Some(1),
                 None,
                 &[7, 4],
-                "pin: uneven strips, no length stated",
+                "pin: uneven strips, no length or compression stated",
             ),
             (
                 Some(4),
@@ -61060,14 +61280,14 @@ mod proof223b_tests {
                 Some(4),
                 None,
                 &[8, 8, 8],
-                Some(1),
+                None,
                 Some(6),
                 3,
                 Some(1),
                 None,
                 Some((2, 2)),
                 &[6, 6],
-                "pin: YCbCr strips, no length stated",
+                "pin: YCbCr strips, no length or compression stated",
             ),
             (
                 None,
@@ -63448,14 +63668,14 @@ mod proof223b_tests {
                 Some(2),
                 None,
                 &[8, 16, 8],
-                Some(1),
+                None,
                 Some(2),
                 Some(3),
                 Some(2),
                 None,
                 None,
                 &[8, 4, 4, 2, 4, 2],
-                "pin: planar strip sequence, no rows per strip stated",
+                "pin: planar strip sequence, no rows per strip, length, or compression stated",
             ),
             (
                 Some(2),
@@ -63830,14 +64050,14 @@ mod proof223b_tests {
                 Some(4),
                 None,
                 &[8, 8, 8],
-                Some(1),
+                None,
                 Some(6),
                 Some(3),
                 Some(2),
                 None,
                 Some((2, 2)),
                 &[4, 2, 4, 2, 16, 8],
-                "pin: planar YCbCr strip sequence, no rows per strip stated",
+                "pin: planar YCbCr strip sequence, no rows per strip, length, or compression stated",
             ),
             (
                 Some(4),
