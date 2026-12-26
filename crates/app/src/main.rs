@@ -3319,7 +3319,7 @@ impl App {
             design::draw_crab_mark(
                 &mut p,
                 Rect::new(logo_x, side_top + 14.0, design::LOGO_PX, design::LOGO_PX),
-                d.accent,
+                d.sidebar_ink,
             );
             // App title next to the small mark, section label
             // under it — hierarchy, not a lone grey caption.
@@ -3335,18 +3335,6 @@ impl App {
                     sx + SIDEBAR_W - 46.0 - text.width("Files", title_size)
                 } else {
                     sx + 46.0
-                },
-                side_top + 29.0,
-                title_size,
-                d.sidebar_ink,
-            );
-            text.draw(
-                p,
-                "Files",
-                if rtl {
-                    sx + SIDEBAR_W - 46.45 - text.width("Files", title_size)
-                } else {
-                    sx + 46.45
                 },
                 side_top + 29.0,
                 title_size,
@@ -3378,9 +3366,8 @@ impl App {
                 if active_place {
                     // White card + accent bar (reference B),
                     // not a full saturated pill.
-                    p.shadow(row, 12.0, Point::new(0.0, 2.0), 8.0, t.shadow);
-                    p.rounded_rect(row, 12.0, d.card);
-                    p.border(row, 12.0, 1.0, d.card_border);
+                    p.rounded_rect(row, 8.0, d.selected);
+                    p.border(row, 8.0, 1.0, d.card_border);
                     p.rounded_rect(
                         Rect::new(
                             if rtl {
@@ -3418,17 +3405,8 @@ impl App {
                     "drive" => Some(icons::Glyph::Drive),
                     _ => None,
                 };
-                // Tinted icon tile per place (soft color coding).
-                let tile = Rect::new(icon_x - 3.0, y + 5.0, 26.0, 26.0);
-                p.rounded_rect(
-                    tile,
-                    8.0,
-                    if active_place {
-                        d.selected
-                    } else {
-                        d.card.with_alpha(120)
-                    },
-                );
+                // No icon tiles: glyphs sit directly on the
+                // sidebar, native Explorer/Finder style.
                 match place_glyph {
                     Some(g) => icons::glyph(
                         &mut p,
@@ -3460,75 +3438,11 @@ impl App {
                     t.font_size,
                     if active_place { d.ink } else { d.sidebar_ink },
                 );
-                if active_place {
-                    text.draw(p, &label, lx + 0.4, y + 24.0, t.font_size, d.ink);
-                }
             }
             self.draw_pinned_sidebar(&mut p, text, h);
             self.draw_network_sidebar(&mut p, text, h);
             self.draw_collections_sidebar(&mut p, text, h);
             self.draw_tags_sidebar(&mut p, text, h);
-            // Identity card in the reserved sidebar footer: small
-            // mark, app name, current folder + item count. Real
-            // state only, no invented storage numbers.
-            let card_y = h - STATUS_H - self.terminal.height() - 96.0;
-            if card_y > side_top + 220.0 {
-                let card = Rect::new(sx + 18.0, card_y, SIDEBAR_W - 36.0, 80.0);
-                p.shadow(card, 14.0, Point::new(0.0, 2.0), 8.0, t.shadow);
-                p.rounded_rect(card, 14.0, d.card.with_alpha(210));
-                p.border(card, 14.0, 1.0, d.card_border);
-                design::draw_crab_mark(
-                    &mut p,
-                    Rect::new(
-                        card.left() + 14.0,
-                        card.top() + 12.0,
-                        design::LOGO_PX,
-                        design::LOGO_PX,
-                    ),
-                    d.accent,
-                );
-                text.draw(
-                    p,
-                    "Crabby Files",
-                    card.left() + 42.0,
-                    card.top() + 27.0,
-                    13.5,
-                    d.ink,
-                );
-                let folder = tab
-                    .current
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| tab.current.display().to_string());
-                let sub = text.fit(
-                    &format!("{folder} · {}", i18n::tn("status.shown", tab.visible.len())),
-                    11.5,
-                    card.width() - 28.0,
-                );
-                text.draw(
-                    p,
-                    &sub,
-                    card.left() + 14.0,
-                    card.top() + 52.0,
-                    11.5,
-                    d.muted,
-                );
-                // Real state only: active unified theme name.
-                let theme_label = text.fit(d.resolved.id.name(), 11.0, card.width() - 28.0);
-                p.circle(
-                    Point::new(card.left() + 17.0, card.top() + 64.0),
-                    3.0,
-                    d.accent,
-                );
-                text.draw(
-                    p,
-                    &theme_label,
-                    card.left() + 26.0,
-                    card.top() + 68.0,
-                    11.0,
-                    d.muted,
-                );
-            }
         }
         // Header / view toggles
         let list_x = self.content_left(w);
@@ -4320,7 +4234,7 @@ impl App {
                 }
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 let d = self.design();
-                p.shadow(cell, d.radius_card, Point::new(0.0, 2.0), 9.0, t.shadow);
+                p.shadow(cell, d.radius_card, Point::new(0.0, 1.0), 4.0, t.shadow);
                 p.rounded_rect(cell, d.radius_card, d.card);
                 p.border(cell, d.radius_card, d.border_width, d.card_border);
                 if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
@@ -4347,45 +4261,16 @@ impl App {
                 // else keeps the kind icon, centered in the same area
                 // so rows do not jump as thumbnails land.
                 let thumb_rect = views::grid_thumb_rect(cell, self.cell_h());
-                // Tinted thumbnail stage (pastel by kind) so
-                // cards read finished even without a thumbnail.
+                // Neutral thumbnail stage: one quiet surface
+                // for every kind (no pastel color coding).
                 {
-                    use crabby_core::Kind as K;
-                    let folder_tints = [
-                        Color::rgb(0xff, 0xe4, 0xd1),
-                        Color::rgb(0xdc, 0xf2, 0xe3),
-                        Color::rgb(0xe6, 0xdd, 0xf7),
-                        Color::rgb(0xfb, 0xe3, 0xe8),
-                        Color::rgb(0xd9, 0xef, 0xe6),
-                        Color::rgb(0xff, 0xf0, 0xc9),
-                    ];
-                    let tint = match entry.kind {
-                        K::Folder => {
-                            folder_tints[entry.name.bytes().fold(0usize, |a, b| a + b as usize)
-                                % folder_tints.len()]
-                        }
-                        K::Image => Color::rgb(0xd9, 0xef, 0xe6),
-                        K::Video => Color::rgb(0xe6, 0xdd, 0xf7),
-                        K::Audio => Color::rgb(0xfb, 0xe3, 0xe8),
-                        K::Spreadsheet => Color::rgb(0xdc, 0xf2, 0xe3),
-                        K::Presentation => Color::rgb(0xfb, 0xe6, 0xdc),
-                        K::Archive => Color::rgb(0xe8, 0xe2, 0xf5),
-                        _ => d.canvas_bottom,
-                    };
                     let stage = Rect::new(
                         cell.left() + 8.0,
                         cell.top() + 8.0,
                         cell.width() - 16.0,
                         thumb_rect.height() + 8.0,
                     );
-                    if d.is_light() || entry.is_dir {
-                        p.rounded_rect_gradient(
-                            stage,
-                            (d.radius_card - 4.0).max(4.0),
-                            tint.with_alpha(200),
-                            tint.with_alpha(120),
-                        );
-                    }
+                    p.rounded_rect(stage, (d.radius_card - 4.0).max(4.0), d.field);
                 }
                 let drew_thumb = {
                     self.with_thumb(entry, |img| {
@@ -4440,7 +4325,6 @@ impl App {
                 } else {
                     let name = text.fit(&self.entry_display_name(entry), 13.5, CELL_W - 30.0);
                     text.draw(p, &name, cell.left() + 12.0, name_y + 4.0, 13.5, d.ink);
-                    text.draw(p, &name, cell.left() + 12.4, name_y + 4.0, 13.5, d.ink);
                     // Meta line: kind · size (real entry data).
                     let meta = if entry.is_dir {
                         i18n::t("kind.folder")
@@ -4457,23 +4341,6 @@ impl App {
                         self.draw_entry_marks(p, text, entry, cell.right() - 44.0, name_y + 18.0);
                     }
                     self.draw_git_badge(p, text, entry, cell.right() - 22.0, y + 14.0);
-                    if tab.selected.contains(&entry.path) {
-                        // Selected check badge on top (reference B).
-                        let bc = Point::new(cell.right() - 16.0, cell.top() + 16.0);
-                        p.circle(bc, 10.0, d.sidebar_active);
-                        p.line(
-                            Point::new(bc.x - 4.5, bc.y),
-                            Point::new(bc.x - 1.5, bc.y + 3.5),
-                            2.0,
-                            d.sidebar_active_ink,
-                        );
-                        p.line(
-                            Point::new(bc.x - 1.5, bc.y + 3.5),
-                            Point::new(bc.x + 5.0, bc.y - 4.0),
-                            2.0,
-                            d.sidebar_active_ink,
-                        );
-                    }
                 }
             }
         }

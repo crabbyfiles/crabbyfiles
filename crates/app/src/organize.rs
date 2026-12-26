@@ -456,14 +456,14 @@ impl App {
                 .and_then(|g| g.title.as_deref())
                 .is_some_and(|title| title == collection.name);
             if active || r.contains(self.hover) {
-                p.rounded_rect(r, 12.0, if active { d.card } else { d.sidebar_hover });
+                p.rounded_rect(r, 8.0, if active { d.selected } else { d.sidebar_hover });
             }
             let rtl = i18n::is_rtl();
             crate::icons::glyph(
                 p,
                 Rect::new(sidebar_row_icon_x(r, rtl), r.center().y - 8.0, 16.0, 16.0),
                 crate::icons::Glyph::Star,
-                Color::rgb(245, 158, 11),
+                d.sidebar_muted,
             );
             let name = text.fit(&collection.name, 13.0, r.width() - 52.0);
             text.draw(
@@ -572,7 +572,7 @@ impl App {
                 _ => false,
             };
             if active || r.contains(self.hover) {
-                p.rounded_rect(r, 12.0, if active { d.card } else { d.sidebar_hover });
+                p.rounded_rect(r, 8.0, if active { d.selected } else { d.sidebar_hover });
             }
             let rtl = i18n::is_rtl();
             match &tag {

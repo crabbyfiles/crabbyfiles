@@ -89,7 +89,7 @@ impl FilesDesign {
     /// switching/screenshots; settings id otherwise.
     /// `accent_customized`: only an explicitly chosen accent
     /// overrides the theme's own accent identity. The default
-    /// accent (#EA580C) must not flatten Sleek teal / Swiss red /
+    /// accent (#EA580C) must not flatten Sleek neutral / Swiss red /
     /// Brutalist coral into one orange (Remy review #1522).
     /// `compact`: the user's real density setting, not env-only.
     pub(crate) fn from_theme_id(
@@ -194,58 +194,50 @@ impl FilesDesign {
 /// Drawn vectorially at any size; designed for [`LOGO_PX`].
 /// `ink` is the body colour (accent), eyes stay paper-white.
 pub(crate) fn draw_crab_mark(p: &mut Painter, r: Rect, ink: Color) {
+    // Minimal geometric mark: shell arc + two claw strokes,
+    // one stroke weight, no cartoon eyes. Reads as a logo at
+    // 20px, not a mascot illustration.
     let (x, y, w, h) = (r.left(), r.top(), r.width(), r.height());
     let cx = x + w / 2.0;
-    // Legs: three short strokes each side, under the body.
-    for i in 0..3 {
-        let t = i as f32;
-        let ly = y + h * (0.58 + t * 0.13);
-        p.line(
-            Point::new(cx - w * 0.28, ly),
-            Point::new(x + w * 0.04, ly + h * 0.10),
-            (w * 0.07).max(1.2),
-            ink,
-        );
-        p.line(
-            Point::new(cx + w * 0.28, ly),
-            Point::new(x + w * 0.96, ly + h * 0.10),
-            (w * 0.07).max(1.2),
-            ink,
-        );
+    let lw = (w * 0.09).clamp(1.4, 2.2);
+    // Shell: open arc (segmented polyline).
+    let mut prev: Option<Point> = None;
+    for i in 0..=16 {
+        let a = std::f32::consts::PI * (1.05 + i as f32 / 16.0 * 0.9);
+        let cur = Point::new(cx + w * 0.34 * a.cos(), y + h * 0.58 + h * 0.34 * a.sin());
+        if let Some(pr) = prev {
+            p.line(pr, cur, lw, ink);
+        }
+        prev = Some(cur);
     }
-    // Claws.
-    p.circle(Point::new(x + w * 0.14, y + h * 0.30), w * 0.15, ink);
-    p.circle(Point::new(x + w * 0.86, y + h * 0.30), w * 0.15, ink);
-    p.circle(
-        Point::new(x + w * 0.20, y + h * 0.24),
-        w * 0.07,
-        Color::WHITE.with_alpha(0),
-    );
-    // Body: wide rounded shell.
-    p.rounded_rect(
-        Rect::new(x + w * 0.18, y + h * 0.34, w * 0.64, h * 0.46),
-        w * 0.24,
+    // Base line + legs.
+    p.line(
+        Point::new(cx - w * 0.34, y + h * 0.58),
+        Point::new(cx + w * 0.34, y + h * 0.58),
+        lw,
         ink,
     );
-    // Eye stalks + eyes.
-    for dx in [-0.13f32, 0.13] {
+    for dx in [-0.26f32, 0.0, 0.26] {
         p.line(
-            Point::new(cx + w * dx, y + h * 0.38),
-            Point::new(cx + w * dx, y + h * 0.20),
-            (w * 0.06).max(1.1),
+            Point::new(cx + w * dx, y + h * 0.62),
+            Point::new(cx + w * dx * 1.5, y + h * 0.86),
+            lw,
             ink,
         );
-        p.circle(
-            Point::new(cx + w * dx, y + h * 0.17),
-            w * 0.085,
-            Color::WHITE,
-        );
-        p.circle(
-            Point::new(cx + w * dx, y + h * 0.17),
-            w * 0.04,
-            hex(0x14233d),
-        );
     }
+    // Claw strokes.
+    p.line(
+        Point::new(cx - w * 0.30, y + h * 0.42),
+        Point::new(x + w * 0.08, y + h * 0.20),
+        lw,
+        ink,
+    );
+    p.line(
+        Point::new(cx + w * 0.30, y + h * 0.42),
+        Point::new(x + w * 0.92, y + h * 0.20),
+        lw,
+        ink,
+    );
 }
 
 /// Nearby share dialog tokens: surfaces/ink/teal resolve through
@@ -466,7 +458,7 @@ mod tests {
             false,
         );
         // Default (uncustomized) accent keeps per-theme identity:
-        // Sleek stays teal even though Theme accent is orange.
+        // Sleek stays neutral even though Theme accent is orange.
         let sleek = FilesDesign::from_theme_id(
             &Theme::dark().with_accent(Color::rgb(0xea, 0x58, 0x0c)),
             "crabby.sleek",
@@ -475,9 +467,9 @@ mod tests {
             false,
             false,
         );
-        assert!(
-            sleek.accent.g > sleek.accent.r,
-            "sleek teal, not default orange"
+        assert_eq!(
+            sleek.accent.r, sleek.accent.g,
+            "sleek neutral black, not default orange"
         );
         // Density setting reaches resolution.
         let compact =

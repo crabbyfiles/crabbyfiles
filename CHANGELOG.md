@@ -15,7 +15,7 @@ version (currently 0.2.0, pre-release).
   built-ins A-I plus high-contrast override resolve in
   Light/Dark/Glass x comfortable/compact with AA ink/active
   pills; HC wins verbatim, shapes may remain.
-- Default Auto = B Soft Colorful Light / A Dark Sleek Dark /
+- Default Auto = B Soft Neutral Light / A Dark Sleek Dark /
   D Frosted Glass Glass, native-first, clean not clumsy.
 - Files consumes resolved tokens only (hardcoded navy design
   deleted); wavy sidebar edge (G) and hard shadow/border (H)
@@ -35,9 +35,18 @@ version (currently 0.2.0, pre-release).
   sidebar_muted AA + expanded AA tests (muted/sidebar_muted/
   ink-on-card/selected, focus/selected-edge/accent_text),
   per-theme accent identity (default #EA580C no longer
-  overrides Sleek teal/Swiss red; customized accent still
+  overrides Sleek neutral/Swiss red; customized accent still
   wins, focus/selected AA-adjusted), real density setting
   wired, env read once.
+- Professional pass (Roshan: dark = regular black, no
+  black-teal; "everything looks like a kid drew"): Sleek Dark
+  is neutral black surfaces with white/gray ink and accent
+  only for selection/focus; Soft Light and Frosted Glass are
+  neutral gray/graphite, no pastel/peach/blue tint. Pastel
+  thumbnail stages, icon tiles, selected check badge, sidebar
+  identity card, fake-bold double-draw, and cartoon crab/star/
+  home glyphs removed; folder/page icons desaturated with
+  crisp outlines and muted type glyphs, one stroke weight.
 - Screenshots: `crates/app/screenshots/files-*.png` A-I+HC,
   Auto Light/Dark/Glass, compact, laptop. Headless renders;
   real Windows/macOS native-feel proof still owed. Other
