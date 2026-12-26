@@ -6878,3 +6878,21 @@ app, the testing still owed before the app can be called done.
       app-shell limited (MSE/decoders owed), layout APIs zero.
 - [ ] html5ever vs own parser corpus diff owed before
       promotion from feature flag to default.
+
+## Chief cycle 2026-12-26 01:11 EST (offline proof only)
+- [ ] Real-Windows/macOS Files proof owed: Tab/AT traversal
+      reaches all nine top buttons at desktop width and only
+      the four essentials below 520px; details header at
+      600-871px shows no zero-width column labels over the
+      Hidden pill (VM unit tests only so far).
+- [ ] Real-server Mail proof owed: hostile FETCH PREVIEW /
+      SAVEDATE multi-byte values against a live IMAP server;
+      CardDAV sync with malformed BDAY (unit tests only).
+- [ ] Real shell startup proof owed with a planted oversized
+      .desktop file and progress seam on Linux/Windows/macOS
+      compositors (VM unit tests only so far).
+- [ ] Calendar recurrence floor owed (finder 2026-12-26):
+      occurrences_between materializes from DTSTART before
+      range filtering, so old dense series burn the 50k cap
+      pre-window and current occurrences vanish; thread a
+      range floor into series_starts next cycle.
