@@ -79,6 +79,35 @@ macro_rules! out {
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Render/demo forced UI state (live refresh is synchronous,
 /// so loading never claims async progress in the real app).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1589,7 +1618,11 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
                 color,
             );
             p.circle(Point::new(cx, cy - 15.5), 2.6, color);
-            p.rounded_rect(Rect::new(cx - 12.0, cy - 8.0, 24.0, 19.0), 5.0, color);
+            p.rounded_rect(
+                Rect::new(cx - 12.0, cy - 8.0, 24.0, 19.0),
+                radius_token(5.0),
+                color,
+            );
             p.circle(Point::new(cx - 5.0, cy), 2.2, Color::WHITE);
             p.circle(Point::new(cx + 5.0, cy), 2.2, Color::WHITE);
             p.line(
@@ -1688,8 +1721,8 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: Color) -> Rect {
     let w = text.width(label, 12.0) + 38.0;
     let r = Rect::new(right - w, cy - 13.0, w, 26.0);
-    p.rounded_rect(r, 13.0, color.with_alpha(34));
-    p.border(r, 13.0, 1.0, color.with_alpha(160));
+    p.rounded_rect(r, radius_token(13.0), color.with_alpha(34));
+    p.border(r, radius_token(13.0), 1.0, color.with_alpha(160));
     p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
     text.draw(p, label, r.x() + 22.0, cy + 4.5, 12.0, color);
     r
@@ -1738,7 +1771,11 @@ fn toggle_switch(
 ) {
     let r = Rect::new(right - 52.0, cy - 15.0, 52.0, 30.0);
     let track = if on { accent } else { track_off };
-    p.rounded_rect(r, 15.0, track.with_alpha(if locked { 140 } else { 255 }));
+    p.rounded_rect(
+        r,
+        radius_token(15.0),
+        track.with_alpha(if locked { 140 } else { 255 }),
+    );
     let knob_x = if on { r.right() - 15.0 } else { r.x() + 15.0 };
     p.circle(Point::new(knob_x, cy), 11.0, Color::WHITE);
     if locked {
@@ -2147,9 +2184,9 @@ fn draw_clipped(
         let r = l.nav[i];
         let active = app.page == page;
         if active {
-            p.rounded_rect(r, 12.0, accent_fill);
+            p.rounded_rect(r, radius_token(12.0), accent_fill);
         } else if r.contains(app.hover) && app.dialog.is_none() {
-            p.rounded_rect(r, 12.0, pal.teal_soft);
+            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
         }
         let col = if active {
             pal.on_accent
@@ -2190,7 +2227,7 @@ fn draw_clipped(
     }
     // Rail foot: host card + About.
     let foot = Rect::new(16.0, h - 168.0, 216.0, 44.0);
-    p.rounded_rect(foot, 12.0, pal.teal_soft);
+    p.rounded_rect(foot, radius_token(12.0), pal.teal_soft);
     text.draw(
         &mut p,
         &text.fit(&app.report.hostname, 12.5, 188.0),
@@ -2266,8 +2303,8 @@ fn draw_clipped(
         l.status_bar.width(),
         32.0,
     );
-    p.rounded_rect(fr, 16.0, pal.card);
-    p.border(fr, 16.0, 1.0, pal.line);
+    p.rounded_rect(fr, radius_token(16.0), pal.card);
+    p.border(fr, radius_token(16.0), 1.0, pal.line);
     p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
     text.draw(
         &mut p,
@@ -2302,8 +2339,8 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
         44.0,
     );
-    p.rounded_rect(pill_r, 22.0, pal.card);
-    p.border(pill_r, 22.0, 1.0, pal.line);
+    p.rounded_rect(pill_r, radius_token(22.0), pal.card);
+    p.border(pill_r, radius_token(22.0), 1.0, pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill);
     p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
@@ -2343,7 +2380,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
-    panel(app, p, card, 18.0);
+    panel(app, p, card, radius_token(18.0));
     icon_shield(p, card.center().x, card.y() + 58.0, 26.0, accent_fill);
     let (title, body) = match app.ui_state {
         UiState::Empty => (
@@ -3485,11 +3522,11 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(p, &grouped, card.x() + 24.0, card.y() + 84.0, 38.0, t.text);
     let remaining = totp::seconds_remaining(now, 30);
     let bar = Rect::new(card.x() + 24.0, card.y() + 98.0, card.width() - 48.0, 8.0);
-    p.rounded_rect(bar, 4.0, t.control);
+    p.rounded_rect(bar, radius_token(4.0), t.control);
     let frac = remaining as f32 / 30.0;
     p.rounded_rect(
         Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(8.0), 8.0),
-        4.0,
+        radius_token(4.0),
         accent,
     );
     text.draw(
@@ -3607,8 +3644,8 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         sem(t.kind).0,
     );
     let field = Rect::new(card.x() + 24.0, card.y() + 52.0, card.width() - 48.0, 48.0);
-    p.rounded_rect(field, 10.0, t.control);
-    p.border(field, 10.0, 1.0, t.border);
+    p.rounded_rect(field, radius_token(10.0), t.control);
+    p.border(field, radius_token(10.0), 1.0, t.border);
     match &app.generated_password {
         Some(password) => {
             text.draw(
@@ -3671,13 +3708,13 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let d = totp_dialog_rect(form.mode(), w, h);
     p.shadow(
         d,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(d, 16.0, t.dialog_surface());
-    p.border(d, 16.0, 1.0, t.border);
+    p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
+    p.border(d, radius_token(16.0), 1.0, t.border);
     icon_shield(
         p,
         d.x() + 44.0,
@@ -3731,11 +3768,11 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             totp_gui::TotpFormField::Code => (tr(app.locale, "totp.code"), form.masked_code(), ""),
         };
         text.draw(p, label, rect.x(), rect.y() - 8.0, 12.5, t.text_muted);
-        p.rounded_rect(rect, 10.0, t.control);
+        p.rounded_rect(rect, radius_token(10.0), t.control);
         let focused = form.focus() == field;
         p.border(
             rect,
-            10.0,
+            radius_token(10.0),
             if focused { 2.0 } else { 1.0 },
             if focused { accent } else { t.border },
         );
@@ -3807,13 +3844,13 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let d = vault_dialog_rect(form, w, h);
     p.shadow(
         d,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(d, 16.0, t.dialog_surface());
-    p.border(d, 16.0, 1.0, t.border);
+    p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
+    p.border(d, radius_token(16.0), 1.0, t.border);
     icon_shield(
         p,
         d.x() + 44.0,
@@ -3889,8 +3926,8 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             {
                 let selected = form.selected_id() == Some(entry.id);
                 if selected {
-                    p.rounded_rect(rect, 8.0, t.control);
-                    p.border(rect, 8.0, 1.0, accent);
+                    p.rounded_rect(rect, radius_token(8.0), t.control);
+                    p.border(rect, radius_token(8.0), 1.0, accent);
                 }
                 let row = if entry.username.is_empty() {
                     format!(
@@ -4027,11 +4064,11 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             12.5,
             t.text_muted,
         );
-        p.rounded_rect(rect, 10.0, t.control);
+        p.rounded_rect(rect, radius_token(10.0), t.control);
         let focused = form.focus() == field;
         p.border(
             rect,
-            10.0,
+            radius_token(10.0),
             if focused { 2.0 } else { 1.0 },
             if focused { accent } else { t.border },
         );
@@ -4052,8 +4089,8 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     if let Some(id) = form.pending_delete_id() {
         // Explicit confirmation, naming only the entry id.
         let bar = vault_delete_bar_rect(d);
-        p.rounded_rect(bar, 10.0, t.control);
-        p.border(bar, 10.0, 1.0, sem(t.kind).2);
+        p.rounded_rect(bar, radius_token(10.0), t.control);
+        p.border(bar, radius_token(10.0), 1.0, sem(t.kind).2);
         text.draw(
             p,
             &text.fit(
@@ -4172,13 +4209,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let d = dialog_rect(w, h);
     p.shadow(
         d,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 10.0),
         24.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(d, 16.0, t.dialog_surface());
-    p.border(d, 16.0, 1.0, t.border);
+    p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
+    p.border(d, radius_token(16.0), 1.0, t.border);
     let (title, body, confirm_label) = match &app.dialog {
         Some(Dialog::Info { title, body }) => (title.clone(), body.clone(), "Got it"),
         Some(Dialog::ConfirmGrant(scope, _expires_at, _issued_at)) => (
@@ -5742,5 +5779,24 @@ mod security_ui_tests {
         assert_eq!(parse_render_size("800x600"), None);
         assert_eq!(parse_render_size("2560"), None);
         assert_eq!(parse_render_size("9999x1440"), None);
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }

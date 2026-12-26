@@ -61,6 +61,35 @@ const DETAIL_H: f32 = 66.0;
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Render-only forced UI state (discovery/refresh is
 /// synchronous, so loading never claims async progress in the
 /// live app; dialog arms the launch confirmation for visual
@@ -784,13 +813,13 @@ fn draw_pin_button(
         let r = Rect::new(right - w, top, w, 23.0);
         p.shadow(
             r,
-            11.5,
+            radius_token(11.5),
             Point::new(0.0, 1.5),
             4.0,
             pal.accent.with_alpha(70),
         );
-        p.rounded_rect(r, 11.5, pal.accent);
-        p.border(r, 11.5, 1.0, Color::WHITE.with_alpha(90));
+        p.rounded_rect(r, radius_token(11.5), pal.accent);
+        p.border(r, radius_token(11.5), 1.0, Color::WHITE.with_alpha(90));
         draw_pin_glyph(
             p,
             Point::new(r.x() + 14.0, r.y() + 11.5),
@@ -805,7 +834,7 @@ fn draw_pin_button(
         let c = Point::new(r.x() + 13.5, r.y() + 13.5);
         p.shadow(
             r,
-            13.5,
+            radius_token(13.5),
             Point::new(0.0, 1.5),
             4.0,
             pal.accent.with_alpha(70),
@@ -1112,9 +1141,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
         }
         let active = *section == app.section && app.query.trim().is_empty();
         if active {
-            p.rounded_rect(r, 12.0, accent_fill(app));
+            p.rounded_rect(r, radius_token(12.0), accent_fill(app));
         } else if r.contains(app.hover) && app.ui_state != UiState::Dialog {
-            p.rounded_rect(r, 12.0, app_pal.teal_soft);
+            p.rounded_rect(r, radius_token(12.0), app_pal.teal_soft);
         }
         let fg = if active {
             app_pal.on_accent
@@ -1166,8 +1195,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
         44.0,
     );
-    p.rounded_rect(pill_r, 22.0, app_pal.content.with_alpha(255));
-    p.border(pill_r, 22.0, 1.0, app_pal.line);
+    p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
+    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
     p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
@@ -1213,8 +1242,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
     let app_pal = app_palette(app.kind);
-    p.rounded_rect(l.status_bar, 18.0, app_pal.content.with_alpha(255));
-    p.border(l.status_bar, 18.0, 1.0, app_pal.line);
+    p.rounded_rect(
+        l.status_bar,
+        radius_token(18.0),
+        app_pal.content.with_alpha(255),
+    );
+    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1255,9 +1288,15 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
     let card = Rect::new(cx - 300.0, cy + 90.0, 600.0, 220.0);
-    p.shadow(card, 18.0, Point::new(0.0, 6.0), 18.0, app_pal.shadow);
-    p.rounded_rect(card, 18.0, app_pal.content.with_alpha(255));
-    p.border(card, 18.0, 1.0, app_pal.line);
+    p.shadow(
+        card,
+        radius_token(18.0),
+        Point::new(0.0, 6.0),
+        18.0,
+        app_pal.shadow,
+    );
+    p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1321,9 +1360,15 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     let app_pal = app_palette(app.kind);
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let card = Rect::new(w / 2.0 - 280.0, h / 2.0 - 130.0, 560.0, 260.0);
-    p.shadow(card, 18.0, Point::new(0.0, 8.0), 22.0, app_pal.shadow);
-    p.rounded_rect(card, 18.0, app_pal.sidebar.with_alpha(255));
-    p.border(card, 18.0, 1.0, app_pal.line);
+    p.shadow(
+        card,
+        radius_token(18.0),
+        Point::new(0.0, 8.0),
+        22.0,
+        app_pal.shadow,
+    );
+    p.rounded_rect(card, radius_token(18.0), app_pal.sidebar.with_alpha(255));
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.x() + 42.0, card.y() + 44.0),
@@ -1371,7 +1416,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     }
     if !cmd.is_empty() {
         let cmd_r = Rect::new(card.x() + 32.0, card.y() + 152.0, card.width() - 64.0, 36.0);
-        p.rounded_rect(cmd_r, 10.0, Color::WHITE.with_alpha(24));
+        p.rounded_rect(cmd_r, radius_token(10.0), Color::WHITE.with_alpha(24));
         text.draw(
             p,
             &text.fit(&cmd, 12.5, cmd_r.width() - 24.0),
@@ -1383,7 +1428,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     }
     let cancel = Rect::new(card.right() - 252.0, card.bottom() - 58.0, 104.0, 38.0);
     let confirm = Rect::new(card.right() - 136.0, card.bottom() - 58.0, 104.0, 38.0);
-    p.rounded_rect(cancel, 19.0, Color::WHITE.with_alpha(28));
+    p.rounded_rect(cancel, radius_token(19.0), Color::WHITE.with_alpha(28));
     text.draw_center(
         p,
         "Cancel",
@@ -1393,7 +1438,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         Color::WHITE,
         false,
     );
-    p.rounded_rect(confirm, 19.0, accent_fill(app));
+    p.rounded_rect(confirm, radius_token(19.0), accent_fill(app));
     text.draw_center(
         p,
         "Launch",
@@ -1410,8 +1455,8 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     // Search field (always focused: typing goes here).
     let field_w = (w - 3.0 * 108.0 - 190.0).clamp(260.0, 520.0);
     let field = Rect::new(x, y, field_w, 40.0);
-    p.rounded_rect(field, 10.0, pal.field);
-    p.border(field, 10.0, 1.6, pal.accent_ink);
+    p.rounded_rect(field, radius_token(10.0), pal.field);
+    p.border(field, radius_token(10.0), 1.6, pal.accent_ink);
     crabby_suite_ui::icons::draw_glyph(
         p,
         IconGlyph::Search,
@@ -1453,18 +1498,18 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, 40.0);
         let active = *style == app.style;
         if active {
-            p.rounded_rect(r, 8.0, pal.accent);
+            p.rounded_rect(r, radius_token(8.0), pal.accent);
         } else {
             p.rounded_rect(
                 r,
-                8.0,
+                radius_token(8.0),
                 if r.contains(app.hover) {
                     pal.card_sel
                 } else {
                     pal.key
                 },
             );
-            p.border(r, 8.0, 1.0, pal.border);
+            p.border(r, radius_token(8.0), 1.0, pal.border);
         }
         // Mini Start glyph inside the button, left of the label.
         draw_start_glyph(
@@ -1493,8 +1538,8 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(after_field, y + 8.0, cw, 24.0);
-        p.rounded_rect(r, 12.0, pal.accent.with_alpha(36));
-        p.border(r, 12.0, 1.0, pal.accent.with_alpha(140));
+        p.rounded_rect(r, radius_token(12.0), pal.accent.with_alpha(36));
+        p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(140));
         text.draw_center(
             p,
             label,
@@ -1570,23 +1615,23 @@ fn draw_section_nav(
         if active {
             p.shadow(
                 r,
-                17.0,
+                radius_token(17.0),
                 Point::new(0.0, 2.0),
                 5.0,
                 pal.accent.with_alpha(64),
             );
-            p.rounded_rect(r, 17.0, pal.accent);
+            p.rounded_rect(r, radius_token(17.0), pal.accent);
         } else {
             p.rounded_rect(
                 r,
-                17.0,
+                radius_token(17.0),
                 if r.contains(app.hover) {
                     pal.card_sel
                 } else {
                     pal.key
                 },
             );
-            p.border(r, 17.0, 1.0, pal.border);
+            p.border(r, radius_token(17.0), 1.0, pal.border);
         }
         text.draw_center(
             p,
@@ -1616,11 +1661,16 @@ fn draw_tile(
     let selected = app.selected.as_deref() == Some(entry.id.as_str());
     let hover = r.contains(app.hover);
     if glass {
-        p.glass_panel(r, 10.0, if selected { pal.card_sel } else { pal.card }, 7.0);
+        p.glass_panel(
+            r,
+            radius_token(10.0),
+            if selected { pal.card_sel } else { pal.card },
+            7.0,
+        );
     } else {
         p.rounded_rect(
             r,
-            10.0,
+            radius_token(10.0),
             if selected || hover {
                 pal.card_sel
             } else {
@@ -1630,7 +1680,7 @@ fn draw_tile(
     }
     p.border(
         r,
-        10.0,
+        radius_token(10.0),
         if selected { 1.8 } else { 1.0 },
         if selected { pal.accent_ink } else { pal.border },
     );
@@ -2043,10 +2093,10 @@ fn draw_linux_sidebar(
 ) {
     let panel = Rect::new(x, y, w, h);
     if glass {
-        p.glass_panel(panel, 10.0, pal.sidebar, 7.0);
-        p.border(panel, 10.0, 1.0, pal.border);
+        p.glass_panel(panel, radius_token(10.0), pal.sidebar, 7.0);
+        p.border(panel, radius_token(10.0), 1.0, pal.border);
     } else {
-        p.rounded_rect(panel, 10.0, pal.sidebar);
+        p.rounded_rect(panel, radius_token(10.0), pal.sidebar);
     }
     let ink = pal.on_chrome;
     let muted = pal.on_chrome_muted;
@@ -2080,9 +2130,9 @@ fn draw_linux_sidebar(
         }
         let active = *section == app.section && app.query.trim().is_empty();
         if active {
-            p.rounded_rect(r, 9.0, pal.accent);
+            p.rounded_rect(r, radius_token(9.0), pal.accent);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(24));
+            p.rounded_rect(r, radius_token(9.0), Color::WHITE.with_alpha(24));
         }
         text.draw_bold(
             p,
@@ -2173,8 +2223,8 @@ fn draw_crabby_home(
 ) {
     // Hero band: big crab mark, suite counts.
     let hero = Rect::new(x, y, w, 84.0);
-    p.rounded_rect_gradient(hero, 12.0, pal.chrome, pal.chrome_bottom);
-    p.border(hero, 12.0, 1.0, pal.accent.with_alpha(160));
+    p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
+    p.border(hero, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
     chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 13.0, pal.accent);
     text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
     let suite_n = app
@@ -2498,13 +2548,13 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     // Navy taskbar preview strip inside the content column,
     // accent rule on top, rounded corners clipped by radius.
     let bar = Rect::new(x, y, w, TASKBAR_H);
-    p.rounded_rect_gradient(bar, 14.0, pal.chrome, pal.chrome_bottom);
+    p.rounded_rect_gradient(bar, radius_token(14.0), pal.chrome, pal.chrome_bottom);
     p.fill_rect(Rect::new(x + 14.0, y, w - 28.0, 2.0), pal.accent);
     // Start button: glyph follows the chosen style.
     let start = Rect::new(x + 12.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
     p.rounded_rect(
         start,
-        9.0,
+        radius_token(9.0),
         if app.menu_open {
             pal.accent
         } else if start.contains(app.hover) {
@@ -2546,7 +2596,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         }
         let r = Rect::new(cx, y + 8.0, 38.0, TASKBAR_H - 16.0);
         if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(30));
+            p.rounded_rect(r, radius_token(8.0), Color::WHITE.with_alpha(30));
         }
         draw_app_icon(
             text,
@@ -3298,5 +3348,24 @@ mod args_tests {
         app.activate("pin:suite:clock");
         let after = app.derived().pinned.len();
         assert_ne!(before, after);
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }

@@ -191,6 +191,35 @@ enum SeedState {
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Render-only forced UI state (feed refresh is synchronous,
 /// so loading never claims async progress in the live app;
 /// dialog arms the real unlocked card for visual QA and
@@ -1592,7 +1621,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     if !glass {
         p.rounded_rect_gradient(
             inset,
-            14.0,
+            radius_token(14.0),
             pal.surface2.with_alpha(120),
             pal.surface0.with_alpha(40),
         );
@@ -1647,8 +1676,8 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
 fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
     let chip = Rect::new(field.right() - 68.0, field.y() + 11.0, 56.0, 26.0);
     if caps_on {
-        p.rounded_rect(chip, 8.0, pal.warn.with_alpha(46));
-        p.border(chip, 8.0, 1.4, pal.warn);
+        p.rounded_rect(chip, radius_token(8.0), pal.warn.with_alpha(46));
+        p.border(chip, radius_token(8.0), 1.4, pal.warn);
         text.draw_center(
             p,
             "CAPS",
@@ -1659,7 +1688,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             true,
         );
     } else {
-        p.border(chip, 8.0, 1.0, pal.border.with_alpha(150));
+        p.border(chip, radius_token(8.0), 1.0, pal.border.with_alpha(150));
         text.draw_center(
             p,
             "caps",
@@ -1824,9 +1853,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
     for (i, (label, count, active)) in rows.iter().enumerate() {
         let r = l.nav[i];
         if *active {
-            p.rounded_rect(r, 12.0, accent_fill(app));
+            p.rounded_rect(r, radius_token(12.0), accent_fill(app));
         } else if r.contains(app.hover) && app.controller.phase == LockPhase::Locked {
-            p.rounded_rect(r, 12.0, app_pal.teal_soft);
+            p.rounded_rect(r, radius_token(12.0), app_pal.teal_soft);
         }
         let fg = if *active {
             app_pal.on_accent
@@ -1886,8 +1915,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
         44.0,
     );
-    p.rounded_rect(pill_r, 22.0, app_pal.content.with_alpha(255));
-    p.border(pill_r, 22.0, 1.0, app_pal.line);
+    p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
+    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
     p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
@@ -1933,8 +1962,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
     let app_pal = app_palette(app.kind);
-    p.rounded_rect(l.status_bar, 18.0, app_pal.content.with_alpha(255));
-    p.border(l.status_bar, 18.0, 1.0, app_pal.line);
+    p.rounded_rect(
+        l.status_bar,
+        radius_token(18.0),
+        app_pal.content.with_alpha(255),
+    );
+    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1980,8 +2013,8 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
     let card = Rect::new(cx - 300.0, l.panel_y + 120.0, 600.0, 220.0);
-    p.rounded_rect(card, 18.0, app_pal.content.with_alpha(255));
-    p.border(card, 18.0, 1.0, app_pal.line);
+    p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -2072,8 +2105,8 @@ fn draw_lock_panel(
     };
     let cw = text.width(chip_label, 11.5) + 24.0;
     let chip = Rect::new(x + 18.0, yy(14.0), cw, 24.0);
-    p.rounded_rect(chip, 11.0, pal.accent.with_alpha(36));
-    p.border(chip, 11.0, 1.0, pal.accent.with_alpha(150));
+    p.rounded_rect(chip, radius_token(11.0), pal.accent.with_alpha(36));
+    p.border(chip, radius_token(11.0), 1.0, pal.accent.with_alpha(150));
     text.draw_center(
         p,
         chip_label,
@@ -2167,17 +2200,17 @@ fn draw_lock_panel(
     let field = Rect::new(cx - 180.0 + shake, yy(258.0), 360.0, 48.0 * sc);
     p.shadow(
         field,
-        10.0,
+        radius_token(10.0),
         Point::new(0.0, 3.0),
         8.0,
         Color::BLACK.with_alpha(36),
     );
-    p.rounded_rect(field, 10.0, pal.paper);
+    p.rounded_rect(field, radius_token(10.0), pal.paper);
     let field_border = match feedback {
         EntryFeedback::WrongEntry { .. } | EntryFeedback::LockedOut { .. } => pal.danger,
         EntryFeedback::Ready => pal.accent,
     };
-    p.border(field, 10.0, 1.8, field_border);
+    p.border(field, radius_token(10.0), 1.8, field_border);
     // Lock mark: shackle + body.
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
@@ -2327,8 +2360,8 @@ fn draw_lock_panel(
         }
     } else {
         let panel = Rect::new(cx - 164.0, pad_y, 328.0, 188.0 * sc);
-        p.rounded_rect(panel, 10.0, pal.chip);
-        p.border(panel, 10.0, 1.0, pal.border);
+        p.rounded_rect(panel, radius_token(10.0), pal.chip);
+        p.border(panel, radius_token(10.0), 1.0, pal.border);
         let lines: [&str; 7] = if app.auth_chkpwd {
             [
                 "Type your password on the keyboard.",
@@ -2367,8 +2400,8 @@ fn draw_lock_panel(
     let remaining = app.controller.current_lockout().remaining_secs(now);
     let unlock = Rect::new(cx - 164.0, yy(584.0), 328.0, 46.0 * sc);
     if remaining > 0 {
-        p.rounded_rect(unlock, 9.0, pal.chip);
-        p.border(unlock, 9.0, 1.2, pal.border);
+        p.rounded_rect(unlock, radius_token(9.0), pal.chip);
+        p.border(unlock, radius_token(9.0), 1.2, pal.border);
         text.draw_center(
             p,
             &format!("Try again in {}", format_countdown(remaining)),
@@ -2576,10 +2609,14 @@ fn draw_side_cards(
         let mut ry = y + 54.0 * sc;
         for (n, preview) in app.notifications.iter().take(3).zip(previews.iter()) {
             let row = Rect::new(x + 16.0, ry, w - 32.0, 44.0 * sc);
-            p.rounded_rect(row, 8.0, pal.chip);
+            p.rounded_rect(row, radius_token(8.0), pal.chip);
             // App tile with initial.
             let tile = Rect::new(row.x() + 9.0, ry + 7.0, 30.0, 30.0);
-            p.rounded_rect(tile, 7.0, app_palette(app.kind).sidebar.with_alpha(255));
+            p.rounded_rect(
+                tile,
+                radius_token(7.0),
+                app_palette(app.kind).sidebar.with_alpha(255),
+            );
             let initial = preview
                 .app
                 .as_deref()
@@ -2684,7 +2721,11 @@ fn draw_side_cards(
     } else if let Some(media) = app.media.clone() {
         // Album tile with drawn note.
         let tile = Rect::new(x + 20.0, media_y + 42.0, 62.0, 62.0);
-        p.rounded_rect(tile, 10.0, app_palette(app.kind).sidebar.with_alpha(255));
+        p.rounded_rect(
+            tile,
+            radius_token(10.0),
+            app_palette(app.kind).sidebar.with_alpha(255),
+        );
         p.circle(
             Point::new(tile.x() + 26.0, tile.y() + 46.0),
             7.0,
@@ -2855,7 +2896,7 @@ fn draw_side_cards(
     // Battery bar + label.
     let by = sy + 52.0 * sc;
     let batt = Rect::new(x + 20.0, by, 64.0, 26.0);
-    p.border(batt, 5.0, 1.6, pal.muted);
+    p.border(batt, radius_token(5.0), 1.6, pal.muted);
     p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
     let fill_w = 60.0 * app.battery.percent.unwrap_or(0) as f32 / 100.0;
     let fill_color = if app.battery.is_low() {
@@ -2868,7 +2909,7 @@ fn draw_side_cards(
     if fill_w > 0.0 {
         p.rounded_rect(
             Rect::new(batt.x() + 2.0, by + 2.0, fill_w.max(2.0), 22.0),
-            4.0,
+            radius_token(4.0),
             fill_color,
         );
     }
@@ -3107,8 +3148,12 @@ fn draw_side_cards(
 
 fn draw_switch(app: &App, p: &mut Painter, r: Rect, on: bool, pal: &Pal) {
     let _ = app;
-    p.rounded_rect(r, 14.0, if on { pal.accent } else { pal.chip });
-    p.border(r, 14.0, 1.0, pal.border);
+    p.rounded_rect(
+        r,
+        radius_token(14.0),
+        if on { pal.accent } else { pal.chip },
+    );
+    p.border(r, radius_token(14.0), 1.0, pal.border);
     let knob_x = if on {
         r.x() + r.width() - 14.0
     } else {
@@ -3142,13 +3187,17 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.shadow(
         r,
-        14.0,
+        radius_token(14.0),
         Point::new(0.0, 6.0),
         16.0,
         Color::BLACK.with_alpha(80),
     );
-    p.rounded_rect(r, 14.0, app_palette(app.kind).sidebar.with_alpha(255));
-    p.border(r, 14.0, 1.6, pal.accent);
+    p.rounded_rect(
+        r,
+        radius_token(14.0),
+        app_palette(app.kind).sidebar.with_alpha(255),
+    );
+    p.border(r, radius_token(14.0), 1.6, pal.accent);
     chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 13.0, pal.accent);
     let verified = app.controller.phase == LockPhase::UnlockedVerified;
     text.draw_bold(
@@ -3196,7 +3245,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     }
     let relock = Rect::new(r.x() + dw - 16.0 - 150.0, r.y() + dh - 58.0, 150.0, 42.0);
     // Opaque accent button on the navy dialog.
-    p.rounded_rect(relock, 9.0, pal.accent);
+    p.rounded_rect(relock, radius_token(9.0), pal.accent);
     text.draw_center(
         p,
         "Lock again",
@@ -4674,5 +4723,24 @@ mod lock6_tests {
             gate.is_none() && err.is_some(),
             "empty gate path fails closed"
         );
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }

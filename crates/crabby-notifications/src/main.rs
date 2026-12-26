@@ -53,6 +53,35 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Render-only forced UI state (store refresh is synchronous,
 /// so loading never claims async progress in the live app;
 /// dialog arms the real clear-all confirmation and never
@@ -1224,12 +1253,12 @@ fn draw_clipped(
             let r = Rect::new(cx, 76.0, cw, 36.0);
             let active = app.tab == i;
             if active {
-                p.rounded_rect(r, 18.0, accent_fill(app));
+                p.rounded_rect(r, radius_token(18.0), accent_fill(app));
             } else if r.contains(app.hover) && app.dialog == Dialog::None {
-                p.rounded_rect(r, 18.0, app_pal.teal_soft);
+                p.rounded_rect(r, radius_token(18.0), app_pal.teal_soft);
             } else {
-                p.rounded_rect(r, 18.0, app_pal.content.with_alpha(255));
-                p.border(r, 18.0, 1.0, app_pal.line);
+                p.rounded_rect(r, radius_token(18.0), app_pal.content.with_alpha(255));
+                p.border(r, radius_token(18.0), 1.0, app_pal.line);
             }
             text.draw_center(
                 &mut p,
@@ -1357,9 +1386,9 @@ fn draw_sidebar(
         let r = l.nav[i];
         let active = app.tab == i;
         if active {
-            p.rounded_rect(r, 12.0, accent_fill(app));
+            p.rounded_rect(r, radius_token(12.0), accent_fill(app));
         } else if r.contains(app.hover) && app.dialog == Dialog::None {
-            p.rounded_rect(r, 12.0, app_pal.teal_soft);
+            p.rounded_rect(r, radius_token(12.0), app_pal.teal_soft);
         }
         let fg = if active {
             app_pal.on_accent
@@ -1419,8 +1448,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
         44.0,
     );
-    p.rounded_rect(pill_r, 22.0, app_pal.content.with_alpha(255));
-    p.border(pill_r, 22.0, 1.0, app_pal.line);
+    p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
+    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
     p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
@@ -1466,8 +1495,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
     let app_pal = app_palette(app.kind);
-    p.rounded_rect(l.status_bar, 18.0, app_pal.content.with_alpha(255));
-    p.border(l.status_bar, 18.0, 1.0, app_pal.line);
+    p.rounded_rect(
+        l.status_bar,
+        radius_token(18.0),
+        app_pal.content.with_alpha(255),
+    );
+    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1509,8 +1542,8 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
     let card = Rect::new(cx - 300.0, l.content_y + 120.0, 600.0, 220.0);
-    p.rounded_rect(card, 18.0, app_pal.content.with_alpha(255));
-    p.border(card, 18.0, 1.0, app_pal.line);
+    p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1581,9 +1614,13 @@ fn toggle(
     let shown = text.fit(label, 12.5, label_w - 56.0);
     text.draw(p, &shown, x, y + 16.0, 12.5, pal.ink);
     let r = Rect::new(x + label_w - 46.0, y, 46.0, 24.0);
-    p.rounded_rect(r, 12.0, if on { pal.accent } else { pal.chip });
+    p.rounded_rect(
+        r,
+        radius_token(12.0),
+        if on { pal.accent } else { pal.chip },
+    );
     if !on {
-        p.border(r, 12.0, 1.0, pal.border);
+        p.border(r, radius_token(12.0), 1.0, pal.border);
     }
     let knob_x = if on { r.x() + 34.0 } else { r.x() + 12.0 };
     p.circle(Point::new(knob_x, y + 12.0), 9.0, Color::WHITE);
@@ -1836,7 +1873,7 @@ fn draw_inbox(
         p.circle_border(c, 26.0, 1.5, pal.border);
         p.rounded_rect(
             Rect::new(c.x - 11.0, c.y - 14.0, 22.0, 24.0),
-            10.0,
+            radius_token(10.0),
             pal.muted,
         );
         p.fill_rect(Rect::new(c.x - 15.0, c.y + 8.0, 30.0, 4.0), pal.muted);
@@ -2013,8 +2050,8 @@ fn draw_inbox(
             let pill_w = (text.width(&label, 11.5) + 28.0).min(lw - 18.0);
             let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, 22.0);
             if pill.y() < y + h {
-                p.rounded_rect(pill, 11.0, pal.chip);
-                p.border(pill, 11.0, 1.0, pal.border);
+                p.rounded_rect(pill, radius_token(11.0), pal.chip);
+                p.border(pill, radius_token(11.0), 1.0, pal.border);
                 text.draw_center(
                     p,
                     &label,
@@ -2069,9 +2106,9 @@ fn draw_notification_card(
     chrome::card(p, r, pal, glass);
     if app.selected == Some(n.id) {
         // Teal-soft selected wash + accent edge (shared tokens).
-        p.rounded_rect(r, 10.0, pal.selected);
+        p.rounded_rect(r, radius_token(10.0), pal.selected);
         p.rounded_rect(Rect::new(x, y + 10.0, 3.0, h - 20.0), 1.5, pal.accent);
-        p.border(r, 10.0, 1.8, pal.accent);
+        p.border(r, radius_token(10.0), 1.8, pal.accent);
     }
     // Urgency stripe.
     p.rounded_rect(
@@ -2107,7 +2144,11 @@ fn draw_notification_card(
         p.circle(Point::new(tx - 8.0, y + 21.0), 3.5, pal.accent);
     }
     let chip_r = Rect::new(x + w - 14.0 - chip_w, y + 12.0, chip_w, 20.0);
-    p.rounded_rect(chip_r, 10.0, urgency_color(n.urgency, pal).with_alpha(30));
+    p.rounded_rect(
+        chip_r,
+        radius_token(10.0),
+        urgency_color(n.urgency, pal).with_alpha(30),
+    );
     text.draw_center(
         p,
         chip_label,
@@ -2309,7 +2350,7 @@ fn draw_history(
                 pal.muted,
             );
             let chip = Rect::new(x + w - 14.0 - reason_w, cy + 17.0, reason_w, 24.0);
-            p.rounded_rect(chip, 12.0, pal.chip);
+            p.rounded_rect(chip, radius_token(12.0), pal.chip);
             text.draw_center(
                 p,
                 &reason,
@@ -2416,9 +2457,13 @@ fn draw_apps(
                 let tx = cols_x + i as f32 * col_w;
                 // Switch only (label is the column header).
                 let sr = Rect::new(tx + col_w - 60.0, cy + 19.0, 46.0, 24.0);
-                p.rounded_rect(sr, 12.0, if *on { pal.accent } else { pal.chip });
+                p.rounded_rect(
+                    sr,
+                    radius_token(12.0),
+                    if *on { pal.accent } else { pal.chip },
+                );
                 if !on {
-                    p.border(sr, 12.0, 1.0, pal.border);
+                    p.border(sr, radius_token(12.0), 1.0, pal.border);
                 }
                 let knob_x = if *on { sr.x() + 34.0 } else { sr.x() + 12.0 };
                 p.circle(Point::new(knob_x, cy + 31.0), 9.0, Color::WHITE);
@@ -2477,8 +2522,8 @@ fn draw_platform(
         let label = bridge.status.label();
         let cw = text.width(label, 11.0) + 20.0;
         let chip = Rect::new(x + w - 16.0 - cw, cy + 14.0, cw, 24.0);
-        p.rounded_rect(chip, 12.0, pal.warn.with_alpha(32));
-        p.border(chip, 12.0, 1.0, pal.warn.with_alpha(150));
+        p.rounded_rect(chip, radius_token(12.0), pal.warn.with_alpha(32));
+        p.border(chip, radius_token(12.0), 1.0, pal.warn.with_alpha(150));
         text.draw_center(
             p,
             label,
@@ -2539,15 +2584,15 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     let r = Rect::new(x, y, tw, th);
     p.shadow(
         r,
-        14.0,
+        radius_token(14.0),
         Point::new(0.0, 5.0),
         14.0,
         Color::BLACK.with_alpha(70),
     );
     // Opaque navy sidebar token in every theme.
     let app_pal = app_palette(app.kind);
-    p.rounded_rect(r, 14.0, app_pal.sidebar.with_alpha(255));
-    p.border(r, 14.0, 1.4, app_pal.accent);
+    p.rounded_rect(r, radius_token(14.0), app_pal.sidebar.with_alpha(255));
+    p.border(r, radius_token(14.0), 1.4, app_pal.accent);
     avatar(
         text,
         p,
@@ -2669,13 +2714,17 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let r = Rect::new(x, y, dw, dh);
             p.shadow(
                 r,
-                16.0,
+                radius_token(16.0),
                 Point::new(0.0, 6.0),
                 18.0,
                 Color::BLACK.with_alpha(80),
             );
-            p.rounded_rect(r, 16.0, app_palette(app.kind).content.with_alpha(255));
-            p.border(r, 16.0, 1.0, pal.border);
+            p.rounded_rect(
+                r,
+                radius_token(16.0),
+                app_palette(app.kind).content.with_alpha(255),
+            );
+            p.border(r, radius_token(16.0), 1.0, pal.border);
             avatar(
                 text,
                 p,
@@ -2914,13 +2963,17 @@ fn confirm_dialog(
     let r = Rect::new(x, y, dw, dh);
     p.shadow(
         r,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 6.0),
         18.0,
         Color::BLACK.with_alpha(80),
     );
-    p.rounded_rect(r, 16.0, app_palette(app.kind).content.with_alpha(255));
-    p.border(r, 16.0, 1.0, pal.border);
+    p.rounded_rect(
+        r,
+        radius_token(16.0),
+        app_palette(app.kind).content.with_alpha(255),
+    );
+    p.border(r, radius_token(16.0), 1.0, pal.border);
     chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, pal.accent);
     text.draw_bold(p, title, x + 64.0, y + 46.0, 16.5, pal.ink);
     for (i, line) in text.wrap(body, 13.0, dw - 56.0, 3).iter().enumerate() {
@@ -5596,5 +5649,24 @@ mod notifications_ui_tests {
         // Accent cycling is a real activation too.
         app.activate("accent");
         assert_eq!(app.accent, AccentChoice::Teal);
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }

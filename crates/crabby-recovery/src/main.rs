@@ -46,6 +46,35 @@ use ui::{Theme, ThemeKind};
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Render-only forced UI state (refresh is synchronous, so
 /// loading never claims async progress in the live app).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -762,10 +791,10 @@ fn chip(
     let r = Rect::new(right - w, cy - 11.0, w, 22.0);
     p.rounded_rect(
         r,
-        11.0,
+        radius_token(11.0),
         color.with_alpha(if app.theme.is_glass() { 64 } else { 36 }),
     );
-    p.border(r, 11.0, 1.0, color.with_alpha(140));
+    p.border(r, radius_token(11.0), 1.0, color.with_alpha(140));
     text.draw_center(p, label, r.center().x, cy + 4.0, 11.5, color);
     r.x()
 }
@@ -1068,8 +1097,8 @@ fn draw_clipped(
             22.0,
         );
         if badge.right() < l.accent_btn.x() - 8.0 {
-            p.rounded_rect(badge, 11.0, warn(app).with_alpha(64));
-            p.border(badge, 11.0, 1.0, warn(app).with_alpha(180));
+            p.rounded_rect(badge, radius_token(11.0), warn(app).with_alpha(64));
+            p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
                 &mut p,
                 "SAMPLE DATA",
@@ -1108,8 +1137,8 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
         44.0,
     );
-    p.rounded_rect(pill_r, 22.0, pal.card);
-    p.border(pill_r, 22.0, 1.0, pal.line);
+    p.rounded_rect(pill_r, radius_token(22.0), pal.card);
+    p.border(pill_r, radius_token(22.0), 1.0, pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
     p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
@@ -1150,8 +1179,8 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let card = Rect::new(l.content.center().x - 300.0, 260.0, 600.0, 220.0);
     // Opaque: pal.card is a translucent overlay and the table
     // behind would bleed through the state text.
-    p.rounded_rect(card, 18.0, pal.content.with_alpha(255));
-    p.border(card, 18.0, 1.0, pal.line);
+    p.rounded_rect(card, radius_token(18.0), pal.content.with_alpha(255));
+    p.border(card, radius_token(18.0), 1.0, pal.line);
     suite::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1306,9 +1335,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let r = l.nav[i];
         let active = app.section == *section;
         if active {
-            p.rounded_rect(r, 12.0, accent_fill(app));
+            p.rounded_rect(r, radius_token(12.0), accent_fill(app));
         } else if r.contains(app.hover) && app.dialog.is_none() {
-            p.rounded_rect(r, 12.0, pal.teal_soft);
+            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
         }
         let fg = if active { pal.on_accent } else { Color::WHITE };
         draw_icon(p, *section, r.x() + 26.0, r.center().y, fg);
@@ -1626,14 +1655,14 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
             let selected = app.selected.as_deref() == Some(point.id.as_str());
             if selected {
-                p.rounded_rect(r, 10.0, app_palette(t.kind).teal_soft);
+                p.rounded_rect(r, radius_token(10.0), app_palette(t.kind).teal_soft);
                 p.rounded_rect(
                     Rect::new(r.x(), r.y() + 6.0, 4.0, r.height() - 12.0),
                     2.0,
                     accent_fill(app),
                 );
             } else if r.contains(app.hover) && app.dialog.is_none() {
-                p.rounded_rect(r, 10.0, app_palette(t.kind).teal_soft);
+                p.rounded_rect(r, radius_token(10.0), app_palette(t.kind).teal_soft);
             }
             let base = r.center().y + 5.0;
             p.circle(
@@ -2335,8 +2364,8 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
-    p.rounded_rect(l.status_bar, 16.0, pal.card);
-    p.border(l.status_bar, 16.0, 1.0, pal.line);
+    p.rounded_rect(l.status_bar, radius_token(16.0), pal.card);
+    p.border(l.status_bar, radius_token(16.0), 1.0, pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 18.0, l.status_bar.center().y),
         4.0,
@@ -2479,10 +2508,10 @@ fn draw_field(
     let t = &app.theme;
     // Opaque field fill even in Glass.
     let fill = app_palette(t.kind).bg_bottom.with_alpha(255);
-    p.rounded_rect(r, 9.0, fill);
+    p.rounded_rect(r, radius_token(9.0), fill);
     p.border(
         r,
-        9.0,
+        radius_token(9.0),
         if focused { 2.0 } else { 1.0 },
         if focused {
             accent_ink(app)
@@ -2518,14 +2547,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(130));
     p.shadow(
         r,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 10.0),
         28.0,
         Color::BLACK.with_alpha(160),
     );
     // Opaque dialog surface in every theme (Glass included).
-    p.rounded_rect(r, 16.0, app_palette(t.kind).content.with_alpha(255));
-    p.border(r, 16.0, 1.0, t.border.with_alpha(255));
+    p.rounded_rect(
+        r,
+        radius_token(16.0),
+        app_palette(t.kind).content.with_alpha(255),
+    );
+    p.border(r, radius_token(16.0), 1.0, t.border.with_alpha(255));
 
     match &app.dialog {
         Some(Dialog::Create) => {
@@ -2589,7 +2622,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let bx = dl.admin_box;
             p.rounded_rect(
                 bx,
-                6.0,
+                radius_token(6.0),
                 if app.create_admin {
                     accent_fill(app)
                 } else {
@@ -2598,7 +2631,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             p.border(
                 bx,
-                6.0,
+                radius_token(6.0),
                 if app.focus == Field::Admin { 2.5 } else { 1.0 },
                 if app.focus == Field::Admin || app.create_admin {
                     accent_ink(app)
@@ -2649,8 +2682,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             y += 4.0;
             let cmd = Rect::new(r.x() + 24.0, y, r.width() - 48.0, 36.0);
-            p.rounded_rect(cmd, 8.0, app_palette(t.kind).bg_bottom.with_alpha(255));
-            p.border(cmd, 8.0, 1.0, t.border.with_alpha(255));
+            p.rounded_rect(
+                cmd,
+                radius_token(8.0),
+                app_palette(t.kind).bg_bottom.with_alpha(255),
+            );
+            p.border(cmd, radius_token(8.0), 1.0, t.border.with_alpha(255));
             text.draw(
                 p,
                 &text.fit(&plan.command_preview, 12.0, cmd.width() - 24.0),
@@ -4576,5 +4613,24 @@ mod recovery_ui_tests {
         app.derived.computed_unix -= 61;
         assert!(app.maybe_refresh_derived());
         assert!(!app.maybe_refresh_derived());
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }
