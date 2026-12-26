@@ -5142,8 +5142,8 @@ mod tests {
         let mut full = DamageSet::new();
         full.add_rect(DamageRect::new(0, 0, 100, 100));
         assert_eq!(partial_present_region(&full, 100, 100), None);
-        // Identical frames diff to empty damage; a changed
-        // cell (cursor blink) diffs to a partial region.
+        // Identical frames diff to empty damage; a status
+        // notice change diffs to a partial region.
         let text = Text::load();
         let mono = MonoText::load();
         let mut app = test_app();
@@ -5152,7 +5152,7 @@ mod tests {
         draw(&mut app, &text, &mono, &mut a, 1280.0, 800.0, 1.0);
         draw(&mut app, &text, &mono, &mut b, 1280.0, 800.0, 1.0);
         assert!(b.compute_damage(&a).is_empty());
-        app.blink_on = !app.blink_on;
+        app.notice = Some("damage probe".into());
         draw(&mut app, &text, &mono, &mut b, 1280.0, 800.0, 1.0);
         let dmg = b.compute_damage(&a);
         assert!(!dmg.is_empty());
