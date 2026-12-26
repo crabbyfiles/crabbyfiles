@@ -499,7 +499,9 @@ impl PaintDesign {
 // via `Framebuffer::compute_damage` and
 // `suite::motion::frame_pacer`); the Paint-local union-rect
 // `Damage` and 16ms `pace_wait_ms` mirrors are gone. The
-// present decision lives in `main::partial_present_region`.
+// present decision is the shared
+// `render::framebuffer::partial_present_region` (3/4 policy
+// single-owned there; Paint's local copy is deleted).
 
 #[cfg(test)]
 mod tests {
