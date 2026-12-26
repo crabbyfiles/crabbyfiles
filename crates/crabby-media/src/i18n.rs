@@ -292,6 +292,20 @@ const KEYS: &[(&str, &str, &str, &str, &str)] = &[
         "Sprungschritt",
         "Paso de salto",
     ),
+    (
+        "set_accent",
+        "Accent (follows system)",
+        "Accent (système)",
+        "Akzent (System)",
+        "Acento (sistema)",
+    ),
+    (
+        "set_density",
+        "Density (follows system)",
+        "Densité (système)",
+        "Dichte (System)",
+        "Densidad (sistema)",
+    ),
     ("on", "On", "Activé", "Ein", "Activado"),
     ("off", "Off", "Désactivé", "Aus", "Desactivado"),
     (
@@ -365,6 +379,8 @@ mod tests {
             "set_autoplay",
             "set_sink",
             "set_seek_step",
+            "set_accent",
+            "set_density",
             "on",
             "off",
         ] {

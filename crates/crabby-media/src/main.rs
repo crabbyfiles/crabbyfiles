@@ -260,11 +260,18 @@ impl Text {
         if self.width(s, size) <= max {
             return s.into();
         }
+        // Incremental measure: O(n) char widths instead of
+        // re-measuring the growing prefix per character.
+        let ellipsis = self.width("…", size);
         let mut out = String::new();
+        let mut used = 0.0f32;
+        let mut buf = [0u8; 4];
         for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
+            let cw = self.width(ch.encode_utf8(&mut buf), size);
+            if used + cw + ellipsis > max {
                 break;
             }
+            used += cw;
             out.push(ch);
         }
         out.push('…');
@@ -351,6 +358,10 @@ struct App {
     playlist_selected: usize,
     settings_selected: usize,
     search_focus: bool,
+    /// Cached nav counts: the library is immutable after scan,
+    /// so albums()/artists() maps are not rebuilt per frame.
+    album_count: usize,
+    artist_count: usize,
     /// Local session state file (real folders only).
     state_path: Option<PathBuf>,
     /// The saved session existed but was unreadable at
@@ -448,6 +459,8 @@ impl App {
             playlist_selected: 0,
             settings_selected: 0,
             search_focus: false,
+            album_count: 0,
+            artist_count: 0,
             state_path: if demo { None } else { state_path },
             state_load_failed: false,
             preserved_bookmarks: Vec::new(),
@@ -461,6 +474,8 @@ impl App {
             cover_img: RefCell::new(None),
             lyrics_cache: RefCell::new(None),
         };
+        app.album_count = app.library.albums().len();
+        app.artist_count = app.library.artists().len();
         // Start on the first playlist (or first tracks) so the
         // now-playing bar and queue show real model state.
         let queue: Vec<u64> = if let Some(pl) = app.playlists.first() {
@@ -880,6 +895,19 @@ impl App {
             ("set_autoplay", on_off(s.autoplay_on_launch)),
             ("set_sink", s.output_sink.id().to_string()),
             ("set_seek_step", format!("{:.0}s", s.seek_step_secs)),
+            // Display-only, honest: accent/density follow the
+            // shared suite system settings (Shell/Explorer),
+            // they are not Media-local preferences.
+            ("set_accent", "Coral + teal (system)".to_string()),
+            ("set_density", {
+                let d = crabby_suite_ui::current_density();
+                format!(
+                    "{} - UI {}% - text {}% (system)",
+                    d.preset_name(),
+                    d.ui_scale_pct,
+                    d.text_scale_pct
+                )
+            }),
         ]
     }
 
@@ -940,6 +968,11 @@ impl App {
             9 => s.autoplay_on_launch = !s.autoplay_on_launch,
             10 => s.output_sink = s.output_sink.cycle(),
             11 => s.seek_step_secs += dir as f32 * 5.0,
+            // Accent/density rows are display-only (system).
+            12 | 13 => {
+                self.status = "Accent and density follow system settings".into();
+                return;
+            }
             _ => return,
         }
         let label = self
@@ -1246,9 +1279,6 @@ fn parse_render_size(v: &str) -> Option<(u32, u32)> {
 fn title_h() -> f32 {
     52.0 * layout_s()
 }
-fn side_w() -> f32 {
-    216.0 * layout_s()
-}
 /// Sidebar width adapts to window width: compact on laptop
 /// widths, roomier on desktop, canonical 216 at 1280.
 fn side_w_for(w: f32) -> f32 {
@@ -1273,7 +1303,9 @@ fn right_w_for(w: f32) -> f32 {
 }
 /// Inset between window edge / panes and floating surfaces.
 fn float_margin() -> f32 {
-    crabby_suite_ui::density_metrics().space_md.max(10.0 * layout_s())
+    crabby_suite_ui::density_metrics()
+        .space_md
+        .max(10.0 * layout_s())
 }
 fn now_h() -> f32 {
     118.0 * layout_s()
@@ -1302,7 +1334,12 @@ fn chip_h() -> f32 {
 
 fn right_panel(w: f32) -> Option<Rect> {
     if w >= 1080.0 {
-        Some(Rect::new(w - right_w_for(w), title_h(), right_w_for(w), 0.0))
+        Some(Rect::new(
+            w - right_w_for(w),
+            title_h(),
+            right_w_for(w),
+            0.0,
+        ))
     } else {
         None
     }
@@ -1353,16 +1390,13 @@ fn hero_rect(main: Rect) -> Rect {
     )
 }
 /// Column-header baseline: below chips (+ hero) at any scale.
-fn head_y(main: Rect) -> f32 {
-    head_y_for(main, 0.0)
-}
 fn head_y_for(main: Rect, hero: f32) -> f32 {
-    main.y() + 78.0 * layout_s() + chip_h() + 18.0 * layout_s() + hero
+    main.y()
+        + 78.0 * layout_s()
+        + chip_h()
+        + 18.0 * layout_s()
+        + hero
         + if hero > 0.0 { 14.0 * layout_s() } else { 0.0 }
-}
-fn rows_top(h: f32) -> f32 {
-    let _ = h;
-    title_h() + float_margin() * 0.8 + 78.0 * layout_s() + chip_h() + 30.0 * layout_s()
 }
 fn rows_top_for(main: Rect, hero: f32) -> f32 {
     head_y_for(main, hero) + 12.0 * layout_s()
@@ -1406,7 +1440,12 @@ fn action_chip_rect(main: Rect, i: usize) -> Rect {
 /// chips (drawn behind them; chips keep their hit rects).
 fn command_toolbar_rect(main: Rect, count: usize) -> Rect {
     if count == 0 {
-        return Rect::new(main.x() + 18.0 * layout_s(), main.y() + 72.0 * layout_s(), 0.0, 0.0);
+        return Rect::new(
+            main.x() + 18.0 * layout_s(),
+            main.y() + 72.0 * layout_s(),
+            0.0,
+            0.0,
+        );
     }
     let first = action_chip_rect(main, 0);
     let last = action_chip_rect(main, count - 1);
@@ -1417,9 +1456,6 @@ fn command_toolbar_rect(main: Rect, count: usize) -> Rect {
         last.right() - first.x() + pad * 2.0,
         chip_h() + pad * 2.0,
     )
-}
-fn nav_rect(i: usize) -> Rect {
-    nav_rect_for(1280.0, i)
 }
 fn nav_rect_for(w: f32, i: usize) -> Rect {
     Rect::new(
@@ -1521,6 +1557,133 @@ fn cc_hit_rect(w: f32, h: f32) -> Rect {
         player_bar_rect(w, h).y() + 8.0 * v,
         150.0 * v,
         28.0 * v,
+    )
+}
+
+// ---------- album/artist cards ----------
+/// One album or artist card group over the visible tracks.
+struct MediaCardGroup {
+    title: String,
+    subtitle: String,
+    ids: Vec<u64>,
+    secs: f64,
+    unknown: usize,
+}
+
+/// Group visible tracks into album (title=album,
+/// subtitle=artist) or artist (title=artist,
+/// subtitle="N albums") cards, preserving visible order so
+/// search/sort behaviour is unchanged.
+fn group_media_cards(view: View, visible: &[Track]) -> Vec<MediaCardGroup> {
+    let mut groups: Vec<MediaCardGroup> = Vec::new();
+    let mut album_names: Vec<Vec<String>> = Vec::new();
+    for track in visible {
+        let (title, subtitle) = if view == View::Artists {
+            (track.display_artist(), "")
+        } else {
+            (track.display_album(), track.display_artist())
+        };
+        let pos = groups
+            .iter()
+            .position(|g| g.title == title && (view == View::Artists || g.subtitle == subtitle));
+        let idx = match pos {
+            Some(i) => i,
+            None => {
+                groups.push(MediaCardGroup {
+                    title: title.to_string(),
+                    subtitle: subtitle.to_string(),
+                    ids: Vec::new(),
+                    secs: 0.0,
+                    unknown: 0,
+                });
+                album_names.push(Vec::new());
+                groups.len() - 1
+            }
+        };
+        groups[idx].ids.push(track.id);
+        match track.duration_secs {
+            Some(d) => groups[idx].secs += d,
+            None => groups[idx].unknown += 1,
+        }
+        let album = track.display_album();
+        if !album_names[idx].iter().any(|a| a == album) {
+            album_names[idx].push(album.to_string());
+        }
+    }
+    if view == View::Artists {
+        for (group, names) in groups.iter_mut().zip(&album_names) {
+            group.subtitle = format!(
+                "{} album{}",
+                names.len(),
+                if names.len() == 1 { "" } else { "s" }
+            );
+        }
+    }
+    groups
+}
+
+/// Responsive card-grid geometry: (cols, card_w, card_h, gap,
+/// max_visible). Columns grow with width (laptop 4, desktop
+/// up to 8); card height is cover tile + meta block, capped
+/// to the available height so a row never clips the player.
+fn card_grid_layout(main: Rect, panel_h: f32) -> (f32, usize, f32, f32, f32, usize) {
+    let v = layout_s();
+    let top = rows_top_for(main, 0.0);
+    let gap = crabby_suite_ui::density_metrics().card_gap.max(12.0 * v);
+    let avail_w = (main.width() - 48.0 * v).max(120.0);
+    let cols = (((avail_w + gap) / (164.0 * v + gap)).floor() as usize).clamp(1, 8);
+    let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+    let avail_h = (main.bottom() - panel_h - 12.0 * v - top).max(120.0);
+    let card_h = (card_w - 24.0 * v + 68.0 * v).min(avail_h);
+    let rows = (((avail_h + gap) / (card_h + gap)).floor() as usize).max(1);
+    (top, cols, card_w, card_h, gap, rows * cols)
+}
+
+fn card_rect(main: Rect, top: f32, i: usize, cols: usize, cw: f32, ch: f32, gap: f32) -> Rect {
+    Rect::new(
+        main.x() + 24.0 * layout_s() + (i % cols) as f32 * (cw + gap),
+        top + (i / cols) as f32 * (ch + gap),
+        cw,
+        ch,
+    )
+}
+
+/// Featured-album hero card rect (Library strip).
+fn hero_card_rect(main: Rect, i: usize, count: usize) -> Rect {
+    let v = layout_s();
+    let hero = hero_rect(main);
+    let gap = 12.0 * v;
+    let count = count.max(1);
+    let cw = (hero.width() - gap * (count as f32 - 1.0)) / count as f32;
+    Rect::new(
+        hero.x() + i as f32 * (cw + gap),
+        hero.y() + 22.0 * v,
+        cw,
+        hero.height() - 22.0 * v,
+    )
+}
+
+/// Deterministic cover gradient for a card title (stable
+/// across frames; no per-frame allocation or decode).
+fn cover_gradient(title: &str) -> (Color, Color) {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in title.bytes() {
+        hash = (hash ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    let bases = [
+        TEAL_DEEP,
+        NAVY,
+        CRAB.lerp(NAVY, 0.35),
+        Color::rgb(0x4a, 0x35, 0x7d),
+        Color::rgb(0x9a, 0x62, 0x14),
+        Color::rgb(0x1c, 0x63, 0x4a),
+        Color::rgb(0x7d, 0x2e, 0x4f),
+        Color::rgb(0x1d, 0x4e, 0x6e),
+    ];
+    let base = bases[(hash % bases.len() as u32) as usize];
+    (
+        base.lerp(Color::WHITE, 0.20),
+        base.lerp(Color::BLACK, 0.28).lerp(TEAL_DEEP, 0.18),
     )
 }
 
@@ -1767,12 +1930,24 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // deep teal-navy gradient + teal/coral glow (glass).
     if glass {
         p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, mp.bg_top, mp.bg_bottom);
-        p.circle(Point::new(w * 0.84, h * 0.14), 190.0, mp.teal.with_alpha(38));
+        p.circle(
+            Point::new(w * 0.84, h * 0.14),
+            190.0,
+            mp.teal.with_alpha(38),
+        );
         p.circle(Point::new(w * 0.10, h * 0.90), 140.0, CRAB.with_alpha(26));
-        p.circle(Point::new(w * 0.52, h * 0.98), 170.0, mp.teal.with_alpha(22));
+        p.circle(
+            Point::new(w * 0.52, h * 0.98),
+            170.0,
+            mp.teal.with_alpha(22),
+        );
     } else if dark {
         p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, mp.bg_top, mp.bg_bottom);
-        p.circle(Point::new(w * 0.88, h * 0.10), 150.0, mp.teal.with_alpha(16));
+        p.circle(
+            Point::new(w * 0.88, h * 0.10),
+            150.0,
+            mp.teal.with_alpha(16),
+        );
     } else {
         p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, mp.bg_top, mp.bg_bottom);
     }
@@ -1808,7 +1983,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         } else if dark {
             p.rounded_rect(right, rad, mp.sidebar);
         } else {
-            p.rounded_rect(right, rad, Color::rgb(0xf1, 0xe9, 0xda).lerp(TEAL_DEEP, 0.05));
+            p.rounded_rect(
+                right,
+                rad,
+                Color::rgb(0xf1, 0xe9, 0xda).lerp(TEAL_DEEP, 0.05),
+            );
         }
         p.border(right, rad, 1.0, line_c);
         draw_right(app, text, &mut p, right, ink, muted, line_c, dark);
@@ -1911,7 +2090,11 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         seg_last.right() - seg_first.x() + 8.0 * v,
         seg_first.height() + 8.0 * v,
     );
-    p.rounded_rect(seg_track, seg_track.height() / 2.0, Color::WHITE.with_alpha(16));
+    p.rounded_rect(
+        seg_track,
+        seg_track.height() / 2.0,
+        Color::WHITE.with_alpha(16),
+    );
     p.border(
         seg_track,
         seg_track.height() / 2.0,
@@ -1988,12 +2171,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, glass: 
         (
             View::Albums,
             View::Albums.title_in(app.locale),
-            lib.albums().len(),
+            app.album_count,
         ),
         (
             View::Artists,
             View::Artists.title_in(app.locale),
-            lib.artists().len(),
+            app.artist_count,
         ),
         (
             View::Playlists,
@@ -2126,6 +2309,180 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, glass: 
     }
 }
 
+/// Draw one album/artist card (grid or compact hero form).
+#[allow(clippy::too_many_arguments)]
+fn draw_media_card(
+    p: &mut Painter,
+    text: &Text,
+    rect: Rect,
+    group: &MediaCardGroup,
+    mp: &MediaPalette,
+    ink: Color,
+    muted: Color,
+    selected: bool,
+    playing: bool,
+    compact: bool,
+) {
+    let v = layout_s();
+    let rad = card_radius();
+    p.rounded_rect(
+        Rect::new(rect.x(), rect.y() + 3.0, rect.width(), rect.height()),
+        rad,
+        mp.shadow,
+    );
+    p.rounded_rect(rect, rad, mp.card);
+    if selected || playing {
+        p.border(rect, rad, 2.0, if playing { mp.teal } else { mp.accent });
+    } else {
+        p.border(rect, rad, 1.0, mp.line);
+    }
+    let (top_c, bottom_c) = cover_gradient(&group.title);
+    let meta = format!(
+        "{} track{} - {}{}",
+        group.ids.len(),
+        if group.ids.len() == 1 { "" } else { "s" },
+        format_duration(Some(group.secs)),
+        if group.unknown > 0 { "+" } else { "" }
+    );
+    if compact {
+        let cover = Rect::new(
+            rect.x() + 10.0 * v,
+            rect.y() + 10.0 * v,
+            rect.height() - 20.0 * v,
+            rect.height() - 20.0 * v,
+        );
+        p.rounded_rect_gradient(cover, rad - 2.0, top_c, bottom_c);
+        icon_disc(
+            p,
+            cover.center().x,
+            cover.center().y,
+            13.0 * v,
+            Color::WHITE,
+        );
+        let tx = cover.right() + 12.0 * v;
+        let tw = (rect.right() - tx - 10.0 * v).max(30.0);
+        text.draw_fit(p, &group.title, tx, rect.y() + 28.0 * v, 13.5, tw, ink);
+        text.draw_fit(p, &group.subtitle, tx, rect.y() + 47.0 * v, 12.0, tw, muted);
+        text.draw_fit(p, &meta, tx, rect.y() + 65.0 * v, 11.5, tw, mp.teal);
+        return;
+    }
+    let pad = 12.0 * v;
+    let cover = Rect::new(
+        rect.x() + pad,
+        rect.y() + pad,
+        rect.width() - pad * 2.0,
+        (rect.height() - 68.0 * v - pad).max(40.0),
+    );
+    p.rounded_rect_gradient(cover, rad - 2.0, top_c, bottom_c);
+    // Disc rings + note glyph + initial: generated art, never
+    // presented as a real cover.
+    let cc = cover.center();
+    let ring = (cover.width().min(cover.height()) * 0.34).max(16.0);
+    p.circle_border(cc, ring, 2.0, Color::WHITE.with_alpha(150));
+    p.circle_border(cc, ring * 0.62, 1.5, Color::WHITE.with_alpha(90));
+    p.circle(cc, ring * 0.16, Color::WHITE.with_alpha(220));
+    icon_note(
+        p,
+        cover.x() + 20.0 * v,
+        cover.bottom() - 18.0 * v,
+        11.0 * v,
+        Color::WHITE.with_alpha(230),
+    );
+    if let Some(initial) = group.title.chars().next() {
+        let label = initial.to_uppercase().to_string();
+        text.draw_right(
+            p,
+            &label,
+            cover.right() - 12.0 * v,
+            cover.y() + 30.0 * v,
+            24.0,
+            Color::WHITE.with_alpha(235),
+        );
+    }
+    if playing {
+        pill(
+            p,
+            text,
+            "Playing",
+            cover.x() + 8.0 * v,
+            cover.y() + 8.0 * v,
+            mp.accent,
+            mp.on_accent,
+        );
+    }
+    let tx = rect.x() + pad;
+    let tw = rect.width() - pad * 2.0;
+    text.draw_fit(
+        p,
+        &group.title,
+        tx,
+        cover.bottom() + 22.0 * v,
+        14.0,
+        tw,
+        ink,
+    );
+    text.draw_fit(
+        p,
+        &group.subtitle,
+        tx,
+        cover.bottom() + 40.0 * v,
+        12.5,
+        tw,
+        muted,
+    );
+    text.draw_fit(p, &meta, tx, cover.bottom() + 57.0 * v, 11.5, tw, mp.teal);
+}
+
+/// Centered empty-state card (no matches / empty views).
+fn draw_empty_state(
+    p: &mut Painter,
+    text: &Text,
+    main: Rect,
+    top: f32,
+    title: &str,
+    hint: &str,
+    mp: &MediaPalette,
+    ink: Color,
+    muted: Color,
+) {
+    let v = layout_s();
+    let card_w = (main.width() - 96.0 * v).clamp(260.0, 520.0);
+    let card = Rect::new(
+        main.center().x - card_w / 2.0,
+        top + 28.0 * v,
+        card_w,
+        132.0 * v,
+    );
+    let rad = card_radius();
+    p.rounded_rect(card, rad, mp.card);
+    p.border(card, rad, 1.0, mp.line);
+    p.circle(
+        Point::new(card.center().x, card.y() + 38.0 * v),
+        20.0 * v,
+        mp.teal_soft,
+    );
+    icon_note(p, card.center().x, card.y() + 38.0 * v, 12.0 * v, mp.teal);
+    let tw = text.width(title, 15.0);
+    text.draw(
+        p,
+        title,
+        card.center().x - tw / 2.0,
+        card.y() + 82.0 * v,
+        15.0,
+        ink,
+    );
+    let hw = text.width(hint, 12.5).min(card.width() - 32.0 * v);
+    text.draw_fit(
+        p,
+        hint,
+        card.center().x - hw / 2.0,
+        card.y() + 106.0 * v,
+        12.5,
+        card.width() - 32.0 * v,
+        muted,
+    );
+}
+
 fn draw_main(
     app: &App,
     text: &Text,
@@ -2196,16 +2553,31 @@ fn draw_main(
         muted,
     );
 
-    // Action chips (Play / Play next / playlist actions).
-    for (i, label) in action_labels(app.locale, app.view).iter().enumerate() {
+    let mp = media_palette(app.theme.kind);
+    // Command toolbar: one pill group enclosing the chips.
+    let labels = action_labels(app.locale, app.view);
+    let shown = labels
+        .iter()
+        .take_while(|_| true)
+        .enumerate()
+        .filter(|(i, _)| action_chip_rect(main, *i).right() <= main.right() - 16.0)
+        .count();
+    let toolbar = command_toolbar_rect(main, shown.max(1));
+    p.rounded_rect(toolbar, toolbar.height() / 2.0, mp.teal_soft);
+    p.border(toolbar, toolbar.height() / 2.0, 1.0, line_c);
+    for (i, label) in labels.iter().enumerate() {
         let r = action_chip_rect(main, i);
         if r.right() > main.right() - 16.0 {
             break;
         }
         let primary = i == 0;
-        p.rounded_rect(r, 8.0, if primary { CRAB } else { NAVY.with_alpha(28) });
+        p.rounded_rect(
+            r,
+            r.height() / 2.0,
+            if primary { mp.accent } else { mp.card },
+        );
         if !primary {
-            p.border(r, 8.0, 1.0, line_c);
+            p.border(r, r.height() / 2.0, 1.0, line_c);
         }
         let tw = text.width(label, 12.5);
         text.draw(
@@ -2214,12 +2586,129 @@ fn draw_main(
             r.center().x - tw / 2.0,
             r.center().y + 4.5 * v,
             12.5,
-            if primary { Color::WHITE } else { ink },
+            if primary { mp.on_accent } else { ink },
         );
     }
 
+    // Library featured-albums hero strip.
+    let hero = hero_h(app.view, app.query.is_empty(), main);
+    if hero > 0.0 {
+        let groups = group_media_cards(View::Albums, &visible);
+        let count = groups.len().min(4);
+        if count > 0 {
+            let hr = hero_rect(main);
+            text.draw(
+                p,
+                "FEATURED ALBUMS",
+                hr.x(),
+                hr.y() + 13.0 * v,
+                11.0,
+                mp.teal,
+            );
+            let current_id = app.player.current_id();
+            for (i, group) in groups.iter().take(count).enumerate() {
+                let selected = app
+                    .selected
+                    .map(|id| group.ids.contains(&id))
+                    .unwrap_or(false);
+                let playing = current_id
+                    .map(|id| group.ids.contains(&id))
+                    .unwrap_or(false);
+                draw_media_card(
+                    p,
+                    text,
+                    hero_card_rect(main, i, count),
+                    group,
+                    &mp,
+                    ink,
+                    muted,
+                    selected,
+                    playing,
+                    true,
+                );
+            }
+        }
+    }
+    // Albums / Artists: responsive card grid instead of rows.
+    if matches!(app.view, View::Albums | View::Artists) {
+        let video = app.current_video_frame();
+        let video_gap = if video.is_none() {
+            app.current_video_gap()
+        } else {
+            None
+        };
+        let panel_h = if video.is_some() || video_gap.is_some() {
+            (main.height() * 0.58).min(400.0)
+        } else {
+            0.0
+        };
+        let groups = group_media_cards(app.view, &visible);
+        let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, panel_h);
+        if groups.is_empty() {
+            draw_empty_state(
+                p,
+                text,
+                main,
+                top,
+                app.locale.tr("nothing_here"),
+                if app.query.is_empty() {
+                    app.locale.tr("empty_add_folder")
+                } else {
+                    app.locale.tr("empty_no_matches")
+                },
+                &mp,
+                ink,
+                muted,
+            );
+        } else {
+            let start = app.scroll.min(groups.len().saturating_sub(1));
+            let current_id = app.player.current_id();
+            for (i, group) in groups.iter().skip(start).take(max_visible).enumerate() {
+                let selected = app
+                    .selected
+                    .map(|id| group.ids.contains(&id))
+                    .unwrap_or(false);
+                let playing = current_id
+                    .map(|id| group.ids.contains(&id))
+                    .unwrap_or(false);
+                draw_media_card(
+                    p,
+                    text,
+                    card_rect(main, top, i, cols, cw, ch, gap),
+                    group,
+                    &mp,
+                    ink,
+                    muted,
+                    selected,
+                    playing,
+                    false,
+                );
+            }
+            if groups.len() > max_visible {
+                let label = format!(
+                    "{}-{} of {}",
+                    start + 1,
+                    (start + max_visible).min(groups.len()),
+                    groups.len()
+                );
+                text.draw_right(
+                    p,
+                    &label,
+                    main.right() - 24.0 * v,
+                    main.y() + 66.0 * v,
+                    12.0,
+                    muted,
+                );
+            }
+        }
+        if panel_h > 0.0 {
+            draw_video_panel(app, text, p, main, panel_h, video, video_gap);
+        }
+        return;
+    }
+
     // Column header (below the chips at any scale)
-    let head_y = head_y(main);
+    let head_y = head_y_for(main, hero);
     let col_title = x + 34.0 * v;
     let col_artist = main.x() + main.width() * 0.46;
     let col_album = main.x() + main.width() * 0.68;
@@ -2254,7 +2743,7 @@ fn draw_main(
         0.0
     };
     let current = app.player.current_id();
-    let top = rows_top(0.0);
+    let top = rows_top_for(main, hero);
     let max_rows = (((main.bottom() - panel_h - top) / row_h()).floor() as usize).max(1);
     let scroll = app.scroll.min(visible.len().saturating_sub(1));
     for (i, track) in visible.iter().skip(scroll).take(max_rows).enumerate() {
@@ -2371,16 +2860,12 @@ fn draw_main(
         text.draw_right(p, &track.duration_label(), col_time, base, 13.5, muted);
     }
     if visible.is_empty() {
-        text.draw(
+        draw_empty_state(
             p,
+            text,
+            main,
+            top,
             app.locale.tr("nothing_here"),
-            x,
-            top + 32.0 * v,
-            14.0,
-            muted,
-        );
-        text.draw(
-            p,
             if app.view == View::Playlists {
                 app.locale.tr("empty_playlists_hint")
             } else if app.query.is_empty() {
@@ -2388,9 +2873,8 @@ fn draw_main(
             } else {
                 app.locale.tr("empty_no_matches")
             },
-            x,
-            top + 56.0 * v,
-            13.0,
+            &mp,
+            ink,
             muted,
         );
     }
@@ -2446,7 +2930,13 @@ fn draw_video_panel(
         main.width() - 48.0 * v,
         panel_h,
     );
-    p.rounded_rect(panel, 12.0, Color::rgb(0x05, 0x08, 0x0d));
+    p.rounded_rect(panel, card_radius(), Color::rgb(0x05, 0x0d, 0x12));
+    p.border(
+        panel,
+        card_radius(),
+        1.0,
+        media_palette(app.theme.kind).teal.with_alpha(90),
+    );
     match video {
         Some((img, label)) => {
             // Letterbox: fit inside the panel, keep aspect.
@@ -2672,16 +3162,34 @@ fn draw_settings(
         let selected = i == app.settings_selected;
         suite::list_row(p, r, &suite::palette(app.theme.kind), selected, false);
         if selected {
-            p.border(r, 8.0, 2.0, CRAB);
+            p.border(
+                r,
+                control_radius(),
+                2.0,
+                media_palette(app.theme.kind).accent,
+            );
         }
-        text.draw(p, app.locale.tr(key), x, r.center().y + 5.0 * v, 13.5, ink);
+        text.draw_fit(
+            p,
+            app.locale.tr(key),
+            x,
+            r.center().y + 5.0 * v,
+            13.5,
+            main.width() * 0.42,
+            ink,
+        );
+        let fitted = text.fit(value, 13.5, main.width() * 0.52);
         text.draw_right(
             p,
-            value,
+            &fitted,
             r.right() - 16.0 * v,
             r.center().y + 5.0 * v,
             13.5,
-            if dark { Color::WHITE } else { NAVY },
+            if dark {
+                Color::WHITE
+            } else {
+                media_palette(app.theme.kind).teal
+            },
         );
         p.line(
             Point::new(x, r.bottom()),
@@ -2721,7 +3229,7 @@ fn draw_smart(
         let selected = i == app.smart_selected;
         p.rounded_rect(
             r,
-            12.0,
+            card_radius(),
             if selected {
                 CRAB.with_alpha(if dark { 46 } else { 30 })
             } else if dark {
@@ -2732,7 +3240,7 @@ fn draw_smart(
         );
         p.border(
             r,
-            12.0,
+            card_radius(),
             if selected { 2.0 } else { 1.0 },
             if selected { CRAB } else { line_c },
         );
@@ -2877,7 +3385,7 @@ fn draw_smart(
         main.width() - 48.0 * v,
         spec_h - 12.0 * v,
     );
-    p.rounded_rect(strip, 12.0, Color::rgb(0x0d, 0x1f, 0x36));
+    p.rounded_rect(strip, card_radius(), Color::rgb(0x0a, 0x24, 0x31));
     let title = format!("Spectrogram · {}", app.spec_label);
     let info = app.spec_loud.as_ref().map(|loud| {
         format!(
@@ -3201,7 +3709,16 @@ fn draw_nowbar(
             Color::rgb(0xe9, 0xdf, 0xc9).lerp(TEAL_DEEP, 0.10),
         );
     }
-    p.border(bar, rad, 1.0, if glass || dark { mp.teal.with_alpha(110) } else { line_c });
+    p.border(
+        bar,
+        rad,
+        1.0,
+        if glass || dark {
+            mp.teal.with_alpha(110)
+        } else {
+            line_c
+        },
+    );
     // Teal sheen along the top edge of the floating bar.
     p.rounded_rect(
         Rect::new(bar.x() + rad, bar.y() + 1.0, bar.width() - rad * 2.0, 2.0),
@@ -3263,15 +3780,7 @@ fn draw_nowbar(
     let meta_x = art.right() + 16.0 * v;
     // Title/artist fit between the art tile and the transport.
     let meta_w = (transport_cx(w) - 160.0 * v - meta_x).max(80.0);
-    text.draw_fit(
-        p,
-        &title,
-        meta_x,
-        bar.y() + 40.0 * v,
-        16.0,
-        meta_w,
-        bar_ink,
-    );
+    text.draw_fit(p, &title, meta_x, bar.y() + 40.0 * v, 16.0, meta_w, bar_ink);
     text.draw_fit(
         p,
         &artist,
@@ -3451,13 +3960,7 @@ fn draw_nowbar(
         300.0 * v - pill_w(text, "CC") - 30.0 * v,
         bar_muted,
     );
-    icon_volume(
-        p,
-        rx + 14.0 * v,
-        bar.y() + 54.0 * v,
-        13.0 * v,
-        bar_muted,
-    );
+    icon_volume(p, rx + 14.0 * v, bar.y() + 54.0 * v, 13.0 * v, bar_muted);
     let vol = Rect::new(rx + 40.0 * v, bar.y() + 51.0 * v, 120.0 * v, 5.0 * v);
     p.rounded_rect(vol, 2.5, bar_muted.with_alpha(90));
     let level = if app.player.muted {
@@ -3680,10 +4183,64 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
+    // Album/artist cards + Library hero: click selects the
+    // group's first track, second click plays it (same
+    // semantics as rows). Geometry helpers shared with draw.
+    if matches!(app.view, View::Albums | View::Artists)
+        || (app.view == View::Library && app.query.is_empty())
+    {
+        let main = main_rect(w, h);
+        let visible = app.visible();
+        let select_group = |app: &mut App, ids: &[u64]| {
+            if let Some(&id) = ids.first() {
+                let double = matches!(
+                    app.last_click,
+                    Some((last_id, at)) if last_id == id && at.elapsed() < Duration::from_millis(450)
+                );
+                app.selected = Some(id);
+                app.last_click = Some((id, Instant::now()));
+                if double {
+                    app.play_track(id);
+                }
+            }
+        };
+        if app.view == View::Library {
+            if hero_h(app.view, true, main) > 0.0 {
+                let groups = group_media_cards(View::Albums, &visible);
+                let count = groups.len().min(4);
+                for (i, group) in groups.iter().take(count).enumerate() {
+                    if hero_card_rect(main, i, count).contains(pt) {
+                        let ids = group.ids.clone();
+                        select_group(app, &ids);
+                        return;
+                    }
+                }
+            }
+        } else {
+            let panel_h = match app.player.current(&app.library) {
+                Some(t) if !app.demo && t.kind == MediaKind::Video => {
+                    (main.height() * 0.58).min(400.0)
+                }
+                _ => 0.0,
+            };
+            let groups = group_media_cards(app.view, &visible);
+            let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, panel_h);
+            let start = app.scroll.min(groups.len().saturating_sub(1));
+            for (i, group) in groups.iter().skip(start).take(max_visible).enumerate() {
+                if card_rect(main, top, i, cols, cw, ch, gap).contains(pt) {
+                    let ids = group.ids.clone();
+                    select_group(app, &ids);
+                    return;
+                }
+            }
+            return;
+        }
+    }
     // Rows: click selects, second click on same row plays.
     let main = main_rect(w, h);
-    if main.contains(pt) && y >= rows_top(h) {
-        let idx = app.scroll + ((y - rows_top(h)) / row_h()) as usize;
+    let rows_y = rows_top_for(main, hero_h(app.view, app.query.is_empty(), main));
+    if main.contains(pt) && y >= rows_y {
+        let idx = app.scroll + ((y - rows_y) / row_h()) as usize;
         let visible = app.visible();
         if let Some(track) = visible.get(idx) {
             let id = track.id;
@@ -4651,9 +5208,29 @@ fn main() {
         // Display-scale QA (issue #11): logical window stays
         // 1280x800; framebuffer + painter scale grow with
         // CRABBY_UI_SCALE (125% -> 1600x1000, 150% -> 1920x1200).
-        let (w, h, scale) = render_dimensions(crabby_suite_ui::current_density().ui_scale_pct);
+        let logical = match std::env::var("CRABBY_MEDIA_RENDER_SIZE") {
+            Ok(v) => match parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-media: CRABBY_MEDIA_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1280, 800),
+        };
+        let (w, h, scale) =
+            render_dimensions_for(logical, crabby_suite_ui::current_density().ui_scale_pct);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, 1280.0, 800.0, scale);
+        draw(
+            &app,
+            &text,
+            &mut fb,
+            logical.0 as f32,
+            logical.1 as f32,
+            scale,
+        );
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
@@ -4686,6 +5263,8 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     let mut last_tick = Instant::now();
+    let mut fb = Framebuffer::new(w.max(1), h.max(1));
+    let mut needs_draw = true;
     loop {
         let event = window.next_event(Duration::from_millis(250));
         let dt = last_tick.elapsed().as_secs_f64();
@@ -4696,8 +5275,12 @@ fn main() {
         {
             app.selected = app.player.current_id();
             app.mark_state_dirty();
+            needs_draw = true;
         }
         app.state_tick();
+        if event.is_some() {
+            needs_draw = true;
+        }
         match event {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -4735,9 +5318,19 @@ fn main() {
             }) => handle_key(&mut app, key, modifiers.primary()),
             _ => {}
         }
+        // Damage avoidance: a paused/stopped player with no
+        // event changes nothing on screen, so skip the full
+        // redraw + present (the 250ms timeout still ticks
+        // state/session bookkeeping above).
+        if !needs_draw && app.player.state != PlaybackState::Playing {
+            continue;
+        }
+        needs_draw = false;
         let scale = window.scale_factor();
         let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+        if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
+            fb.resize(pw.max(1), ph.max(1));
+        }
         draw(&app, &text, &mut fb, w as f32, h as f32, scale);
         window.present(fb.pixels(), pw, ph);
     }
@@ -4801,7 +5394,7 @@ mod tests {
         assert_eq!(app.view, View::Settings);
         assert_eq!(app.player.settings.playback_speed, 1.25);
         assert_eq!(app.player.settings.crossfade_secs, 2.0);
-        assert_eq!(app.settings_rows().len(), 12);
+        assert_eq!(app.settings_rows().len(), 14);
         assert!(app.visible().is_empty());
 
         // Recently played: playing tracks populates the view.
@@ -4881,5 +5474,175 @@ mod tests {
         // drops its oldest entries.
         assert!(!status.contains("oldest"), "{status}");
         assert!(!status.contains("rotat"), "{status}");
+    }
+
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        for bad in [
+            "",
+            "1280",
+            "1280x",
+            "x800",
+            "1280X800",
+            " 1280x800",
+            "1280x800 ",
+            "01280x800",
+            "-1280x800",
+            "+1280x800",
+            "1280x800x1",
+            "639x800",
+            "1280x479",
+            "5121x800",
+            "1280x2881",
+            "12.5x800",
+            "abcxdef",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+        assert_eq!(render_dimensions_for((2560, 1440), 100), (2560, 1440, 1.0));
+        assert_eq!(render_dimensions_for((1366, 768), 125), (1708, 960, 1.25));
+    }
+
+    #[test]
+    fn card_grid_adapts_to_width() {
+        // (window, expected cols at 100% density)
+        for (w, h, want) in [
+            (2560.0, 1440.0, 8usize),
+            (1366.0, 768.0, 4),
+            (1280.0, 800.0, 4),
+        ] {
+            let main = main_rect(w, h);
+            let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, 0.0);
+            assert_eq!(cols, want, "cols at {w}x{h}");
+            assert!(cw > 120.0 && ch > 120.0, "card {cw}x{ch} at {w}");
+            assert!(max_visible >= cols, "at least one row at {w}");
+            // Last card in first row stays inside the main card.
+            let last = card_rect(main, top, cols - 1, cols, cw, ch, gap);
+            assert!(
+                last.right() <= main.right() - 20.0,
+                "overflow at {w}: {last:?}"
+            );
+            let first = card_rect(main, top, 0, cols, cw, ch, gap);
+            assert!(first.x() > main.x() && first.y() > main.y());
+            assert!(first.bottom() <= main.bottom(), "row clips player at {w}");
+        }
+        // Narrow window: right panel drops, grid still fits.
+        let main = main_rect(900.0, 700.0);
+        assert!(right_rect(900.0, 700.0).is_none());
+        let (_, cols, cw, _, gap, _) = card_grid_layout(main, 0.0);
+        assert!(
+            cols >= 2 && cw > 100.0,
+            "narrow cols {cols} cw {cw} gap {gap}"
+        );
+    }
+
+    #[test]
+    fn floating_bar_and_command_pill_geometry() {
+        for (w, h) in [(2560.0, 1440.0), (1366.0, 768.0), (1280.0, 800.0)] {
+            let bar = player_bar_rect(w, h);
+            assert!(bar.x() > 0.0 && bar.right() < w, "bar inset x at {w}");
+            assert!(
+                bar.bottom() < h && bar.y() > h - now_h(),
+                "bar inset y at {w}"
+            );
+            assert!(play_rect(w, h).y() >= bar.y() && play_rect(w, h).bottom() <= bar.bottom());
+            let prog = progress_rect(w, h);
+            assert!(
+                prog.x() > bar.x() && prog.right() < cluster_x(w),
+                "progress vs cluster at {w}"
+            );
+            assert!(volume_hit_rect(w, h).right() <= bar.right());
+            assert!(cc_hit_rect(w, h).y() >= bar.y());
+            let sr = search_rect(w);
+            assert!(
+                sr.right() < theme_seg_rect(w, 0).x(),
+                "search vs seg at {w}"
+            );
+            let main = main_rect(w, h);
+            let toolbar = command_toolbar_rect(main, 4);
+            let chip = action_chip_rect(main, 0);
+            assert!(toolbar.x() < chip.x() && toolbar.right() > action_chip_rect(main, 3).right());
+            assert!(
+                toolbar.height() > chip.height(),
+                "pill group encloses chips"
+            );
+        }
+    }
+
+    #[test]
+    fn accent_tokens_meet_contrast_on_surfaces() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mp = media_palette(kind);
+            // Opaque reading surface behind text.
+            let content = if mp.content.a == 255 {
+                mp.content
+            } else {
+                mp.content.blend_over(mp.bg_bottom)
+            };
+            assert!(contrast_ratio(mp.ink, content) >= 7.0, "ink {kind:?}");
+            assert!(
+                contrast_ratio(mp.muted, content) >= 4.5,
+                "muted {kind:?} {}",
+                contrast_ratio(mp.muted, content)
+            );
+            assert!(
+                contrast_ratio(mp.teal, content) >= 3.0,
+                "teal {kind:?} {}",
+                contrast_ratio(mp.teal, content)
+            );
+            assert!(
+                contrast_ratio(mp.on_accent, mp.accent) >= 4.5,
+                "on_accent {kind:?}"
+            );
+            assert!(
+                contrast_ratio(mp.accent_ink, content) >= 3.0,
+                "accent_ink {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn album_and_artist_cards_group_visible_tracks() {
+        let mut app = demo_app();
+        app.view = View::Albums;
+        let visible = app.visible();
+        let groups = group_media_cards(View::Albums, &visible);
+        assert_eq!(groups.len(), app.album_count);
+        assert_eq!(
+            groups.iter().map(|g| g.ids.len()).sum::<usize>(),
+            visible.len()
+        );
+        assert!(groups
+            .iter()
+            .all(|g| g.secs > 0.0 && !g.subtitle.is_empty()));
+        app.view = View::Artists;
+        let visible = app.visible();
+        let artists = group_media_cards(View::Artists, &visible);
+        assert_eq!(artists.len(), app.artist_count);
+        assert!(artists.iter().all(|g| g.subtitle.contains("album")));
+        // Cover gradients are deterministic.
+        assert_eq!(
+            cover_gradient("Kind of Blue"),
+            cover_gradient("Kind of Blue")
+        );
+    }
+
+    #[test]
+    fn settings_accent_density_rows_are_display_only() {
+        let mut app = demo_app();
+        let rows = app.settings_rows();
+        assert_eq!(rows.len(), 14);
+        assert_eq!(rows[12].0, "set_accent");
+        assert!(rows[12].1.contains("system"), "{}", rows[12].1);
+        assert_eq!(rows[13].0, "set_density");
+        assert!(rows[13].1.contains("system"), "{}", rows[13].1);
+        let before = app.player.settings.playback_speed;
+        app.adjust_setting(12, 1);
+        app.adjust_setting(13, 1);
+        assert_eq!(app.player.settings.playback_speed, before);
+        assert!(app.status.contains("system"), "{}", app.status);
     }
 }
