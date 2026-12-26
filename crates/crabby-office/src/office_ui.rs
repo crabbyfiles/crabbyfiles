@@ -361,25 +361,6 @@ pub fn clamp_damage(region: Rect, window_w: f32, window_h: f32) -> Rect {
     )
 }
 
-/// Strict bounded render-QA size (`WxH`, digits only),
-/// shared spelling with the other suite apps.
-pub fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-    if (640..=5120).contains(&w) && (480..=2880).contains(&h) {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,16 +428,5 @@ mod tests {
             (r.x(), r.y(), r.width(), r.height()),
             (0.0, 700.0, 1280.0, 120.0)
         );
-    }
-
-    #[test]
-    fn render_size_strict_and_bounded() {
-        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
-        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
-        for bad in [
-            "", "x", "1280", "1280x", "12a0x800", "100x100", "9999x800", "-5x800",
-        ] {
-            assert_eq!(parse_render_size(bad), None, "{bad}");
-        }
     }
 }

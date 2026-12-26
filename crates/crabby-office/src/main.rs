@@ -4278,7 +4278,7 @@ fn main() {
         // (same spelling as the other suite apps).
         let (mut w, mut h) = (1280u32, 820u32);
         if let Ok(v) = std::env::var("CRABBY_OFFICE_RENDER_SIZE") {
-            match crabby_office::office_ui::parse_render_size(&v) {
+            match chrome::parse_render_size(&v) {
                 Some(size) => (w, h) = size,
                 None => {
                     eprintln!("invalid CRABBY_OFFICE_RENDER_SIZE");
