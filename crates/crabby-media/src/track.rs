@@ -1328,7 +1328,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// dithering/halftoning; a stated conversion, 2/3
 /// or the cell matrix, states a bilevel image, so
 /// never beside a non-grayscale photometric or
-/// sample depths all above one bit), FillOrder
+/// sample depths all above one bit, and beside it
+/// a stated InterColorProfile in the same IFD
+/// states a GRAY data colour space, never RGB or
+/// CMYK, while Thresholding 1 states no profile
+/// space here), FillOrder
 /// states 1 or 2,
 /// JPEGProc
 /// states 1 or 14 (1, baseline sequential, coding
@@ -5062,6 +5066,27 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // gray-response tag in another IFD states
         // that image's gray response.
         if gray_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
+            return false;
+        }
+        // Thresholding 2/3 state conversion to a
+        // bilevel image and CellWidth/CellLength
+        // that conversion's dithering/halftoning
+        // matrix, as the photometric and depth gate
+        // above states, so either stated conversion
+        // states grayscale samples, and
+        // InterColorProfile in this IFD states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside a stated conversion the profile
+        // states GRAY, never RGB or CMYK.
+        // Thresholding 1 states no conversion and
+        // states no profile space here; either side
+        // alone states as before, and a
+        // thresholding tag in another IFD states
+        // that image's conversion.
+        if (matches!(thresholding_value, Some(2 | 3)) || cell_width)
+            && icc_space.is_some_and(|space| &space != b"GRAY")
+        {
             return false;
         }
         // The CCITT option words and fax line tags
