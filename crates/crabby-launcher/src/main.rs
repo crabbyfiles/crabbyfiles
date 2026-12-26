@@ -23,8 +23,9 @@
 //! launches are dry runs and say so.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::radius_token;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -62,12 +63,10 @@ const DETAIL_H: f32 = 66.0;
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `motion.*` adoption: sidebar/command-bar hover fades
-/// via the shared suite-ui `HoverFades` / `hover_fill`
-/// helper (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps; slot category 0 =
-/// sidebar sections, 1 = command-bar elements — theme
-/// buttons 0..2, refresh 16), ticked by the event
+/// `motion.*` adoption: sidebar/command-bar hover now
+/// fades via the shared `ui::HoverMap`
+/// (`motion.hover-in` 120ms / `motion.hover-out`
+/// 180ms; reduced motion snaps), ticked by the event
 /// loop, which caps its wait at the frame interval
 /// while a fade animates. The event-loop sleep cap
 /// below remains a wakeup bound — how long the loop
@@ -76,6 +75,52 @@ const DETAIL_H: f32 = 66.0;
 /// it stays a named local constant rather than
 /// borrowing a motion token with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
+
+/// Register `slot`'s hover state for this frame and return
+/// its current fade factor. Called unconditionally for
+/// every sidebar/command-bar element on every frame so
+/// fade-out progresses after the pointer leaves. Slot
+/// category 0 is sidebar elements (index = element index);
+/// category 1 is command-bar elements (theme buttons
+/// 0..2, refresh/other from 16).
+fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
+    app.hover_fades.borrow_mut().set(slot, hovered)
+}
+
+/// `type.*` adoption: nominal font size as nearest shared
+/// `crabby_suite_ui::type_scale` token at/below it plus its
+/// offset (e.g. 13 = CAPTION + 1, 26 = TITLE + 10), so call
+/// sites name their token provenance instead of bare literals.
+/// Returns the NOMINAL size: `Text::width`/`draw` already
+/// multiply by `current_density().text()` (UI scale × text
+/// scale), so scaling here would double-apply. Pixel-identical
+/// at every density; text-scale responsive downstream.
+fn type_token(nominal: f32) -> f32 {
+    use crabby_suite_ui::type_scale as ts;
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let base = if nominal >= ts::DISPLAY {
+        ts::DISPLAY
+    } else if nominal >= ts::TITLE {
+        ts::TITLE
+    } else if nominal >= ts::BODY {
+        ts::BODY
+    } else if nominal >= ts::BODY_SM {
+        ts::BODY_SM
+    } else if nominal >= ts::CAPTION {
+        ts::CAPTION
+    } else {
+        ts::MICRO
+    };
+    base + (nominal - base)
+}
+
+/// Hover fill colour at fade factor `fade`: the existing
+/// hover colour with its alpha scaled by the fade.
+fn hover_fill(color: Color, fade: f32) -> Color {
+    color.scale_alpha(fade)
+}
 
 /// Render-only forced UI state (discovery/refresh is
 /// synchronous, so loading never claims async progress in the
@@ -277,11 +322,12 @@ struct App {
     kind: ThemeKind,
     style: StartStyle,
     hover: Point,
-    /// Per-element sidebar/command-bar hover fades via
-    /// the shared suite-ui `HoverFades` (`motion.hover-in`
-    /// 120ms / `motion.hover-out` 180ms; reduced motion
-    /// snaps).
-    hover_fades: HoverFades,
+    /// Per-element sidebar/command-bar hover fades, keyed
+    /// by (category, index) in the shared `ui::HoverMap`
+    /// (`motion.hover-in` 120ms / `motion.hover-out`
+    /// 180ms; reduced motion snaps). `RefCell` because
+    /// draw registers hover through `&App`.
+    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     hits: Hits,
     status: String,
     demo: bool,
@@ -378,7 +424,9 @@ impl App {
             kind,
             style,
             hover: Point::new(-10.0, -10.0),
-            hover_fades: HoverFades::new(crabby_suite_ui::SuiteA11y::load().reduced_motion()),
+            hover_fades: RefCell::new(ui::HoverMap::new(
+                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
+            )),
             hits: Hits::default(),
             status: String::new(),
             demo,
@@ -780,7 +828,7 @@ fn draw_pin_glyph(p: &mut Painter, c: Point, s: f32, color: Color) {
 /// current text scale; rows reserve this much room so the pill
 /// never overlaps the name/description.
 fn pinned_pill_w(text: &Text) -> f32 {
-    text.width("Pinned", 11.0) + 36.0
+    text.width("Pinned", type_token(11.0)) + 36.0
 }
 
 /// Pin toggle anchored to the top-right inside `anchor` (a tile
@@ -819,7 +867,14 @@ fn draw_pin_button(
             6.5,
             pal.on_accent,
         );
-        text.draw_bold(p, "Pinned", r.x() + 24.0, r.y() + 15.5, 11.0, pal.on_accent);
+        text.draw_bold(
+            p,
+            "Pinned",
+            r.x() + 24.0,
+            r.y() + 15.5,
+            type_token(11.0),
+            pal.on_accent,
+        );
         r
     } else if pinned {
         // Narrow tile: filled orange badge with a white pin.
@@ -888,13 +943,20 @@ fn draw_clipped(
             app_pal.bg_top,
             app_pal.bg_bottom,
         );
-        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, app_pal.ink);
+        text.draw_bold(
+            &mut p,
+            "Window too small",
+            24.0,
+            48.0,
+            type_token(16.0),
+            app_pal.ink,
+        );
         text.draw(
             &mut p,
             "Resize to at least 720x520 to use Crabby Launcher.",
             24.0,
             76.0,
-            13.0,
+            type_token(13.0),
             app_pal.muted,
         );
         if clip.is_some() {
@@ -926,10 +988,10 @@ fn draw_clipped(
     let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
     text.draw_bold(
         &mut p,
-        &text.fit("Launcher", 24.0, title_max),
+        &text.fit("Launcher", type_token(24.0), title_max),
         l.content_x,
         40.0,
-        24.0,
+        type_token(24.0),
         app_pal.ink,
     );
     let subtitle = if app.demo {
@@ -939,10 +1001,10 @@ fn draw_clipped(
     };
     text.draw(
         &mut p,
-        &text.fit(subtitle, 13.0, title_max),
+        &text.fit(subtitle, type_token(13.0), title_max),
         l.content_x,
         60.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1065,17 +1127,17 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
     let app_pal = app_palette(app.kind);
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
-    text.draw(p, "Launcher", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Launcher", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby Start menu",
         28.0,
         72.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(200),
     );
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    text.draw(p, "SECTIONS", 28.0, 112.0, type_token(12.0), white_a);
     let (total, pinned_n, recent_n, frequent_n, categories) = {
         let d = app.derived();
         (
@@ -1125,7 +1187,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
                 Color::WHITE.with_alpha(45),
             );
             cy += 10.0;
-            text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
+            text.draw(p, "CATEGORIES", 28.0, cy + 12.0, type_token(10.5), white_a);
             cy += 22.0;
         }
         let r = Rect::new(16.0, cy, sidebar.width() - 32.0, 40.0);
@@ -1133,7 +1195,8 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             break;
         }
         let active = *section == app.section && app.query.trim().is_empty();
-        let fade = app.hover_fades.fade(
+        let fade = hover_fade(
+            app,
             (0, i),
             !active && r.contains(app.hover) && app.ui_state != UiState::Dialog,
         );
@@ -1150,10 +1213,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
         p.circle(Point::new(r.x() + 22.0, r.center().y), 4.0, fg);
         text.draw(
             p,
-            &text.fit(&section.label(), 14.0, r.width() - 84.0),
+            &text.fit(&section.label(), type_token(14.0), r.width() - 84.0),
             r.x() + 40.0,
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             fg,
         );
         text.draw_right(
@@ -1161,23 +1224,27 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             &count.to_string(),
             r.right() - 16.0,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { fg } else { white_a },
             false,
         );
         app.hits.push(r, section.id());
         cy += 44.0;
     }
-    text.draw(p, "SOURCES", 28.0, foot_base, 11.5, white_a);
+    text.draw(p, "SOURCES", 28.0, foot_base, type_token(11.5), white_a);
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = foot_base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
+            &text.fit(
+                &format!("{label}: {source}"),
+                type_token(11.5),
+                sidebar.width() - 56.0,
+            ),
             48.0,
             ry,
-            11.5,
+            type_token(11.5),
             Color::WHITE,
         );
     }
@@ -1201,7 +1268,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         let r = l.theme_btns[i];
         let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
         let active = app.kind == kind;
-        let fade = app.hover_fades.fade(
+        let fade = hover_fade(
+            app,
             (1, i),
             !active && r.contains(app.hover) && app.ui_state != UiState::Dialog,
         );
@@ -1215,7 +1283,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1226,7 +1294,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         app.hits.push(r, format!("theme:{}", name.to_lowercase()));
     }
     let r = l.refresh_btn;
-    let fade = app.hover_fades.fade(
+    let fade = hover_fade(
+        app,
         (1, 16),
         r.contains(app.hover) && app.ui_state != UiState::Dialog,
     );
@@ -1238,7 +1307,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1259,7 +1328,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         accent_fill(app),
     );
     let hint = "Type to search  \u{b7}  Enter launch  \u{b7}  F1/F2/F3 Start style";
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
         l.status_bar.width() - hint_w - 64.0
@@ -1268,10 +1337,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
@@ -1280,7 +1349,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             hint,
             l.status_bar.right() - 18.0,
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -1328,12 +1397,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - 80.0, 3)
         .iter()
         .enumerate()
     {
@@ -1342,7 +1411,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
@@ -1394,10 +1463,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     };
     text.draw_bold(
         p,
-        &text.fit(&format!("Launch {name}?"), 19.0, card.width() - 110.0),
+        &text.fit(
+            &format!("Launch {name}?"),
+            type_token(19.0),
+            card.width() - 110.0,
+        ),
         card.x() + 68.0,
         card.y() + 50.0,
-        19.0,
+        type_token(19.0),
         Color::WHITE,
     );
     let body = if app.demo {
@@ -1406,7 +1479,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "This spawns the exact argv below directly, never through a shell."
     };
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 64.0, 3)
+        .wrap(body, type_token(13.5), card.width() - 64.0, 3)
         .iter()
         .enumerate()
     {
@@ -1415,7 +1488,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
             line,
             card.x() + 32.0,
             card.y() + 88.0 + i as f32 * 20.0,
-            13.5,
+            type_token(13.5),
             Color::WHITE.with_alpha(210),
         );
     }
@@ -1424,10 +1497,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         p.rounded_rect(cmd_r, radius_token(10.0), Color::WHITE.with_alpha(24));
         text.draw(
             p,
-            &text.fit(&cmd, 12.5, cmd_r.width() - 24.0),
+            &text.fit(&cmd, type_token(12.5), cmd_r.width() - 24.0),
             cmd_r.x() + 12.0,
             cmd_r.y() + 23.0,
-            12.5,
+            type_token(12.5),
             Color::WHITE,
         );
     }
@@ -1439,7 +1512,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "Cancel",
         cancel.center().x,
         cancel.center().y + 5.0,
-        13.5,
+        type_token(13.5),
         Color::WHITE,
         false,
     );
@@ -1449,7 +1522,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "Launch",
         confirm.center().x,
         confirm.center().y + 5.0,
-        13.5,
+        type_token(13.5),
         app_pal.on_accent,
         true,
     );
@@ -1475,12 +1548,19 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             "Search apps, keywords, categories",
             field.x() + 42.0,
             y + 26.0,
-            14.0,
+            type_token(14.0),
             pal.faint,
         );
     } else {
-        let shown = text.fit(&app.query, 14.5, field.width() - 92.0);
-        text.draw(p, &shown, field.x() + 42.0, y + 26.0, 14.5, pal.ink);
+        let shown = text.fit(&app.query, type_token(14.5), field.width() - 92.0);
+        text.draw(
+            p,
+            &shown,
+            field.x() + 42.0,
+            y + 26.0,
+            type_token(14.5),
+            pal.ink,
+        );
         let clear = Rect::new(field.x() + field.width() - 38.0, y + 6.0, 30.0, 28.0);
         chrome::button(
             text,
@@ -1490,7 +1570,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             Btn::Ghost,
             pal,
             clear.contains(app.hover),
-            14.0,
+            type_token(14.0),
         );
         app.hits.push(clear, "clear-query");
     }
@@ -1498,7 +1578,15 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     let label = "Start style";
     let switch_w = 3.0 * 104.0 + 16.0;
     let sx = x + w - switch_w;
-    text.draw_right(p, label, sx - 14.0, y + 26.0, 13.0, pal.muted, true);
+    text.draw_right(
+        p,
+        label,
+        sx - 14.0,
+        y + 26.0,
+        type_token(13.0),
+        pal.muted,
+        true,
+    );
     for (i, style) in StartStyle::ALL.iter().enumerate() {
         let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, 40.0);
         let active = *style == app.style;
@@ -1533,7 +1621,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             style.label(),
             r.x() + 36.0,
             y + 25.0,
-            14.0,
+            type_token(14.0),
             if active { pal.on_accent } else { pal.ink },
         );
         app.hits.push(r, format!("style:{}", style.slug()));
@@ -1541,7 +1629,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     let mut after_field = field.x() + field.width() + 14.0;
     if app.demo {
         let label = "DEMO DATA";
-        let cw = text.width(label, 11.0) + 18.0;
+        let cw = text.width(label, type_token(11.0)) + 18.0;
         let r = Rect::new(after_field, y + 8.0, cw, 24.0);
         p.rounded_rect(r, radius_token(12.0), pal.accent.with_alpha(36));
         p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(140));
@@ -1550,7 +1638,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             label,
             r.x() + cw / 2.0,
             y + 24.0,
-            11.0,
+            type_token(11.0),
             pal.accent_ink,
             true,
         );
@@ -1559,22 +1647,30 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     // Registry count, right-aligned ahead of the style switcher
     // (it used to share the section chip row and squeeze it).
     // Falls back to the short form rather than truncating.
-    let count_right = sx - 14.0 - text.width(label, 13.0) - 20.0;
+    let count_right = sx - 14.0 - text.width(label, type_token(13.0)) - 20.0;
     let count_full = format!(
         "{} apps \u{b7} {}",
         app.registry.apps.len(),
         app.discovered_note
     );
     let count_short = format!("{} apps", app.registry.apps.len());
-    let count = if after_field + text.width(&count_full, 12.0) <= count_right {
+    let count = if after_field + text.width(&count_full, type_token(12.0)) <= count_right {
         Some(count_full)
-    } else if after_field + text.width(&count_short, 12.0) <= count_right {
+    } else if after_field + text.width(&count_short, type_token(12.0)) <= count_right {
         Some(count_short)
     } else {
         None
     };
     if let Some(count) = count {
-        text.draw_right(p, &count, count_right, y + 25.0, 12.0, pal.faint, false);
+        text.draw_right(
+            p,
+            &count,
+            count_right,
+            y + 25.0,
+            type_token(12.0),
+            pal.faint,
+            false,
+        );
     }
 }
 
@@ -1611,7 +1707,7 @@ fn draw_section_nav(
     let mut cx = x;
     for section in sections(app) {
         let label = section.label();
-        let bw = text.width(&label, 13.0) + 36.0;
+        let bw = text.width(&label, type_token(13.0)) + 36.0;
         if cx + bw > x + w {
             break;
         }
@@ -1643,7 +1739,7 @@ fn draw_section_nav(
             &label,
             r.x() + bw / 2.0,
             y + 21.5,
-            13.0,
+            type_token(13.0),
             if active { pal.on_accent } else { pal.ink },
             active,
         );
@@ -1699,7 +1795,7 @@ fn draw_tile(
         Point::new(r.x() + r.width() / 2.0, icon_cy),
         if r.height() >= 100.0 { 42.0 } else { 38.0 },
     );
-    let name = text.fit(&entry.name, 12.5, r.width() - 12.0);
+    let name = text.fit(&entry.name, type_token(12.5), r.width() - 12.0);
     let mut name_y = (icon_cy + 40.0).min(r.y() + r.height() - 12.0);
     if !entry.launchable {
         name_y = name_y.min(r.y() + r.height() - 24.0);
@@ -1709,7 +1805,7 @@ fn draw_tile(
         &name,
         r.x() + r.width() / 2.0,
         name_y,
-        12.5,
+        type_token(12.5),
         pal.ink,
         selected,
     );
@@ -1722,7 +1818,7 @@ fn draw_tile(
             "not launchable",
             r.x() + r.width() / 2.0,
             r.y() + r.height() - 7.0,
-            10.0,
+            type_token(10.0),
             pal.warn,
             false,
         );
@@ -1814,7 +1910,7 @@ fn draw_row(
     let text_w = (r.width() - 48.0 - pin_reserve).max(40.0);
     text.draw_bold(
         p,
-        &text.fit(&entry.name, 13.5, text_w),
+        &text.fit(&entry.name, type_token(13.5), text_w),
         r.x() + 48.0,
         r.y()
             + if show_desc {
@@ -1822,16 +1918,16 @@ fn draw_row(
             } else {
                 r.height() / 2.0 + 5.0
             },
-        13.5,
+        type_token(13.5),
         pal.ink,
     );
     if show_desc {
         text.draw(
             p,
-            &text.fit(&entry.description, 11.5, text_w),
+            &text.fit(&entry.description, type_token(11.5), text_w),
             r.x() + 48.0,
             r.y() + 38.0,
-            11.5,
+            type_token(11.5),
             pal.muted,
         );
     }
@@ -1864,7 +1960,7 @@ fn more_note(text: &Text, p: &mut Painter, shown: usize, total: usize, x: f32, y
             ),
             x,
             y,
-            12.0,
+            type_token(12.0),
             pal.faint,
         );
     }
@@ -1912,7 +2008,7 @@ fn draw_filtered(
         } else {
             "No apps match. Try a shorter search or another category."
         };
-        text.draw(p, msg, gx + 16.0, y + 60.0, 13.5, pal.muted);
+        text.draw(p, msg, gx + 16.0, y + 60.0, type_token(13.5), pal.muted);
         return;
     }
     // Column count from a target tile width so long names
@@ -1955,7 +2051,7 @@ fn draw_windows_home(
         "All apps >",
         x + left_w - 18.0,
         y + 28.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
         false,
     );
@@ -1991,7 +2087,7 @@ fn draw_windows_home(
         "By frecency (recent + frequent)",
         x + left_w - 18.0,
         rec_y,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2005,7 +2101,7 @@ fn draw_windows_home(
             "Apps you launch will be recommended here.",
             x + 18.0,
             rec_y + 30.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
     }
@@ -2035,7 +2131,7 @@ fn draw_windows_home(
             &app.discovered_note.clone(),
             x + left_w - 18.0,
             disc_y,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -2126,7 +2222,14 @@ fn draw_linux_sidebar(
                 Color::WHITE.with_alpha(45),
             );
             cy += 10.0;
-            text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
+            text.draw(
+                p,
+                "CATEGORIES",
+                x + 16.0,
+                cy + 12.0,
+                type_token(10.5),
+                muted,
+            );
             cy += 22.0;
         }
         let r = Rect::new(x + 8.0, cy, w - 16.0, 34.0);
@@ -2144,7 +2247,7 @@ fn draw_linux_sidebar(
             &section.label(),
             r.x() + 14.0,
             cy + 22.0,
-            13.5,
+            type_token(13.5),
             if active { pal.on_accent } else { ink },
         );
         text.draw_right(
@@ -2152,7 +2255,7 @@ fn draw_linux_sidebar(
             &count.to_string(),
             r.x() + r.width() - 14.0,
             cy + 22.0,
-            12.0,
+            type_token(12.0),
             if active {
                 pal.on_accent.with_alpha(210)
             } else {
@@ -2193,7 +2296,7 @@ fn draw_linux_home(
         "Orange Pinned pill = pinned to Start \u{b7} green dot = running",
         x + w,
         y + 20.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2231,7 +2334,14 @@ fn draw_crabby_home(
     p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
     p.border(hero, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
     chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 13.0, pal.accent);
-    text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
+    text.draw_bold(
+        p,
+        "Crabby Start",
+        x + 92.0,
+        y + 40.0,
+        type_token(24.0),
+        Color::WHITE,
+    );
     let suite_n = app
         .registry
         .apps
@@ -2248,7 +2358,7 @@ fn draw_crabby_home(
         &sub,
         x + 92.0,
         y + 64.0,
-        13.0,
+        type_token(13.0),
         Color::WHITE.with_alpha(190),
     );
     text.draw_right(
@@ -2256,7 +2366,7 @@ fn draw_crabby_home(
         "Pure Rust · own engine · no shell launches",
         x + w - 20.0,
         y + 64.0,
-        12.0,
+        type_token(12.0),
         Color::WHITE.with_alpha(150),
         false,
     );
@@ -2300,7 +2410,7 @@ fn draw_crabby_home(
                 "Apps you launch often will gather here.",
                 x,
                 fy + 46.0,
-                13.0,
+                type_token(13.0),
                 pal.muted,
             );
         } else {
@@ -2367,7 +2477,7 @@ fn draw_closed(
         "Start menu closed",
         x + w / 2.0,
         y + h / 2.0 + 28.0,
-        20.0,
+        type_token(20.0),
         pal.ink,
         true,
     );
@@ -2379,7 +2489,7 @@ fn draw_closed(
         ),
         x + w / 2.0,
         y + h / 2.0 + 54.0,
-        13.5,
+        type_token(13.5),
         pal.muted,
         false,
     );
@@ -2408,7 +2518,7 @@ fn draw_detail(
             "Select an app to see its details.",
             x + 18.0,
             y + 40.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
         );
         return;
@@ -2427,8 +2537,8 @@ fn draw_detail(
     // the command line below.
     let pinned = app.registry.is_pinned(&entry.id);
     let pin_label = if pinned { "Unpin" } else { "Pin to Start" };
-    let launch_w = text.width("Launch", 13.5) + 68.0;
-    let pin_w = text.width(pin_label, 13.0) + 60.0;
+    let launch_w = text.width("Launch", type_token(13.5)) + 68.0;
+    let pin_w = text.width(pin_label, type_token(13.0)) + 60.0;
     let launch_r = Rect::new(x + w - 16.0 - launch_w, y + 13.0, launch_w, 40.0);
     let pin_r = Rect::new(launch_r.x() - 12.0 - pin_w, y + 13.0, pin_w, 40.0);
     let cmd = if entry.argv.is_empty() {
@@ -2438,7 +2548,7 @@ fn draw_detail(
     } else {
         entry.command_line()
     };
-    let cmd_w = text.width(&cmd, 12.0).min(260.0);
+    let cmd_w = text.width(&cmd, type_token(12.0)).min(260.0);
     let tx = x + 68.0;
     let text_w = (pin_r.x() - 20.0 - cmd_w - 20.0 - tx).max(120.0);
     let title = format!(
@@ -2449,10 +2559,10 @@ fn draw_detail(
     );
     text.draw_bold(
         p,
-        &text.fit(&title, 15.0, text_w),
+        &text.fit(&title, type_token(15.0), text_w),
         tx,
         y + 27.0,
-        15.0,
+        type_token(15.0),
         pal.ink,
     );
     let detail = if entry.note.is_empty() {
@@ -2466,18 +2576,18 @@ fn draw_detail(
     };
     text.draw(
         p,
-        &text.fit(&detail, 12.5, text_w),
+        &text.fit(&detail, type_token(12.5), text_w),
         tx,
         y + 47.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     text.draw_right(
         p,
-        &text.fit(&cmd, 12.0, cmd_w),
+        &text.fit(&cmd, type_token(12.0), cmd_w),
         pin_r.x() - 20.0,
         y + 40.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2489,7 +2599,7 @@ fn draw_detail(
         Btn::Normal,
         pal,
         pin_r.contains(app.hover),
-        13.0,
+        type_token(13.0),
     );
     app.hits.push(pin_r, "pin-toggle");
     chrome::button(
@@ -2504,7 +2614,7 @@ fn draw_detail(
         },
         pal,
         launch_r.contains(app.hover),
-        13.5,
+        type_token(13.5),
     );
     app.hits.push(launch_r, "launch");
 }
@@ -2584,7 +2694,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         "Start",
         start.x() + 48.0,
         y + TASKBAR_H / 2.0 + 6.0,
-        15.0,
+        type_token(15.0),
         if app.menu_open {
             pal.on_accent
         } else {
@@ -2623,7 +2733,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         &right,
         x + w - 16.0,
         y + TASKBAR_H / 2.0 + 5.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(180),
         false,
     );
@@ -3040,7 +3150,7 @@ fn main() {
     loop {
         let hover_dt = hover_last_tick.elapsed();
         hover_last_tick = Instant::now();
-        if app.hover_fades.tick(hover_dt.as_secs_f32()) {
+        if app.hover_fades.borrow_mut().tick(hover_dt.as_secs_f32()) {
             for pt in [hover_prev, app.hover] {
                 damage.add_rect(DamageRect::new(
                     (pt.x - 280.0) as i32,
@@ -3055,7 +3165,7 @@ fn main() {
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
-        if app.hover_fades.animating() {
+        if app.hover_fades.borrow().animating() {
             wait = wait.min(chrome::motion::FRAME_INTERVAL);
         }
         match window.next_event(wait) {
@@ -3379,13 +3489,13 @@ mod args_tests {
         assert_eq!(hover_fill(color, 0.0).a, 0);
         assert_eq!(hover_fill(color, 0.5).a, 100);
         assert_eq!(hover_fill(color, 1.0), color);
-        let fades = HoverFades::new(false);
-        assert_eq!(fades.fade((0, 0), true), 0.0);
-        assert!(fades.tick(0.05));
-        let value = fades.value((0, 0));
+        let mut map: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
+        assert_eq!(map.set((0, 0), true), 0.0);
+        assert!(map.tick(0.05));
+        let value = map.value(&(0, 0));
         assert!(value > 0.0 && value < 1.0, "mid-fade value {value}");
-        let reduced = HoverFades::new(true);
-        assert_eq!(reduced.fade((1, 16), true), 1.0);
+        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
+        assert_eq!(reduced.set((1, 16), true), 1.0);
         assert!(!reduced.animating());
     }
     #[test]
@@ -3409,5 +3519,27 @@ mod args_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
     }
 }
