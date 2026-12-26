@@ -138,8 +138,15 @@ fn stub(action: &'static str, guidance: &str) -> StubError {
 /// Strip control characters and cap length, for any string that came
 /// from a system file or free-text field before it is rendered/logged.
 fn sanitize(s: &str, max_chars: usize) -> String {
+    // Bidi/zero-width spoof chars strip too (proof36): a
+    // display name or audit detail must not render as a
+    // different string than the one stored.
     s.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control()
+                && !crate::settings_bundle::is_bidi_or_zero_width(*c)
+                && !matches!(c, '\u{2028}' | '\u{2029}')
+        })
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -165,10 +172,18 @@ impl PasswdEntry {
     /// Human login account: regular uid range and a real shell.
     /// Mirrors the filter in `settings.rs::parse_passwd`.
     pub fn is_human(&self) -> bool {
+        // Absolute home + absolute real shell (proof36): a
+        // relative shell, a nologin lookalike, or no home is
+        // not a human login account.
+        let shell_base = self.shell.rsplit('/').next().unwrap_or("");
         (1000..60000).contains(&self.uid)
-            && !self.shell.ends_with("nologin")
-            && !self.shell.ends_with("/false")
-            && !self.shell.is_empty()
+            && self.home.starts_with('/')
+            && self.shell.starts_with('/')
+            && !matches!(
+                shell_base,
+                "" | "nologin" | "false" | "true" | "halt" | "shutdown" | "sync"
+            )
+            && !shell_base.starts_with("nologin")
     }
 }
 
@@ -187,6 +202,9 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         v.parse().ok()
     }
     let mut out: Vec<PasswdEntry> = Vec::new();
+    // Two names sharing one uid is ambiguous identity
+    // (proof36): both rows are poisoned, never first-wins.
+    let mut poisoned_uids: Vec<u32> = Vec::new();
     for line in text.lines() {
         if out.len() >= 4096 {
             break;
@@ -205,13 +223,25 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         let name = f[0];
         if name.is_empty()
             || name.len() > 64
-            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || name.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || crate::settings_bundle::is_bidi_or_zero_width(c)
+            })
             || f[5].len() > 512
             || f[6].len() > 256
             || f[5].chars().any(|c| c.is_control())
             || f[6].chars().any(|c| c.is_control() || c.is_whitespace())
             || out.iter().any(|e| e.name == name)
         {
+            continue;
+        }
+        if poisoned_uids.contains(&uid) {
+            continue;
+        }
+        if out.iter().any(|e| e.uid == uid) {
+            poisoned_uids.push(uid);
+            out.retain(|e| e.uid != uid);
             continue;
         }
         out.push(PasswdEntry {
@@ -378,16 +408,34 @@ pub fn resolve_current_user(
     user_env: Option<&str>,
     home_env: Option<&str>,
 ) -> Option<UserProfile> {
-    let by_uid = effective_uid.and_then(|uid| entries.iter().find(|e| e.uid == uid));
-    let by_name = user_env
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .and_then(|u| entries.iter().find(|e| e.name == u));
-    let by_home = home_env
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .and_then(|h| entries.iter().find(|e| e.home == h));
-    let entry = by_uid.or(by_name).or(by_home)?;
+    // Effective uid is authoritative (proof36): when it is
+    // present, env values never nominate a different (admin
+    // or root) identity, matched or not.
+    let entry = if let Some(uid) = effective_uid {
+        entries.iter().find(|e| e.uid == uid)?
+    } else {
+        let by_name = user_env
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .and_then(|u| entries.iter().find(|e| e.name == u));
+        let by_home = home_env
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .and_then(|h| entries.iter().find(|e| e.home == h));
+        // Disagreeing USER/HOME is ambiguous, and env alone
+        // only ever resolves a human account (never root or
+        // a system account).
+        let entry = match (by_name, by_home) {
+            (Some(a), Some(b)) if a.name != b.name => return None,
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        if !entry.is_human() {
+            return None;
+        }
+        entry
+    };
     let mut profile = UserProfile::from_entry(entry, admins);
     if entry.uid == 0 {
         profile.account_type = AccountType::Administrator;
@@ -523,7 +571,12 @@ pub struct NewAccountProposal {
 impl NewAccountProposal {
     pub fn validate(&self, existing: &[PasswdEntry]) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        if let Err(msg) = validate_username(&self.username) {
+        if self.username.trim() != self.username {
+            issues.push(ValidationIssue::error(
+                "family.new.username",
+                "Username must not have surrounding spaces",
+            ));
+        } else if let Err(msg) = validate_username(&self.username) {
             issues.push(ValidationIssue::error("family.new.username", msg));
         } else if existing.iter().any(|e| e.name == self.username.trim()) {
             issues.push(ValidationIssue::error(
@@ -807,6 +860,24 @@ pub fn validate_email_address(address: &str) -> Result<(), String> {
     if !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
         return Err("Email domain must contain a dot, e.g. example.com".into());
     }
+    // Label shape (proof36): no spoof chars, no empty or
+    // hyphen-edged labels, no leading/trailing/double dots
+    // in the local part.
+    if address
+        .chars()
+        .any(|c| crate::settings_bundle::is_bidi_or_zero_width(c))
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    {
+        return Err("Email address must look like name@example.com".into());
+    }
     Ok(())
 }
 
@@ -1059,6 +1130,12 @@ pub fn decide(settings: &AgentSettings, action: AgentAction) -> Decision {
     if !settings.enabled || settings.level == PermissionLevel::Off {
         return Decision::Deny;
     }
+    // Audit must stay on while the agent is enabled
+    // (proof36): enforce at decision time, not only in
+    // validate(), so a forged config cannot act unaudited.
+    if !settings.audit.enabled {
+        return Decision::Deny;
+    }
     if action.always_confirm() {
         return Decision::AskUser;
     }
@@ -1122,9 +1199,13 @@ impl AuditLog {
             decision,
             detail: sanitize(detail, 200),
         });
-        // Cap: drop oldest first.
-        if self.entries.len() > self.max_entries {
-            let excess = self.entries.len() - self.max_entries;
+        // Cap: drop oldest first. A forged cap stays honest
+        // (proof36): 0 still stores the newest entry rather
+        // than reporting stored while dropping, and a huge
+        // cap is bounded.
+        let cap = self.max_entries.clamp(1, 100_000);
+        if self.entries.len() > cap {
+            let excess = self.entries.len() - cap;
             self.entries.drain(..excess);
         }
         true
@@ -1138,7 +1219,7 @@ impl AuditLog {
     /// removed. Future-dated entries are kept (clock skew is not a
     /// reason to destroy the record).
     pub fn prune(&mut self, now_unix: i64, retention_days: u32) -> usize {
-        let cutoff = now_unix - i64::from(retention_days) * 86_400;
+        let cutoff = now_unix.saturating_sub(i64::from(retention_days) * 86_400);
         let before = self.entries.len();
         self.entries.retain(|e| e.unix_secs >= cutoff);
         before - self.entries.len()
@@ -3069,13 +3150,7 @@ mod proof36_tests {
         // No euid: env name and home disagreeing is ambiguous,
         // and env alone never resolves root.
         assert_eq!(
-            resolve_current_user(
-                &entries,
-                &admins,
-                None,
-                Some("alice"),
-                Some("/home/bob")
-            ),
+            resolve_current_user(&entries, &admins, None, Some("alice"), Some("/home/bob")),
             None,
             "disagreeing USER/HOME resolved anyway"
         );
@@ -3085,14 +3160,8 @@ mod proof36_tests {
             "env alone resolved root"
         );
         // Agreeing env still resolves the human user.
-        let p = resolve_current_user(
-            &entries,
-            &admins,
-            None,
-            Some("alice"),
-            Some("/home/alice"),
-        )
-        .unwrap();
+        let p = resolve_current_user(&entries, &admins, None, Some("alice"), Some("/home/alice"))
+            .unwrap();
         assert_eq!(p.username, "alice");
     }
     #[test]

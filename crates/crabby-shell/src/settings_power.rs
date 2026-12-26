@@ -1852,6 +1852,37 @@ impl ConfirmedPlan {
     }
 }
 
+/// Whole-plan coherence (proof36): confirmation/commands
+/// match the action, delay is within the documented cap,
+/// and inhibitor labels are honest (bounded, trimmed,
+/// spoof/control-free) so force acknowledgement means
+/// something.
+fn plan_coherent(plan: &SessionActionPlan) -> bool {
+    if plan.delay_secs > MAX_SESSION_DELAY_SECS || plan.inhibitors.len() > 32 {
+        return false;
+    }
+    if plan.inhibitors.iter().any(|i| {
+        i.is_empty()
+            || i.len() > 128
+            || i.trim() != i.as_str()
+            || i.chars().any(|c| {
+                c.is_control()
+                    || crate::settings_bundle::is_bidi_or_zero_width(c)
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+            })
+    }) {
+        return false;
+    }
+    let canonical = plan_session_action(
+        plan.action,
+        plan.delay_secs,
+        plan.save_session,
+        plan.inhibitors.clone(),
+        plan.force,
+    );
+    plan.confirmation == canonical.confirmation && plan.commands == canonical.commands
+}
+
 /// Confirm a plan. `typed` is checked exactly (after trimming
 /// surrounding whitespace) for destructive actions; `clicked` covers
 /// click-confirm actions. Inhibitors block unless `plan.force`.
@@ -1873,7 +1904,7 @@ pub fn confirm_session_action(
         plan.inhibitors.clone(),
         plan.force,
     );
-    if plan.confirmation != canonical.confirmation || plan.commands != canonical.commands {
+    if !plan_coherent(&plan) {
         return Err(ConfirmError::IncoherentPlan);
     }
     if !plan.inhibitors.is_empty() && !plan.force {
@@ -2336,7 +2367,17 @@ impl AuditLog {
         decision: Decision,
         detail: &str,
     ) {
-        let detail: String = detail
+        // Spoof/control chars never enter the audit detail
+        // (proof36), and a forged cap stays bounded.
+        let cleaned: String = detail
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !crate::settings_bundle::is_bidi_or_zero_width(*c)
+                    && !matches!(c, '\u{2028}' | '\u{2029}')
+            })
+            .collect();
+        let detail: String = cleaned
             .split_whitespace()
             .map(|tok| {
                 if self.redact_paths && (tok.contains('/') || tok.contains('\\')) {
@@ -2356,7 +2397,7 @@ impl AuditLog {
             decision,
             detail,
         });
-        while self.entries.len() > self.max_entries.max(1) {
+        while self.entries.len() > self.max_entries.clamp(1, 10_000) {
             self.entries.remove(0);
         }
     }
@@ -2617,6 +2658,22 @@ pub fn agent_apply(
     ctx: &AgentContext,
     audit: &mut AuditLog,
 ) -> Result<AgentOutcome, AgentError> {
+    // Lock/sign-out are not agent power actions (proof36):
+    // refuse by name before permission evaluation, instead
+    // of borrowing RequestSleep's verdict/audit label.
+    if let AgentMutation::RequestSession { action, .. } = &mutation {
+        if matches!(action, SessionAction::Lock | SessionAction::LogOut) {
+            audit.record(
+                ctx.unix_secs,
+                mutation.action(),
+                Decision::Deny("lock/sign-out are not agent power actions"),
+                &mutation.describe(),
+            );
+            return Err(AgentError::InvalidValue(
+                "lock/sign-out are not agent power actions".into(),
+            ));
+        }
+    }
     let action = mutation.action();
     let decision = settings.agent.evaluate(action, ctx.actions_used);
     audit.record(ctx.unix_secs, action, decision, &mutation.describe());
@@ -2624,6 +2681,21 @@ pub fn agent_apply(
         Decision::Deny(why) => return Err(AgentError::Denied(why.into())),
         Decision::Ask if !ctx.confirmed => return Err(AgentError::NeedsConfirmation(action)),
         _ => {}
+    }
+    // Arming lid/power-button shutdown is destructive
+    // (proof36): the typed phrase is required on top of the
+    // generic confirmation, like requesting shutdown itself.
+    if matches!(
+        &mutation,
+        AgentMutation::SetLidAction {
+            action: ButtonAction::Shutdown,
+            ..
+        } | AgentMutation::SetPowerButtonAction {
+            action: ButtonAction::Shutdown
+        }
+    ) && ctx.typed_confirmation.as_deref().map(str::trim) != Some("SHUTDOWN")
+    {
+        return Err(AgentError::NeedsTypedConfirmation("SHUTDOWN"));
     }
     // Destructive session actions need the typed phrase on top of
     // permission + confirmation, unconditionally.
@@ -2658,6 +2730,19 @@ pub fn agent_apply(
             if let Some(m) = minutes {
                 if !(MIN_TIMEOUT_MIN..=MAX_TIMEOUT_MIN).contains(&m) {
                     return Err(invalid("timeout must be 1..=1440 minutes or never"));
+                }
+            }
+            // The idle lock is a security gate (proof36): an
+            // agent may shorten it, never lengthen/disable it.
+            if field == "lock" {
+                let current = settings.timeouts.for_source(source).lock_min;
+                let loosens = match (current, minutes) {
+                    (Some(_), None) => true,
+                    (Some(old), Some(new)) => new > old,
+                    _ => false,
+                };
+                if loosens {
+                    return Err(invalid("agent may only shorten the idle lock timeout"));
                 }
             }
             if !settings.timeouts.for_source_mut(source).set(field, minutes) {
@@ -2930,6 +3015,18 @@ impl PowerSettings {
                     }
                     prev = Some((field, m));
                 }
+            }
+            // Sleep before lock with no sign-in on wake
+            // returns to an unlocked session (proof36).
+            if !self.timeouts.require_sign_in_on_wake
+                && timeouts
+                    .sleep_min
+                    .is_some_and(|sleep| timeouts.lock_min.is_none_or(|lock| lock > sleep))
+            {
+                issues.push(ConfigIssue::warning(
+                    prefix,
+                    "sleep timeout fires before the lock timeout and sign-in on wake is off; waking may return to an unlocked session",
+                ));
             }
             if timeouts.sleep_min.is_none() && timeouts.hibernate_min.is_some() {
                 issues.push(ConfigIssue::warning(
@@ -4823,17 +4920,7 @@ impl ConfirmedPlan {
         // forged ConfirmedPlan whose confirmation/commands were
         // tampered with, or whose inhibitors were never
         // acknowledged, runs nothing.
-        let canonical = plan_session_action(
-            self.plan.action,
-            self.plan.delay_secs,
-            self.plan.save_session,
-            self.plan.inhibitors.clone(),
-            self.plan.force,
-        );
-        if self.plan.confirmation != canonical.confirmation
-            || self.plan.commands != canonical.commands
-            || (!self.plan.inhibitors.is_empty() && !self.plan.force)
-        {
+        if !plan_coherent(&self.plan) || (!self.plan.inhibitors.is_empty() && !self.plan.force) {
             return ExecOutcome::new(
                 ExecStatus::Refused,
                 "session plan is incoherent; nothing ran".into(),
@@ -6364,8 +6451,7 @@ mod proof36_tests {
             vec!["call\u{202e}evil".to_string()],
             vec!["x".repeat(129)],
         ] {
-            let plan =
-                plan_session_action(SessionAction::Shutdown, 0, false, inhibitors, true);
+            let plan = plan_session_action(SessionAction::Shutdown, 0, false, inhibitors, true);
             assert!(
                 confirm_session_action(plan, Some("SHUTDOWN"), true, None).is_err(),
                 "junk inhibitor list confirmed with force"

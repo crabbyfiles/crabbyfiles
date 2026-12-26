@@ -186,6 +186,12 @@ fn validate_inputs(
     category: Option<&str>,
 ) -> Result<(), String> {
     validate_name("child", child)?;
+    // A child the family model can never hold (=/: are its
+    // serialization separators) or the reserved sentinel must
+    // not publish a verdict readers would trust (proof36).
+    if child.contains(['=', ':']) || child.eq_ignore_ascii_case("none") {
+        return Err(format!("invalid child: {child:?}"));
+    }
     validate_date(date)?;
     if hour > 23 {
         return Err(format!("invalid hour: {hour} (0..=23)"));
@@ -387,6 +393,12 @@ pub fn render_family_gate_launch_stamped(
 ) -> Result<String, String> {
     if writer_pid == 0 {
         return Err("invalid writer-pid: 0 (must be >= 1)".into());
+    }
+    // Epoch 0 is never a real publish stamp; readers fail
+    // closed on it, so rendering it is a false-ready seam
+    // (proof36).
+    if updated_epoch_secs == 0 {
+        return Err("invalid updated-epoch-secs: 0".into());
     }
     let body = render_body_launch(child, date, hour, decision, category, app)?;
     Ok(format!(

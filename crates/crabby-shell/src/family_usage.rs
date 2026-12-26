@@ -99,7 +99,11 @@ fn validate_child(child: &str) -> io::Result<()> {
     let ok = !child.is_empty()
         && child.len() <= settings_family::MAX_NAME_LEN
         && child.chars().all(|c| {
-            !c.is_control() && !settings_family::is_format_spoof(c) && c != '=' && c != ':'
+            !c.is_control()
+                && !settings_family::is_format_spoof(c)
+                && !matches!(c, '\u{2028}' | '\u{2029}')
+                && c != '='
+                && c != ':'
         })
         && !child.starts_with(' ')
         && !child.ends_with(' ');
@@ -236,7 +240,12 @@ fn load_entries(roots: &BackendRoots) -> io::Result<Vec<Entry>> {
         };
         validate_child(child).map_err(|_| corrupt("invalid child name"))?;
         let days = parse_date(date).ok_or_else(|| corrupt("invalid date"))?;
-        if mins.is_empty() || !mins.bytes().all(|c| c.is_ascii_digit()) {
+        // Canonical decimal only (proof36): a leading-zero
+        // spelling is not what the writer emits.
+        if mins.is_empty()
+            || !mins.bytes().all(|c| c.is_ascii_digit())
+            || (mins.len() > 1 && mins.starts_with('0'))
+        {
             return Err(corrupt("used_mins is not a decimal count"));
         }
         let used_mins: u32 = mins.parse().map_err(|_| corrupt("used_mins overflows"))?;
@@ -293,10 +302,20 @@ pub fn record_usage(
             e.used_mins
         }
         None => {
-            if entries.len() >= MAX_ENTRIES {
-                return Err(invalid_data(format!(
-                    "usage state already holds {MAX_ENTRIES} entries; refusing"
-                )));
+            // Ghost profiles must not crowd out a real child
+            // (proof36): at the cap, the oldest-dated entries
+            // make room instead of a permanent refusal that
+            // fails the recording child closed.
+            while entries.len() >= MAX_ENTRIES {
+                let oldest = entries
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        a.days.cmp(&b.days).then_with(|| a.child.cmp(&b.child))
+                    })
+                    .map(|(i, _)| i)
+                    .expect("entries non-empty at cap");
+                entries.remove(oldest);
             }
             entries.push(Entry {
                 child: child.to_string(),

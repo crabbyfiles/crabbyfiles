@@ -568,6 +568,14 @@ impl LockSession {
         if matches!(self.state, LockState::Lockout { .. }) {
             return; // never shorten an active lockout by re-locking
         }
+        if self.state == LockState::Locked {
+            // Already locked: re-locking is not a new event.
+            // Logging alternating reasons would flood the
+            // bounded audit and evict the unlock record
+            // (proof36).
+            self.weak_since_unix = None;
+            return;
+        }
         self.state = LockState::Locked;
         self.weak_since_unix = None;
         self.log(now_unix, &format!("locked:{}", reason.as_str()));
@@ -584,6 +592,10 @@ impl LockSession {
         now_unix: i64,
     ) -> AttemptVerdict {
         if self.state == LockState::Unlocked {
+            // Probing credentials against an unlocked session
+            // leaves a (coalesced) audit trace instead of
+            // silently reporting Unlocked (proof36).
+            self.log(now_unix, "attempt-while-unlocked");
             return AttemptVerdict::Unlocked;
         }
         if let LockState::Lockout { until_unix } = self.state {
@@ -1241,7 +1253,12 @@ mod proof36_tests {
         );
         // Repeated probing coalesces instead of flooding.
         for t in 3..50 {
-            s.attempt(AuthMethod::Password, AuthOutcome::WrongCredential, &avail, t);
+            s.attempt(
+                AuthMethod::Password,
+                AuthOutcome::WrongCredential,
+                &avail,
+                t,
+            );
         }
         assert!(s.audit().len() < 10, "audit flooded: {}", s.audit().len());
     }

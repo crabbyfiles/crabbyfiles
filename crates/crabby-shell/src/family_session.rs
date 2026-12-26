@@ -75,6 +75,52 @@ pub const WARNING_THRESHOLDS_MINS: [u32; 2] = [15, 5];
 /// longer than this are sleep/clock jumps, not usage.
 pub const MAX_ACCRUE_PER_TICK_SECS: u64 = 15 * 60;
 
+/// Most events queued during a recording outage (proof36):
+/// a long outage with a toggling decision must not grow the
+/// queue without bound. Oldest non-Blocked events drop
+/// first, so the latest Blocked transition survives.
+pub const MAX_PENDING_EVENTS: usize = 64;
+
+/// Identity rules mirroring the gate seam / family model
+/// (proof36): a junk child/category/app identity must be
+/// refused before accruing, not ticked as a ready watcher
+/// whose gate publish then fails against a stale seam.
+fn validate_identity(child: &str, category: Option<&str>, app: Option<&str>) -> io::Result<()> {
+    fn clean(what: &str, value: &str, max: usize) -> io::Result<()> {
+        if value.is_empty()
+            || value.len() > max
+            || value.trim() != value
+            || value.eq_ignore_ascii_case("none")
+            || value.chars().any(|c| {
+                c.is_control()
+                    || crate::settings_bundle::is_bidi_or_zero_width(c)
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+                    || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {what} identity: {value:?}"),
+            ));
+        }
+        Ok(())
+    }
+    clean("child", child, 64)?;
+    if child.contains(['=', ':']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid child identity: {child:?}"),
+        ));
+    }
+    if let Some(category) = category {
+        clean("category", category, 64)?;
+    }
+    if let Some(app) = app {
+        clean("app", app, 96)?;
+    }
+    Ok(())
+}
+
 /// Something a shell would surface to the child or parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
@@ -392,6 +438,7 @@ impl FamilySessionWatcher {
                 format!("invalid hour {hour}: must be 0..=23"),
             ));
         }
+        validate_identity(&self.child, self.category(), self.app())?;
         self.accrue_to(now_secs);
         let recorded = match self.record_accrued(roots, date) {
             Ok(recorded) => recorded,
@@ -399,6 +446,14 @@ impl FamilySessionWatcher {
                 let (decision, _launch) = self.decide(roots, date, hour);
                 let events = self.observe(&decision);
                 self.pending_events.extend(events);
+                while self.pending_events.len() > MAX_PENDING_EVENTS {
+                    let drop = self
+                        .pending_events
+                        .iter()
+                        .position(|e| !matches!(e, SessionEvent::Blocked(_)))
+                        .unwrap_or(0);
+                    self.pending_events.remove(drop);
+                }
                 return Err(e);
             }
         };
@@ -457,6 +512,9 @@ impl FamilySessionWatcher {
         category: Option<&str>,
         app: Option<&str>,
     ) -> io::Result<u32> {
+        // A junk target identity refuses before accruing or
+        // flushing, leaving the watcher untouched (proof36).
+        validate_identity(child, category, app)?;
         self.accrue_to(now_secs);
         let flushed = self.record_accrued(roots, date)?;
         // Switching to the identical child/category/app is a
@@ -476,7 +534,10 @@ impl FamilySessionWatcher {
         self.accrued_unrecorded_secs = 0;
         self.last_decision = None;
         self.warned = [false; WARNING_THRESHOLDS_MINS.len()];
-        self.pending_events.clear();
+        // Queued events are NOT cleared (proof36): flush()
+        // cannot deliver them, so clearing here would drop a
+        // Blocked transition silently. They deliver ahead of
+        // the new child's first tick events.
         Ok(flushed)
     }
 }
@@ -1174,7 +1235,15 @@ mod proof36_tests {
     fn proof36_watcher_junk_identity_refused_before_accrual() {
         let r = roots("junk");
         seed_kid(&r);
-        for child in ["", " Kid", "Kid ", "Kid\u{202e}", "a=b", "a:b", "Kid\u{2028}x"] {
+        for child in [
+            "",
+            " Kid",
+            "Kid ",
+            "Kid\u{202e}",
+            "a=b",
+            "a:b",
+            "Kid\u{2028}x",
+        ] {
             let mut w = FamilySessionWatcher::new(child, None);
             assert!(
                 w.tick(&r, 1_000, DATE, 12).is_err(),
@@ -1209,8 +1278,10 @@ mod proof36_tests {
         }
         std::fs::remove_file(crate::family_usage::usage_file(&r)).unwrap();
         let t = w.tick(&r, 200 * 60, DATE, 21).unwrap();
+        // Queued events are capped; the recovery tick's own
+        // transition adds at most DecisionChanged+Blocked.
         assert!(
-            t.events.len() <= 64,
+            t.events.len() <= MAX_PENDING_EVENTS + 2,
             "pending events unbounded: {} delivered",
             t.events.len()
         );

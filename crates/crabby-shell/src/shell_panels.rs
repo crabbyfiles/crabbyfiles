@@ -3212,7 +3212,14 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
             ]
             .iter()
             .any(|(id, pref)| {
-                state.pref(pref) == "true" && entry(id).is_some_and(|p| p.get(4) == Some(&"no"))
+                // Incoherent either direction (proof36): pref
+                // true + entry no skips a promised confirm for
+                // entry readers; pref false + entry yes skips
+                // it for pref readers.
+                entry(id).is_some_and(|p| {
+                    (state.pref(pref) == "true" && p.get(4) == Some(&"no"))
+                        || (state.pref(pref) != "true" && p.get(4) == Some(&"yes"))
+                })
             });
             (state.pref("session_restore") != "true"
                 && (state.pref("restore_sensitive_apps") == "true"
@@ -5882,6 +5889,18 @@ fn apply_set(
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
                 *item = validate_item(kind, &p.join(":"))?;
+                // Confirm entry and pref are one fact
+                // (proof36): sync the pref to match.
+                if scope == "confirm" {
+                    if let Some(pref) = match target {
+                        "sign-out" => Some("confirm_signout"),
+                        "restart" => Some("confirm_restart"),
+                        "shutdown" => Some("confirm_shutdown"),
+                        _ => None,
+                    } {
+                        state.set_pref(pref, if value == "yes" { "true" } else { "false" }.into());
+                    }
+                }
                 return Ok(format!(
                     "{name} entry {target} {scope} stored: {value} (plan only)"
                 ));
@@ -6808,6 +6827,28 @@ fn apply_set(
         (PanelKind::Flyout, "airplane_mode", "true") => {
             state.set_pref("vpn_enabled", "false".into());
             state.set_pref("network_discoverable", "false".into());
+        }
+        (
+            PanelKind::SessionPower,
+            "confirm_signout" | "confirm_restart" | "confirm_shutdown",
+            value,
+        ) => {
+            // Confirm pref and entry are one fact (proof36):
+            // keep them in sync so stored state reloads.
+            let id = match key {
+                "confirm_signout" => "sign-out",
+                "confirm_restart" => "restart",
+                _ => "shutdown",
+            };
+            for item in state.items.iter_mut() {
+                if item.split(':').next() == Some(id) {
+                    let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                    if p.len() == 6 {
+                        p[4] = if value == "true" { "yes" } else { "no" }.into();
+                        *item = p.join(":");
+                    }
+                }
+            }
         }
         (PanelKind::SessionPower, "session_restore", "false") => {
             state.set_pref("restore_sensitive_apps", "false".into());
@@ -10699,9 +10740,7 @@ mod proof36_tests {
         .is_ok());
         // Agent re-arms the entry confirmation (tightening):
         // the pref must follow back to true.
-        assert!(s
-            .apply(set("confirm:sign-out", "yes"), false)
-            .is_applied());
+        assert!(s.apply(set("confirm:sign-out", "yes"), false).is_applied());
         assert_eq!(s.state.pref("confirm_signout"), "true");
         // User drops the entry confirmation: pref follows.
         assert!(s.apply(set("confirm:restart", "no"), true).is_applied());
