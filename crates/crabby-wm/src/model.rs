@@ -90,10 +90,21 @@ impl Geo {
     /// Split vertically: left gets `ratio_milli`/1000 of the width,
     /// minus half the gap on each side of the seam.
     pub fn split_vertical(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
-        let gap = gap.clamp(0, 4096);
+        // wm7: gap past the width pushed the right half wholly
+        // outside a tiny rect.
+        let gap = gap.clamp(0, self.w.max(0).min(4096));
         let left_w = ((self.w.max(0) as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
-        let left = Geo::new(self.x, self.y, (left_w - gap / 2).max(1), self.h.max(1));
-        let right_x = self.x.saturating_add(left_w).saturating_add(gap - gap / 2);
+        let left = Geo::new(
+            self.x,
+            self.y,
+            (left_w - gap / 2).clamp(1, self.w.max(1)),
+            self.h.max(1),
+        );
+        let right_x = self
+            .x
+            .saturating_add(left_w)
+            .saturating_add(gap - gap / 2)
+            .clamp(self.x, self.right().saturating_sub(1).max(self.x));
         let right = Geo::new(
             right_x,
             self.y,
@@ -103,10 +114,19 @@ impl Geo {
         (left, right)
     }
     pub fn split_horizontal(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
-        let gap = gap.clamp(0, 4096);
+        let gap = gap.clamp(0, self.h.max(0).min(4096));
         let top_h = ((self.h.max(0) as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
-        let top = Geo::new(self.x, self.y, self.w.max(1), (top_h - gap / 2).max(1));
-        let bot_y = self.y.saturating_add(top_h).saturating_add(gap - gap / 2);
+        let top = Geo::new(
+            self.x,
+            self.y,
+            self.w.max(1),
+            (top_h - gap / 2).clamp(1, self.h.max(1)),
+        );
+        let bot_y = self
+            .y
+            .saturating_add(top_h)
+            .saturating_add(gap - gap / 2)
+            .clamp(self.y, self.bottom().saturating_sub(1).max(self.y));
         let bottom = Geo::new(
             self.x,
             bot_y,
@@ -325,6 +345,9 @@ fn split_column(area: Geo, n: usize, gap: i32) -> Vec<Geo> {
 
 /// Default floating placement: centred-ish cascade by index.
 pub fn cascade_rect(area: Geo, index: usize, w: i32, h: i32) -> Geo {
+    // wm7: forged extreme/negative area saturated the origin
+    // or yielded a rect outside the area.
+    let area = area.sanitized();
     let step = 36i64;
     let w = w.max(1);
     let h = h.max(1);
@@ -837,6 +860,9 @@ impl Wm {
     pub fn is_visible(&self, w: &Window) -> bool {
         if w.state == WindowState::Minimized {
             return false;
+        }
+        if self.ambiguous_monitor(w.monitor) {
+            return false; // wm7: twins may show different workspaces
         }
         match self.monitor(w.monitor) {
             Some(m) => w.sticky || m.workspace == w.workspace,
@@ -1707,6 +1733,18 @@ impl Wm {
         if self.ambiguous_window(id) {
             return Err(format!("ambiguous duplicate window id {id}; refusing"));
         }
+        // wm7: floating clamps into the monitor work area; a
+        // duplicated monitor id must not pick the first twin.
+        if floating {
+            if let Some(w) = self.window(id) {
+                if self.ambiguous_monitor(w.monitor) {
+                    return Err(format!(
+                        "ambiguous duplicate monitor id {}; refusing",
+                        w.monitor
+                    ));
+                }
+            }
+        }
         let ws = {
             let w = self
                 .window_mut(id)
@@ -1764,6 +1802,12 @@ impl Wm {
                 return Err(format!(
                     "window {id} is {:?}; restore it before snapping",
                     w.state
+                ));
+            }
+            if self.ambiguous_monitor(w.monitor) {
+                return Err(format!(
+                    "ambiguous duplicate monitor id {}; refusing",
+                    w.monitor
                 ));
             }
             self.monitor(w.monitor)
@@ -1875,6 +1919,12 @@ impl Wm {
         let gap = self.layout_cfg.gap;
         let (ws, area, full) = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
+            if self.ambiguous_monitor(w.monitor) {
+                return Err(format!(
+                    "ambiguous duplicate monitor id {}; refusing",
+                    w.monitor
+                ));
+            }
             let mon = self.monitor(w.monitor).ok_or("window has no monitor")?;
             (w.workspace, mon.work_area, mon.rect)
         };
@@ -1987,9 +2037,10 @@ impl Wm {
         // Callers that mean "go there" switch workspace first
         // (Alt-Tab commit, shell adapter focus). A minimized
         // window on the shown workspace still restores below.
-        let shown = self
-            .monitor(w.monitor)
-            .is_some_and(|m| w.sticky || m.workspace == w.workspace);
+        let shown = !self.ambiguous_monitor(w.monitor)
+            && self
+                .monitor(w.monitor)
+                .is_some_and(|m| w.sticky || m.workspace == w.workspace);
         if !shown {
             return false;
         }
@@ -2121,8 +2172,9 @@ impl Wm {
             }
         }
         let (_, id) = best?;
-        self.focus(id);
-        Some(id)
+        // wm7: focus can refuse (duplicate id/monitor); do not
+        // report a focus that never happened.
+        self.focus(id).then_some(id)
     }
 
     /// If focus points at a closed or hidden (non-minimized)
@@ -2212,6 +2264,14 @@ impl Wm {
         // reporting success. Sticky windows only need their
         // monitor.
         if self.monitor(monitor).is_none() || (!sticky && self.workspace(workspace).is_none()) {
+            return None;
+        }
+        // wm7: prevalidate ambiguity before switching workspace;
+        // a refused focus must not leave a side effect behind.
+        if self.ambiguous_window(id)
+            || self.ambiguous_monitor(monitor)
+            || (!sticky && self.ambiguous_workspace(workspace))
+        {
             return None;
         }
         if !sticky {
@@ -3539,5 +3599,57 @@ mod wm6_tests {
             wm.retile(wm.workspaces[0].id),
             wm.retile(wm.workspaces[0].id)
         );
+    }
+}
+
+#[cfg(test)]
+mod wm7_tests {
+    use super::*;
+    #[test]
+    fn wm7_duplicate_monitor_refused_and_geometry_contained() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let mon = wm.windows[0].monitor;
+        let dup = wm.monitors.iter().find(|m| m.id == mon).unwrap().clone();
+        wm.monitors.push(dup);
+        assert!(wm.snap(id, SnapZone::LeftHalf).is_err());
+        assert!(wm.set_state(id, WindowState::Maximized).is_err());
+        assert!(wm.set_floating(id, true).is_err());
+        assert!(!wm.focus(id));
+        let w = wm.window(id).unwrap().clone();
+        assert!(!wm.is_visible(&w));
+        // Alt-Tab commit to a duplicated window must not switch
+        // workspace as a side effect of a refused focus.
+        let mut wm = demo_wm();
+        let target = wm.windows.iter().find(|w| !w.sticky).unwrap().clone();
+        let before = wm
+            .monitors
+            .iter()
+            .find(|m| m.id == target.monitor)
+            .unwrap()
+            .workspace;
+        wm.windows.push(target.clone());
+        let session = AltTabSession {
+            order: vec![target.id],
+            index: 0,
+        };
+        assert_eq!(wm.alt_tab_commit(&session), None);
+        assert_eq!(
+            wm.monitors
+                .iter()
+                .find(|m| m.id == target.monitor)
+                .unwrap()
+                .workspace,
+            before
+        );
+        // Split/cascade stay inside tiny/extreme areas.
+        let (l, r) = Geo::new(0, 0, 10, 10).split_vertical(500, 4096);
+        assert!(l.x >= 0 && r.right() <= 10, "{l:?} {r:?}");
+        let (t, b) = Geo::new(0, 0, 10, 10).split_horizontal(500, 4096);
+        assert!(t.y >= 0 && b.bottom() <= 10, "{t:?} {b:?}");
+        let c = cascade_rect(Geo::new(i32::MAX, 0, 1920, 1080), 3, 880, 560);
+        assert!(c.x <= 1_001_920 && c.w <= 1920, "{c:?}");
+        let c = cascade_rect(Geo::new(0, 0, -100, -100), 0, 880, 560);
+        assert!(c.w >= 1 && c.h >= 1 && c.x.abs() <= 1_000_000, "{c:?}");
     }
 }

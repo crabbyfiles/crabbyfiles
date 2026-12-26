@@ -710,8 +710,10 @@ fn map_rect(rect: Geo, work: Geo, canvas: Rect) -> Rect {
     // panicked in f32::clamp).
     let sx = canvas.width() / work.w.max(1) as f32;
     let sy = canvas.height() / work.h.max(1) as f32;
-    let x = canvas.x() + (rect.x - work.x) as f32 * sx;
-    let y = canvas.y() + (rect.y - work.y) as f32 * sy;
+    // wm7: i64 subtraction; extreme forged rect/work origins
+    // overflowed i32 before the f32 cast.
+    let x = canvas.x() + (rect.x as i64 - work.x as i64) as f32 * sx;
+    let y = canvas.y() + (rect.y as i64 - work.y as i64) as f32 * sy;
     let w = rect.w as f32 * sx;
     let h = rect.h as f32 * sy;
     // Clamp into the canvas (fullscreen covers the panel area too).
