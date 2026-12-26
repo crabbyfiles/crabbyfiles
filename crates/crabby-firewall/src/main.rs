@@ -95,7 +95,8 @@ impl AccentChoice {
     }
     /// Shared `appearance.accent` family this choice maps to;
     /// Amber is this app's extra cycle stop with no shared
-    /// family, so it keeps its local warn token.
+    /// accent family, so it resolves through the shared
+    /// semantic warn token (`Pal::warn`) instead.
     fn shared(self) -> Option<crabby_suite_ui::AccentChoice> {
         match self {
             Self::Coral => Some(crabby_suite_ui::AccentChoice::Coral),
@@ -128,6 +129,7 @@ struct Tokens {
     accent: Color,
     accent_ink: Color,
     accent_soft: Color,
+    on_accent: Color, // ink on accent fill; on-warn when Amber
     teal: Color,
     navy: Color,
     warn: Color,
@@ -144,14 +146,31 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
     let app = crabby_suite_ui::app_palette(kind);
     let pal = suite::palette(kind);
     // Coral/teal/navy resolve through the shared
-    // app_palette_with_accent; Amber (no shared family)
-    // keeps the semantic warn token.
-    let (a_fill, a_ink) = match accent.shared() {
+    // app_palette_with_accent; Amber (no shared accent
+    // family) resolves through the shared semantic warn
+    // token for fill, ink, soft wash and on-fill ink alike
+    // — no local amber hex, and no teal wash under warn
+    // ink. The wash keeps the teal-soft alpha so its
+    // weight is unchanged. Dark/Glass warn is a pale
+    // amber: white ink on it fails AA, so its on-fill ink
+    // is contrast-picked (on_fill), as app_palette_with_accent
+    // does for the shared families' on_accent.
+    let (a_fill, a_ink, a_soft, a_on) = match accent.shared() {
         Some(shared) => {
             let accented = crabby_suite_ui::app_palette_with_accent(kind, shared);
-            (accented.accent, accented.accent_ink)
+            (
+                accented.accent,
+                accented.accent_ink,
+                app.teal_soft,
+                accented.on_accent,
+            )
         }
-        None => (pal.warn, pal.warn),
+        None => (
+            pal.warn,
+            pal.warn,
+            pal.warn.with_alpha(app.teal_soft.a),
+            on_fill(pal.warn),
+        ),
     };
     Tokens {
         bg_top: app.bg_top,
@@ -167,7 +186,8 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
         border: app.line,
         accent: a_fill,
         accent_ink: a_ink,
-        accent_soft: app.teal_soft,
+        accent_soft: a_soft,
+        on_accent: a_on,
         teal: app.teal,
         navy: app.chrome_bottom,
         warn: pal.warn,
@@ -176,6 +196,18 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
         track: pal.chip,
     }
 }
+/// Ink on a filled token: white/black whichever contrasts
+/// more (the rule `app_palette_with_accent` uses for
+/// `on_accent`). Pale Dark/Glass semantic fills (warn,
+/// danger, good) take black; deep fills keep white.
+fn on_fill(fill: Color) -> Color {
+    if Color::WHITE.contrast_ratio(fill) >= Color::BLACK.contrast_ratio(fill) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
     Ready,
@@ -1321,7 +1353,8 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u
     let tk = app.tk();
     let hover = r.contains(app.hover) && kind != 3;
     let (fill, ink) = match kind {
-        1 => (tk.accent, Color::WHITE),
+        // Pale warn fill when Amber needs black ink.
+        1 => (tk.accent, tk.on_accent),
         2 => (tk.danger.with_alpha(28), tk.danger),
         3 => (tk.track, tk.faint),
         _ => (tk.panel2, tk.ink),
@@ -1379,8 +1412,14 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.x() + 22.0,
             b.center().y,
             8.0,
-            if active { Color::WHITE } else { tk.teal },
-            tk.sidebar,
+            if active { tk.on_accent } else { tk.teal },
+            // Mark contrasts the shield fill: navy on the
+            // usual white shield, accent on a black one.
+            if active && tk.on_accent != Color::WHITE {
+                tk.accent
+            } else {
+                tk.sidebar
+            },
             true,
         );
         text.draw(
@@ -1389,7 +1428,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.x() + 40.0,
             b.center().y + 5.0,
             14.0,
-            if active { Color::WHITE } else { tk.sidebar_ink },
+            if active { tk.on_accent } else { tk.sidebar_ink },
         );
     }
     // Backend card pinned to sidebar foot.
@@ -1482,7 +1521,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.center().y + 5.0,
             13.0,
             if app.theme.kind == *kind {
-                Color::WHITE
+                tk.on_accent
             } else {
                 tk.muted
             },
@@ -1658,7 +1697,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, r, radius_token(20.0));
     let cx = r.center().x;
     let cy = r.y() + 150.0;
-    shield(p, cx, cy, 44.0, tk.teal, Color::WHITE, true);
+    shield(p, cx, cy, 44.0, tk.teal, on_fill(tk.teal), true);
     text.draw_center(p, "Reading firewall state…", cx, cy + 92.0, 20.0, tk.ink);
     text.draw_center(
         p,
@@ -1696,7 +1735,7 @@ fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Shield medallion.
     p.circle(Point::new(r.x() + 72.0, r.center().y), 44.0, tk.accent_soft);
     p.circle_border(Point::new(r.x() + 72.0, r.center().y), 44.0, 1.5, tk.navy);
-    shield(p, r.x() + 72.0, r.center().y, 30.0, fill, Color::WHITE, ok);
+    shield(p, r.x() + 72.0, r.center().y, 30.0, fill, on_fill(fill), ok);
     text.draw(
         p,
         "SHIELD STATUS",
@@ -1784,7 +1823,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.center().y + 5.0,
             13.0,
             if app.profile_filter == *prof {
-                Color::WHITE
+                tk.on_accent
             } else {
                 tk.muted
             },
@@ -2071,7 +2110,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cx = l.table.center().x;
     let cy = l.rows_area.y() + 58.0;
     if !app.snap.status.available || app.ui_state == UiState::Error {
-        shield(p, cx, cy, 30.0, tk.warn, Color::WHITE, false);
+        shield(p, cx, cy, 30.0, tk.warn, on_fill(tk.warn), false);
         text.draw_center(
             p,
             "No firewall could be read on this machine",
@@ -2107,7 +2146,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let btn = Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0);
         button(app, text, p, btn, "Refresh", 1);
     } else if app.snap.rules.is_empty() && !app.snap.warnings.is_empty() {
-        shield(p, cx, cy, 30.0, tk.warn, Color::WHITE, false);
+        shield(p, cx, cy, 30.0, tk.warn, on_fill(tk.warn), false);
         text.draw_center(
             p,
             "No rules could be read (partial snapshot)",
@@ -2124,7 +2163,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             }
         }
     } else if app.snap.rules.is_empty() {
-        shield(p, cx, cy, 30.0, tk.teal, Color::WHITE, true);
+        shield(p, cx, cy, 30.0, tk.teal, on_fill(tk.teal), true);
         text.draw_center(
             p,
             "The firewall has no rules yet",
@@ -2324,7 +2363,7 @@ fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, act
         r.center().x,
         r.center().y + 5.0,
         13.0,
-        if active { Color::WHITE } else { tk.ink },
+        if active { tk.on_accent } else { tk.ink },
     );
 }
 
@@ -2359,17 +2398,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             preview_only,
             ..
         } => {
+            let shield_fill = if plan.destructive() {
+                tk.danger
+            } else {
+                tk.accent
+            };
             shield(
                 p,
                 d.x() + 44.0,
                 d.y() + 44.0,
                 16.0,
-                if plan.destructive() {
-                    tk.danger
-                } else {
-                    tk.accent
-                },
-                Color::WHITE,
+                shield_fill,
+                on_fill(shield_fill),
                 !plan.destructive(),
             );
             text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, tk.ink);
@@ -3615,6 +3655,7 @@ mod firewall_ui_tests {
             assert_eq!(tk.accent, app.accent);
             assert_eq!(tk.accent_ink, app.accent_ink);
             assert_eq!(tk.accent_soft, app.teal_soft);
+            assert_eq!(tk.on_accent, app.on_accent);
             assert_eq!(tk.teal, app.teal);
             assert_eq!(tk.navy, app.chrome_bottom);
             assert_eq!(tk.warn, pal.warn);
@@ -3635,11 +3676,53 @@ mod firewall_ui_tests {
                 AccentChoice::Teal
             );
             assert_eq!(AccentChoice::Amber.shared(), None);
+            // Amber is the shared semantic warn token end to
+            // end: fill, ink and soft wash, no local hex and
+            // no teal wash under warn ink.
             let amber = tokens(kind, AccentChoice::Amber);
-            assert_eq!(amber.accent, pal.warn);
-            assert_eq!(amber.accent_ink, pal.warn);
+            assert_eq!(amber.warn, pal.warn, "{kind:?} warn");
+            assert_eq!(amber.accent, pal.warn, "{kind:?} amber fill");
+            assert_eq!(amber.accent_ink, pal.warn, "{kind:?} amber ink");
+            assert_eq!(
+                amber.accent_soft,
+                pal.warn.with_alpha(app.teal_soft.a),
+                "{kind:?} amber soft"
+            );
+            assert_ne!(amber.accent_soft, app.teal_soft, "{kind:?} not teal");
+            // On-accent ink when Amber is the on-warn ink and
+            // meets AA on the warn fill in every theme
+            // (white fails on Dark/Glass pale amber).
+            assert_eq!(amber.on_accent, on_fill(pal.warn), "{kind:?} on-warn");
+            assert!(
+                amber.on_accent.contrast_ratio(pal.warn) >= 4.5,
+                "{kind:?} on-warn contrast {}",
+                amber.on_accent.contrast_ratio(pal.warn)
+            );
+            // Every accent family's on-fill ink meets AA on
+            // its fill, as does the shield-mark rule
+            // (on_fill) on the semantic fills it carries.
+            for choice in [
+                AccentChoice::Coral,
+                AccentChoice::Teal,
+                AccentChoice::Navy,
+                AccentChoice::Amber,
+            ] {
+                let tk = tokens(kind, choice);
+                assert!(
+                    tk.on_accent.contrast_ratio(tk.accent) >= 4.5,
+                    "{kind:?} {choice:?} on_accent contrast {}",
+                    tk.on_accent.contrast_ratio(tk.accent)
+                );
+            }
+            for fill in [pal.warn, pal.danger, pal.good, app.teal] {
+                assert!(
+                    on_fill(fill).contrast_ratio(fill) >= 4.5,
+                    "{kind:?} on_fill"
+                );
+            }
         }
         assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::parse("amber"), Some(AccentChoice::Amber));
         assert_eq!(AccentChoice::parse("pink"), None);
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
