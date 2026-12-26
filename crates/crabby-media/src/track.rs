@@ -73886,4 +73886,206 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "CCITT options InterColorProfile placement");
     }
+
+    #[test]
+    fn proof363_png_exif_fax_lines_intercolor_profile() {
+        // BadFaxLines, CleanFaxData, and
+        // ConsecutiveBadFaxLines state the bad
+        // scan lines of a received CCITT fax, as
+        // the T4/T6 option words state that fax
+        // encoding: Group 3 and Group 4 encode a
+        // bilevel image, so each fax line tag
+        // states bilevel grayscale samples, and
+        // InterColorProfile in the same IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside any fax line tag the
+        // profile states GRAY, never RGB or CMYK.
+        // A zero count still states the fax
+        // reception, as a zero option word states
+        // the encoding. Either tag alone, and
+        // absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let fax = |tag: u16, value: u32| {
+            if tag == 0x0147 {
+                (tag, 3, (value as u16).to_le_bytes().to_vec())
+            } else {
+                (tag, 4, value.to_le_bytes().to_vec())
+            }
+        };
+        let pair = |tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(0, &[fax(tag, value), proof355_prof(profile)], &[])
+        };
+        let all = |profile: &[u8]| {
+            proof355_case(
+                0,
+                &[
+                    fax(0x0146, 5),
+                    fax(0x0147, 2),
+                    fax(0x0148, 3),
+                    proof355_prof(profile),
+                ],
+                &[],
+            )
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(0x0146, 5, &gray),
+                true,
+                "pin: BadFaxLines GRAY profile",
+            ),
+            (
+                pair(0x0147, 2, &gray),
+                true,
+                "pin: CleanFaxData GRAY profile",
+            ),
+            (
+                pair(0x0148, 3, &gray),
+                true,
+                "pin: ConsecutiveBadFaxLines GRAY profile",
+            ),
+            (all(&gray), true, "pin: fax line tags GRAY profile"),
+            (
+                pair(0x0146, 0, &gray),
+                true,
+                "pin: BadFaxLines zero GRAY profile",
+            ),
+            (
+                proof355_case(0, &[fax(0x0146, 5)], &[]),
+                true,
+                "pin: BadFaxLines alone",
+            ),
+            (
+                proof355_case(0, &[fax(0x0147, 2)], &[]),
+                true,
+                "pin: CleanFaxData alone",
+            ),
+            (
+                proof355_case(0, &[fax(0x0148, 3)], &[]),
+                true,
+                "pin: ConsecutiveBadFaxLines alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no fax lines",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no fax lines",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no fax lines",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(0x0146, 5, &rgb), false, "BadFaxLines RGB profile"),
+            (pair(0x0146, 5, &cmyk), false, "BadFaxLines CMYK profile"),
+            (pair(0x0147, 2, &rgb), false, "CleanFaxData RGB profile"),
+            (pair(0x0147, 2, &cmyk), false, "CleanFaxData CMYK profile"),
+            (
+                pair(0x0148, 3, &rgb),
+                false,
+                "ConsecutiveBadFaxLines RGB profile",
+            ),
+            (
+                pair(0x0148, 3, &cmyk),
+                false,
+                "ConsecutiveBadFaxLines CMYK profile",
+            ),
+            (all(&rgb), false, "fax line tags RGB profile"),
+        ];
+        proof351_run(&cases, "fax lines InterColorProfile");
+    }
+
+    #[test]
+    fn proof363_png_exif_fax_lines_intercolor_profile_placement() {
+        // The fax line tags and InterColorProfile
+        // state one image's bilevel fax reception
+        // and colour model in that image's IFD, so
+        // a thumbnail (IFD1) or SubIFD image's pair
+        // answers likewise, while a fax line tag
+        // in one IFD beside a profile in another
+        // states that other image's model and
+        // states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let fax = |tag: u16, value: u32| {
+            if tag == 0x0147 {
+                (tag, 3, (value as u16).to_le_bytes().to_vec())
+            } else {
+                (tag, 4, value.to_le_bytes().to_vec())
+            }
+        };
+        let pair = |place: u8, tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(place, &[], &[fax(tag, value), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[fax(0x0146, 5), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 BadFaxLines GRAY profile",
+            ),
+            (
+                pair(1, 0x0147, 2, &gray),
+                true,
+                "pin: IFD1 CleanFaxData GRAY profile",
+            ),
+            (
+                pair(3, 0x0148, 3, &gray),
+                true,
+                "pin: SubIFD ConsecutiveBadFaxLines GRAY profile",
+            ),
+            (
+                proof355_case(1, &[fax(0x0146, 5)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 BadFaxLines beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[fax(0x0146, 5)]),
+                true,
+                "pin: IFD1 BadFaxLines beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[fax(0x0147, 2)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 CleanFaxData beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[fax(0x0146, 5), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, 0x0146, 5, &rgb),
+                false,
+                "IFD1 BadFaxLines RGB profile",
+            ),
+            (
+                pair(1, 0x0147, 2, &cmyk),
+                false,
+                "IFD1 CleanFaxData CMYK profile",
+            ),
+            (
+                pair(3, 0x0148, 3, &cmyk),
+                false,
+                "SubIFD ConsecutiveBadFaxLines CMYK profile",
+            ),
+            (
+                pair(3, 0x0146, 5, &rgb),
+                false,
+                "SubIFD BadFaxLines RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "fax lines InterColorProfile placement");
+    }
 }
