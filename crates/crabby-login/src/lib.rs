@@ -50,7 +50,7 @@ pub use model::{
     GreeterController, GreeterPhase, KeyboardLayout, LocaleOption, LocalePicker, LockoutPolicy,
     LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SecureEntry,
     SessionKind, SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES,
-    POWER_CONFIRM_TIMEOUT_SECS,
+    POWER_CONFIRM_TIMEOUT_SECS, SHAKE_DURATION_MS,
 };
 pub use persist::{default_path, default_path_from, GreeterPrefs, PrefsLoadStatus};
 pub use png::{encode_png_argb, encode_png_rgba};

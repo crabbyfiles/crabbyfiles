@@ -44,7 +44,7 @@ use crabby_login::model::{
     caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
     AccessibilitySettings, CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate,
     GreeterController, GreeterPhase, LocalePicker, PowerAction, PowerMenu, PowerPhase,
-    SubmitResult, UnavailableAuthenticator,
+    SubmitResult, UnavailableAuthenticator, SHAKE_DURATION_MS,
 };
 use crabby_login::persist::{default_path, GreeterPrefs, PrefsLoadStatus};
 use crabby_login::sanitize_display_text;
@@ -109,6 +109,20 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 // `appearance.accent`) and app_palette_with_accent are
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
+/// `motion.*` adoption: the only transition animation in
+/// this app is the credential shake, whose duration is
+/// the shared `motion.duration.slow` token plus a 40ms
+/// offset (`SHAKE_DURATION_MS` in the model, exactly
+/// the previous 360ms); hover is instant, so the
+/// hover tokens have no literal to replace. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
+
 /// `radius.*` token-plus-offset helper: this app's corner
 /// radii sit above the shared WinUI scale (sm/md/lg/xl =
 /// 4/6/8/12 at 100% density), so a nominal radius resolves
@@ -4259,8 +4273,8 @@ fn main() {
         app.tick();
         let wait = pacer
             .wait_duration(Instant::now())
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
+            .unwrap_or(TICK_WAKEUP_CAP)
+            .min(TICK_WAKEUP_CAP);
         match window.next_event(wait) {
             Some(Event::Close) => {
                 // A greeter must not be closable out from under
@@ -4409,6 +4423,18 @@ fn main() {
         let now_sec = app.time.now_unix();
         if now_sec != last_clock_sec {
             last_clock_sec = now_sec;
+            pending.request_full();
+        }
+        // The shake animates sub-second (shared
+        // `motion.duration.slow` + offset, see
+        // SHAKE_DURATION_MS); without this the field would
+        // freeze at its first offset until the next event.
+        // Window matches the lock screen's: animation plus
+        // a 240ms settle margin.
+        if app
+            .shake_started
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(SHAKE_DURATION_MS + 240))
+        {
             pending.request_full();
         }
         if pending.dirty {

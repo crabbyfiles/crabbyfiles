@@ -994,16 +994,24 @@ pub enum EntryFeedback {
     LockedOut { remaining_secs: i64 },
 }
 
+/// Credential-shake duration: the shared
+/// `motion.duration.slow` token (320ms) plus a 40ms
+/// offset — exactly the previous 360ms literal, so the
+/// animation is unchanged; the offset keeps the
+/// three-half-cycle shake readable instead of snapping
+/// it to the nearest token.
+pub const SHAKE_DURATION_MS: u64 = ui::motion::DURATION_SLOW.as_millis() as u64 + 40;
+
 /// Horizontal shake offset (px) for the credential field
 /// `elapsed_ms` after a rejected entry: a short decaying
 /// oscillation, exactly 0 when reduced motion is on or the
 /// animation has finished. Pure and deterministic for tests
 /// and frozen-frame screenshots.
 pub fn shake_offset_ms(elapsed_ms: u64, reduce_motion: bool) -> f32 {
-    if reduce_motion || elapsed_ms >= 360 {
+    if reduce_motion || elapsed_ms >= SHAKE_DURATION_MS {
         return 0.0;
     }
-    let t = elapsed_ms as f32 / 360.0;
+    let t = elapsed_ms as f32 / SHAKE_DURATION_MS as f32;
     let decay = 1.0 - t;
     // Three half-cycles across the animation.
     (t * std::f32::consts::PI * 6.0).sin() * 9.0 * decay * decay
@@ -2319,6 +2327,8 @@ mod feedback_tests {
 
     #[test]
     fn shake_is_zero_for_reduce_motion_and_after_animation() {
+        // Token-plus-offset must stay exactly the old literal.
+        assert_eq!(SHAKE_DURATION_MS, 360);
         assert_eq!(shake_offset_ms(0, true), 0.0);
         assert_eq!(shake_offset_ms(90, true), 0.0);
         assert_eq!(shake_offset_ms(360, false), 0.0);
