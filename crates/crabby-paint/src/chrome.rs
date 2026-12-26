@@ -359,7 +359,9 @@ pub(crate) fn draw_titlebar(
                 if high_contrast {
                     pal.card
                 } else {
-                    design.surface_card
+                    // Cream raised segment in every theme (the
+                    // dark card token would swallow navy ink).
+                    Color::rgb(0xf4, 0xf7, 0xff)
                 },
             );
         }
