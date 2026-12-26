@@ -155,20 +155,36 @@ struct DecodeSlots {
     /// Ticket FIFO: counting waiters alone let a new arrival
     /// (or a later waiter woken first) barge into a freed slot
     /// ahead of queued waiters, starving them to timeout.
-    /// Only the head ticket may take a slot.
+    /// The first `free_slots` tickets may take a slot (strict
+    /// head-only admission wasted the second slot whenever
+    /// the head thread was descheduled).
     next_ticket: u64,
     head_ticket: u64,
-    /// Tickets whose waiter timed out before reaching the
-    /// head; skipped when the head advances past them.
-    abandoned: Vec<u64>,
+    /// Tickets that finished (acquired out of head order or
+    /// timed out) before the head reached them; skipped when
+    /// the head advances past them.
+    finished: Vec<u64>,
 }
 
 impl DecodeSlots {
     fn advance_head(&mut self) {
         self.head_ticket = self.head_ticket.wrapping_add(1);
-        while let Some(i) = self.abandoned.iter().position(|t| *t == self.head_ticket) {
-            self.abandoned.swap_remove(i);
+        while let Some(i) = self.finished.iter().position(|t| *t == self.head_ticket) {
+            self.finished.swap_remove(i);
             self.head_ticket = self.head_ticket.wrapping_add(1);
+        }
+    }
+
+    /// Record `ticket` as finished. Callers reserve capacity
+    /// before queueing (see `acquire_from`), so this push
+    /// never reallocates: a panic mid-push would otherwise
+    /// lose the ticket and strand every later waiter behind
+    /// a phantom head.
+    fn finish(&mut self, ticket: u64) {
+        if ticket == self.head_ticket {
+            self.advance_head();
+        } else {
+            self.finished.push(ticket);
         }
     }
 }
@@ -184,7 +200,7 @@ static DECODE_GATE: DecodeGate = DecodeGate {
         waiting: 0,
         next_ticket: 0,
         head_ticket: 0,
-        abandoned: Vec::new(),
+        finished: Vec::new(),
     }),
     cvar: Condvar::new(),
 };
@@ -214,17 +230,34 @@ impl DecodePermit {
         if slots.waiting >= MAX_DECODE_WAITERS {
             return None;
         }
+        // Reserve finished-set capacity for every queued
+        // waiter plus this one *before* mutating ticket
+        // state, so `finish` pushes never reallocate (and a
+        // reserve panic leaves the gate consistent).
+        let reserve = slots.waiting + 1;
+        slots.finished.reserve(reserve);
         let ticket = slots.next_ticket;
         slots.next_ticket = slots.next_ticket.wrapping_add(1);
         slots.waiting += 1;
         loop {
             // Slot check before the deadline check: a slot freed
             // at the deadline instant is taken, not refused.
-            // Only the head ticket is eligible (no barging).
-            if ticket == slots.head_ticket && slots.active < MAX_CONCURRENT_DECODES {
+            // The first `free_slots` tickets are eligible (no
+            // barging past them, no idle second slot).
+            let free_slots = MAX_CONCURRENT_DECODES.saturating_sub(slots.active);
+            // Live tickets ahead of this one: ticket distance
+            // minus finished tickets in between (a timed-out
+            // ticket must not keep reserving a slot).
+            let distance = ticket.wrapping_sub(slots.head_ticket);
+            let finished_ahead = slots
+                .finished
+                .iter()
+                .filter(|t| t.wrapping_sub(slots.head_ticket) < distance)
+                .count() as u64;
+            if free_slots > 0 && distance - finished_ahead < free_slots as u64 {
                 slots.active += 1;
                 slots.waiting -= 1;
-                slots.advance_head();
+                slots.finish(ticket);
                 // Wake the new head if a slot remains; notify_all
                 // because notify_one could wake a non-head waiter
                 // and strand the head asleep.
@@ -233,11 +266,10 @@ impl DecodePermit {
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 slots.waiting -= 1;
-                if ticket == slots.head_ticket {
-                    slots.advance_head();
+                let was_head = ticket == slots.head_ticket;
+                slots.finish(ticket);
+                if was_head {
                     gate.cvar.notify_all();
-                } else {
-                    slots.abandoned.push(ticket);
                 }
                 return None;
             };
@@ -421,12 +453,28 @@ fn sniff_source_dimensions(data: &[u8]) -> Option<(u64, u64)> {
 /// which refuses it; budgets already exceeded by counted
 /// scans/blocks refuse immediately.
 const MAX_JPEG_SCAN_BLOCKS: u64 = 32_000_000;
+/// Segment-count ceiling: millions of tiny APP/COM/DHT
+/// segments are linear allocation churn in the decoder
+/// before any scan work is charged. Legitimate files carry
+/// at most a few dozen segments plus their scans.
+const MAX_JPEG_SEGMENTS: u64 = 10_000;
 
 fn jpeg_over_budget(data: &[u8]) -> bool {
     let mut pos = 2usize;
     let mut total_blocks: u64 = 0;
-    let mut scans: u64 = 0;
+    // Per-component block counts by component id, so a
+    // single-component progressive scan is charged only the
+    // blocks it actually visits (charging every component
+    // for every scan refused legitimate multi-component
+    // progressive files at a quarter of the real work).
+    let mut component_blocks: [(u8, u64); 4] = [(0, 0); 4];
+    let mut scan_work: u64 = 0;
+    let mut segments: u64 = 0;
     loop {
+        segments += 1;
+        if segments > MAX_JPEG_SEGMENTS {
+            return true;
+        }
         if data.get(pos) != Some(&0xFF) {
             return false;
         }
@@ -479,11 +527,17 @@ fn jpeg_over_budget(data: &[u8]) -> bool {
                     vmax = vmax.max(cv);
                 }
                 let mut planes: u64 = 0;
-                for &(ch, cv) in &sampling[..usize::from(ncomp)] {
+                for (c, &(ch, cv)) in sampling[..usize::from(ncomp)].iter().enumerate() {
                     let cw = (w * ch).div_ceil(hmax);
                     let chh = (h * cv).div_ceil(vmax);
                     planes += cw * chh;
-                    total_blocks += cw.div_ceil(8) * chh.div_ceil(8);
+                    let blocks = cw.div_ceil(8) * chh.div_ceil(8);
+                    total_blocks += blocks;
+                    // Component id byte precedes the sampling
+                    // byte in each 3-byte component spec.
+                    if let Some(&id) = data.get(pos + 8 + 3 * c) {
+                        component_blocks[c] = (id, blocks);
+                    }
                 }
                 // Coefficients + sample planes + ARGB raster,
                 // all live together in the decoder's render.
@@ -509,11 +563,45 @@ fn jpeg_over_budget(data: &[u8]) -> bool {
                 if len < 2 {
                     return false;
                 }
-                scans += 1;
-                if scans
-                    .checked_mul(total_blocks)
-                    .is_none_or(|n| n > MAX_JPEG_SCAN_BLOCKS)
-                {
+                // SOS header: ns(1), per component id(1) +
+                // table selectors(1), then Ss/Se/AhAl. Charge
+                // the scanned components' blocks; unknown or
+                // malformed headers charge every block
+                // (conservative, decoder judges validity).
+                // AC refinement scans (Ah > 0) walk all 63
+                // coefficients per block in the decoder's
+                // EOB-run path, so they charge 4x.
+                let mut charge = total_blocks;
+                if let Some(&ns) = data.get(pos + 2) {
+                    if (1..=4).contains(&ns) && len >= 6 + 2 * usize::from(ns) {
+                        let mut sum: u64 = 0;
+                        let mut known = true;
+                        for c in 0..usize::from(ns) {
+                            match data.get(pos + 3 + 2 * c) {
+                                Some(&id) => {
+                                    match component_blocks
+                                        .iter()
+                                        .find(|(cid, blocks)| *cid == id && *blocks > 0)
+                                    {
+                                        Some((_, blocks)) => sum += blocks,
+                                        None => known = false,
+                                    }
+                                }
+                                None => known = false,
+                            }
+                        }
+                        if known {
+                            charge = sum;
+                        }
+                        if let Some(&ahal) = data.get(pos + 3 + 2 * usize::from(ns) + 2) {
+                            if ahal >> 4 > 0 {
+                                charge = charge.saturating_mul(4);
+                            }
+                        }
+                    }
+                }
+                scan_work = scan_work.saturating_add(charge);
+                if scan_work > MAX_JPEG_SCAN_BLOCKS {
                     return true;
                 }
                 pos += len;
@@ -566,6 +654,104 @@ fn gif_skip_sub_blocks(data: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+/// LZW work budget for one GIF frame, simulated over the
+/// sub-block payload bytes as they are walked. The decoder
+/// rebuilds its dictionary (one heap `Vec` per literal) on
+/// every clear code and accepts clears without limit before
+/// the output completes: a 1x1 frame can carry ~89M clears
+/// in the stream cap. Legitimate encoders clear at start
+/// and when the 4096-entry dictionary fills -- at most one
+/// clear per ~3840 output pixels -- so clears are budgeted
+/// against the frame rect, and total codes against rect +
+/// clears (every non-clear code emits at least one pixel).
+/// Malformed code streams defer to the decoder; budgets
+/// already exceeded by counted codes refuse immediately.
+struct GifLzwBudget {
+    clear: u32,
+    eoi: u32,
+    code_size: u32,
+    table_len: u32,
+    prev: bool,
+    first: bool,
+    done: bool,
+    clears: u64,
+    codes: u64,
+    rect_pixels: u64,
+    bit_buf: u32,
+    bit_len: u32,
+}
+
+impl GifLzwBudget {
+    fn new(min_code_size: u8, rect_pixels: u64) -> Option<Self> {
+        if !(2..=8).contains(&min_code_size) || rect_pixels == 0 {
+            return None;
+        }
+        let clear = 1u32 << min_code_size;
+        Some(Self {
+            clear,
+            eoi: clear + 1,
+            code_size: u32::from(min_code_size) + 1,
+            table_len: clear + 2,
+            prev: false,
+            first: true,
+            done: false,
+            clears: 0,
+            codes: 0,
+            rect_pixels,
+            bit_buf: 0,
+            bit_len: 0,
+        })
+    }
+
+    /// Feed one payload byte; true when a budget is exceeded.
+    fn feed(&mut self, byte: u8) -> bool {
+        if self.done {
+            return false;
+        }
+        self.bit_buf |= u32::from(byte) << self.bit_len;
+        self.bit_len += 8;
+        while self.bit_len >= self.code_size {
+            let code = self.bit_buf & ((1u32 << self.code_size) - 1);
+            self.bit_buf >>= self.code_size;
+            self.bit_len -= self.code_size;
+            if self.first && code != self.clear {
+                self.done = true; // decoder refuses; defer
+                return false;
+            }
+            self.first = false;
+            if code == self.eoi {
+                self.done = true;
+                return false;
+            }
+            self.codes += 1;
+            if code == self.clear {
+                self.clears += 1;
+                if self.clears > 4 + self.rect_pixels / 2048 {
+                    return true;
+                }
+                self.table_len = self.clear + 2;
+                self.code_size = self.clear.trailing_zeros() + 1;
+                self.prev = false;
+            } else if code <= self.table_len {
+                if self.prev && self.table_len < 4096 {
+                    self.table_len += 1;
+                    if self.table_len == (1u32 << self.code_size) && self.code_size < 12 {
+                        self.code_size += 1;
+                    }
+                }
+                self.prev = true;
+            } else {
+                self.done = true; // decoder refuses; defer
+                return false;
+            }
+            if self.codes > self.rect_pixels + self.clears + 2 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Animated GIF composited-pixel and peak-memory budgets,
 /// counted by walking the block structure exactly as the
 /// decoder does. Refuses as soon as the frames counted so
@@ -592,19 +778,33 @@ fn gif_animation_over_budget(data: &[u8], canvas_pixels: u64) -> bool {
     let mut frames: u64 = 0;
     let mut disposal3 = false;
     let mut max_rect_pixels: u64 = 0;
+    let mut max_payload_bytes: u64 = 0;
+    let mut blocks: u64 = 0;
     // Peak with the frames counted so far; disposal-3 seen in
     // a graphic-control extension charges the saved canvas
-    // from that frame on.
-    let peak_over = |frames: u64, disposal3: bool, max_rect_pixels: u64| {
+    // from that frame on. The decoder's compressed-payload
+    // copy stays live through decode/composite/clone, so the
+    // largest frame payload is charged too.
+    let peak_over = |frames: u64, disposal3: bool, max_rect_pixels: u64, payload: u64| {
         canvas_pixels
             .checked_mul(frames + 1 + u64::from(disposal3))
             .and_then(|px| px.checked_mul(4))
             .and_then(|bytes| bytes.checked_add(max_rect_pixels))
+            .and_then(|bytes| bytes.checked_add(payload))
             .is_none_or(|bytes| bytes > MAX_PEAK_BYTES)
     };
     loop {
+        blocks += 1;
+        if blocks > 200_000 {
+            // Millions of tiny extensions are allocation churn
+            // in the decoder; legitimate files carry a handful
+            // of blocks per frame and frames are capped.
+            return true;
+        }
         match data.get(pos) {
-            Some(0x3B) | None => return peak_over(frames, disposal3, max_rect_pixels),
+            Some(0x3B) | None => {
+                return peak_over(frames, disposal3, max_rect_pixels, max_payload_bytes)
+            }
             Some(0x21) => {
                 // Graphic control extension: label 0xF9, one
                 // 4-byte block whose packed byte carries the
@@ -616,7 +816,7 @@ fn gif_animation_over_budget(data: &[u8], canvas_pixels: u64) -> bool {
                     && data.get(pos + 3).is_some_and(|p| (p >> 2) & 0x07 == 3)
                 {
                     disposal3 = true;
-                    if peak_over(frames + 1, disposal3, max_rect_pixels) {
+                    if peak_over(frames + 1, disposal3, max_rect_pixels, max_payload_bytes) {
                         return true;
                     }
                 }
@@ -633,10 +833,12 @@ fn gif_animation_over_budget(data: &[u8], canvas_pixels: u64) -> bool {
                 }
                 // Frame rect (left/top/width/height after the
                 // introducer) sizes the LZW index plane.
+                let mut rect_pixels: u64 = 0;
                 if let (Some(fw), Some(fh)) = (le_u16(data, pos + 5), le_u16(data, pos + 7)) {
-                    max_rect_pixels = max_rect_pixels.max(u64::from(fw) * u64::from(fh));
+                    rect_pixels = u64::from(fw) * u64::from(fh);
+                    max_rect_pixels = max_rect_pixels.max(rect_pixels);
                 }
-                if peak_over(frames, disposal3, max_rect_pixels) {
+                if peak_over(frames, disposal3, max_rect_pixels, max_payload_bytes) {
                     return true;
                 }
                 // Descriptor (9 bytes after introducer), optional
@@ -648,10 +850,40 @@ fn gif_animation_over_budget(data: &[u8], canvas_pixels: u64) -> bool {
                 if ipacked & 0x80 != 0 {
                     next += 3usize << ((ipacked & 0x07) + 1);
                 }
-                let Some(after) = gif_skip_sub_blocks(data, next + 1) else {
+                let Some(&min_code_size) = data.get(next) else {
                     return false;
                 };
-                pos = after;
+                // Walk the sub-blocks feeding the LZW work
+                // budget and counting payload bytes.
+                let mut budget = GifLzwBudget::new(min_code_size, rect_pixels);
+                let mut payload_bytes: u64 = 0;
+                let mut p = next + 1;
+                loop {
+                    let Some(&len) = data.get(p) else {
+                        return false;
+                    };
+                    p += 1;
+                    if len == 0 {
+                        break;
+                    }
+                    let Some(chunk) = data.get(p..p + usize::from(len)) else {
+                        return false;
+                    };
+                    payload_bytes += u64::from(len);
+                    if let Some(b) = budget.as_mut() {
+                        for &byte in chunk {
+                            if b.feed(byte) {
+                                return true;
+                            }
+                        }
+                    }
+                    p += usize::from(len);
+                }
+                max_payload_bytes = max_payload_bytes.max(payload_bytes);
+                if peak_over(frames, disposal3, max_rect_pixels, max_payload_bytes) {
+                    return true;
+                }
+                pos = p;
             }
             Some(_) => return false,
         }
@@ -677,6 +909,102 @@ fn webp_inner_dimensions(kind: &[u8], payload: &[u8]) -> Option<(u64, u64)> {
     }
 }
 
+/// VP8L transform-prefix budget. The decoder's transform
+/// loop has no count or duplicate limit, and every inverse
+/// transform walks the full raster: subtract-green repeats
+/// cost 3 bits each, so ~89M of them fit the stream cap
+/// (multi-GB retained transform list, O(pixels) work each).
+/// The spec allows each transform type at most once, so a
+/// second subtract-green in the parseable prefix refuses.
+/// Predictor/cross-color transforms carry entropy-coded
+/// subimages the sniff cannot skip; their retained subimage
+/// (tile >= 4, so at most ceil(w/4)*ceil(h/4) px) plus a
+/// possible meta-prefix subimage behind it are charged to
+/// peak instead. When the prefix parses to completion, the
+/// cache/meta header bits are parsed exactly and only a
+/// present meta subimage is charged. Truncated prefixes
+/// defer to the decoder with no charge.
+struct Vp8lPrefix {
+    subtract_repeat: bool,
+    /// Subimage allowances to charge, in units of a tile-4
+    /// subimage (ceil(w/4)*ceil(h/4) px): predictor/cross
+    /// charge 2 (their subimage + possible meta behind it),
+    /// color-index charges 1 (possible meta), a parsed meta
+    /// header charges its exact tile instead.
+    charge_units: u64,
+    meta_tile: Option<u64>,
+}
+
+fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
+    let none = Vp8lPrefix {
+        subtract_repeat: false,
+        charge_units: 0,
+        meta_tile: None,
+    };
+    let mut bit_pos = if headerless { 0 } else { 40 };
+    let mut read = |n: u32| -> Option<u32> {
+        let mut value = 0u32;
+        for i in 0..n {
+            let byte = *stream.get((bit_pos + i as usize) / 8)?;
+            let bit = (byte >> ((bit_pos + i as usize) % 8)) & 1;
+            value |= u32::from(bit) << i;
+        }
+        bit_pos += n as usize;
+        Some(value)
+    };
+    let mut subtract_green = 0u32;
+    loop {
+        match read(1) {
+            None => return none,
+            Some(0) => break,
+            Some(_) => match read(2) {
+                Some(2) => {
+                    subtract_green += 1;
+                    if subtract_green > 1 {
+                        return Vp8lPrefix {
+                            subtract_repeat: true,
+                            ..none
+                        };
+                    }
+                }
+                Some(0) | Some(1) => {
+                    return Vp8lPrefix {
+                        charge_units: 2,
+                        ..none
+                    };
+                }
+                Some(_) => {
+                    return Vp8lPrefix {
+                        charge_units: 1,
+                        ..none
+                    };
+                }
+                None => return none,
+            },
+        }
+    }
+    // Cache-bits header, then meta-prefix presence.
+    match read(1) {
+        Some(1) => {
+            if read(4).is_none() {
+                return none;
+            }
+        }
+        Some(_) => {}
+        None => return none,
+    }
+    match read(1) {
+        Some(1) => match read(3) {
+            Some(bits) => Vp8lPrefix {
+                meta_tile: Some(1u64 << (bits + 2)),
+                ..none
+            },
+            None => none,
+        },
+        _ => none,
+    }
+}
+
 fn dims_over_cap(w: u64, h: u64) -> bool {
     w == 0
         || h == 0
@@ -692,10 +1020,20 @@ fn webp_walk_chunks(
     data: &[u8],
     start: usize,
     end: usize,
+    chunk_count: &std::cell::Cell<u64>,
     f: &mut impl FnMut(&[u8], &[u8]) -> bool,
 ) -> bool {
     let mut pos = start;
     while pos < end {
+        chunk_count.set(chunk_count.get() + 1);
+        if chunk_count.get() > 100_000 {
+            // The decoder collects a Vec entry per chunk
+            // before decoding; millions of empty chunks are
+            // ~128 MiB of transient allocation. Legitimate
+            // files carry at most ~2 chunks per animation
+            // frame and frames are capped at 10,000.
+            return true;
+        }
         let Some(kind) = data.get(pos..pos + 4) else {
             return false;
         };
@@ -720,38 +1058,83 @@ fn webp_walk_chunks(
     false
 }
 
+/// ALPH chunk facts kept from the walk: header byte plus
+/// the VP8L prefix charge for a compressed alpha stream.
+type AlphInfo = (u8, u64, Option<u64>);
+
+fn alph_info(payload: &[u8]) -> Option<AlphInfo> {
+    let header = *payload.first()?;
+    if header & 0x03 == 1 {
+        let prefix = vp8l_prefix(&payload[1..], true);
+        if prefix.subtract_repeat {
+            // Signal over-budget through an impossible charge.
+            return Some((header, u64::MAX, None));
+        }
+        Some((header, prefix.charge_units, prefix.meta_tile))
+    } else {
+        Some((header, 0, None))
+    }
+}
+
 /// Peak bytes for one decoded WebP image chunk plus its
-/// optional ALPH chunk, or `None` when the inner dimensions
-/// are not certainly declared (defer to the decoder). VP8L
-/// charges two rasters: the predictor inverse transform
-/// allocates a second full raster beside the first. A
-/// compressed ALPH charges its VP8L raster (again possibly
-/// doubled by the predictor) beside the still/frame image;
-/// raw ALPH charges only its byte plane. `alph_pixels` is
-/// the image/frame-rect area the alpha plane covers.
+/// optional ALPH chunk, and the decoded raster bytes (alive
+/// while an animated frame is composited and cloned), or
+/// `None` when the inner dimensions are not certainly
+/// declared (defer to the decoder). VP8L charges two
+/// rasters: the predictor inverse transform allocates a
+/// second full raster beside the first, plus transform/meta
+/// subimage allowances from the prefix parse. A compressed
+/// ALPH charges its VP8L raster (again possibly doubled by
+/// the predictor) beside the still/frame image; raw ALPH
+/// charges only its byte plane. `alph_pixels` is the
+/// image/frame-rect area the alpha plane covers.
 fn webp_image_peak_bytes(
     kind: &[u8],
     payload: &[u8],
-    alph_header: Option<u8>,
+    alph: Option<AlphInfo>,
     alph_pixels: Option<u64>,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let (w, h) = webp_inner_dimensions(kind, payload)?;
     let pixels = w.checked_mul(h)?;
+    let raster = pixels.checked_mul(4)?;
     let rasters: u64 = if kind == b"VP8L" { 2 } else { 1 };
     let mut peak = pixels.checked_mul(4 * rasters)?;
-    if let Some(alph) = alph_header {
+    if kind == b"VP8L" {
+        let prefix = vp8l_prefix(payload, false);
+        if prefix.subtract_repeat {
+            return Some((u64::MAX, raster));
+        }
+        let subimage = |tile: u64| {
+            w.div_ceil(tile)
+                .checked_mul(h.div_ceil(tile))
+                .and_then(|px| px.checked_mul(4))
+        };
+        let extra = match prefix.meta_tile {
+            Some(tile) => subimage(tile)?,
+            None => subimage(4)?.checked_mul(prefix.charge_units)?,
+        };
+        peak = peak.checked_add(extra)?;
+    }
+    if let Some((header, charge_units, meta_tile)) = alph {
         let area = alph_pixels.unwrap_or(pixels);
-        peak = peak.checked_add(match Some(alph & 0x03) {
-            // Compressed: VP8L raster + predictor twin.
-            Some(1) => area.checked_mul(8)?,
+        peak = peak.checked_add(match header & 0x03 {
+            // Compressed: VP8L raster + predictor twin +
+            // subimage allowances (area/4 bytes per unit).
+            1 => {
+                let extra = match meta_tile {
+                    Some(tile) => area.checked_mul(4)? / (tile * tile),
+                    None => (area / 4).checked_mul(charge_units)?,
+                };
+                area.checked_mul(8)?.checked_add(extra)?
+            }
             // Raw plane.
-            Some(0) => area,
+            0 => area,
             // Unsupported method: decoder refuses before the
             // plane exists; charge nothing extra.
             _ => 0,
         })?;
     }
-    Some(peak)
+    Some((peak, raster))
 }
 
 /// WebP container-vs-inner budget: the VP8X canvas is not the
@@ -765,22 +1148,24 @@ fn webp_image_peak_bytes(
 fn webp_over_budget(data: &[u8], canvas: Option<(u64, u64)>) -> bool {
     let mut frames: u64 = 0;
     let mut max_frame_peak: u64 = 0;
-    let mut still_alph: Option<u8> = None;
+    let mut max_frame_raster: u64 = 0;
+    let mut still_alph: Option<AlphInfo> = None;
     let mut still_peak: u64 = 0;
-    let over = webp_walk_chunks(data, 12, data.len(), &mut |kind, payload| {
+    let chunk_count = std::cell::Cell::new(0u64);
+    let over = webp_walk_chunks(data, 12, data.len(), &chunk_count, &mut |kind, payload| {
         match kind {
             b"ALPH" => {
                 // Still-image alpha; only its header byte is
                 // charged, but the chunk may precede or follow
                 // the image chunk, so keep the header.
-                still_alph = payload.first().copied();
+                still_alph = alph_info(payload);
                 false
             }
             b"VP8 " | b"VP8L" => {
                 if webp_inner_dimensions(kind, payload).is_some_and(|(w, h)| dims_over_cap(w, h)) {
                     return true;
                 }
-                if let Some(peak) = webp_image_peak_bytes(kind, payload, still_alph, None) {
+                if let Some((peak, _)) = webp_image_peak_bytes(kind, payload, still_alph, None) {
                     still_peak = still_peak.max(peak);
                     if still_peak > MAX_PEAK_BYTES {
                         return true;
@@ -806,12 +1191,17 @@ fn webp_over_budget(data: &[u8], canvas: Option<(u64, u64)>) -> bool {
                 }
                 let rect_pixels = (u64::from(le_24(payload, 6).unwrap_or(0)) + 1)
                     * (u64::from(le_24(payload, 9).unwrap_or(0)) + 1);
-                let mut frame_alph: Option<u8> = None;
+                let mut frame_alph: Option<AlphInfo> = None;
                 let mut frame_peak: u64 = 0;
-                let inner_over =
-                    webp_walk_chunks(payload, 16, payload.len(), &mut |k, p| match k {
+                let mut frame_raster: u64 = 0;
+                let inner_over = webp_walk_chunks(
+                    payload,
+                    16,
+                    payload.len(),
+                    &chunk_count,
+                    &mut |k, p| match k {
                         b"ALPH" => {
-                            frame_alph = p.first().copied();
+                            frame_alph = alph_info(p);
                             false
                         }
                         b"VP8 " | b"VP8L" => {
@@ -819,29 +1209,37 @@ fn webp_over_budget(data: &[u8], canvas: Option<(u64, u64)>) -> bool {
                             {
                                 return true;
                             }
-                            if let Some(peak) =
+                            if let Some((peak, raster)) =
                                 webp_image_peak_bytes(k, p, frame_alph, Some(rect_pixels))
                             {
                                 frame_peak = frame_peak.max(peak);
+                                frame_raster = frame_raster.max(raster);
                             }
                             false
                         }
                         _ => false,
-                    });
+                    },
+                );
                 if inner_over {
                     return true;
                 }
                 max_frame_peak = max_frame_peak.max(frame_peak);
+                max_frame_raster = max_frame_raster.max(frame_raster);
                 // Peak is the larger of decoding the last frame
                 // (retained clones + canvas + inner image) and
-                // the finished animation (clones + canvas).
+                // compositing/cloning it (clones + canvas + the
+                // still-live frame raster + the new clone):
+                // a single full-canvas VP8 frame peaks at
+                // three canvas rasters, not two.
                 if let Some((w, h)) = canvas {
                     let canvas_bytes = w.checked_mul(h).and_then(|n| n.checked_mul(4));
                     let peak = canvas_bytes.and_then(|cb| {
                         let decoding = cb
                             .checked_mul(frames)
                             .and_then(|n| n.checked_add(max_frame_peak));
-                        let finished = cb.checked_mul(frames + 1);
+                        let finished = cb
+                            .checked_mul(frames + 1)
+                            .and_then(|n| n.checked_add(max_frame_raster));
                         match (decoding, finished) {
                             (Some(a), Some(b)) => Some(a.max(b)),
                             _ => None,
@@ -862,12 +1260,21 @@ fn webp_over_budget(data: &[u8], canvas: Option<(u64, u64)>) -> bool {
     over
 }
 
-/// PNG inflated-scanline budget from IHDR geometry: bit
-/// depth (byte 24) and color type (byte 25) fix the bytes
-/// per pixel, so the raw inflated size is known before any
-/// IDAT is touched. Interlace overhead is within the slack
-/// between this estimate and the cap for in-budget images.
-fn png_inflated_over_budget(data: &[u8], w: u64, h: u64) -> bool {
+/// PNG budgets from IHDR geometry: bit depth (byte 24) and
+/// color type (byte 25) fix the bytes per pixel, so the raw
+/// inflated size is known before any IDAT is touched.
+/// Interlace overhead is within the slack between this
+/// estimate and the cap for in-budget images. Peak charges
+/// every simultaneous buffer: inflated scanlines, the ARGB
+/// raster, the decoder's prev/cur row copies (a 64M-wide
+/// 1-row RGBA image otherwise peaks near 1 GiB), and its
+/// retained IDAT copy. The IDAT total is also ratio-capped
+/// against the inflated size: DEFLATE block floods (millions
+/// of empty stored/fixed blocks, quadratic in the decoder's
+/// stored-block copy) hide in IDAT far larger than the
+/// scanlines it can legitimately encode -- a sane encoder
+/// never expands past ~9/8 of raw.
+fn png_over_budget(data: &[u8], w: u64, h: u64) -> bool {
     let (Some(&bit_depth), Some(&color_type)) = (data.get(24), data.get(25)) else {
         return false;
     };
@@ -884,12 +1291,58 @@ fn png_inflated_over_budget(data: &[u8], w: u64, h: u64) -> bool {
     let row_bits = w
         .checked_mul(channels)
         .and_then(|n| n.checked_mul(u64::from(bit_depth)));
-    let Some(row_bytes) = row_bits.map(|n| n.div_ceil(8) + 1) else {
+    let Some(row_bytes) = row_bits.map(|n| n.div_ceil(8)) else {
         return true;
     };
-    row_bytes
-        .checked_mul(h)
-        .is_none_or(|n| n > MAX_INFLATED_BYTES)
+    let Some(inflated) = (row_bytes + 1).checked_mul(h) else {
+        return true;
+    };
+    if inflated > MAX_INFLATED_BYTES {
+        return true;
+    }
+    // Chunk walk: IDAT total and chunk count. Malformed
+    // framing defers to the decoder (which refuses it), but
+    // counts already accumulated still charge.
+    let mut idat_total: u64 = 0;
+    let mut chunks: u64 = 0;
+    let mut pos = 8usize;
+    while pos + 8 <= data.len() {
+        chunks += 1;
+        if chunks > 262_144 {
+            return true;
+        }
+        let Some(len) = be_u32(data, pos).map(u64::from) else {
+            break;
+        };
+        let Some(kind) = data.get(pos + 4..pos + 8) else {
+            break;
+        };
+        if kind == b"IDAT" {
+            idat_total = idat_total.saturating_add(len);
+        }
+        let Some(next) = (pos as u64).checked_add(12 + len) else {
+            break;
+        };
+        if next > data.len() as u64 {
+            break;
+        }
+        pos = next as usize;
+        if kind == b"IEND" {
+            break;
+        }
+    }
+    if idat_total > inflated + inflated / 8 + 1024 * 1024 {
+        return true;
+    }
+    let peak = inflated
+        .checked_add(
+            w.checked_mul(h)
+                .and_then(|px| px.checked_mul(4))
+                .unwrap_or(u64::MAX),
+        )
+        .and_then(|n| n.checked_add(row_bytes.saturating_mul(2)))
+        .and_then(|n| n.checked_add(idat_total));
+    peak.is_none_or(|n| n > MAX_PEAK_BYTES)
 }
 
 fn sniffed_source_over_cap(data: &[u8]) -> bool {
@@ -919,13 +1372,19 @@ fn sniffed_source_over_cap(data: &[u8]) -> bool {
         if dims_over_cap(w, h) {
             return true;
         }
-        if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
-            && png_inflated_over_budget(data, w, h)
-        {
+        if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) && png_over_budget(data, w, h) {
             return true;
         }
         if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"))
             && gif_animation_over_budget(data, w * h)
+        {
+            return true;
+        }
+        // ASCII PPM/PGM: the decoder allocates a String per
+        // sample token, so sample count is work, not just
+        // geometry. Binary variants are input-linear and
+        // keep the full source cap.
+        if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3') && w * h > 8_000_000
         {
             return true;
         }
@@ -1038,15 +1497,10 @@ pub unsafe extern "system" fn DllGetClassObject(
     {
         return windows_com::E_POINTER;
     }
+    // Snapshot the CLSID once for the pin decision below.
     // SAFETY: `clsid` is non-null and aligned per the checks
     // above; reading it is under this fn's COM contract.
-    if cfg!(windows) && unsafe { *clsid } == windows_com::CLSID_PREVIEW {
-        // The preview window class points into this DLL for
-        // the life of the process (see PREVIEW_PINNED). Pin
-        // before handing out the factory, not after a handler
-        // happens to register the class.
-        PREVIEW_PINNED.store(true, Ordering::SeqCst);
-    }
+    let requested = unsafe { *clsid };
     let hr = guarded(windows_com::E_FAIL, || {
         ensure_decoder_registered();
         // SAFETY: forwarded under this fn's COM contract.
@@ -1054,19 +1508,76 @@ pub unsafe extern "system" fn DllGetClassObject(
     });
     // Enforce the out-parameter postcondition here rather
     // than trusting every platform path: failure must leave
-    // `*out` null (a panic after the platform set it would
-    // otherwise leak a live factory the caller never
-    // releases), and success with a null `*out` is a
-    // false-ready factory, reported as failure.
-    // SAFETY: `out` is non-null and aligned, checked above.
+    // `*out` null, and success with a null `*out` is a
+    // false-ready factory, reported as failure. A produced
+    // object on a failure path (e.g. a panic after the
+    // platform set `*out`) must be Released, not merely
+    // nulled -- nulling alone leaks the factory and its
+    // object-count increment, pinning the DLL forever.
+    // SAFETY: `out` is non-null and aligned, checked above;
+    // a non-null `*out` is a COM object per the platform
+    // contract, released through its IUnknown vtable.
     let produced = unsafe { *out };
-    if hr == windows_com::S_OK && produced.is_null() {
+    if hr >= 0 && produced.is_null() {
         return windows_com::E_FAIL;
     }
-    if hr != windows_com::S_OK && !produced.is_null() {
-        unsafe { *out = std::ptr::null_mut() };
+    if hr < 0 && !produced.is_null() {
+        unsafe {
+            let vtbl = *(produced as *const *const windows_com::IUnknownVtbl);
+            ((*vtbl).release)(produced);
+            *out = std::ptr::null_mut();
+        }
+        return hr;
+    }
+    if cfg!(windows) && requested == windows_com::CLSID_PREVIEW {
+        // The preview window class points into this DLL for
+        // the life of the process (see PREVIEW_PINNED). Pin
+        // only once a preview factory has actually been
+        // handed out -- a failed probe (wrong IID, panic)
+        // creates no window class and must not pin the DLL
+        // for the rest of a long-lived Explorer process. The
+        // in-flight guard is still held here, so a concurrent
+        // unload check cannot slip between success and pin.
+        PREVIEW_PINNED.store(true, Ordering::SeqCst);
     }
     hr
+}
+
+/// Unload decision over two independently-read states:
+/// in-flight/pin (`pinned`) and platform object/lock counts
+/// (`platform`). The reads are not atomic, so a single
+/// pinned->platform->pinned sequence can still return S_OK
+/// while a factory created *and completed* between the
+/// platform read and the final pin read is live (its
+/// in-flight guard already dropped). Require a confirming
+/// platform read after the pin re-check, and loop while the
+/// state keeps changing; a call starting after the final
+/// check is the loader's side of the DllCanUnloadNow
+/// protocol, not closable here.
+fn unload_decision(
+    mut pinned: impl FnMut() -> bool,
+    mut platform: impl FnMut() -> HResult,
+) -> HResult {
+    for _ in 0..4 {
+        if pinned() {
+            return windows_com::S_FALSE;
+        }
+        let hr = platform();
+        if hr != windows_com::S_OK {
+            return hr;
+        }
+        if pinned() {
+            continue;
+        }
+        let hr = platform();
+        if hr != windows_com::S_OK {
+            return hr;
+        }
+        if !pinned() {
+            return windows_com::S_OK;
+        }
+    }
+    windows_com::S_FALSE
 }
 
 /// Standard COM entry point: `S_OK` when no provider/factory
@@ -1077,22 +1588,10 @@ pub extern "system" fn DllCanUnloadNow() -> HResult {
     // unloading under live objects would dangle their vtables.
     // In-flight entry-point/decode calls also pin the DLL:
     // object/lock counts alone are zero while those execute.
-    if PREVIEW_PINNED.load(Ordering::SeqCst) || IN_FLIGHT.load(Ordering::SeqCst) != 0 {
-        return windows_com::S_FALSE;
-    }
-    let hr = guarded(windows_com::S_FALSE, windows_com::dll_can_unload_now);
-    // The in-flight and object/lock reads are not atomic: a
-    // call that started between them (before creating any
-    // object) is invisible to both. Re-check after an S_OK
-    // and downgrade if one appeared. (A call starting after
-    // this final check is the loader's side of the
-    // DllCanUnloadNow protocol, not closable here.)
-    if hr == windows_com::S_OK
-        && (PREVIEW_PINNED.load(Ordering::SeqCst) || IN_FLIGHT.load(Ordering::SeqCst) != 0)
-    {
-        return windows_com::S_FALSE;
-    }
-    hr
+    unload_decision(
+        || PREVIEW_PINNED.load(Ordering::SeqCst) || IN_FLIGHT.load(Ordering::SeqCst) != 0,
+        || guarded(windows_com::S_FALSE, windows_com::dll_can_unload_now),
+    )
 }
 
 /// Standard COM entry point (`regsvr32 crabby_shell.dll`):
@@ -1846,5 +2345,246 @@ mod shelldll4_tests {
                 ((*vtbl).base.release)(factory);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shelldll5_tests {
+    use super::*;
+
+    fn pack_bits(bits: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = 0u32;
+        let mut len = 0u32;
+        for &(value, n) in bits {
+            cur |= value << len;
+            len += n;
+            while len >= 8 {
+                out.push(cur as u8);
+                cur >>= 8;
+                len -= 8;
+            }
+        }
+        if len > 0 {
+            out.push(cur as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn unload_decision_rechecks_platform_after_pin() {
+        // Factory created and completed between the platform
+        // read and the pin re-check: confirming platform read
+        // sees it and unload is refused.
+        let mut platform_calls = 0;
+        let hr = unload_decision(
+            || false,
+            || {
+                platform_calls += 1;
+                if platform_calls == 1 {
+                    windows_com::S_OK
+                } else {
+                    windows_com::S_FALSE
+                }
+            },
+        );
+        assert_eq!(hr, windows_com::S_FALSE);
+        // Stable zero state unloads; pinned never does.
+        assert_eq!(
+            unload_decision(|| false, || windows_com::S_OK),
+            windows_com::S_OK
+        );
+        assert_eq!(
+            unload_decision(|| true, || windows_com::S_OK),
+            windows_com::S_FALSE
+        );
+    }
+
+    #[test]
+    fn gif_clear_code_flood_and_payload_peak() {
+        let gif = |canvas: u16, payload: &[u8]| {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend_from_slice(&canvas.to_le_bytes());
+            gif.extend_from_slice(&canvas.to_le_bytes());
+            gif.extend_from_slice(&[0, 0, 0]);
+            gif.push(0x2C);
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&1u16.to_le_bytes());
+            gif.extend_from_slice(&1u16.to_le_bytes());
+            gif.push(0);
+            gif.push(2); // LZW minimum code size
+            for chunk in payload.chunks(255) {
+                gif.push(chunk.len() as u8);
+                gif.extend_from_slice(chunk);
+            }
+            gif.push(0);
+            gif.push(0x3B);
+            gif
+        };
+        // 100 clear codes (3 bits each, code 4) before the
+        // single pixel: dictionary-reset flood, refused.
+        let mut bits: Vec<(u32, u32)> = (0..100).map(|_| (4, 3)).collect();
+        bits.push((0, 3)); // literal
+        bits.push((5, 3)); // EOI
+        assert!(sniffed_source_over_cap(&gif(1, &pack_bits(&bits))));
+        // A leading clear + literal + EOI is legitimate.
+        let ok = pack_bits(&[(4, 3), (0, 3), (5, 3)]);
+        assert!(!sniffed_source_over_cap(&gif(1, &ok)));
+        // At-cap canvas plus a 26 MiB compressed payload copy
+        // held through compositing breaks the peak ceiling.
+        assert!(sniffed_source_over_cap(&gif(
+            8_000,
+            &vec![0u8; 26 * 1024 * 1024]
+        )));
+    }
+
+    fn riff_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn webp(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn vp8x(canvas: u32, flags: u8) -> Vec<u8> {
+        let mut payload = vec![flags, 0, 0, 0];
+        payload.extend_from_slice(&(canvas - 1).to_le_bytes()[..3]);
+        payload.extend_from_slice(&(canvas - 1).to_le_bytes()[..3]);
+        riff_chunk(b"VP8X", &payload)
+    }
+
+    fn vp8(dim: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0x9d, 0x01, 0x2a];
+        payload.extend_from_slice(&(dim as u16).to_le_bytes());
+        payload.extend_from_slice(&(dim as u16).to_le_bytes());
+        riff_chunk(b"VP8 ", &payload)
+    }
+
+    #[test]
+    fn webp_subtract_green_repeat_and_frame_clone_peak() {
+        // VP8L 16x16 with two subtract-green transforms
+        // (present=1, kind=2, twice): spec allows each
+        // transform once; repeats are the flood shape.
+        let vp8l = |transforms: &[(u32, u32)]| {
+            let mut payload = vec![0x2f];
+            let bits = 15u32 | (15 << 14);
+            payload.extend_from_slice(&bits.to_le_bytes());
+            payload.extend_from_slice(&pack_bits(transforms));
+            riff_chunk(b"VP8L", &payload)
+        };
+        let repeat = webp(&[vp8l(&[(1, 1), (2, 2), (1, 1), (2, 2), (0, 1)])]);
+        assert!(sniffed_source_over_cap(&repeat));
+        let single = webp(&[vp8l(&[(1, 1), (2, 2), (0, 1), (0, 1), (0, 1)])]);
+        assert!(!sniffed_source_over_cap(&single));
+        // One full-canvas animated VP8 frame: canvas + frame
+        // raster + retained clone peak at three rasters.
+        let frame = |canvas: u32| {
+            let mut payload = vec![0u8; 16];
+            payload[6..9].copy_from_slice(&(canvas - 1).to_le_bytes()[..3]);
+            payload[9..12].copy_from_slice(&(canvas - 1).to_le_bytes()[..3]);
+            payload.extend_from_slice(&vp8(canvas));
+            riff_chunk(b"ANMF", &payload)
+        };
+        let big = webp(&[
+            vp8x(8_000, 0x02),
+            riff_chunk(b"ANIM", &[0; 6]),
+            frame(8_000),
+        ]);
+        assert!(sniffed_source_over_cap(&big));
+        let small = webp(&[
+            vp8x(4_000, 0x02),
+            riff_chunk(b"ANIM", &[0; 6]),
+            frame(4_000),
+        ]);
+        assert!(!sniffed_source_over_cap(&small));
+    }
+
+    #[test]
+    fn png_wide_row_peak_and_idat_ratio() {
+        let png = |w: u32, h: u32, idat_len: usize| {
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&w.to_be_bytes());
+            png.extend_from_slice(&h.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            png.extend_from_slice(&[0; 4]); // CRC (sniff does not check)
+            if idat_len > 0 {
+                png.extend_from_slice(&(idat_len as u32).to_be_bytes());
+                png.extend_from_slice(b"IDAT");
+                png.resize(png.len() + idat_len + 4, 0);
+            }
+            png
+        };
+        // 64M-wide single row: inflated + raster + two row
+        // copies peak near 1 GiB despite the pixel cap.
+        assert!(sniffed_source_over_cap(&png(64_000_000, 1, 0)));
+        assert!(!sniffed_source_over_cap(&png(8_000, 8_000, 0)));
+        // IDAT far larger than the scanlines it encodes is
+        // the DEFLATE empty-block flood shape.
+        assert!(sniffed_source_over_cap(&png(1, 1, 2 * 1024 * 1024)));
+        assert!(!sniffed_source_over_cap(&png(1, 1, 64)));
+    }
+
+    #[test]
+    fn jpeg_per_component_scan_charge_and_segment_cap() {
+        // 4 components, 4000x4000, sampling 1x1: 250k blocks
+        // each. 44 single-component scans visit 11M blocks
+        // (inside budget); 44 interleaved scans visit 44M.
+        let jpeg = |interleaved: bool| {
+            let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC2];
+            jpg.extend_from_slice(&20u16.to_be_bytes());
+            jpg.push(8);
+            jpg.extend_from_slice(&4_000u16.to_be_bytes());
+            jpg.extend_from_slice(&4_000u16.to_be_bytes());
+            jpg.push(4);
+            for id in 1..=4u8 {
+                jpg.extend_from_slice(&[id, 0x11, 0]);
+            }
+            for scan in 0..44u8 {
+                jpg.extend_from_slice(&[0xFF, 0xDA]);
+                if interleaved {
+                    jpg.extend_from_slice(&14u16.to_be_bytes());
+                    jpg.push(4);
+                    for id in 1..=4u8 {
+                        jpg.extend_from_slice(&[id, 0]);
+                    }
+                } else {
+                    jpg.extend_from_slice(&8u16.to_be_bytes());
+                    jpg.push(1);
+                    jpg.extend_from_slice(&[scan % 4 + 1, 0]);
+                }
+                jpg.extend_from_slice(&[0, 63, 0]);
+                jpg.push(0x00); // entropy byte
+            }
+            jpg
+        };
+        assert!(!sniffed_source_over_cap(&jpeg(false)));
+        assert!(sniffed_source_over_cap(&jpeg(true)));
+        // Segment flood: tiny COM segments, no scans at all.
+        let mut flood = vec![0xFF, 0xD8];
+        for _ in 0..10_001 {
+            flood.extend_from_slice(&[0xFF, 0xFE, 0, 2]);
+        }
+        assert!(sniffed_source_over_cap(&flood));
+    }
+
+    #[test]
+    fn ppm_ascii_work_cap() {
+        assert!(sniffed_source_over_cap(b"P3\n4000 4000\n255\n"));
+        assert!(!sniffed_source_over_cap(b"P6\n4000 4000\n255\n"));
+        assert!(!sniffed_source_over_cap(b"P2\n2000 2000\n255\n"));
     }
 }
