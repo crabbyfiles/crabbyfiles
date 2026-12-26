@@ -1585,7 +1585,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// value is unknown). InteroperabilityIndex
 /// R98 states a DCF basic file, the sRGB rule,
 /// so beside it a stated ColorSpace states
-/// sRGB, never Adobe RGB or uncalibrated.
+/// sRGB, never Adobe RGB or uncalibrated, and a
+/// stated IFD0 InterColorProfile states an RGB
+/// data colour space, never GRAY or CMYK (THM
+/// states a DCF thumbnail file, not the sRGB
+/// rule, so any profile states beside it; a
+/// thumbnail or SubIFD profile states its own
+/// image).
 /// ColorSpace 1 (sRGB) and 2 (Adobe RGB) each
 /// define their primaries and the D65 white
 /// point, so beside either a stated IFD0
@@ -7324,6 +7330,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // as before, and a thumbnail or SubIFD profile
     // states its own image.
     if components_ycbcr == Some(false) && main_icc_space.is_some_and(|space| &space != b"RGB ") {
+        return false;
+    }
+    // InteroperabilityIndex R98 states a DCF
+    // basic file, the sRGB interoperability rule,
+    // so it states the main image's colour space
+    // as the sRGB (RGB) space, and IFD0's
+    // InterColorProfile states that image's ICC
+    // profile, whose data colour space states
+    // its samples' colour model, so beside R98
+    // the profile states RGB, never GRAY or
+    // CMYK. THM states a DCF thumbnail file, not
+    // the sRGB rule, so any profile states beside
+    // it; either tag alone states as before, and
+    // a thumbnail or SubIFD profile states its
+    // own image.
+    if interop_r98 && main_icc_space.is_some_and(|space| &space != b"RGB ") {
         return false;
     }
     // ImageWidth/ImageLength state the main
