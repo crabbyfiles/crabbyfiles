@@ -2242,14 +2242,29 @@ pub fn series_reliability21(reliabilities: &[f64]) -> Option<f64> {
     if reliabilities.is_empty() || reliabilities.len() > MAX_ITEMS21 {
         return None;
     }
-    let mut product = 1.0;
+    // Log domain with a compensated sum: sequential
+    // multiplication of 10,000 factors accumulated
+    // several ulps of rounding drift (proof 36).
+    // `ln_1p(r - 1)` keeps near-1 factors exact where
+    // `ln(r)` would round the complement away.
+    let mut log_product = (0.0, 0.0);
+    let mut has_zero = false;
     for &r in reliabilities {
         if !probability21(r) {
             return None;
         }
-        product *= r;
+        if r == 0.0 {
+            has_zero = true;
+        } else if r > 0.5 {
+            log_product = compensated_add21(log_product, (r - 1.0).ln_1p());
+        } else {
+            log_product = compensated_add21(log_product, r.ln());
+        }
     }
-    Some(product)
+    if has_zero {
+        return Some(0.0);
+    }
+    Some((log_product.0 + log_product.1).exp())
 }
 
 /// Reliability of a parallel system: `1 - prod(1 - r_i)`

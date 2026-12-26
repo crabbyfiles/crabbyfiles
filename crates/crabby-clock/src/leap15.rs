@@ -73,6 +73,33 @@ fn finite_in15(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 36). A non-finite total keeps the plain sum's
+/// overflow behaviour instead of poisoning the
+/// compensation with NaN.
+fn compensated_add15((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    if !total.is_finite() {
+        return (total, 0.0);
+    }
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Compensated sum of an iterator of terms (proof 36).
+fn compensated_sum15(terms: impl Iterator<Item = f64>) -> f64 {
+    let (sum, compensation) = terms.fold((0.0, 0.0), compensated_add15);
+    sum + compensation
+}
+
 fn norm360_15(deg: f64) -> f64 {
     let d = deg % 360.0;
     if d < 0.0 {
@@ -733,31 +760,31 @@ pub fn tie_stats15(phase_ns: &[f64], tau0_secs: f64) -> Option<TieStats15> {
         return None;
     }
     let n = phase_ns.len() as f64;
-    let mean = phase_ns.iter().sum::<f64>() / n;
-    let rms = (phase_ns.iter().map(|v| v * v).sum::<f64>() / n).sqrt();
+    // Compensated sums throughout: thousands of tiny
+    // samples/squares below half the running total's
+    // spacing vanished from the naive sums (proof 36).
+    let mean = compensated_sum15(phase_ns.iter().copied()) / n;
+    let rms = (compensated_sum15(phase_ns.iter().map(|v| v * v)) / n).sqrt();
     let max_abs = phase_ns.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let lo = phase_ns.iter().fold(f64::INFINITY, |m, v| m.min(*v));
     let hi = phase_ns.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
     // Least-squares slope against sample index.
     let x_mean = (n - 1.0) / 2.0;
-    let mut sxy = 0.0;
-    let mut sxx = 0.0;
+    let mut sxy_pair = (0.0f64, 0.0f64);
+    let mut sxx_pair = (0.0f64, 0.0f64);
     for (i, v) in phase_ns.iter().enumerate() {
         let dx = i as f64 - x_mean;
-        sxy += dx * (v - mean);
-        sxx += dx * dx;
+        sxy_pair = compensated_add15(sxy_pair, dx * (v - mean));
+        sxx_pair = compensated_add15(sxx_pair, dx * dx);
     }
+    let sxy = sxy_pair.0 + sxy_pair.1;
+    let sxx = sxx_pair.0 + sxx_pair.1;
     let slope_per_sample = if sxx > 0.0 { sxy / sxx } else { 0.0 };
     let intercept = mean - slope_per_sample * x_mean;
-    let residual_rms = (phase_ns
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let r = v - (intercept + slope_per_sample * i as f64);
-            r * r
-        })
-        .sum::<f64>()
-        / n)
+    let residual_rms = (compensated_sum15(phase_ns.iter().enumerate().map(|(i, v)| {
+        let r = v - (intercept + slope_per_sample * i as f64);
+        r * r
+    })) / n)
         .sqrt();
     Some(TieStats15 {
         samples: phase_ns.len(),
@@ -863,13 +890,24 @@ pub fn tdev_series15(
     let mut out = Vec::with_capacity(tau_samples.len());
     for &n in tau_samples {
         let second_diff = |i: usize| phase_ns[i + 2 * n] - 2.0 * phase_ns[i + n] + phase_ns[i];
-        let mut inner: f64 = (0..n).map(&second_diff).sum();
+        // Compensated inner window and sum of squares:
+        // the sliding add/subtract churn and thousands of
+        // tiny inner squares below half the running
+        // total's spacing both vanished naively (proof
+        // 36). The entering and leaving terms are added
+        // separately so their difference is never formed
+        // on a coarser grid first.
+        let mut inner = (0..n).map(&second_diff).fold((0.0, 0.0), compensated_add15);
         let terms = n_total - 3 * n + 1;
-        let mut sum_sq = inner * inner;
+        let inner_value = inner.0 + inner.1;
+        let mut sum_sq_pair = compensated_add15((0.0, 0.0), inner_value * inner_value);
         for j in 1..terms {
-            inner += second_diff(j + n - 1) - second_diff(j - 1);
-            sum_sq += inner * inner;
+            inner = compensated_add15(inner, second_diff(j + n - 1));
+            inner = compensated_add15(inner, -second_diff(j - 1));
+            let inner_value = inner.0 + inner.1;
+            sum_sq_pair = compensated_add15(sum_sq_pair, inner_value * inner_value);
         }
+        let sum_sq = sum_sq_pair.0 + sum_sq_pair.1;
         let variance = sum_sq / (6.0 * (n as f64).powi(2) * terms as f64);
         out.push(TdevPoint15 {
             tau_secs: n as f64 * tau0_secs,

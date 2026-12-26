@@ -107,6 +107,33 @@ fn positive18(value: f64, hi: f64) -> bool {
     value.is_finite() && value > 0.0 && value <= hi
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 36). A non-finite total keeps the plain sum's
+/// overflow behaviour instead of poisoning the
+/// compensation with NaN.
+fn compensated_add18((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    if !total.is_finite() {
+        return (total, 0.0);
+    }
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Compensated sum of an iterator of terms (proof 36).
+fn compensated_sum18(terms: impl Iterator<Item = f64>) -> f64 {
+    let (sum, compensation) = terms.fold((0.0, 0.0), compensated_add18);
+    sum + compensation
+}
+
 /// Re-validate a possibly forged `CivilDate` (its fields are
 /// public) through the constructor, returning its day count.
 fn checked_days18(date: CivilDate) -> Option<i64> {
@@ -629,27 +656,33 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
     // keeps every accumulated term at the scale of the
     // variation, not the offset.
     let y0 = pts[0].1;
-    let mean_x = xs.iter().sum::<f64>() / n;
-    let mean_dy = pts.iter().map(|&(_, y)| y - y0).sum::<f64>() / n;
-    let (mut sxx, mut sxy) = (0.0, 0.0);
+    // Compensated sums throughout: thousands of tiny
+    // errors/terms below half the running totals' spacing
+    // vanished from the naive sums (proof 36).
+    let mean_x = compensated_sum18(xs.iter().copied()) / n;
+    let mean_dy = compensated_sum18(pts.iter().map(|&(_, y)| y - y0)) / n;
+    let (mut sxx_pair, mut sxy_pair) = ((0.0, 0.0), (0.0, 0.0));
     for (i, &(_, y)) in pts.iter().enumerate() {
         let dx = xs[i] - mean_x;
-        sxx += dx * dx;
-        sxy += dx * ((y - y0) - mean_dy);
+        sxx_pair = compensated_add18(sxx_pair, dx * dx);
+        sxy_pair = compensated_add18(sxy_pair, dx * ((y - y0) - mean_dy));
     }
+    let sxx = sxx_pair.0 + sxx_pair.1;
+    let sxy = sxy_pair.0 + sxy_pair.1;
     if sxx <= 0.0 || !sxx.is_finite() || !sxy.is_finite() {
         return None;
     }
     let slope = sxy / sxx;
     // Fitted error at x = 0 (the first observation).
     let intercept = y0 + (mean_dy - slope * mean_x);
-    let mut ss = 0.0;
+    let mut ss_pair = (0.0, 0.0);
     for (i, &(_, y)) in pts.iter().enumerate() {
         // Residual in shifted/centered coordinates, so a
         // large common offset does not cancel here either.
         let r = ((y - y0) - mean_dy) - slope * (xs[i] - mean_x);
-        ss += r * r;
+        ss_pair = compensated_add18(ss_pair, r * r);
     }
+    let ss = ss_pair.0 + ss_pair.1;
     if !slope.is_finite() || !intercept.is_finite() || !ss.is_finite() {
         return None;
     }
@@ -667,12 +700,10 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
             // Shift by the first daily rate before averaging,
             // for the same offset-cancellation reason.
             let shift = daily[0];
-            let mean_shift = daily.iter().map(|d| d - shift).sum::<f64>() / daily.len() as f64;
+            let mean_shift =
+                compensated_sum18(daily.iter().map(|d| d - shift)) / daily.len() as f64;
             Some(
-                daily
-                    .iter()
-                    .map(|d| ((d - shift) - mean_shift).abs())
-                    .sum::<f64>()
+                compensated_sum18(daily.iter().map(|d| ((d - shift) - mean_shift).abs()))
                     / daily.len() as f64,
             )
         }

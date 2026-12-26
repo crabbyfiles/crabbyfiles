@@ -165,13 +165,17 @@ mod tests {
         // so 65533 of them vanished and the deviation read
         // about 1.45e-12 relative low.
         let c = 2.0f64.powi(-26);
-        let mut phase: Vec<f64> = (0..65_536).map(|i| c * (i as f64) * ((i - 1) as f64) / 2.0).collect();
+        let mut phase: Vec<f64> = (0..65_536)
+            .map(|i| c * (i as f64) * ((i - 1) as f64) / 2.0)
+            .collect();
         phase[1] += 1.0;
         let curve = allan_deviation(&phase, 1.0).unwrap();
         close_abs(curve[0].tau_secs, 1.0, 1.0e-12);
         close_rel(curve[0].deviation, 0.006_176_417_781_993_613, 1.0e-13);
         // Guard: unit second differences throughout.
-        let guard_phase: Vec<f64> = (0..16).map(|i| (i as f64) * ((i - 1) as f64) / 2.0).collect();
+        let guard_phase: Vec<f64> = (0..16)
+            .map(|i| (i as f64) * ((i - 1) as f64) / 2.0)
+            .collect();
         let guard = allan_deviation(&guard_phase, 1.0).unwrap();
         close_rel(guard[0].deviation, 0.5f64.sqrt(), 1.0e-12);
     }
@@ -207,12 +211,16 @@ mod tests {
         // every (2^-26)^2 term against about 5 and TDEV
         // read about 3.6e-13 relative low.
         let c = 2.0f64.powi(-26);
-        let mut phase: Vec<f64> = (0..16_384).map(|i| c * (i as f64) * ((i - 1) as f64) / 2.0).collect();
+        let mut phase: Vec<f64> = (0..16_384)
+            .map(|i| c * (i as f64) * ((i - 1) as f64) / 2.0)
+            .collect();
         phase[1] += 1.0;
         let curve = tdev_series15(&phase, 1.0, &[1]).unwrap();
         close_rel(curve[0].tdev_ns, 0.007_132_239_443_564_504, 5.0e-14);
         // Guard: unit second differences throughout.
-        let guard_phase: Vec<f64> = (0..16).map(|i| (i as f64) * ((i - 1) as f64) / 2.0).collect();
+        let guard_phase: Vec<f64> = (0..16)
+            .map(|i| (i as f64) * ((i - 1) as f64) / 2.0)
+            .collect();
         let guard = tdev_series15(&guard_phase, 1.0, &[1]).unwrap();
         close_rel(guard[0].tdev_ns, (1.0f64 / 6.0).sqrt(), 1.0e-12);
     }
@@ -242,7 +250,11 @@ mod tests {
         }));
         let fit = fit_rate18(&obs).unwrap();
         close_rel(fit.rate_s_per_day, -3.573_659_554_789_039e-7, 1.0e-12);
-        close_abs(fit.error_at_first_secs, 0.000_975_847_418_843_155_8, 1.0e-17);
+        close_abs(
+            fit.error_at_first_secs,
+            0.000_975_847_418_843_155_8,
+            1.0e-17,
+        );
         // Guard: an exact unit rate.
         let guard = fit_rate18(&[
             RateObs18 {
@@ -293,15 +305,15 @@ mod tests {
         // against the rounded mean read lag-1 correlation
         // about 1e-5 high (0.99999 for a true 0.99998).
         let ulp = 1.0e9f64.next_up() - 1.0e9;
-        let mut block = vec![1.0e9; 50_000];
-        block.extend(std::iter::repeat_n(1.0e9 + ulp, 50_000));
-        close_abs(
-            ring_lag1_autocorr19(&block).unwrap(),
-            0.999_98,
+        let mut block = vec![1.0e9 - ulp; 50_000];
+        block.extend(std::iter::repeat_n(1.0e9, 50_000));
+        close_abs(ring_lag1_autocorr19(&block).unwrap(), 0.999_98, 1.0e-12);
+        // Guards: ordinary sensitivity and alternation.
+        close_rel(
+            mean_sensitivity19(&[1.0, 2.0, 1.0]).unwrap(),
+            2.0 / 3.0,
             1.0e-12,
         );
-        // Guards: ordinary sensitivity and alternation.
-        close_rel(mean_sensitivity19(&[1.0, 2.0, 1.0]).unwrap(), 2.0 / 3.0, 1.0e-12);
         let alternating: Vec<f64> = (0..16)
             .map(|i| if i % 2 == 0 { 1.0 } else { 2.0 })
             .collect();
