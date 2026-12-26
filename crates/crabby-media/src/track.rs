@@ -71292,4 +71292,222 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "InterColorProfile placement");
     }
+
+    // Place: 0 IFD0, 1 IFD1, 2 Exif IFD, 3 SubIFD,
+    // 4 GPS IFD, 5 absent, 6 Interoperability IFD.
+    // Entries state (tag, type, value bytes), sorted.
+    fn proof352_case(place: u8, entries: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let type_size = |ty: u16| match ty {
+            3 | 8 => 2usize,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 => 8,
+            _ => 1,
+        };
+        let before = match place {
+            0 => 8,
+            1 => 14,
+            6 => 44,
+            _ => 26,
+        };
+        let mut value_at = before + 2 + 12 * entries.len() + 4;
+        let mut stated = Vec::new();
+        let mut external = Vec::new();
+        for (tag, ty, value) in entries {
+            let field = if value.len() <= 4 {
+                let mut f = [0u8; 4];
+                f[..value.len()].copy_from_slice(value);
+                f
+            } else {
+                let at = value_at;
+                external.extend_from_slice(value);
+                value_at += value.len();
+                if value_at % 2 != 0 {
+                    external.push(0);
+                    value_at += 1;
+                }
+                (at as u32).to_le_bytes()
+            };
+            stated.push(entry(
+                *tag,
+                *ty,
+                (value.len() / type_size(*ty)) as u32,
+                field,
+            ));
+        }
+        let lg = |v: u32| v.to_le_bytes();
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        match place {
+            0 => d.extend_from_slice(&ifd(&stated, 0)),
+            1 => {
+                d.extend_from_slice(&ifd(&[], 14));
+                d.extend_from_slice(&ifd(&stated, 0));
+            }
+            2 => {
+                d.extend_from_slice(&ifd(&[entry(0x8769, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&stated, 0));
+            }
+            3 => {
+                d.extend_from_slice(&ifd(&[entry(0x014A, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&stated, 0));
+            }
+            4 => {
+                d.extend_from_slice(&ifd(&[entry(0x8825, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&stated, 0));
+            }
+            6 => {
+                d.extend_from_slice(&ifd(&[entry(0x8769, 4, 1, lg(26))], 0));
+                d.extend_from_slice(&ifd(&[entry(0xA005, 4, 1, lg(44))], 0));
+                d.extend_from_slice(&ifd(&stated, 0));
+            }
+            _ => d.extend_from_slice(&ifd(&[], 0)),
+        }
+        if place != 5 {
+            assert_eq!(d.len(), before + 2 + 12 * entries.len() + 4);
+            d.extend_from_slice(&external);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    fn proof352_dim(rows: u16, cols: u16) -> (u16, u16, Vec<u8>) {
+        let mut v = rows.to_le_bytes().to_vec();
+        v.extend_from_slice(&cols.to_le_bytes());
+        (0x828D, 3, v)
+    }
+
+    fn proof352_pat(codes: &[u8]) -> (u16, u16, Vec<u8>) {
+        (0x828E, 1, codes.to_vec())
+    }
+
+    #[test]
+    fn proof352_png_exif_tiff_cfa_pattern_exact_form() {
+        // CFARepeatPatternDim (0x828D) and
+        // CFAPattern (0x828E) state the TIFF/EP
+        // colour filter array split across two
+        // tags, as Exif CFAPattern states it in
+        // one: the repeat rows and columns as two
+        // positive SHORTs, then that many BYTE
+        // colour codes 0..=6 (red, green, blue,
+        // cyan, magenta, yellow, white). Beside
+        // each other the stated pattern holds
+        // rows * columns codes; either alone, and
+        // absent, state as before.
+        let pair = |rows: u16, cols: u16, codes: &[u8]| {
+            proof352_case(0, &[proof352_dim(rows, cols), proof352_pat(codes)])
+        };
+        let dim = |ty: u16, value: Vec<u8>| proof352_case(0, &[(0x828D, ty, value)]);
+        let pat = |ty: u16, value: Vec<u8>| proof352_case(0, &[(0x828E, ty, value)]);
+        let shorts = |values: &[u16]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(2, 2, &[0, 1, 1, 2]), true, "pin: CFA 2x2 RGGB"),
+            (pair(1, 4, &[3, 4, 5, 6]), true, "pin: CFA 1x4 CMYW"),
+            (pair(3, 2, &[0, 1, 2, 3, 4, 5]), true, "pin: CFA 3x2"),
+            (
+                proof352_case(0, &[proof352_dim(2, 2)]),
+                true,
+                "pin: CFARepeatPatternDim alone",
+            ),
+            (
+                proof352_case(0, &[proof352_pat(&[0, 1, 1, 2])]),
+                true,
+                "pin: CFAPattern alone",
+            ),
+            (proof352_case(5, &[]), true, "pin: CFA tags absent"),
+            (
+                dim(1, vec![2, 0, 2, 0]),
+                false,
+                "CFARepeatPatternDim BYTE form",
+            ),
+            (
+                dim(4, vec![2, 0, 0, 0, 2, 0, 0, 0]),
+                false,
+                "CFARepeatPatternDim LONG form",
+            ),
+            (dim(3, shorts(&[2])), false, "CFARepeatPatternDim one SHORT"),
+            (
+                dim(3, shorts(&[2, 2, 2])),
+                false,
+                "CFARepeatPatternDim three SHORTs",
+            ),
+            (
+                dim(3, shorts(&[0, 2])),
+                false,
+                "CFARepeatPatternDim zero rows",
+            ),
+            (
+                dim(3, shorts(&[2, 0])),
+                false,
+                "CFARepeatPatternDim zero columns",
+            ),
+            (pat(7, vec![0, 1, 1, 2]), false, "CFAPattern UNDEFINED form"),
+            (pat(3, shorts(&[0, 1])), false, "CFAPattern SHORT form"),
+            (pat(1, vec![0, 1, 1, 7]), false, "CFAPattern colour 7"),
+            (pat(1, vec![0, 1, 1, 255]), false, "CFAPattern colour 255"),
+            (pair(2, 2, &[0, 1, 2]), false, "CFA pattern short of grid"),
+            (
+                pair(2, 2, &[0, 1, 1, 2, 0, 1]),
+                false,
+                "CFA pattern past grid",
+            ),
+            (pair(1, 3, &[0, 1, 2, 3]), false, "CFA 1x3 pattern of four"),
+            (pair(3, 3, &[0, 1, 1, 2]), false, "CFA 3x3 pattern of four"),
+        ];
+        proof351_run(&cases, "TIFF CFA pattern exact form");
+    }
+
+    #[test]
+    fn proof352_png_exif_tiff_cfa_pattern_placement() {
+        // The TIFF/EP CFA tags state a main,
+        // thumbnail, or SubIFD image's sensor
+        // pattern in that image's IFD, never in
+        // the Exif, GPS, or Interoperability IFD
+        // (the Exif IFD states its own CFAPattern).
+        let pair =
+            |place: u8| proof352_case(place, &[proof352_dim(2, 2), proof352_pat(&[0, 1, 1, 2])]);
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(0), true, "pin: CFA pair in IFD0"),
+            (pair(1), true, "pin: CFA pair in IFD1"),
+            (pair(3), true, "pin: CFA pair in SubIFD"),
+            (proof352_case(5, &[]), true, "pin: CFA tags absent"),
+            (pair(2), false, "CFA pair in Exif IFD"),
+            (
+                proof352_case(2, &[proof352_dim(2, 2)]),
+                false,
+                "CFARepeatPatternDim in Exif IFD",
+            ),
+            (
+                proof352_case(2, &[proof352_pat(&[0, 1, 1, 2])]),
+                false,
+                "CFAPattern in Exif IFD",
+            ),
+            (pair(4), false, "CFA pair in GPS IFD"),
+            (pair(6), false, "CFA pair in Interoperability IFD"),
+        ];
+        proof351_run(&cases, "TIFF CFA pattern placement");
+    }
 }
