@@ -87,9 +87,9 @@ impl AccentChoice {
 struct Tokens {
     bg_top: Color,
     bg_bottom: Color,
-    rail: Color,
-    rail_ink: Color,
-    rail_muted: Color,
+    sidebar: Color,
+    sidebar_ink: Color,
+    sidebar_muted: Color,
     panel: Color,
     panel2: Color,
     ink: Color,
@@ -110,8 +110,8 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
     // Shared suite-ui palette is the single owner: surfaces/ink/
     // teal from `app_palette`, semantic/faint/track tokens from
     // the chrome `Pal` it derives from. No per-app hex copy.
-    // The rail is the shared sidebar (dark navy-teal in every
-    // theme), so rail labels are white, not content ink tokens.
+    // The sidebar is the shared sidebar (dark navy-teal in every
+    // theme), so sidebar labels are white, not content ink tokens.
     let app = crabby_suite_ui::app_palette(kind);
     let pal = suite::palette(kind);
     // Coral/teal/navy resolve through the shared
@@ -127,9 +127,9 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
     Tokens {
         bg_top: app.bg_top,
         bg_bottom: app.bg_bottom,
-        rail: app.sidebar,
-        rail_ink: Color::WHITE,
-        rail_muted: Color::WHITE.with_alpha(172),
+        sidebar: app.sidebar,
+        sidebar_ink: Color::WHITE,
+        sidebar_muted: Color::WHITE.with_alpha(172),
         panel: app.card,
         panel2: app.content,
         ink: app.ink,
@@ -1090,15 +1090,15 @@ impl App {
     }
 }
 
-// ---------- layout (shared by draw + click) ----------
-// Deep navy rail (brand + profile nav + backend) | content
+// ---------- layout_content (shared by draw + click) ----------
+// Deep navy sidebar (brand + profile nav + backend) | content
 // column capped at 1720 and centred in the remaining width, so
 // 2560 desktop frames do not stretch cards edge to edge while
 // laptop frames stay full-bleed. Command pill top-right:
 // accent dot | Light/Dark/Glass | Refresh.
 struct Layout {
-    rail: Rect,
-    rail_btns: [Rect; 3], // All / Home / Public
+    sidebar: Rect,
+    sidebar_btns: [Rect; 3], // All / Home / Public
     content: Rect,
     accent_btn: Rect,
     theme_btns: [Rect; 3],
@@ -1111,22 +1111,22 @@ struct Layout {
     table: Rect,
     table_header: Rect,
     rows_area: Rect,
-    footer: Rect,
+    status_bar: Rect,
     new_btn: Rect,
     delete_btn: Rect,
 }
 
-fn layout(w: f32, h: f32) -> Layout {
-    let rail_w = if w >= 1500.0 { 236.0 } else { 204.0 };
-    let rail = Rect::new(0.0, 0.0, rail_w, h);
-    let rail_btns = [
-        Rect::new(16.0, 132.0, rail_w - 32.0, 40.0),
-        Rect::new(16.0, 178.0, rail_w - 32.0, 40.0),
-        Rect::new(16.0, 224.0, rail_w - 32.0, 40.0),
+fn layout_content(w: f32, h: f32) -> Layout {
+    let sidebar_w = if w >= 1500.0 { 236.0 } else { 204.0 };
+    let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
+    let sidebar_btns = [
+        Rect::new(16.0, 132.0, sidebar_w - 32.0, 40.0),
+        Rect::new(16.0, 178.0, sidebar_w - 32.0, 40.0),
+        Rect::new(16.0, 224.0, sidebar_w - 32.0, 40.0),
     ];
-    let avail = w - rail_w;
+    let avail = w - sidebar_w;
     let content_w = avail.min(1720.0);
-    let cx = rail_w + (avail - content_w) / 2.0;
+    let cx = sidebar_w + (avail - content_w) / 2.0;
     let pad = 28.0;
     let content = Rect::new(cx + pad, 0.0, content_w - pad * 2.0, h);
     // Command pill segments.
@@ -1164,13 +1164,13 @@ fn layout(w: f32, h: f32) -> Layout {
     ];
     let toggle_btn = Rect::new(hero.right() - 148.0, hero.center().y - 20.0, 124.0, 40.0);
     let search = Rect::new(content.x(), card_y + card_h + 16.0, 420.0, 40.0);
-    let footer_h = 76.0;
+    let status_bar_h = 76.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(
         content.x(),
         table_y,
         content.width(),
-        (h - table_y - footer_h - 20.0).max(120.0),
+        (h - table_y - status_bar_h - 20.0).max(120.0),
     );
     let table_header = Rect::new(table.x(), table.y(), table.width(), 34.0);
     let rows_area = Rect::new(
@@ -1179,17 +1179,27 @@ fn layout(w: f32, h: f32) -> Layout {
         table.width(),
         table.height() - 34.0,
     );
-    let footer = Rect::new(content.x(), h - footer_h - 12.0, content.width(), footer_h);
-    let delete_btn = Rect::new(footer.right() - 140.0, footer.bottom() - 52.0, 124.0, 40.0);
+    let status_bar = Rect::new(
+        content.x(),
+        h - status_bar_h - 12.0,
+        content.width(),
+        status_bar_h,
+    );
+    let delete_btn = Rect::new(
+        status_bar.right() - 140.0,
+        status_bar.bottom() - 52.0,
+        124.0,
+        40.0,
+    );
     let new_btn = Rect::new(
         delete_btn.x() - 12.0 - 140.0,
-        footer.bottom() - 52.0,
+        status_bar.bottom() - 52.0,
         140.0,
         40.0,
     );
     Layout {
-        rail,
-        rail_btns,
+        sidebar,
+        sidebar_btns,
         content,
         accent_btn,
         theme_btns,
@@ -1202,7 +1212,7 @@ fn layout(w: f32, h: f32) -> Layout {
         table,
         table_header,
         rows_area,
-        footer,
+        status_bar,
         new_btn,
         delete_btn,
     }
@@ -1307,19 +1317,19 @@ fn action_color(app: &App, a: Action) -> Color {
     }
 }
 
-fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    p.fill_rect(l.rail, tk.rail);
-    // Coral edge hairline where rail meets content.
+    p.fill_rect(l.sidebar, tk.sidebar);
+    // Coral edge hairline where sidebar meets content.
     p.fill_rect(
-        Rect::new(l.rail.right() - 2.0, 0.0, 2.0, l.rail.height()),
+        Rect::new(l.sidebar.right() - 2.0, 0.0, 2.0, l.sidebar.height()),
         tk.accent,
     );
     // Small 18px crab mark, no tile.
     suite::crab_mark(p, Point::new(34.0, 36.0), 9.0, tk.accent);
-    text.draw(p, "Firewall", 52.0, 42.0, 19.0, tk.rail_ink);
-    text.draw(p, "CRABBY SUITE", 52.0, 60.0, 10.5, tk.rail_muted);
-    text.draw(p, "PROFILES", 20.0, 112.0, 11.0, tk.rail_muted);
+    text.draw(p, "Firewall", 52.0, 42.0, 19.0, tk.sidebar_ink);
+    text.draw(p, "CRABBY SUITE", 52.0, 60.0, 10.5, tk.sidebar_muted);
+    text.draw(p, "PROFILES", 20.0, 112.0, 11.0, tk.sidebar_muted);
     for (i, (label, prof)) in [
         (bundle::t(app.locale, "all"), Profile::All),
         (bundle::t(app.locale, "home"), Profile::Home),
@@ -1328,7 +1338,7 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     .iter()
     .enumerate()
     {
-        let b = l.rail_btns[i];
+        let b = l.sidebar_btns[i];
         let active = app.profile_filter == *prof;
         if active {
             p.rounded_rect(b, 12.0, tk.accent);
@@ -1341,7 +1351,7 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.center().y,
             8.0,
             if active { Color::WHITE } else { tk.teal },
-            tk.rail,
+            tk.sidebar,
             true,
         );
         text.draw(
@@ -1350,12 +1360,17 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             b.x() + 40.0,
             b.center().y + 5.0,
             14.0,
-            if active { Color::WHITE } else { tk.rail_ink },
+            if active { Color::WHITE } else { tk.sidebar_ink },
         );
     }
-    // Backend card pinned to rail foot.
+    // Backend card pinned to sidebar foot.
     let st = &app.snap.status;
-    let card = Rect::new(16.0, l.rail.bottom() - 132.0, l.rail.width() - 32.0, 112.0);
+    let card = Rect::new(
+        16.0,
+        l.sidebar.bottom() - 132.0,
+        l.sidebar.width() - 32.0,
+        112.0,
+    );
     p.rounded_rect(card, 14.0, Color::WHITE.with_alpha(14));
     p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(36));
     text.draw(
@@ -1364,7 +1379,7 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card.x() + 14.0,
         card.y() + 24.0,
         10.5,
-        tk.rail_muted,
+        tk.sidebar_muted,
     );
     text.draw(
         p,
@@ -1372,7 +1387,7 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card.x() + 14.0,
         card.y() + 48.0,
         15.0,
-        tk.rail_ink,
+        tk.sidebar_ink,
     );
     let (dot, label) = match (st.available, st.enabled) {
         (true, Some(true)) => (tk.good, "Protecting"),
@@ -1387,7 +1402,7 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card.x() + 32.0,
         card.y() + 77.0,
         13.0,
-        tk.rail_ink,
+        tk.sidebar_ink,
     );
     text.draw(
         p,
@@ -1399,11 +1414,11 @@ fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card.x() + 14.0,
         card.y() + 98.0,
         11.5,
-        tk.rail_muted,
+        tk.sidebar_muted,
     );
 }
 
-fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     let pill = Rect::new(
         l.accent_btn.x() - 8.0,
@@ -1468,14 +1483,14 @@ fn draw_clipped(
     clip: Option<Rect>,
 ) {
     let tk = app.tk();
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     if let Some(c) = clip {
         p.push_clip(c);
     }
     p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, tk.bg_top, tk.bg_bottom);
-    draw_rail(app, text, &mut p, &l);
+    draw_sidebar(app, text, &mut p, &l);
 
     let cache = app.view_cache();
     let issue_note = if cache.findings == 0 {
@@ -1539,11 +1554,11 @@ fn draw_clipped(
         13.0,
         tk.muted,
     );
-    draw_command_pill(app, text, &mut p, &l);
+    draw_command_bar(app, text, &mut p, &l);
 
     if app.ui_state == UiState::Loading {
         draw_state(app, text, &mut p, &l);
-        draw_footer(app, text, &mut p, &l);
+        draw_status_bar(app, text, &mut p, &l);
         if let Some(dialog) = &app.dialog {
             draw_dialog(app, text, &mut p, w, h, dialog);
         }
@@ -1599,7 +1614,7 @@ fn draw_clipped(
     );
 
     draw_table(app, text, &mut p, &l, &vis);
-    draw_footer(app, text, &mut p, &l);
+    draw_status_bar(app, text, &mut p, &l);
 
     if let Some(dialog) = &app.dialog {
         draw_dialog(app, text, &mut p, w, h, dialog);
@@ -2127,9 +2142,9 @@ fn error_refresh_btn(app: &App, text: &Text, l: &Layout) -> Option<Rect> {
     }
 }
 
-fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    let f = l.footer;
+    let f = l.status_bar;
     panel(app, p, f, 20.0);
     let detail = match app.selected_rule() {
         Some(r) => {
@@ -2626,7 +2641,7 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     if l.accent_btn.contains(pt) {
         app.accent = app.accent.next();
         app.status = format!("accent: {}", app.accent.name());
@@ -2666,7 +2681,7 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
         .iter()
         .enumerate()
     {
-        if l.profile_btns[i].contains(pt) || l.rail_btns[i].contains(pt) {
+        if l.profile_btns[i].contains(pt) || l.sidebar_btns[i].contains(pt) {
             app.profile_filter = *prof;
             app.invalidate_cache();
             app.scroll = 0;
@@ -2871,7 +2886,7 @@ struct PendingRedraw {
 
 impl PendingRedraw {
     /// Hover damage only: clipped present is enough.
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     /// State changed: next present must be a full frame, even
@@ -3241,7 +3256,7 @@ fn main() {
                             80,
                         ));
                     }
-                    pending.request_damage();
+                    pending.invalidate_region();
                 }
             }
             Some(Event::MouseDown {
@@ -3256,7 +3271,7 @@ fn main() {
             Some(Event::Wheel { delta_y, .. }) => {
                 pending.request_full();
                 if app.dialog.is_none() {
-                    let page = visible_count(&layout(w as f32, h as f32));
+                    let page = visible_count(&layout_content(w as f32, h as f32));
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
@@ -3306,7 +3321,7 @@ fn main() {
                 modifiers,
             }) => {
                 pending.request_full();
-                let page = visible_count(&layout(w as f32, h as f32));
+                let page = visible_count(&layout_content(w as f32, h as f32));
                 match key {
                     Key::Escape => {
                         if app.dialog.is_some() {
@@ -3536,15 +3551,15 @@ mod firewall_ui_tests {
             assert_ne!(tk.panel, tk.ink);
             // Tokens are the shared suite-ui palette, not a local
             // copy: surfaces/ink/teal from `app_palette`,
-            // semantic/faint/track from the chrome `Pal`, rail
+            // semantic/faint/track from the chrome `Pal`, sidebar
             // from the shared sidebar with white labels.
             let app = crabby_suite_ui::app_palette(kind);
             let pal = suite::palette(kind);
             assert_eq!(tk.bg_top, app.bg_top);
             assert_eq!(tk.bg_bottom, app.bg_bottom);
-            assert_eq!(tk.rail, app.sidebar);
-            assert_eq!(tk.rail_ink, Color::WHITE);
-            assert_eq!(tk.rail_muted, Color::WHITE.with_alpha(172));
+            assert_eq!(tk.sidebar, app.sidebar);
+            assert_eq!(tk.sidebar_ink, Color::WHITE);
+            assert_eq!(tk.sidebar_muted, Color::WHITE.with_alpha(172));
             assert_eq!(tk.panel, app.card);
             assert_eq!(tk.panel2, app.content);
             assert_eq!(tk.ink, app.ink);
@@ -3566,7 +3581,7 @@ mod firewall_ui_tests {
             assert_eq!(teal.accent_ink, app.teal);
             let navy = tokens(kind, AccentChoice::Navy);
             // Navy is the shared family: sidebar fill, palette
-            // ink (never the rail colour as ink).
+            // ink (never the sidebar colour as ink).
             assert_eq!(navy.accent, app.sidebar);
             assert_eq!(navy.accent_ink, app.ink);
             assert_eq!(
@@ -3589,18 +3604,18 @@ mod firewall_ui_tests {
     #[test]
     fn layout_fits_laptop_and_desktop() {
         for (w, h) in [(1366.0, 768.0), (2560.0, 1440.0), (1100.0, 720.0)] {
-            let l = layout(w, h);
-            assert!(l.rail.right() <= l.content.x());
+            let l = layout_content(w, h);
+            assert!(l.sidebar.right() <= l.content.x());
             assert!(l.content.right() <= w);
             assert!(l.hero.bottom() < l.cards[0].y());
             assert!(l.search.bottom() < l.table.y());
-            assert!(l.table.bottom() <= l.footer.y() + 1.0);
-            assert!(l.footer.bottom() <= h);
+            assert!(l.table.bottom() <= l.status_bar.y() + 1.0);
+            assert!(l.status_bar.bottom() <= h);
             assert!(l.accent_btn.x() > l.content.x());
             assert!(visible_count(&l) >= 3);
         }
         // Desktop content is capped, not stretched edge to edge.
-        assert!(layout(2560.0, 1440.0).content.width() <= 1720.0);
+        assert!(layout_content(2560.0, 1440.0).content.width() <= 1720.0);
     }
 
     #[test]
@@ -3611,7 +3626,7 @@ mod firewall_ui_tests {
         // iterations so the eventual present is full, not
         // clipped to the hover rect.
         let mut pending = PendingRedraw::default();
-        pending.request_damage(); // MouseMove, not due: no clear
+        pending.invalidate_region(); // MouseMove, not due: no clear
         assert!(pending.dirty && !pending.full);
         pending.request_full(); // click, not due: no clear
         assert!(pending.dirty && pending.full);
@@ -3620,7 +3635,7 @@ mod firewall_ui_tests {
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);
         // After a present, hover alone is clipped again.
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
         pending.clear_after_present();
         // Full alone (key/wheel/tick) also persists.
