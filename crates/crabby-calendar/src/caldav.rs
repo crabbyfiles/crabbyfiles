@@ -51,6 +51,21 @@ pub struct ServerUrl {
 
 impl ServerUrl {
     pub fn parse(raw: &str) -> Result<ServerUrl> {
+        Self::parse_impl(raw, true)
+    }
+
+    /// Parse a complete request URL (a resource, not a
+    /// collection): the path is preserved exactly — no
+    /// trailing slash is appended, so a conditional PUT to
+    /// `.../event.ics` does not become `.../event.ics/` —
+    /// and a query string is kept for the request line.
+    /// Fragments, controls, spaces and embedded credentials
+    /// are still refused.
+    pub fn parse_request(raw: &str) -> Result<ServerUrl> {
+        Self::parse_impl(raw, false)
+    }
+
+    fn parse_impl(raw: &str, collection: bool) -> Result<ServerUrl> {
         let (scheme, rest) = raw
             .split_once("://")
             .ok_or_else(|| CalDavError("server URL needs a scheme".into()))?;
@@ -103,7 +118,7 @@ impl ServerUrl {
             return err("CalDAV requires HTTPS (plain HTTP only for loopback test servers)");
         }
         let mut path = path.to_string();
-        if path.contains(['?', '#']) {
+        if path.contains('#') || (collection && path.contains('?')) {
             return err("server URL must not carry a query or fragment");
         }
         // The path is interpolated into the HTTP request line:
@@ -115,7 +130,7 @@ impl ServerUrl {
         {
             return err("server URL path carries control or space characters");
         }
-        if !path.ends_with('/') {
+        if collection && !path.ends_with('/') {
             path.push('/');
         }
         Ok(ServerUrl {
@@ -876,6 +891,28 @@ fn find_close_tag(xml: &str, local: &str) -> Option<usize> {
 /// First href in a discovery response (principal / home-set).
 pub fn first_href(xml: &str) -> Option<String> {
     element_texts(xml, "href")
+        .into_iter()
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+/// The href nested inside the named property element
+/// (`current-user-principal`, `calendar-home-set`, ...).
+/// Discovery responses also carry the queried resource's
+/// own `<href>` first; taking the first href anywhere
+/// returns that self-href and discovery then queries the
+/// wrong collection, so the search is scoped to the
+/// property element itself.
+pub fn href_in_element(xml: &str, local: &str) -> Option<String> {
+    let start = find_open_tag(xml, local)?;
+    let tail = &xml[start..];
+    let gt = tail.find('>')?;
+    if tail[..gt].trim_end().ends_with('/') {
+        return None; // self-closing property: no href inside
+    }
+    let inner = &tail[gt + 1..];
+    let end = find_close_tag(inner, local)?;
+    element_texts(&inner[..end], "href")
         .into_iter()
         .next()
         .filter(|s| !s.is_empty())

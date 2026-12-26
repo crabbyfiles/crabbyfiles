@@ -200,7 +200,9 @@ fn overlap_minutes(a_start: DateTime, a_end: DateTime, b_start: DateTime, b_end:
     let s = a_start.max(b_start);
     let e = a_end.min(b_end);
     if e > s {
-        s.seconds_until(e) / 60
+        // Ceil: a sub-minute overlap is still a conflict,
+        // never truncated to a clean zero.
+        (s.seconds_until(e) + 59) / 60
     } else {
         0
     }

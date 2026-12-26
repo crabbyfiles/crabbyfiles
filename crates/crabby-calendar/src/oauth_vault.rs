@@ -425,6 +425,15 @@ impl TokenEndpoint for HttpsTokenEndpoint {
 /// Split an `https://host[:port]/path` URL. Plain HTTP is
 /// refused: token requests carry refresh tokens.
 pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+    // The path is interpolated into the HTTP request line:
+    // controls/spaces/backslashes/fragments anywhere in the
+    // URL would inject headers or a pipelined request.
+    if url
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+    {
+        return Err("URL carries control or space characters".into());
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "token endpoint must be an https:// URL".to_string())?;
@@ -441,9 +450,12 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
         None => (authority.to_string(), 443),
     };
     if host.is_empty()
-        || host
+        || port == 0
+        || !host
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']' | ':'))
+        || host.starts_with('.')
+        || host.contains("..")
     {
         return Err("bad host in token endpoint URL".into());
     }

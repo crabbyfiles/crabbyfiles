@@ -43,7 +43,7 @@ use std::io::{Read, Write};
 use crate::caldav::{
     calendar_component_query_request, calendar_home_request, calendar_list_request,
     calendar_multiget_request, calendar_props_request, calendar_query_request,
-    calendar_sync_token_request, classify_status, delete_event_request, first_href,
+    calendar_sync_token_request, classify_status, delete_event_request, href_in_element,
     parse_multistatus, plan_sync, principal_discovery_request, put_event_request_to,
     sync_collection_request, CalDavRequest, LocalState, RemoteResource, ResponseClass, ServerUrl,
     SyncAction,
@@ -101,7 +101,18 @@ impl CalDavTransport for HttpsTransport {
         request: &CalDavRequest,
         authorization: Option<&str>,
     ) -> Result<CalDavResponse, String> {
-        let url = ServerUrl::parse(&request.url).map_err(|e| e.to_string())?;
+        // Request URLs name resources, not collections:
+        // parse_request preserves the exact path (no
+        // appended slash) and query.
+        let url = ServerUrl::parse_request(&request.url).map_err(|e| e.to_string())?;
+        if request.method.is_empty()
+            || !request
+                .method
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '-')
+        {
+            return Err("refusing malformed HTTP method".into());
+        }
         let host_header = match url.port {
             Some(p) => format!("{}:{p}", url.host),
             None => url.host.clone(),
@@ -117,8 +128,30 @@ impl CalDavTransport for HttpsTransport {
             raw.push_str(&format!("Authorization: {authorization}\r\n"));
         }
         for (k, v) in &request.headers {
-            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
-                return Err("refusing header with CR/LF".into());
+            if k.is_empty()
+                || !k.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            '!' | '#'
+                                | '$'
+                                | '%'
+                                | '&'
+                                | '\''
+                                | '*'
+                                | '+'
+                                | '-'
+                                | '.'
+                                | '^'
+                                | '_'
+                                | '`'
+                                | '|'
+                                | '~'
+                        )
+                })
+                || v.chars().any(|c| c.is_control())
+            {
+                return Err("refusing malformed header".into());
             }
             raw.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -820,7 +853,7 @@ fn discover_calendar(
         }
     };
     let (base, principal) = principal;
-    let principal_href = first_href(&principal.body)
+    let principal_href = href_in_element(&principal.body, "current-user-principal")
         .ok_or_else(|| "CalDAV discovery: no current-user-principal in response".to_string())?;
     let principal_url = base
         .resolve_href(&principal_href)
@@ -832,7 +865,7 @@ fn discover_calendar(
         auth,
         "CalDAV calendar-home discovery",
     )?;
-    let home_href = first_href(&home.body)
+    let home_href = href_in_element(&home.body, "calendar-home-set")
         .ok_or_else(|| "CalDAV discovery: no calendar-home-set in response".to_string())?;
     let home_url = base.resolve_href(&home_href).map_err(|e| e.to_string())?;
     let list = send_checked(
@@ -1621,14 +1654,20 @@ fn sync_round(
         });
     }
     let configured_base = ServerUrl::parse(meta.server_url.trim()).map_err(|e| e.to_string())?;
-    // A previously discovered collection may live on another
-    // origin (well-known redirect); resolve against its
-    // origin so hrefs from that host are accepted.
-    let base = if meta.calendar_url.starts_with("http") {
-        ServerUrl::parse(&meta.calendar_url).unwrap_or_else(|_| configured_base.clone())
-    } else {
-        configured_base.clone()
-    };
+    // A persisted calendar_url is only honoured on the
+    // configured origin. Well-known discovery rewrites
+    // server_url to the discovered origin, so a legitimate
+    // discovered collection is same-origin thereafter; a
+    // calendar_url on any other origin is stale (server
+    // changed) or tampered and must never receive the
+    // current credentials — drop it and rediscover from
+    // the configured server.
+    if meta.calendar_url.starts_with("http")
+        && !configured_base.is_same_origin_url(&meta.calendar_url)
+    {
+        meta.calendar_url.clear();
+    }
+    let base = configured_base.clone();
     let local_calendar = store
         .calendar(&meta.local_calendar_id)
         .cloned()
@@ -1965,7 +2004,44 @@ fn sync_round(
                             .or_default()
                             .push(event);
                     }
+                    if by_uid.len() > 1 {
+                        // One resource = one series. A
+                        // multi-UID member would record the
+                        // same href/ETag for every UID, so a
+                        // later update/delete of one could
+                        // clobber the others: refuse it whole.
+                        downloads_complete = false;
+                        report.warnings.push(format!(
+                            "{href}: resource carries {} UIDs; refused (one series per resource)",
+                            by_uid.len()
+                        ));
+                        continue;
+                    }
                     for (uid, components) in by_uid {
+                        // A dirty (or differently-hrefed)
+                        // local series with this UID is a
+                        // conflict, never silently replaced
+                        // by the download and then uploaded
+                        // over the local edit.
+                        let local_conflict = session.local.get(&uid).is_some_and(|st| {
+                            (st.dirty || st.deleted)
+                                && store
+                                    .events
+                                    .iter()
+                                    .any(|e| e.uid() == uid && e.calendar_id == local_calendar.id)
+                                || st.href.as_deref().is_some_and(|h| h != href && !st.deleted)
+                                    && store.events.iter().any(|e| {
+                                        e.uid() == uid && e.calendar_id == local_calendar.id
+                                    })
+                        });
+                        if local_conflict {
+                            downloads_complete = false;
+                            report.conflicts += 1;
+                            report.warnings.push(format!(
+                                "{uid}: remote copy at {href} conflicts with a local edit; local copy kept"
+                            ));
+                            continue;
+                        }
                         hashes.insert(
                             uid.clone(),
                             events_content_hash(&local_calendar, &components),
@@ -2120,7 +2196,12 @@ fn sync_round(
                 }
             }
             SyncAction::DeleteLocal(uid) => {
-                store.remove_series(uid);
+                // Scoped to the synced calendar: the same
+                // UID in another local calendar is a
+                // different copy and must survive.
+                store
+                    .events
+                    .retain(|e| !(e.uid() == uid.as_str() && e.calendar_id == local_calendar.id));
                 session.apply(SyncOutcome::DeletedLocal { uid: uid.clone() }, 0, 0);
                 hashes.remove(uid);
                 report.deleted_local += 1;

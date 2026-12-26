@@ -216,6 +216,7 @@ fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> JsCalResult<JVal> {
                 *pos += 1;
                 return Ok(JVal::Obj(pairs));
             }
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 let key = match parse_val(b, pos, depth + 1)? {
                     JVal::Str(s) => s,
@@ -226,7 +227,7 @@ fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> JsCalResult<JVal> {
                     return Err(JsCalError::Malformed("expected :".into()));
                 }
                 *pos += 1;
-                if pairs.iter().any(|(k, _)| *k == key) {
+                if !seen_keys.insert(key.clone()) {
                     return Err(JsCalError::Malformed(format!(
                         "duplicate object key {key:?}"
                     )));
@@ -978,12 +979,27 @@ fn parse_alerts(j: &JVal, losses: &mut Vec<String>) -> Vec<Reminder> {
         if alert.get("acknowledged").is_some() {
             losses.push("alert acknowledged state has no local equivalent".into());
         }
-        let action = match alert.get("action").and_then(JVal::as_str) {
-            Some("display") | None => ReminderAction::Display,
-            Some("email") => ReminderAction::Email,
-            Some(other) => {
-                losses.push(format!("alert action {other} mapped to display"));
-                ReminderAction::Display
+        let vendor_repeat = alert
+            .get("crabbyfiles.com:alert-repeat")
+            .and_then(JVal::as_str)
+            .and_then(|v| {
+                let (count, interval) = v.split_once(':')?;
+                crate::model::ReminderRepeat::new(count.parse().ok()?, interval.parse().ok()?)
+            });
+        let action = if alert
+            .get("crabbyfiles.com:alert-action")
+            .and_then(JVal::as_str)
+            == Some("audio")
+        {
+            ReminderAction::Audio
+        } else {
+            match alert.get("action").and_then(JVal::as_str) {
+                Some("display") | None => ReminderAction::Display,
+                Some("email") => ReminderAction::Email,
+                Some(other) => {
+                    losses.push(format!("alert action {other} mapped to display"));
+                    ReminderAction::Display
+                }
             }
         };
         match alert.get("trigger") {
@@ -1002,7 +1018,7 @@ fn parse_alerts(j: &JVal, losses: &mut Vec<String>) -> Vec<Reminder> {
                                 timezone: TimeZone::utc(),
                             },
                             action,
-                            repeat: None,
+                            repeat: vendor_repeat,
                         }),
                         None => losses.push(format!(
                             "alert AbsoluteTrigger when {when:?} is not a UTCDateTime; dropped"
@@ -1046,7 +1062,7 @@ fn parse_alerts(j: &JVal, losses: &mut Vec<String>) -> Vec<Reminder> {
                                         .clamp(-366 * 24 * 60, 366 * 24 * 60),
                                 },
                                 action,
-                                repeat: None,
+                                repeat: vendor_repeat,
                             });
                         }
                         Err(e) => {
@@ -1703,7 +1719,7 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
             .reminders
             .iter()
             .enumerate()
-            .map(|(i, r)| {
+            .filter_map(|(i, r)| {
                 let trigger = match &r.trigger {
                     ReminderTrigger::Relative { minutes_before } => JVal::Obj(vec![
                         ("@type".into(), JVal::Str("OffsetTrigger".into())),
@@ -1714,35 +1730,66 @@ pub fn event_to_jscalendar(ev: &Event) -> JVal {
                             )),
                         ),
                     ]),
-                    ReminderTrigger::Absolute { at, .. } => JVal::Obj(vec![
-                        ("@type".into(), JVal::Str("AbsoluteTrigger".into())),
-                        (
-                            "when".into(),
-                            JVal::Str(format!("{}Z", format_local_datetime(*at))),
-                        ),
-                    ]),
-                };
-                (
-                    format!("a{}", i + 1),
-                    JVal::Obj(vec![
-                        ("@type".into(), JVal::Str("Alert".into())),
-                        ("trigger".into(), trigger),
-                        (
-                            "action".into(),
-                            JVal::Str(
-                                match r.action {
-                                    ReminderAction::Display => "display",
-                                    ReminderAction::Email => "email",
-                                    ReminderAction::Audio => "display",
-                                }
-                                .into(),
+                    ReminderTrigger::Absolute { at, timezone } => {
+                        // AbsoluteTrigger `when` is a
+                        // UTCDateTime: convert the wall time
+                        // through its zone (a floating trigger
+                        // reads in the event's zone, the
+                        // import convention). An unresolved
+                        // zone has no honest UTC instant, so
+                        // the alert is omitted rather than
+                        // shifted by appending Z to wall time.
+                        let zone = if timezone.kind == TzKind::Floating {
+                            &ev.timezone
+                        } else {
+                            timezone
+                        };
+                        let utc = zone.wall_to_utc(*at)?;
+                        JVal::Obj(vec![
+                            ("@type".into(), JVal::Str("AbsoluteTrigger".into())),
+                            (
+                                "when".into(),
+                                JVal::Str(format!("{}Z", format_local_datetime(utc))),
                             ),
+                        ])
+                    }
+                };
+                let mut alert = vec![
+                    ("@type".into(), JVal::Str("Alert".into())),
+                    ("trigger".into(), trigger),
+                    (
+                        "action".into(),
+                        JVal::Str(
+                            match r.action {
+                                ReminderAction::Display | ReminderAction::Audio => "display",
+                                ReminderAction::Email => "email",
+                            }
+                            .into(),
                         ),
-                    ]),
-                )
+                    ),
+                ];
+                // Repeat and audio action have no JSCalendar
+                // representation: vendor properties keep our
+                // own round-trip exact instead of silently
+                // dropping them.
+                if let Some(repeat) = &r.repeat {
+                    alert.push((
+                        "crabbyfiles.com:alert-repeat".into(),
+                        JVal::Str(format!("{}:{}", repeat.count, repeat.interval_seconds)),
+                    ));
+                }
+                if r.action == ReminderAction::Audio {
+                    alert.push((
+                        "crabbyfiles.com:alert-action".into(),
+                        JVal::Str("audio".into()),
+                    ));
+                }
+                Some((format!("a{}", i + 1), JVal::Obj(alert)))
             })
             .collect();
-        pairs.push(("alerts".into(), JVal::Obj(alerts)));
+        if !alerts.is_empty() {
+            pairs.push(("alerts".into(), JVal::Obj(alerts)));
+        }
     }
     JVal::Obj(pairs)
 }

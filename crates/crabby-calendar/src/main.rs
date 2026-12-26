@@ -1371,8 +1371,18 @@ impl App {
             self.subscriptions_notice("Already subscribed to that feed.".into());
             return;
         }
-        self.next_id += 1;
-        let calendar_id = format!("webcal-{}", self.next_id);
+        let calendar_id = loop {
+            self.next_id += 1;
+            let candidate = format!("webcal-{}", self.next_id);
+            if self.store.calendar(&candidate).is_none()
+                && !self
+                    .webcal_subscriptions
+                    .iter()
+                    .any(|s| s.calendar_id == candidate)
+            {
+                break candidate;
+            }
+        };
         let sub = match WebCalSubscription::new(&calendar_id, &name, &normalized) {
             Ok(s) => s,
             Err(e) => {
@@ -1404,6 +1414,13 @@ impl App {
     /// host-pinned, conditional). The dialog stays usable;
     /// completion swaps store+subs and persists.
     fn subscriptions_refresh_selected(&mut self) {
+        if self.demo {
+            self.subscriptions_notice(
+                "Demo data: feed refresh is disabled so sample data never reaches a real feed."
+                    .into(),
+            );
+            return;
+        }
         if self.webcal_rx.is_some() {
             self.subscriptions_notice("A feed refresh is already running.".into());
             return;
@@ -1644,7 +1661,10 @@ impl App {
             .map(|home| std::path::PathBuf::from(home).join("Downloads"))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let path = dir.join("crabby-freebusy.ics");
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &doc)) {
+        match std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|_| write_file_atomic(&path.to_string_lossy(), &doc))
+        {
             Ok(()) => {
                 self.status = format!(
                     "Free/busy for the next 7 days written to {} (busy spans only, no titles; nothing sent)",
@@ -2097,6 +2117,11 @@ impl App {
     }
 
     fn start_caldav_sync(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo data: sync is disabled so sample events never reach a real server.".into();
+            return;
+        }
         if self.is_syncing() {
             self.status = self.locale.caldav_sync_running.into();
             return;
@@ -7418,7 +7443,8 @@ impl App {
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
                 let path = dir.join("crabby-presence.ics");
                 let notice = match std::fs::create_dir_all(&dir)
-                    .and_then(|_| std::fs::write(&path, &payload))
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| write_file_atomic(&path.to_string_lossy(), &payload))
                 {
                     Ok(()) => format!(
                         "Presence for {} written to {} (nothing sent; share the file yourself)",
@@ -7568,7 +7594,11 @@ impl App {
         let Some(uid) = uids.get(selected).cloned() else {
             return;
         };
-        self.tasks.retain(|t| t.uid != uid);
+        // Exactly the selected copy: a duplicated uid must
+        // not mass-delete every copy.
+        if let Some(index) = self.tasks.iter().position(|t| t.uid == uid) {
+            self.tasks.remove(index);
+        }
         self.persist();
         self.status = "Task deleted".into();
         if let Some(Dialog::Tasks(form)) = &mut self.dialog {
@@ -7683,7 +7713,9 @@ impl App {
         let Some(uid) = uids.get(selected).cloned() else {
             return;
         };
-        self.journal.retain(|e| e.uid != uid);
+        if let Some(index) = self.journal.iter().position(|e| e.uid == uid) {
+            self.journal.remove(index);
+        }
         self.persist();
         self.status = "Journal entry deleted".into();
         if let Some(Dialog::Journal(form)) = &mut self.dialog {
@@ -10750,9 +10782,10 @@ fn write_handoff_file(file_name: &str, document: &str) -> Result<std::path::Path
     let dir = itip_handoff_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(file_name);
-    let tmp = dir.join(format!("{file_name}.tmp"));
-    std::fs::write(&tmp, document).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Atomic writer: unique create_new temp, 0600, refuses
+    // a symlinked destination — a planted link at the
+    // deterministic handoff/tmp name is never followed.
+    write_file_atomic(&path.to_string_lossy(), document)?;
     Ok(path)
 }
 
@@ -11094,11 +11127,16 @@ fn parse_view(s: &str) -> Option<ViewKind> {
 }
 fn parse_date(s: &str) -> Option<Date> {
     let mut it = s.split('-');
-    Date::new(
+    let date = Date::new(
         it.next()?.parse().ok()?,
         it.next()?.parse().ok()?,
         it.next()?.parse().ok()?,
-    )
+    )?;
+    // Trailing components (2026-01-01-99) are not a date.
+    if it.next().is_some() {
+        return None;
+    }
+    Some(date)
 }
 
 fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
@@ -11122,6 +11160,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         search: None,
     };
     let mut it = args.peekable();
+    let mut seen_flags: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(arg) = it.next() {
         let mut value = |name: &str, inline: Option<String>| -> Result<String, String> {
             match inline {
@@ -11133,6 +11172,16 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
+        // Duplicate flags never silently last-win: the
+        // second --store/--export-ics is a usage error.
+        let canonical = match flag.as_str() {
+            "-h" => "--help",
+            "-V" => "--version",
+            other => other,
+        };
+        if !seen_flags.insert(canonical.to_string()) {
+            return Err(format!("duplicate argument {flag} (see --help)"));
+        }
         match flag.as_str() {
             "--help" | "-h" | "--version" | "-V" | "--once" | "--demo" if inline.is_some() => {
                 return Err(format!("{flag} takes no value (see --help)"));
@@ -11339,9 +11388,7 @@ fn build_app(args: &Args) -> Result<App, String> {
                 {
                     let written = if let Ok(path) = std::env::var("CRABBY_ITIP_HANDOFF") {
                         let path = std::path::PathBuf::from(path);
-                        std::fs::write(&path, &handoff)
-                            .map(|()| path)
-                            .map_err(|e| e.to_string())
+                        write_file_atomic(&path.to_string_lossy(), &handoff).map(|()| path)
                     } else {
                         // Name from the payload identity, the
                         // same FNV Mail dedupes on.
@@ -11897,6 +11944,10 @@ fn print_once(app: &App) {
 /// a crash or full disk mid-export never truncates the previous
 /// export. The temp file is removed on failure.
 fn write_file_atomic(path: &str, contents: &str) -> Result<(), String> {
+    write_bytes_atomic(path, contents.as_bytes())
+}
+
+fn write_bytes_atomic(path: &str, contents: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     let target = std::path::Path::new(path);
     // Refuse a symlinked destination: rename would replace
@@ -11944,7 +11995,7 @@ fn write_file_atomic(path: &str, contents: &str) -> Result<(), String> {
         }
     };
     let write = (|| -> std::io::Result<()> {
-        file.write_all(contents.as_bytes())?;
+        file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, target)
@@ -11985,7 +12036,42 @@ fn export_file_stem(path: &str, cal_id: &str, default_ext: &str) -> String {
     format!("{dir}{stem}-{safe}{ext}")
 }
 
+/// True when `path` names the app's store file (canonical
+/// when both exist, else absolute-normalised): exporting or
+/// rendering over the store would destroy it.
+fn path_is_store(app: &App, path: &str) -> bool {
+    let Some(store_path) = &app.store_path else {
+        return false;
+    };
+    let canon = |p: &std::path::Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    .join(p)
+            };
+            let mut out = std::path::PathBuf::new();
+            for part in abs.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            out
+        })
+    };
+    canon(store_path) == canon(std::path::Path::new(path))
+}
+
 fn export_ics(app: &App, path: &str) -> Result<(), String> {
+    if path_is_store(app, path) {
+        return Err("export path is the calendar store itself; refusing to overwrite it".into());
+    }
     let stamp = now_utc();
     if app.store.calendars.len() == 1 {
         let cal = &app.store.calendars[0];
@@ -11996,16 +12082,26 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
     if app.store.calendars.is_empty() {
         return Err("no calendars to export".into());
     }
+    // Precompute every filename (case-insensitively: Work
+    // and work collide on macOS/Windows) before writing
+    // any, so a collision never leaves a partial export.
+    let files: Vec<String> = app
+        .store
+        .calendars
+        .iter()
+        .map(|cal| export_file_stem(path, &cal.id, ".ics"))
+        .collect();
     let mut seen: Vec<String> = Vec::new();
-    for cal in &app.store.calendars {
-        let file = export_file_stem(path, &cal.id, ".ics");
-        if seen.contains(&file) {
+    for file in &files {
+        if seen.contains(&file.to_ascii_lowercase()) || path_is_store(app, file) {
             return Err(format!(
                 "calendar ids collide on export file {file}; refusing to overwrite"
             ));
         }
-        seen.push(file.clone());
-        write_file_atomic(&file, &write_ics(cal, &app.store.events, stamp))?;
+        seen.push(file.to_ascii_lowercase());
+    }
+    for (cal, file) in app.store.calendars.iter().zip(&files) {
+        write_file_atomic(file, &write_ics(cal, &app.store.events, stamp))?;
         println!("exported {} to {file}", cal.name);
     }
     Ok(())
@@ -12015,6 +12111,9 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
 /// document (RFC 8984), mirroring `--export-ics` file
 /// naming when more than one calendar exists.
 fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
+    if path_is_store(app, path) {
+        return Err("export path is the calendar store itself; refusing to overwrite it".into());
+    }
     if app.store.calendars.len() == 1 {
         let cal = &app.store.calendars[0];
         let events: Vec<Event> = app
@@ -12031,8 +12130,22 @@ fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
     if app.store.calendars.is_empty() {
         return Err("no calendars to export".into());
     }
+    let files: Vec<String> = app
+        .store
+        .calendars
+        .iter()
+        .map(|cal| export_file_stem(path, &cal.id, ".json"))
+        .collect();
     let mut seen: Vec<String> = Vec::new();
-    for cal in &app.store.calendars {
+    for file in &files {
+        if seen.contains(&file.to_ascii_lowercase()) || path_is_store(app, file) {
+            return Err(format!(
+                "calendar ids collide on export file {file}; refusing to overwrite"
+            ));
+        }
+        seen.push(file.to_ascii_lowercase());
+    }
+    for (cal, file) in app.store.calendars.iter().zip(&files) {
         let events: Vec<Event> = app
             .store
             .events
@@ -12040,14 +12153,7 @@ fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
             .filter(|e| e.calendar_id == cal.id)
             .cloned()
             .collect();
-        let file = export_file_stem(path, &cal.id, ".json");
-        if seen.contains(&file) {
-            return Err(format!(
-                "calendar ids collide on export file {file}; refusing to overwrite"
-            ));
-        }
-        seen.push(file.clone());
-        write_file_atomic(&file, &export_jscalendar_group(&events, &cal.name))?;
+        write_file_atomic(file, &export_jscalendar_group(&events, &cal.name))?;
         println!("exported {} ({} events) to {file}", cal.name, events.len());
     }
     Ok(())
@@ -12213,17 +12319,13 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     }
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    // Binary-safe atomic write via the export writer's
-    // discipline is text-typed; render refuses symlinks and
-    // reports errors instead of panicking/clobbering.
-    if std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        eprintln!("crabby-calendar: refusing to render over a symlink: {path}");
+    if path_is_store(app, path) {
+        eprintln!("crabby-calendar: refusing to render over the calendar store: {path}");
         std::process::exit(1);
     }
-    match std::fs::write(path, png) {
+    // Atomic owner-only write: refuses symlinks, never
+    // truncates the previous render in place.
+    match write_bytes_atomic(path, &png) {
         Ok(()) => println!("rendered {path} ({w}x{h})"),
         Err(e) => {
             eprintln!("crabby-calendar: cannot write screenshot {path}: {e}");

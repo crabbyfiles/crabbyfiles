@@ -632,6 +632,30 @@ fn refresh_inner(
     };
     let import = parse_ics(&response.body, &sub.calendar_id, fallback_name, color_hex)
         .map_err(|e| format!("calendar feed did not parse: {e}"))?;
+    // A feed must never wipe a calendar it does not own, and
+    // an empty import must not replace a nonempty
+    // subscription (truncated feed / error page parsed as
+    // empty): keep existing events and validators so the
+    // next refresh retries honestly. Ownership is
+    // established by a prior successful sync; a nonempty
+    // calendar the subscription has never synced into is
+    // treated as not owned.
+    let existing_events = store
+        .events
+        .iter()
+        .filter(|e| e.calendar_id == sub.calendar_id)
+        .count();
+    if existing_events > 0 && sub.last_sync_unix.is_none() && sub.event_count == 0 {
+        return Err(
+            "subscription calendar id collides with an existing calendar; refusing to replace its events"
+                .into(),
+        );
+    }
+    if existing_events > 0 && import.events.is_empty() {
+        return Err(
+            "feed returned no events for a nonempty subscription; keeping existing events".into(),
+        );
+    }
     // Apply: ensure the calendar exists (feed name wins when
     // the user left the subscription unnamed), replace events.
     let feed_name = import.calendar.name.clone();

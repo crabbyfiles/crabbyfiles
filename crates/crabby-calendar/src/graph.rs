@@ -336,10 +336,18 @@ impl GraphTransport for HttpsGraphTransport {
     ) -> Result<GraphResponse, String> {
         use std::io::{Read, Write};
         let (host, port, path) = crate::oauth_vault::parse_https_url(url)?;
-        if host != "graph.microsoft.com" {
+        if host != "graph.microsoft.com" || port != 443 {
             return Err(format!(
                 "refusing to send a Graph token to non-Graph host {host}"
             ));
+        }
+        // Method, token and path are interpolated into the
+        // request: none may carry controls or spaces.
+        if !matches!(method, "GET" | "POST" | "PATCH" | "PUT" | "DELETE")
+            || access_token.chars().any(|c| c.is_control() || c == ' ')
+            || path.chars().any(|c| c.is_control() || c == ' ')
+        {
+            return Err("refusing malformed Graph request".into());
         }
         let roots = foundation::tls_client::RootStore::system_cached()
             .map_err(|e| format!("loading system trust roots: {e}"))?;
@@ -825,7 +833,28 @@ pub fn is_delta_expired_response(response: &GraphResponse) -> bool {
 }
 
 fn graph_link_host_pinned(link: &str) -> bool {
-    link.starts_with("https://graph.microsoft.com/")
+    // Host pinning alone would let a paging/delta link spend
+    // the token on any Graph resource (mail, files, ...)
+    // and controls in the link would inject headers. Only
+    // calendarView paging/delta shapes under a calendar are
+    // ever legitimate here.
+    if link
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+    {
+        return false;
+    }
+    let Some(rest) = link.strip_prefix("https://graph.microsoft.com/v1.0/me/calendars/") else {
+        return false;
+    };
+    let Some((calendar_id, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    !calendar_id.is_empty()
+        && (tail == "calendarView"
+            || tail.starts_with("calendarView?")
+            || tail == "calendarView/delta"
+            || tail.starts_with("calendarView/delta?"))
 }
 
 /// Follow `@odata.nextLink` pages from `first_url`,
@@ -1956,7 +1985,7 @@ mod tests {
         let transport = ScriptedTransport::new(vec![
             expired,
             ok(
-                r#"{"value":[],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/x?$deltatoken=new"}"#,
+                r#"{"value":[],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=new"}"#,
             ),
         ]);
         let state = delta_state(
@@ -2001,7 +2030,10 @@ mod tests {
         assert!(store.event("graph:far").is_some());
 
         // Binding/window rules.
-        let mut rolled = delta_state("https://graph.microsoft.com/v1.0/x", now);
+        let mut rolled = delta_state(
+            "https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=x",
+            now,
+        );
         rolled.window_end_unix = now + 10 * 86_400;
         assert_eq!(
             rolled.reusable_for("ada@outlook.com", "c1", "personal", now),
