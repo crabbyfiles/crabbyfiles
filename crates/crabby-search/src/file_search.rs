@@ -94,6 +94,9 @@ pub struct FileSearchHit {
     pub content_score: i64,
     pub recency_score: i64,
     pub snippet: Option<String>,
+    /// Credential-named file: snippet is withheld and
+    /// downstream consumers must mask like the agent path.
+    pub sensitive: bool,
 }
 
 /// Files provider backed by the persistent index. Replaces the
@@ -147,16 +150,49 @@ impl IndexedFilesProvider {
     ) -> Result<Self, IndexError> {
         let options = overlay_index_options(Some(&cache_path));
         let mut warning = None;
-        let loaded = match FileIndex::load(&cache_path) {
-            Ok(index) if index.roots() == roots.as_slice() => Some(index),
-            Ok(_) => {
-                warning = Some("cache was built for different roots".to_string());
-                None
-            }
-            Err(IndexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                warning = Some(format!("cache unusable: {e}"));
-                None
+        // Never hand a FIFO/device cache path to the loader:
+        // opening it could block forever. A non-regular
+        // cache is rebuilt (and save_cache refuses to
+        // replace it), never read.
+        // Pin the cache through a non-blocking regular-file
+        // open first: checking metadata then reopening by
+        // name lets a FIFO swapped in between hang the
+        // loader. On Unix the loader reads through
+        // /dev/fd/<pinned>, the same regular file.
+        let pinned_cache = crate::store_paths::open_regular_file(&cache_path);
+        // NotFound at pin time means no cache: loading by
+        // name afterwards would reopen the FIFO-swap race
+        // the pin exists to close.
+        let cache_is_regular = pinned_cache.is_ok();
+        if !cache_is_regular
+            && !matches!(&pinned_cache, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            warning = Some("cache path is not a regular file".to_string());
+        }
+        let loaded = if !cache_is_regular {
+            None
+        } else {
+            #[cfg(unix)]
+            let load_result = match &pinned_cache {
+                Ok(file) => {
+                    use std::os::unix::io::AsRawFd;
+                    FileIndex::load(Path::new(&format!("/dev/fd/{}", file.as_raw_fd())))
+                }
+                Err(e) => Err(IndexError::Io(std::io::Error::from(e.kind()))),
+            };
+            #[cfg(not(unix))]
+            let load_result = FileIndex::load(&cache_path);
+            match load_result {
+                Ok(index) if index.roots() == roots.as_slice() => Some(index),
+                Ok(_) => {
+                    warning = Some("cache was built for different roots".to_string());
+                    None
+                }
+                Err(IndexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    warning = Some(format!("cache unusable: {e}"));
+                    None
+                }
             }
         };
         if let Some(mut index) = loaded {
@@ -227,6 +263,11 @@ impl IndexedFilesProvider {
         self.report.content_docs = self.index.content_doc_count();
         self.report.truncated = self.index.is_truncated();
         self.report.update = Some(stats);
+        // A successful refresh ends any stale serving: the
+        // note must not keep claiming the update failed.
+        if matches!(self.report.source, IndexSource::LoadedStale(_)) {
+            self.report.source = IndexSource::LoadedAndUpdated;
+        }
         if let Some(cache) = &self.cache_path {
             let (saved, warning) = save_cache(&self.index, cache);
             self.report.cache_saved = saved;
@@ -255,26 +296,43 @@ impl IndexedFilesProvider {
         // Bounded like every other query path: an agent or a
         // pasted megabyte must not turn into unbounded index
         // work. Limit clamps to 1..=1000.
-        let bounded: String = query
-            .chars()
-            .take(crate::model::MAX_SEARCH_QUERY_CHARS)
-            .collect();
-        let (hits, total) =
-            self.index
-                .search_ranked_limit(&bounded, limit.clamp(1, 1_000), now_unix);
+        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+            // Truncating could drop a trailing restrictive
+            // operator and widen results; refuse whole.
+            return (Vec::new(), 0);
+        }
+        let (hits, total) = self
+            .index
+            .search_ranked_limit(query, limit.clamp(1, 1_000), now_unix);
         (
             hits.into_iter()
-                .map(|h| FileSearchHit {
-                    path: h.entry.path.to_path_buf(),
-                    name: h.entry.name().into_owned(),
-                    is_dir: h.entry.is_dir(),
-                    size: h.entry.size,
-                    modified_unix: h.entry.modified_unix,
-                    score: h.score,
-                    name_score: h.name_score,
-                    content_score: h.content_score,
-                    recency_score: h.recency_score,
-                    snippet: h.snippet.map(|s| s.text),
+                .map(|h| {
+                    let name = h.entry.name().into_owned();
+                    // Judge every path component, not just
+                    // the basename: `~/.ssh/config` and
+                    // `~/.aws/credentials`-style leaves are
+                    // sensitive through their directory even
+                    // when the leaf name is benign. The
+                    // checker splits on both separators.
+                    let sensitive =
+                        crabby_agent_types::is_sensitive_file_name(&h.entry.path.to_string_lossy());
+                    FileSearchHit {
+                        path: h.entry.path.to_path_buf(),
+                        name,
+                        is_dir: h.entry.is_dir(),
+                        size: h.entry.size,
+                        modified_unix: h.entry.modified_unix,
+                        score: h.score,
+                        name_score: h.name_score,
+                        content_score: h.content_score,
+                        recency_score: h.recency_score,
+                        snippet: if sensitive {
+                            None
+                        } else {
+                            h.snippet.map(|s| s.text)
+                        },
+                        sensitive,
+                    }
                 })
                 .collect(),
             total,
@@ -316,7 +374,7 @@ impl IndexedFilesProvider {
         // sensitive permission) and their content snippet is
         // never put in the preview: a content search must not
         // become a way to read a key file line by line.
-        let sensitive = crabby_agent_types::is_sensitive_file_name(&name);
+        let sensitive = crabby_agent_types::is_sensitive_file_name(&path.to_string_lossy());
         let mut body = vec![path.display().to_string()];
         if let Some(snippet) = snippet {
             if !sensitive {
@@ -361,6 +419,45 @@ impl IndexedFilesProvider {
 }
 
 fn save_cache(index: &FileIndex, cache_path: &Path) -> (bool, Option<String>) {
+    // Refuse to replace a symlink or non-regular cache
+    // path (FIFO, device, directory): the core save's
+    // atomic rename would silently destroy the link/FIFO
+    // instead of writing through it, which is never what a
+    // planted or misconfigured cache path should cause.
+    // Identity is re-verified immediately before handing
+    // the path to the core save, so a destination swapped
+    // for a symlink after the first check is refused too.
+    // (The core owns the temp+rename itself; its mode is
+    // core's contract, not this crate's.)
+    let snapshot = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => None,
+        Ok(meta) => Some(crate::store_paths::fs_identity(&meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    // Distinguish "missing" (fine, first save) from
+    // "present but not a regular file" (refuse).
+    let present_bad = matches!(std::fs::symlink_metadata(cache_path),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file());
+    if present_bad {
+        return (
+            false,
+            Some(format!(
+                "index cache not saved: {} is not a regular file",
+                cache_path.display()
+            )),
+        );
+    }
+    let before = snapshot(cache_path);
+    if before.is_none() || snapshot(cache_path) != before {
+        return (
+            false,
+            Some(format!(
+                "index cache not saved: {} changed while checking",
+                cache_path.display()
+            )),
+        );
+    }
     match index.save(cache_path) {
         Ok(()) => (true, None),
         Err(e) => (false, Some(format!("index cache not saved: {e}"))),
@@ -411,11 +508,10 @@ impl Provider for IndexedFilesProvider {
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
         let now = crate::now_unix();
-        let bounded: String = query
-            .chars()
-            .take(crate::model::MAX_SEARCH_QUERY_CHARS)
-            .collect();
-        let query = bounded.trim();
+        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+            return Vec::new();
+        }
+        let query = query.trim();
         if query.is_empty() {
             // Most recently modified first, bounded: the empty
             // overlay is recents/suggestions, not a file dump.
@@ -463,7 +559,7 @@ impl Provider for IndexedFilesProvider {
         // queries are exact by design and skip this. Fuzzy hits
         // rank below every real substring/operator hit.
         let parsed = crabby_core::parse_query(query);
-        if !parsed.has_operators() && items.len() < 200 {
+        if !parsed.has_operators() && items.len() < 200 && query.split_whitespace().count() <= 8 {
             let mut fuzzy: Vec<(i32, &crabby_core::IndexedEntry)> = self
                 .index
                 .entries()
@@ -533,12 +629,36 @@ impl std::fmt::Display for SavedSearchError {
 }
 impl std::error::Error for SavedSearchError {}
 
+/// Canonical identity key for a saved-search name: full
+/// Unicode case folding (lowercase, ß->ss, final sigma
+/// ς->σ), used by *every* name lookup and by duplicate
+/// detection on load. ASCII-only folding in lookups while
+/// the loader folded Unicode made `Äpfel`/`äpfel` two
+/// searches in memory that poisoned each other on reload
+/// (and vice versa); one key function keeps identity
+/// consistent in both directions.
+pub(crate) fn saved_name_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.trim().chars() {
+        match c {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
 /// Named queries the user can re-run (`ext:pdf modified:week`
 /// as "Recent PDFs"). Persistence is a small escaped line
 /// format, saved atomically; no telemetry, local file only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSearchStore {
     searches: Vec<SavedSearch>,
+    /// The loaded file had content past the read/scan caps
+    /// (or an invalid-UTF-8 tail): this in-memory copy is
+    /// partial and must never be saved over the original.
+    truncated: bool,
 }
 
 impl SavedSearchStore {
@@ -548,20 +668,27 @@ impl SavedSearchStore {
     pub fn is_empty(&self) -> bool {
         self.searches.is_empty()
     }
+    /// True when loading cut content off (oversized file,
+    /// scan cap, invalid tail): saving would destroy the
+    /// unloaded tail, so save refuses.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
     /// Most recently run first, then name.
     pub fn list(&self) -> Vec<&SavedSearch> {
         let mut out: Vec<&SavedSearch> = self.searches.iter().collect();
         out.sort_by(|a, b| {
             b.last_run_unix
                 .cmp(&a.last_run_unix)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| saved_name_key(&a.name).cmp(&saved_name_key(&b.name)))
         });
         out
     }
     pub fn get(&self, name: &str) -> Option<&SavedSearch> {
+        let key = saved_name_key(name);
         self.searches
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+            .find(|s| saved_name_key(&s.name) == key)
     }
     /// Insert or replace by case-insensitive name. Replacing
     /// keeps the original creation time and run count.
@@ -587,16 +714,28 @@ impl SavedSearchStore {
         }
         // Control characters would corrupt the line format
         // (a newline in a name forges extra saved searches).
-        if name.chars().any(|c| c.is_control() && c != '\t')
-            || query.chars().any(|c| c.is_control() && c != '\t')
-        {
+        if name.chars().any(|c| {
+            (c.is_control() && c != '\t')
+                || crate::model::is_format_char(c)
+                || (c.is_whitespace() && c != ' ' && c != '\t')
+        }) || query.chars().any(|c| {
+            (c.is_control() && c != '\t')
+                || crate::model::is_format_char(c)
+                || (c.is_whitespace() && c != ' ' && c != '\t')
+        }) {
             return Err(SavedSearchError::EmptyName);
         }
-        if let Some(pos) = self
+        let key = saved_name_key(name);
+        let existing = self
             .searches
             .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(name))
-        {
+            .position(|s| saved_name_key(&s.name) == key);
+        // A negative creation time would serialize into a
+        // line the strict loader drops; refuse new entries.
+        if existing.is_none() && now_unix < 0 {
+            return Err(SavedSearchError::EmptyName);
+        }
+        if let Some(pos) = existing {
             self.searches[pos].name = name.to_string();
             self.searches[pos].query = query.to_string();
             return Ok(&self.searches[pos]);
@@ -615,16 +754,24 @@ impl SavedSearchStore {
     }
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.searches.len();
-        self.searches
-            .retain(|s| !s.name.eq_ignore_ascii_case(name.trim()));
+        let key = saved_name_key(name);
+        self.searches.retain(|s| saved_name_key(&s.name) != key);
         self.searches.len() != before
     }
     /// Mark a saved search as run now. Returns its query.
     pub fn record_run(&mut self, name: &str, now_unix: i64) -> Option<String> {
+        let key = saved_name_key(name);
         let entry = self
             .searches
             .iter_mut()
-            .find(|s| s.name.eq_ignore_ascii_case(name.trim()))?;
+            .find(|s| saved_name_key(&s.name) == key)?;
+        // Run times must stay coherent with the strict store
+        // format (positive, at/after creation, never backwards):
+        // mutating into an incoherent state would make the
+        // loader discard the entry wholesale on next load.
+        if now_unix <= 0 || now_unix < entry.created_unix || now_unix < entry.last_run_unix {
+            return None;
+        }
         entry.last_run_unix = now_unix;
         entry.run_count = entry.run_count.saturating_add(1);
         Some(entry.query.clone())
@@ -647,34 +794,79 @@ impl SavedSearchStore {
     }
     pub fn deserialize(text: &str) -> SavedSearchStore {
         let mut store = SavedSearchStore::default();
+        // split('\n'), not lines(): a CRLF file is foreign,
+        // not the LF writer grammar lines() would repair it to.
+        let mut lines = text.split('\n');
+        // Exact v1 header: lines from a foreign file are not
+        // saved searches, however well-formed they look.
+        if lines.next() != Some("# crabby-search saved searches v1") {
+            return store;
+        }
         // Bounded scan: a hostile store file cannot stall
-        // startup, and entries are held to the same length
-        // limits upsert enforces.
-        for line in text.lines().take(MAX_SAVED_SEARCHES * 4) {
-            if line.is_empty() || line.starts_with('#') {
+        // startup, and entries are held to the same limits
+        // upsert enforces.
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lines = lines.peekable();
+        for line in lines.by_ref().take(MAX_SAVED_SEARCHES * 4) {
+            if line.is_empty() {
                 continue;
             }
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() != 5 || store.searches.len() >= MAX_SAVED_SEARCHES {
+                store.truncated = true;
                 continue;
             }
-            let (Ok(created), Ok(last_run), Ok(run_count)) =
-                (parts[2].parse(), parts[3].parse(), parts[4].parse())
-            else {
+            // Canonical numerics and coherent run history:
+            // never-run means last_run 0, a run means a real
+            // last_run at or after creation.
+            let parsed = crate::model::canonical_i64(parts[2])
+                .filter(|t| *t >= 0)
+                .zip(crate::model::canonical_i64(parts[3]).filter(|t| *t >= 0))
+                .zip(crate::model::canonical_u64(parts[4]).and_then(|n| u32::try_from(n).ok()));
+            let Some(((created, last_run), run_count)) = parsed else {
+                store.truncated = true;
                 continue;
             };
-            let name = unescape(parts[0]);
-            let query = unescape(parts[1]);
+            if (run_count == 0) != (last_run == 0) || (run_count > 0 && last_run < created) {
+                store.truncated = true;
+                continue;
+            }
+            let (Some(name), Some(query)) = (unescape(parts[0]), unescape(parts[1])) else {
+                store.truncated = true;
+                continue;
+            };
             if name.trim().is_empty()
                 || query.trim().is_empty()
+                || name.trim() != name
+                || query.trim() != query
                 || name.chars().count() > 80
                 || query.chars().count() > 500
-                || name.chars().any(|c| c.is_control() && c != '\t')
-                || query.chars().any(|c| c.is_control() && c != '\t')
+                || name.chars().any(|c| {
+                    (c.is_control() && c != '\t')
+                        || crate::model::is_format_char(c)
+                        || (c.is_whitespace() && c != ' ' && c != '\t')
+                })
+                || query.chars().any(|c| {
+                    (c.is_control() && c != '\t')
+                        || crate::model::is_format_char(c)
+                        || (c.is_whitespace() && c != ' ' && c != '\t')
+                })
             {
+                store.truncated = true;
+                continue;
+            }
+            // Conflicting duplicates poison the name whole:
+            // first-wins would let a planted first line shadow
+            // the real saved query.
+            let key = saved_name_key(&name);
+            if poisoned.contains(&key) {
+                store.truncated = true;
                 continue;
             }
             if store.get(&name).is_some() {
+                store.searches.retain(|s| saved_name_key(&s.name) != key);
+                poisoned.insert(key);
+                store.truncated = true;
                 continue;
             }
             store.searches.push(SavedSearch {
@@ -685,34 +877,29 @@ impl SavedSearchStore {
                 run_count,
             });
         }
+        if lines.any(|l| !l.is_empty()) {
+            store.truncated = true;
+        }
         store
     }
-    /// Atomic save (temp sibling + rename), creating parents.
+    /// Atomic save (temp sibling + rename), creating
+    /// parents. Refuses a symlink or non-regular
+    /// destination (rename would silently destroy the
+    /// link/FIFO), re-verifies destination identity
+    /// immediately before the rename, temp is `0600` and a
+    /// restrictive destination mode is preserved (see
+    /// `store_paths::atomic_write`). Foreign regular files
+    /// are the handle-level rule in `saved_searches`;
+    /// direct save remains the explicit
+    /// replacement/recovery path.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if self.truncated {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "saved-searches store was truncated on load; refusing to overwrite the unloaded tail",
+            ));
         }
-        // Unique temp sibling: `with_extension("tmp")` made
-        // `a.crabby` and `a.json` share one temp file and
-        // race. Same directory, so the rename stays atomic.
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "saved-searches".into());
-        let tmp = path.with_file_name(format!(
-            ".{file_name}.tmp-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::write(&tmp, self.serialize())?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        crate::store_paths::atomic_write(path, self.serialize().as_bytes(), "saved-searches")
     }
     /// Missing file = empty store (first run), other IO errors
     /// are surfaced.
@@ -721,11 +908,30 @@ impl SavedSearchStore {
         // Bounded read (1 MiB is far past 200 max-length
         // entries): a hostile or runaway file is truncated,
         // and the partial last line fails validation.
-        match std::fs::File::open(path) {
+        match crate::store_paths::open_regular_file(path) {
             Ok(file) => {
-                let mut text = String::new();
-                file.take(1024 * 1024).read_to_string(&mut text)?;
-                Ok(Self::deserialize(&text))
+                // Valid-prefix decode: invalid/truncated UTF-8
+                // in a hostile tail must not lose valid entries
+                // before it, and replacement-char lines must
+                // not be accepted as real entries.
+                let mut bytes = Vec::new();
+                // One byte past the cap detects overflow
+                // instead of silently truncating.
+                file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                let oversized = bytes.len() > 1024 * 1024;
+                bytes.truncate(1024 * 1024);
+                let (text, invalid_tail) = match std::str::from_utf8(&bytes) {
+                    Ok(t) => (t.to_string(), false),
+                    Err(e) => (
+                        String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+                        true,
+                    ),
+                };
+                let mut store = Self::deserialize(&text);
+                if oversized || invalid_tail {
+                    store.truncated = true;
+                }
+                Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
@@ -740,23 +946,25 @@ fn escape(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
-fn unescape(s: &str) -> String {
+fn unescape(s: &str) -> Option<String> {
+    // Only the escapes `escape` emits: a foreign or trailing
+    // backslash is corruption, not a literal to guess at.
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -937,6 +1145,14 @@ mod tests {
             cred.preview.body.iter().all(|b| !b.contains("foxsecret")),
             "snippet must not leak credential content"
         );
+        // search_files must withhold the snippet too.
+        let (hits, _) = provider.search_files("content:foxsecret", 10, crate::now_unix());
+        for hit in &hits {
+            if hit.name == "credentials.json" {
+                assert!(hit.sensitive);
+                assert!(hit.snippet.is_none(), "snippet leaked: {:?}", hit.snippet);
+            }
+        }
         // Bounded search_files: absurd limit/query still answer.
         let (hits, _total) =
             provider.search_files(&"report ".repeat(500), usize::MAX, crate::now_unix());
@@ -971,5 +1187,271 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_saved_search_strict_store() {
+        let text = "# crabby-search saved searches v1\n\
+            Good\text:pdf\t1\t2\t3\n\
+            Loose\\xescape\text:pdf\t1\t2\t3\n\
+            Trail\\\text:pdf\t1\t2\t3\n\
+            Lead\text:pdf\t01\t2\t3\n\
+            Plus\text:pdf\t+1\t2\t3\n\
+            Backwards\text:pdf\t10\t2\t3\n\
+            NeverRun\text:pdf\t1\t2\t0\n\
+            RunNoTime\text:pdf\t1\t0\t3\n\
+            Format\u{2061}Name\text:pdf\t1\t2\t3\n\
+             Padded \text:pdf\t1\t2\t3\n";
+        let back = SavedSearchStore::deserialize(text);
+        assert_eq!(back.len(), 1, "{:?}", back.list());
+        assert_eq!(back.list()[0].name, "Good");
+        assert_eq!(
+            SavedSearchStore::deserialize("Good\text:pdf\t1\t2\t3\n").len(),
+            0
+        );
+        let mut store = SavedSearchStore::default();
+        assert!(store.upsert("bad\u{fff9}name", "ext:pdf", 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_saved_search_timestamps_and_lossy_load() {
+        let mut store = SavedSearchStore::default();
+        // Negative creation would serialize into a line the
+        // strict loader drops: refuse it up front.
+        assert!(store.upsert("X", "ext:pdf", -5).is_err());
+        assert!(store.is_empty());
+        store.upsert("X", "ext:pdf", 100).unwrap();
+        // Backwards/zero run times must not mutate into a state
+        // the loader then discards wholesale.
+        assert_eq!(store.record_run("X", 50), None);
+        assert_eq!(store.record_run("X", 0), None);
+        assert_eq!(store.get("X").unwrap().run_count, 0);
+        assert_eq!(store.record_run("X", 100).as_deref(), Some("ext:pdf"));
+        assert_eq!(store.record_run("X", 99), None);
+        let back = SavedSearchStore::deserialize(&store.serialize());
+        assert_eq!(back, store);
+        // Invalid UTF-8 tail (truncated/hostile file) must not
+        // lose the valid entries before it.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-proof82-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.crabby");
+        let mut bytes = store.serialize().into_bytes();
+        bytes.extend_from_slice(b"Bad\t\xff\xfe\t1\t2\t3\n");
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = SavedSearchStore::load_or_empty(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief0025_saved_search_duplicate_poison_crlf_space_spoof() {
+        // Conflicting duplicate names: first-wins lets a planted
+        // first line shadow the real saved query. Poison both.
+        let text = "# crabby-search saved searches v1\n\
+            Recent\tquery:planted\t1\t0\t0\n\
+            recent\tquery:real\t2\t0\t0\n\
+            Other\tquery:ok\t3\t0\t0\n";
+        let store = SavedSearchStore::deserialize(text);
+        assert!(store.get("recent").is_none());
+        assert!(store.get("other").is_some());
+        // CRLF header is not the LF writer grammar.
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(SavedSearchStore::deserialize(&crlf).len(), 0);
+        // Unicode-space spoof names/queries are refused at upsert.
+        let mut store = SavedSearchStore::default();
+        assert!(store.upsert("Recent\u{a0}PDFs", "ext:pdf", 1).is_err());
+        assert!(store.upsert("Recent PDFs", "ext:\u{3000}pdf", 1).is_err());
+        assert!(store.upsert("Recent PDFs", "ext:pdf", 1).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod search2_store_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_save_refuses_symlink_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-search-search2-store-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.join("saved.crabby");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let store = SavedSearchStore::default();
+        assert!(store.save(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_load_fifo_fails_fast() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-search2-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("saved.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix test hosts");
+        assert!(status.success());
+        assert!(SavedSearchStore::load_or_empty(&fifo).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sensitive_path_and_name_identity_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-file-search-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sensitive_directory_component_withholds_snippet() {
+        // Benign leaf names under credential directories:
+        // basename-only checking leaked their snippets.
+        let dir = temp_dir("sensitive-path");
+        for sub in [".ssh", ".aws", ".gnupg"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::write(dir.join(sub).join("config"), format!("foxsecret-{sub}")).unwrap();
+        }
+        std::fs::write(dir.join("config"), "foxsecret-plain").unwrap();
+        let cancel = AtomicBool::new(false);
+        let provider = IndexedFilesProvider::build(vec![dir.clone()], &|_| {}, &cancel).unwrap();
+        let (hits, _) = provider.search_files("config", 50, crate::now_unix());
+        let mut saw_plain = false;
+        let mut sensitive_hits = 0;
+        for hit in &hits {
+            let path = hit.path.to_string_lossy().replace('\\', "/");
+            if path.contains("/.ssh/") || path.contains("/.aws/") || path.contains("/.gnupg/") {
+                sensitive_hits += 1;
+                assert!(hit.sensitive, "{path} must be sensitive by component");
+                assert!(hit.snippet.is_none(), "snippet leaked for {path}");
+            } else if hit.name == "config" {
+                saw_plain = true;
+                assert!(!hit.sensitive, "plain config is not sensitive");
+            }
+        }
+        assert!(saw_plain, "plain config hit missing: {hits:?}");
+        assert_eq!(sensitive_hits, 3, "credential-dir hits missing: {hits:?}");
+        // Content search must not surface their snippets.
+        let (hits, _) = provider.search_files("content:foxsecret", 50, crate::now_unix());
+        for hit in &hits {
+            if hit.sensitive {
+                assert!(hit.snippet.is_none(), "snippet leaked: {hit:?}");
+            }
+        }
+        // Provider items apply the same component rule.
+        for item in provider.items("config") {
+            let body = item.preview.body.join("\n");
+            if body.contains(".ssh") || body.contains(".aws") || body.contains(".gnupg") {
+                assert!(item.sensitive, "item under credential dir: {body}");
+                assert!(!body.contains("foxsecret-."), "snippet leaked: {body}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_name_identity_unicode_both_directions() {
+        let mut store = SavedSearchStore::default();
+        store.upsert("Äpfel", "ext:pdf", 100).unwrap();
+        // Lookup, replace, record and remove all fold
+        // Unicode, not only ASCII.
+        assert!(store.get("äpfel").is_some());
+        assert!(store.get("ÄPFEL").is_some());
+        store.upsert("äPFEL", "ext:txt", 200).unwrap();
+        assert_eq!(store.len(), 1, "Unicode case variant must replace");
+        assert_eq!(store.get("Äpfel").unwrap().query, "ext:txt");
+        assert_eq!(store.record_run("äpfel", 300).as_deref(), Some("ext:txt"));
+        // ß/ss fold the same way in both directions.
+        store.upsert("Straße", "a", 100).unwrap();
+        assert!(store.get("STRASSE").is_some());
+        store.upsert("strasse", "b", 200).unwrap();
+        assert_eq!(store.len(), 2);
+        assert!(store.remove("STRAßE"));
+        assert!(store.remove("ÄPFEL"));
+        assert!(store.is_empty());
+        // Loader duplicate poisoning uses the same key:
+        // Ä/ä lines poison the name whole instead of one
+        // surviving under a key lookups cannot reach.
+        let text = "# crabby-search saved searches v1\n\
+            Äpfel\text:pdf\t1\t0\t0\n\
+            äpfel\text:txt\t1\t0\t0\n\
+            Straße\ta\t1\t0\t0\n\
+            STRASSE\tb\t1\t0\t0\n\
+            Good\text:pdf\t1\t0\t0\n";
+        let back = SavedSearchStore::deserialize(text);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back.list()[0].name, "Good");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_save_mode_and_symlink_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("saved-mode");
+        let path = dir.join("saved.crabby");
+        let mut store = SavedSearchStore::default();
+        store.upsert("X", "ext:pdf", 1).unwrap();
+        store.save(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        store.save(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "restrictive mode must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn dropped_saved_lines_mark_truncated_and_block_save() {
+        let text = "# crabby-search saved searches v1\n\
+                    Good\treport\t1\t0\t0\n\
+                    malformed line\n";
+        let store = SavedSearchStore::deserialize(text);
+        assert_eq!(store.len(), 1);
+        assert!(store.is_truncated());
+        let dup = "# crabby-search saved searches v1\n\
+                   A\treport\t1\t0\t0\n\
+                   a\tother\t1\t0\t0\n";
+        assert!(SavedSearchStore::deserialize(dup).is_truncated());
     }
 }

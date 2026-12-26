@@ -154,14 +154,19 @@ impl Explicit {
 }
 
 /// Zero-width / invisible format characters that can hide
-/// inside an identifier (ZWSP, ZWNJ, ZWJ, word joiner, BOM,
-/// soft hyphen, variation selectors are *not* included: they
-/// are legitimate in emoji sequences).
+/// inside an identifier: the shared spoof-format set (ALM,
+/// tag characters, Egyptian format controls, noncharacters,
+/// …) plus ZWNJ/ZWJ, which are legitimate in prose but hide
+/// inside an identifier. Variation selectors are *not*
+/// included: they are legitimate in emoji sequences. (Proof
+/// round 9: this was a six-character private copy, so the
+/// analyzer called ALM/tag/Egyptian text display-safe.)
 pub fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
-    )
+    // Explicit embedding/isolate controls are tracked by
+    // `explicit_of`/`analyze` separately: a balanced isolate
+    // is not an invisible-character finding.
+    (crate::proof3::is_spoof_format(c) && explicit_of(c).is_none())
+        || matches!(c, '\u{200C}' | '\u{200D}')
 }
 
 pub fn script_of(c: char) -> Script {
@@ -234,6 +239,10 @@ pub enum FindingKind {
     InvisibleCharacter,
     /// One token mixes two strong scripts (homoglyph shape).
     MixedScriptToken,
+    /// One token is written entirely in non-Latin lookalikes
+    /// whose skeleton is a Latin word (whole-script
+    /// confusable, proof27): no script mixing to detect.
+    WholeScriptConfusable,
     /// Strong L and strong R/AL in the same text (normal for
     /// multilingual prose; informational for labels).
     MixedDirection,
@@ -246,7 +255,8 @@ impl FindingKind {
             FindingKind::UnterminatedEmbedding
             | FindingKind::UnmatchedTerminator
             | FindingKind::InvisibleCharacter
-            | FindingKind::MixedScriptToken => Severity::Warning,
+            | FindingKind::MixedScriptToken
+            | FindingKind::WholeScriptConfusable => Severity::Warning,
             FindingKind::MixedDirection => Severity::Info,
         }
     }
@@ -258,6 +268,7 @@ impl FindingKind {
             FindingKind::ExcessiveNesting => "excessive bidi nesting",
             FindingKind::InvisibleCharacter => "invisible character",
             FindingKind::MixedScriptToken => "mixed-script token",
+            FindingKind::WholeScriptConfusable => "whole-script confusable token",
             FindingKind::MixedDirection => "mixed direction",
         }
     }
@@ -311,6 +322,103 @@ impl BidiReport {
         if self.truncated {
             return false;
         }
+        // Forged counters (proof29): a report claiming
+        // overrides/invisibles but carrying no findings is
+        // internally inconsistent, never display-safe.
+        if self.overrides > 0 || self.invisibles > 0 {
+            return false;
+        }
+        // Nesting past the tracked cap always carries an
+        // ExcessiveNesting finding; claiming it with none
+        // is the same forged-counter shape (proof31).
+        if self.max_depth > MAX_EMBEDDING_DEPTH {
+            return false;
+        }
+        // Counter consistency (proof32): isolates are a
+        // subset of explicit controls and each needs an
+        // opener plus a PDI; explicit controls are chars;
+        // depth needs openers and, to be finding-free,
+        // closers; a lone explicit control with no
+        // isolate is an unmatched embedding/terminator.
+        // None of these shapes is producible by analyze.
+        if self.isolates > self.explicit_controls / 2
+            || self.explicit_controls > self.chars
+            || (self.max_depth > 0 && self.explicit_controls <= self.max_depth)
+            || (self.isolates == 0 && self.explicit_controls % 2 == 1)
+        {
+            return false;
+        }
+        // Counter sum, runs and findings consistency
+        // (proof33): every examined char lands in exactly
+        // one class counter; runs are the non-explicit
+        // chars in order (explicit controls form none);
+        // findings index examined chars, and a
+        // MixedDirection finding needs both strong sides.
+        // None of these shapes is producible by analyze.
+        if self.chars > MAX_ANALYZE_CHARS
+            || self.findings.len() > MAX_FINDINGS
+            || self.runs.len() > MAX_RUNS
+            || (self.runs_truncated && self.runs.len() < MAX_RUNS)
+            || self.overrides > self.explicit_controls
+        {
+            return false;
+        }
+        let class_sum = [
+            self.strong_l,
+            self.strong_r,
+            self.strong_al,
+            self.numbers,
+            self.neutrals,
+            self.explicit_controls,
+        ]
+        .iter()
+        .fold(0usize, |acc, n| acc.saturating_add(*n));
+        if class_sum != self.chars {
+            return false;
+        }
+        let mut run_chars = 0usize;
+        let mut prev: Option<&Run> = None;
+        for run in &self.runs {
+            let Some(end) = run.start.checked_add(run.len) else {
+                return false;
+            };
+            if run.len == 0 || run.class == BidiClass::Explicit || end > self.chars {
+                return false;
+            }
+            if let Some(prev) = prev {
+                let prev_end = prev.start + prev.len;
+                if run.start < prev_end || (run.start == prev_end && run.class == prev.class) {
+                    return false;
+                }
+            }
+            run_chars = run_chars.saturating_add(run.len);
+            prev = Some(run);
+        }
+        let accounted = run_chars.saturating_add(self.explicit_controls);
+        if (!self.runs_truncated && accounted != self.chars)
+            || (self.runs_truncated && accounted >= self.chars)
+        {
+            return false;
+        }
+        for (i, finding) in self.findings.iter().enumerate() {
+            if finding.char_index >= self.chars {
+                return false;
+            }
+            // Findings are pushed once per occurrence;
+            // MixedDirection once, at index 0 (proof34).
+            // An exact duplicate or a misplaced
+            // MixedDirection is not producible.
+            if self.findings[..i].contains(finding)
+                || (finding.kind == FindingKind::MixedDirection && finding.char_index != 0)
+            {
+                return false;
+            }
+            if finding.kind == FindingKind::MixedDirection
+                && (self.strong_l == 0 || (self.strong_r == 0 && self.strong_al == 0))
+            {
+                return false;
+            }
+        }
         self.worst_severity()
             .map(|s| s == Severity::Info)
             .unwrap_or(true)
@@ -336,6 +444,18 @@ pub fn analyze(text: &str) -> BidiReport {
                 kind,
                 char_index: at,
             });
+        } else if let Some(slot) = report
+            .findings
+            .iter_mut()
+            .filter(|f| f.kind.severity() < kind.severity())
+            .min_by_key(|f| f.kind.severity())
+        {
+            // Cap must not hide severity (proof23): a flood
+            // of warnings evicts for a later override.
+            *slot = Finding {
+                kind,
+                char_index: at,
+            };
         }
     };
     for (index, c) in text.chars().enumerate() {
@@ -428,7 +548,57 @@ pub fn analyze(text: &str) -> BidiReport {
     for (start, _token) in mixed_script_tokens(text) {
         push_finding(&mut report, FindingKind::MixedScriptToken, start);
     }
+    for start in whole_script_confusable_tokens(text) {
+        push_finding(&mut report, FindingKind::WholeScriptConfusable, start);
+    }
     report
+}
+
+/// Char indices of tokens (maximal alphanumeric runs, at
+/// least two letters) written entirely in non-Latin
+/// lookalikes: every letter skeleton-folds to a different
+/// ASCII letter, so the token reads as a Latin word it is
+/// not. Ordinary non-Latin prose contains letters with no
+/// Latin lookalike and is not flagged.
+fn whole_script_confusable_tokens(text: &str) -> Vec<usize> {
+    if overlong(text) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut token_start = 0usize;
+    let mut letters = 0usize;
+    let mut all_lookalike = true;
+    let flush = |out: &mut Vec<usize>, start: usize, letters: usize, ok: bool| {
+        if ok && letters >= 2 && out.len() < MAX_FINDINGS {
+            out.push(start);
+        }
+    };
+    for (index, c) in text.chars().enumerate() {
+        if index >= MAX_ANALYZE_CHARS {
+            break;
+        }
+        if c.is_alphanumeric() {
+            if letters == 0 && all_lookalike {
+                token_start = index;
+            }
+            if c.is_alphabetic() {
+                letters += 1;
+                let folded = skeleton(&c.to_string());
+                let lookalike = !c.is_ascii()
+                    && folded.len() == 1
+                    && folded.bytes().all(|b| b.is_ascii_alphabetic());
+                if !lookalike {
+                    all_lookalike = false;
+                }
+            }
+        } else {
+            flush(&mut out, token_start, letters, all_lookalike);
+            letters = 0;
+            all_lookalike = true;
+        }
+    }
+    flush(&mut out, token_start, letters, all_lookalike);
+    out
 }
 
 /// Tokens (maximal alphanumeric runs) that mix two or more
@@ -438,6 +608,9 @@ pub fn analyze(text: &str) -> BidiReport {
 /// Han+Hiragana+Katakana is one writing system and is exempt,
 /// as is Han+Hangul.
 pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
+    if overlong(text) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut token = String::new();
     let mut token_start = 0usize;
@@ -487,7 +660,19 @@ pub fn mixed_script_tokens(text: &str) -> Vec<(usize, String)> {
 /// common digit/letter swaps are *not* folded — `0` vs `O` is a
 /// font question, not a skeleton one), invisibles and combining
 /// marks dropped, case folded.
+/// True when `text` is past the analysis cap: the
+/// String-returning helpers below refuse (empty) rather
+/// than silently dropping the tail, so two distinct
+/// overlong labels never collapse to one string
+/// (proof15; `analyze`/`looks_like` already fail closed).
+fn overlong(text: &str) -> bool {
+    text.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+}
+
 pub fn skeleton(text: &str) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     // Pre-allocation is capped like the scan: hostile input length
     // must not dictate allocation (chief review #687).
     let mut out = String::with_capacity(text.len().min(MAX_ANALYZE_CHARS));
@@ -546,6 +731,15 @@ pub fn skeleton(text: &str) -> String {
 /// not byte-identical — the impersonation shape. Identical
 /// strings are trivially equal and not a finding.
 pub fn looks_like(a: &str, b: &str) -> bool {
+    // Skeletons are computed over a capped prefix: two
+    // strings past the cap whose tails differ completely
+    // must not compare alike on the shared prefix (proof
+    // 14). Fail closed: unjudged is not alike.
+    if a.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+        || b.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+    {
+        return false;
+    }
     a != b && skeleton(a) == skeleton(b)
 }
 
@@ -564,6 +758,9 @@ pub enum BaseDirection {
 /// lowest odd level. Neutrals take the surrounding level when
 /// both sides agree, else the base level.
 pub fn visual_order(text: &str, base: BaseDirection) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     let chars: Vec<char> = text
         .chars()
         .take(MAX_ANALYZE_CHARS)
@@ -664,6 +861,9 @@ impl Default for SanitizePolicy {
 }
 
 pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
+    if overlong(text) {
+        return String::new();
+    }
     text.chars()
         .take(MAX_ANALYZE_CHARS)
         .filter(|c| {
@@ -688,31 +888,41 @@ pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
 /// closing PDI mismatched). The result therefore contains
 /// exactly the two controls we added.
 pub fn wrap_isolate(text: &str) -> String {
-    let inner = sanitize(
-        text,
-        SanitizePolicy {
-            strip_overrides: true,
-            strip_all_explicit: true,
-            strip_invisibles: false,
-        },
-    );
+    if overlong(text) {
+        return String::new();
+    }
+    // Strip the whole spoof-format set (explicit controls
+    // included), not merely the explicit ones: an inner ALM
+    // or Egyptian format control is still a direction/format
+    // control inside the isolate. ZWNJ/ZWJ and variation
+    // selectors are legitimate text and stay.
+    let inner: String = text
+        .chars()
+        .take(MAX_ANALYZE_CHARS)
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
+        .collect();
     format!("\u{2068}{inner}\u{2069}")
 }
 
 /// Counts-only summary for agent/audit surfaces: never echoes
 /// the analysed text.
 pub fn summary(report: &BidiReport) -> String {
+    // Cap forged counters to the producer domain
+    // (proof33): strong_r + strong_al overflowed on a
+    // forged report, and every count echoed past the
+    // caps analyze enforces.
+    let cap = |n: usize| n.min(MAX_ANALYZE_CHARS);
     format!(
         "bidi analysis: {} char(s), {} strong-L, {} strong-R/AL, {} explicit control(s) ({} override(s), {} isolate(s)), {} invisible(s), max depth {}, {} finding(s), worst {:?}, display-safe {}",
-        report.chars,
-        report.strong_l,
-        report.strong_r + report.strong_al,
-        report.explicit_controls,
-        report.overrides,
-        report.isolates,
-        report.invisibles,
-        report.max_depth,
-        report.findings.len(),
+        cap(report.chars),
+        cap(report.strong_l),
+        cap(report.strong_r.saturating_add(report.strong_al)),
+        cap(report.explicit_controls),
+        cap(report.overrides),
+        cap(report.isolates),
+        cap(report.invisibles),
+        report.max_depth.min(MAX_EMBEDDING_DEPTH),
+        report.findings.len().min(MAX_FINDINGS),
         report.worst_severity(),
         report.is_display_safe()
     )
@@ -856,8 +1066,9 @@ mod tests {
         let r = analyze(&long);
         assert!(r.truncated);
         assert_eq!(r.chars, MAX_ANALYZE_CHARS);
-        // Skeleton scan (and its pre-allocation) is capped too.
-        assert_eq!(skeleton(&long).len(), MAX_ANALYZE_CHARS);
+        // Over-cap skeleton refuses empty instead of
+        // silently truncating the tail (proof15).
+        assert_eq!(skeleton(&long), "");
     }
 
     #[test]

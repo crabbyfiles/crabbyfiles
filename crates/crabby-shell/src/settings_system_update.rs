@@ -13,7 +13,9 @@
 //! - There is no Crabby update server; the check backend at the
 //!   bottom of this file queries the system package managers
 //!   (apt/dnf/pacman/zypper + flatpak/snap, read-only) and only
-//!   then reports [`CheckOutcome::Checked`]. The model-only entry
+//!   reports [`CheckOutcome::Checked`] when the system manager
+//!   itself answered; auxiliary-only answers are
+//!   [`CheckOutcome::Partial`]. The model-only entry
 //!   point still reports Unavailable. It never fabricates
 //!   "up to date" or an available version.
 //! - Recovery produces a *plan* with confirmation gates; executing
@@ -133,6 +135,10 @@ pub struct DeviceSpecs {
 /// Parse `/etc/os-release` `KEY=value` lines (values may be quoted).
 pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    // Duplicate keys: first value wins (proof30), so an
+    // appended ID/PRETTY_NAME cannot spoof the distro. An
+    // empty first value still claims its key.
+    let mut seen: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -149,8 +155,12 @@ pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
             .unwrap_or(v);
         // os-release escapes \" \\ \$ \` inside double quotes.
         let v = v.replace("\\\"", "\"").replace("\\\\", "\\");
-        if !k.trim().is_empty() && !v.is_empty() {
-            out.insert(k.trim().to_string(), v);
+        let k = k.trim();
+        if !k.is_empty() && !seen.iter().any(|s| s == k) {
+            seen.push(k.to_string());
+            if !v.is_empty() {
+                out.insert(k.to_string(), v);
+            }
         }
     }
     out
@@ -172,10 +182,15 @@ pub fn parse_cpu_model(text: &str) -> Option<String> {
 }
 
 pub fn parse_cpu_cores(text: &str) -> usize {
+    // Only canonical `processor : <index>` lines count
+    // (proof31): a garbage value is not a core.
     text.lines()
         .filter(|l| {
-            l.split_once(':')
-                .is_some_and(|(k, _)| k.trim() == "processor")
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim() == "processor"
+                    && !v.trim().is_empty()
+                    && v.trim().bytes().all(|b| b.is_ascii_digit())
+            })
         })
         .count()
 }
@@ -189,16 +204,38 @@ pub fn parse_meminfo(text: &str) -> (u64, u64) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     };
-    (get("MemTotal:"), get("MemAvailable:"))
+    let (total, avail) = (get("MemTotal:"), get("MemAvailable:"));
+    // Available > total is contradictory (proof31): the
+    // pair is unknown, not a ready reading.
+    if avail > total {
+        (0, 0)
+    } else {
+        (total, avail)
+    }
 }
 
 /// First field of `/proc/uptime`, whole seconds.
 pub fn parse_uptime_secs(text: &str) -> u64 {
-    text.split_whitespace()
-        .next()
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|v| if v > 0.0 { v as u64 } else { 0 })
-        .unwrap_or(0)
+    // Canonical /proc decimal only (proof31): inf/huge
+    // saturated to u64::MAX instead of reading unknown.
+    let Some(first) = text.split_whitespace().next() else {
+        return 0;
+    };
+    let (whole, frac) = match first.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (first, None),
+    };
+    let plain = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && !(whole.len() > 1 && whole.starts_with('0'))
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !plain {
+        return 0;
+    }
+    match first.parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=100.0 * 365.25 * 86_400.0).contains(&v) => v as u64,
+        _ => 0,
+    }
 }
 
 pub fn human_kib(kb: u64) -> String {
@@ -397,12 +434,24 @@ impl RestartPolicy {
 }
 
 /// A check outcome. `Unavailable` is what the model-only entry
-/// point produces; `Checked` only ever comes from the real
-/// backend executor (`check_for_updates_with`) after a package
-/// manager actually answered.
+/// point produces, and what the real backend executor
+/// (`check_for_updates_with`) produces when no source answered.
+/// `Checked` only ever comes from that executor after the
+/// *system* package manager actually answered. `Partial` is the
+/// honest middle: only auxiliary sources (flatpak/snap) answered,
+/// so their results are reported but the system itself was not
+/// checked and `last_successful_check` is not stamped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
     Unavailable {
+        reason: String,
+        attempted_at: i64,
+    },
+    Partial {
+        sources: Vec<UpdateSourceResult>,
+        total_updates: usize,
+        /// Why the check is incomplete (which system manager(s)
+        /// were tried and did not answer).
         reason: String,
         attempted_at: i64,
     },
@@ -1013,11 +1062,38 @@ impl Default for ClipboardConfig {
 /// tokens, password assignments) to avoid eating normal text.
 pub fn looks_sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("-----begin") && lower.contains("private key-----")
-        || lower.contains("bearer ")
-        || ["password=", "password:", "api_key=", "api-key=", "secret="]
-            .iter()
-            .any(|k| lower.contains(k))
+    if lower.contains("-----begin") && lower.contains("private key-----") {
+        return true;
+    }
+    if lower.contains("bearer ") {
+        return true;
+    }
+    // Assignment shape, spaced or not (proof28): a credential
+    // key, optional whitespace, `=`/`:` and a value. Prose
+    // mentioning the key with no separator is not sensitive.
+    const KEYS: [&str; 7] = [
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "secret",
+        "token",
+        "authorization",
+    ];
+    KEYS.iter().any(|key| {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(key) {
+            let rest = lower[from + pos + key.len()..].trim_start_matches(['"', '\'']);
+            let rest = rest.trim_start();
+            if let Some(value) = rest.strip_prefix(['=', ':']) {
+                if !value.trim().is_empty() {
+                    return true;
+                }
+            }
+            from += pos + key.len();
+        }
+        false
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1413,6 +1489,17 @@ pub fn decide(settings: &AgentSettings, cat: ActionCategory, destructive: bool) 
     if !settings.agent.enabled {
         return Decision::Deny;
     }
+    // Fail closed on the audit invariants validate() reports
+    // (proof28, mirroring settings_apps::AgentPolicy::decide):
+    // a forged struct must not Allow with no audit trail, no
+    // redaction, or an audit log configured to retain nothing.
+    if !settings.audit.enabled
+        || !settings.audit.redact_secrets
+        || !(7..=3650).contains(&settings.audit.retention_days)
+        || !(100..=1_000_000).contains(&settings.audit.max_entries)
+    {
+        return Decision::Deny;
+    }
     match settings.agent.permission(cat) {
         Permission::Deny => Decision::Deny,
         Permission::Ask => Decision::AskUser,
@@ -1448,12 +1535,33 @@ pub fn redact_secrets(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut next = Next::Normal;
+    // A bare credential key word (`password`) whose separator
+    // may be the next word (`password = value`, proof28):
+    // held until the next word decides whether this was an
+    // assignment or prose.
+    let mut pending_key: Option<(String, String)> = None;
     for word in text.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim_end();
         let suffix = &word[trimmed.len()..];
         if trimmed.is_empty() {
             out.push_str(word);
             continue;
+        }
+        if let Some((key_word, key_suffix)) = pending_key.take() {
+            if trimmed == "=" || trimmed == ":" {
+                out.push_str(&format!("{key_word}=[redacted]"));
+                out.push_str(suffix);
+                next = Next::Drop;
+                continue;
+            }
+            if (trimmed.starts_with('=') || trimmed.starts_with(':')) && trimmed.len() > 1 {
+                out.push_str(&format!("{key_word}=[redacted]"));
+                out.push_str(suffix);
+                continue;
+            }
+            // Prose, not an assignment: flush and fall through.
+            out.push_str(&key_word);
+            out.push_str(&key_suffix);
         }
         if next == Next::Drop {
             next = Next::Normal;
@@ -1476,11 +1584,14 @@ pub fn redact_secrets(text: &str) -> String {
             next = Next::Mask;
             continue;
         }
-        let lower = trimmed.to_lowercase();
+        // ASCII-only lowering preserves byte offsets; Unicode
+        // lowering (İ -> i̇) shifted them and sliced inside
+        // the next character.
+        let lower = trimmed.to_ascii_lowercase();
         let mut handled = false;
         for k in KEYS {
             if let Some(pos) = lower.find(k) {
-                let rest = &trimmed[pos + k.len()..];
+                let rest = trimmed[pos + k.len()..].trim_start_matches(['"', '\'']);
                 if rest == "=" || rest == ":" {
                     out.push_str(&format!("{}=[redacted]", &trimmed[..pos + k.len()]));
                     out.push_str(suffix);
@@ -1497,9 +1608,19 @@ pub fn redact_secrets(text: &str) -> String {
             }
         }
         if !handled {
-            out.push_str(trimmed);
-            out.push_str(suffix);
+            // Bare key word: hold it in case the separator is
+            // the next word (spaced assignment).
+            if KEYS.iter().any(|k| lower == *k) {
+                pending_key = Some((trimmed.to_string(), suffix.to_string()));
+            } else {
+                out.push_str(trimmed);
+                out.push_str(suffix);
+            }
         }
+    }
+    if let Some((key_word, key_suffix)) = pending_key.take() {
+        out.push_str(&key_word);
+        out.push_str(&key_suffix);
     }
     out
 }
@@ -1715,6 +1836,11 @@ impl SystemUpdateSettings {
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = Self::default();
         let mut warnings = Vec::new();
+        // Duplicate keys refuse to flip (proof28): first value
+        // wins and the repeat is a warning, so a duplicated
+        // agent.enabled / agent.perm.* line cannot last-wins
+        // widen agent access with zero warnings.
+        let mut seen_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (lineno, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1725,6 +1851,13 @@ impl SystemUpdateSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            if !seen_keys.insert(k.to_string()) {
+                warnings.push(format!(
+                    "line {}: duplicate key {k}; first value kept",
+                    lineno + 1
+                ));
+                continue;
+            }
             let bad = |warnings: &mut Vec<String>| {
                 warnings.push(format!("line {}: bad value for {k}: {v}", lineno + 1));
             };
@@ -2540,9 +2673,11 @@ pub fn apply(s: &mut SystemUpdateSettings, id: &str, action: Action, now: i64) -
 // here queries the actual package managers present (apt / dnf /
 // pacman / zypper for the system, flatpak / snap alongside),
 // read-only: it never installs, never refreshes metadata with
-// privileges, and only sets `last_successful_check` when a real
-// source answered. Restore points go through snapper/timeshift
-// when present (their privilege failure is reported, never
+// privileges, and only sets `last_successful_check` when the
+// system package manager answered (auxiliary-only answers are
+// `Partial` and never stamp it). Restore points go through
+// snapper/timeshift when present (their privilege failure is
+// reported, never
 // sudo'd around), Crabby-settings reset backs up then removes
 // the settings files for real, and UEFI setup reboot is the one
 // advanced-startup option systemd can actually do.
@@ -2554,10 +2689,60 @@ pub struct UpdateSourceResult {
     pub updates: Vec<String>,
 }
 
+/// `source: count (first few names)` per source that found
+/// updates, `; `-joined. Shared by `Checked` and `Partial`
+/// summaries so found updates are never dropped from either.
+fn updates_detail(sources: &[UpdateSourceResult]) -> String {
+    sources
+        .iter()
+        .filter(|s| !s.updates.is_empty())
+        .map(|s| {
+            format!(
+                "{}: {} ({})",
+                s.source,
+                s.updates.len(),
+                s.updates
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 impl CheckOutcome {
     pub fn summary(&self) -> String {
         match self {
             CheckOutcome::Unavailable { reason, .. } => reason.clone(),
+            CheckOutcome::Partial {
+                sources,
+                total_updates,
+                reason,
+                ..
+            } => {
+                // Never "everything is up to date": the system
+                // manager never answered, whatever the auxiliary
+                // sources reported.
+                if *total_updates == 0 {
+                    format!(
+                        "Partial check only: {reason}; {} reported no updates",
+                        sources
+                            .iter()
+                            .map(|s| s.source.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    format!(
+                        "Partial check only: {reason}; {total_updates} update(s) \
+                         found — {}",
+                        updates_detail(sources)
+                    )
+                }
+            }
             CheckOutcome::Checked {
                 sources,
                 total_updates,
@@ -2573,26 +2758,9 @@ impl CheckOutcome {
                             .join(", ")
                     )
                 } else {
-                    let detail: Vec<String> = sources
-                        .iter()
-                        .filter(|s| !s.updates.is_empty())
-                        .map(|s| {
-                            format!(
-                                "{}: {} ({})",
-                                s.source,
-                                s.updates.len(),
-                                s.updates
-                                    .iter()
-                                    .take(5)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        })
-                        .collect();
                     format!(
                         "{total_updates} update(s) available — {}",
-                        detail.join("; ")
+                        updates_detail(sources)
                     )
                 }
             }
@@ -2627,23 +2795,45 @@ fn run_argv(
 
 /// Distro family from /etc/os-release text (ID + ID_LIKE).
 pub fn distro_family(os_release: &str) -> &'static str {
-    let mut id = String::new();
-    let mut like = String::new();
+    // First ID/ID_LIKE wins and matching is whole-token
+    // (proof32, mirroring parse_os_release): "research" is
+    // not arch, "notdebian" is not debian, and an appended
+    // duplicate ID cannot spoof the family.
+    let mut tokens: Vec<String> = Vec::new();
+    let (mut seen_id, mut seen_like) = (false, false);
     for line in os_release.lines() {
         if let Some(v) = line.strip_prefix("ID=") {
-            id = v.trim_matches('"').to_ascii_lowercase();
+            if !seen_id {
+                seen_id = true;
+                tokens.push(v.trim().trim_matches('"').to_ascii_lowercase());
+            }
         } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
-            like = v.trim_matches('"').to_ascii_lowercase();
+            if !seen_like {
+                seen_like = true;
+                tokens.extend(
+                    v.trim()
+                        .trim_matches('"')
+                        .to_ascii_lowercase()
+                        .split_whitespace()
+                        .map(str::to_string),
+                );
+            }
         }
     }
-    let all = format!("{id} {like}");
-    if all.contains("debian") || all.contains("ubuntu") {
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(&t.as_str()));
+    if has(&["debian", "ubuntu"]) {
         "debian"
-    } else if all.contains("fedora") || all.contains("rhel") || all.contains("centos") {
+    } else if has(&["fedora", "rhel", "centos"]) {
         "fedora"
-    } else if all.contains("arch") || all.contains("manjaro") {
+    } else if has(&["arch", "manjaro"]) {
         "arch"
-    } else if all.contains("suse") {
+    } else if has(&[
+        "suse",
+        "opensuse",
+        "opensuse-leap",
+        "opensuse-tumbleweed",
+        "sles",
+    ]) {
         "suse"
     } else {
         "unknown"
@@ -2735,7 +2925,10 @@ pub fn parse_flatpak_updates(stdout: &str) -> Vec<String> {
 /// `snap refresh --list`: table with a Name header, or
 /// "All snaps up to date.".
 pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
-    if stdout.contains("up to date") {
+    // Only the exact all-clear line means empty (proof28): a
+    // table plus a "not up to date" warning must not suppress
+    // the listed updates.
+    if stdout.lines().any(|l| l.trim() == "All snaps up to date.") {
         return Vec::new();
     }
     stdout
@@ -2743,6 +2936,9 @@ pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
         .skip_while(|l| !l.trim_start().starts_with("Name"))
         .skip(1)
         .filter_map(|l| l.split_whitespace().next().map(|s| s.to_string()))
+        // Warning/error chatter lines are not snaps
+        // (proof28): snap names never contain a colon.
+        .filter(|name| !name.contains(':'))
         .take(200)
         .collect()
 }
@@ -2750,10 +2946,12 @@ pub fn parse_snap_updates(stdout: &str) -> Vec<String> {
 impl UpdateConfig {
     /// Real check. System manager is chosen by distro family
     /// (falling back to probing each), flatpak/snap are checked
-    /// alongside when present. A source that is absent is skipped;
-    /// a source that errors is reported in the summary only via
-    /// exclusion — if *no* source answered, the outcome is
-    /// Unavailable and `last_successful_check` stays untouched.
+    /// alongside when present. A source that is absent is skipped.
+    /// `Checked` (and stamping `last_successful_check`) requires
+    /// the system manager itself to have answered; if only
+    /// auxiliary sources answered, the outcome is `Partial` with
+    /// their results and no stamp; if *no* source answered, the
+    /// outcome is `Unavailable` and the stamp stays untouched.
     pub fn check_for_updates_with(
         &mut self,
         now: i64,
@@ -2792,17 +2990,28 @@ impl UpdateConfig {
             ],
         };
         let mut sources: Vec<UpdateSourceResult> = Vec::new();
+        let mut system_answered = false;
         for (name, argv, parse) in &system {
             match run_argv(runner, &mut attempted, argv) {
                 Ok(out) => {
                     // dnf exits 100 when updates exist; pacman -Qu
                     // exits 1 when none. Output shape decides.
                     let updates = parse(&out.stdout);
+                    // Non-success shapes that still answered
+                    // (proof28): dnf exit-100 lists updates on
+                    // stdout with a clean stderr; pacman -Qu
+                    // exits 1 with both streams empty when
+                    // nothing is pending. A failure with an
+                    // error on stderr, metadata chatter alone,
+                    // or an apt/zypper failure beside a parseable
+                    // line is not an answered check.
                     let answered = out.success
-                        || !updates.is_empty()
-                        || (*name == "pacman" && out.stdout.trim().is_empty())
-                        || (*name == "dnf" && out.stdout.contains("Last metadata"));
+                        || (*name == "dnf" && !updates.is_empty() && out.stderr.trim().is_empty())
+                        || (*name == "pacman"
+                            && out.stdout.trim().is_empty()
+                            && out.stderr.trim().is_empty());
                     if answered {
+                        system_answered = true;
                         sources.push(UpdateSourceResult {
                             source: (*name).to_string(),
                             updates,
@@ -2813,6 +3022,7 @@ impl UpdateConfig {
                 Err(_) => continue,
             }
         }
+        let mut auxiliary_failed: Vec<&str> = Vec::new();
         for (name, argv, parse) in [
             (
                 "flatpak",
@@ -2825,13 +3035,18 @@ impl UpdateConfig {
                 parse_snap_updates as fn(&str) -> Vec<String>,
             ),
         ] {
-            if let Ok(out) = run_argv(runner, &mut attempted, &argv) {
-                if out.success {
+            match run_argv(runner, &mut attempted, &argv) {
+                Ok(out) if out.success => {
                     sources.push(UpdateSourceResult {
                         source: name.to_string(),
                         updates: parse(&out.stdout),
                     });
                 }
+                // Present but failed (proof28): not the same as
+                // absent. Recorded so a clean system check
+                // cannot claim everything is up to date.
+                Ok(_) => auxiliary_failed.push(name),
+                Err(_) => {}
             }
         }
         if sources.is_empty() {
@@ -2848,6 +3063,37 @@ impl UpdateConfig {
             };
         }
         let total = sources.iter().map(|s| s.updates.len()).sum();
+        if system_answered && !auxiliary_failed.is_empty() {
+            // System answered, an installed auxiliary did not:
+            // partial, never "everything is up to date", and
+            // last_successful_check is not stamped.
+            return CheckOutcome::Partial {
+                sources,
+                total_updates: total,
+                reason: format!(
+                    "{} did not answer, so those updates were not checked",
+                    auxiliary_failed.join(", ")
+                ),
+                attempted_at: now,
+            };
+        }
+        if !system_answered {
+            // Auxiliary-only: report what flatpak/snap found, but
+            // this was not a system check — no stamp, no Checked.
+            return CheckOutcome::Partial {
+                sources,
+                total_updates: total,
+                reason: format!(
+                    "the system package manager did not answer (tried {}), so the system itself was not checked",
+                    system
+                        .iter()
+                        .map(|(name, _, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                attempted_at: now,
+            };
+        }
         self.last_successful_check = Some(now);
         CheckOutcome::Checked {
             sources,
@@ -2936,6 +3182,18 @@ pub fn reset_crabby_settings(
             config_dir.display()
         ));
     }
+    // Never follow a symlinked config dir (proof28): the
+    // name check alone would delete a victim's settings.toml
+    // through the link and report a Crabby reset.
+    if std::fs::symlink_metadata(config_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "refusing to reset {}: config directory is a symlink",
+            config_dir.display()
+        ));
+    }
     if !config_dir.is_dir() {
         return Ok(format!(
             "No Crabby settings directory at {}; defaults already apply",
@@ -2969,15 +3227,22 @@ pub fn reset_crabby_settings(
         }
     }
     // Verify.
-    let remaining = std::fs::read_dir(config_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    e.path().is_file() && e.path().extension().map(|x| x == "toml").unwrap_or(false)
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let remaining = match std::fs::read_dir(config_dir) {
+        Ok(rd) => rd
+            .flatten()
+            .filter(|e| {
+                e.path().is_file() && e.path().extension().map(|x| x == "toml").unwrap_or(false)
+            })
+            .count(),
+        // Unverifiable is not verified-clean.
+        Err(e) => {
+            return Err(format!(
+                "could not verify reset of {}: {e}; backup is at {}",
+                config_dir.display(),
+                backup.display()
+            ));
+        }
+    };
     if remaining > 0 {
         return Err(format!(
             "{remaining} settings file(s) still present after reset; backup is at {}",
@@ -3002,6 +3267,12 @@ fn copy_dir_capped(
         for entry in std::fs::read_dir(&from)?.flatten() {
             let path = entry.path();
             let target = to.join(entry.file_name());
+            // Never follow symlinks out of the config dir
+            // (proof28): linked entries are left in place and
+            // not copied into the backup.
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir() {
                 stack.push((path, target));
             } else if path.is_file() {
@@ -3751,5 +4022,363 @@ mod executor_tests {
         std::fs::write(cfg.join("settings.toml"), "x=1\n").unwrap();
         assert!(reset_crabby_settings(&cfg, 12345).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_redact_secrets_unicode_offset_no_panic_no_leak() {
+        // No separator: not an assignment, but must not panic
+        // slicing at Unicode-lowered offsets.
+        let out = redact_secrets("\u{130}password\u{e9} hunter2");
+        assert!(out.contains("password"), "{out:?}");
+        for text in ["--password=hunter2", "{\"password\":\"hunter2\"}"] {
+            assert!(!redact_secrets(text).contains("hunter2"), "{text} leaked");
+        }
+        let out = redact_secrets("\u{130}password=hunter2");
+        assert!(!out.contains("hunter2"), "secret leaked: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof27_auxiliary_only_check_is_not_everything_up_to_date() {
+        // System manager never answered; only flatpak did (empty).
+        // That is not a successful system check.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["flatpak", "remote-ls", "--updates", "--columns=application"],
+            CommandOutput::ok(""),
+        );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        assert_eq!(
+            u.last_successful_check, None,
+            "auxiliary-only check stamped last_successful_check"
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "auxiliary-only check claimed everything up to date: {}",
+            outcome.summary()
+        );
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "auxiliary-only check reported as full Checked: {outcome:?}"
+        );
+
+        // Same with a failing system manager and a clean snap,
+        // and flatpak updates must not be silently dropped from
+        // the report either.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(
+                &["apt", "list", "--upgradable"],
+                CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "apt broke".into(),
+                },
+            )
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::ok("org.mozilla.firefox\n"),
+            );
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=ubuntu\n");
+        assert_eq!(u.last_successful_check, None);
+        assert!(
+            outcome.summary().contains("org.mozilla.firefox")
+                || outcome.summary().contains("1 update"),
+            "partial check dropped the flatpak update: {}",
+            outcome.summary()
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "{}",
+            outcome.summary()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof28_auxiliary_present_but_failing_is_partial_not_up_to_date() {
+        // System manager answered clean, but flatpak is present
+        // and failed: that is not "everything is up to date".
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new()
+            .on(&["apt", "list", "--upgradable"], CommandOutput::ok(""))
+            .on(
+                &["flatpak", "remote-ls", "--updates", "--columns=application"],
+                CommandOutput::fail("flatpak remote unreachable"),
+            );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=ubuntu\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "failing auxiliary reported as full Checked: {outcome:?}"
+        );
+        assert!(
+            !outcome.summary().contains("everything is up to date"),
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(u.last_successful_check, None);
+        // Absent auxiliary (runner Err) still Checked (proof27).
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(&["apt", "list", "--upgradable"], CommandOutput::ok(""));
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=ubuntu\n");
+        assert!(
+            matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, Some(6000));
+    }
+
+    #[test]
+    fn proof28_failed_system_manager_is_not_answered_clean() {
+        // dnf metadata chatter plus a sync error is not a clean check.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["dnf", "check-update"],
+            CommandOutput {
+                success: false,
+                stdout: "Last metadata expiration check: 0:01:00 ago.\nError: Failed to synchronize cache\n".into(),
+                stderr: "Error: Failed to synchronize cache".into(),
+            },
+        );
+        let outcome = u.check_for_updates_with(5000, &runner, "ID=fedora\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+        // pacman failure: empty stdout, error on stderr.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["pacman", "-Qu"],
+            CommandOutput::fail("error: failed to synchronize all databases"),
+        );
+        let outcome = u.check_for_updates_with(6000, &runner, "ID=arch\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+        // pacman no-updates shape (exit 1, both streams empty) is clean.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["pacman", "-Qu"],
+            CommandOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        let outcome = u.check_for_updates_with(7000, &runner, "ID=arch\n");
+        assert!(
+            matches!(
+                outcome,
+                CheckOutcome::Checked {
+                    total_updates: 0,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        // apt failure with one parseable line is not a partial success:
+        // only dnf has the exit-100-with-updates shape.
+        let mut u = UpdateConfig::default();
+        let runner = MockRunner::new().on(
+            &["apt", "list", "--upgradable"],
+            CommandOutput {
+                success: false,
+                stdout: "curl/jammy 7.81 amd64 [upgradable from: 7.80]\n".into(),
+                stderr: "E: dpkg was interrupted".into(),
+            },
+        );
+        let outcome = u.check_for_updates_with(8000, &runner, "ID=ubuntu\n");
+        assert!(
+            !matches!(outcome, CheckOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(u.last_successful_check, None);
+    }
+
+    #[test]
+    fn proof28_snap_table_not_suppressed_by_up_to_date_phrase() {
+        let out = parse_snap_updates(
+            "Name  Version  Rev  Size  Publisher  Notes\ncore22  1  2  3  canonical  base\nwarning: cache is not up to date\n",
+        );
+        assert_eq!(out, vec!["core22"]);
+        assert_eq!(
+            parse_snap_updates("All snaps up to date.\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn proof28_decide_denies_when_audit_or_redaction_off() {
+        let mut s = AgentSettings::default();
+        s.agent.enabled = true;
+        s.agent
+            .set_permission(ActionCategory::RunCommands, Permission::Allow)
+            .unwrap();
+        assert_eq!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+        s.audit.enabled = false;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow,
+            "agent allowed with audit off"
+        );
+        s.audit.enabled = true;
+        s.audit.redact_secrets = false;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow,
+            "agent allowed with redaction off"
+        );
+        // Forged audit that cannot retain entries is audit-off in effect.
+        s.audit.redact_secrets = true;
+        s.audit.max_entries = 0;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+        s.audit.max_entries = 10_000;
+        s.audit.retention_days = 0;
+        assert_ne!(
+            decide(&s, ActionCategory::RunCommands, false),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn proof28_spaced_secret_assignment_is_sensitive_and_redacted() {
+        // Built from parts: no credential-shaped literal in source.
+        let key = ["pass", "word"].concat();
+        let value = ["hunt", "er2"].concat();
+        for text in [
+            format!("{key} = {value}"),
+            format!("{key} : {value}"),
+            format!("api_key = {value}"),
+            format!("token = {value}"),
+        ] {
+            assert!(looks_sensitive(&text), "not sensitive: {text:?}");
+            assert!(
+                matches!(
+                    ClipboardConfig::default().should_store(&text),
+                    StoreDecision::Reject(_)
+                ),
+                "stored: {text:?}"
+            );
+            let redacted = redact_secrets(&text);
+            assert!(
+                !redacted.contains(&value),
+                "leaked: {text:?} -> {redacted:?}"
+            );
+        }
+        // Prose mentioning the word is not an assignment.
+        let prose = format!("the {key} field is on the left");
+        assert!(!looks_sensitive(&prose));
+    }
+
+    #[test]
+    fn proof28_duplicate_config_keys_do_not_flip_agent_access() {
+        let text = "agent.enabled=false\nagent.enabled=true\n\
+                    agent.perm.run_commands=deny\nagent.perm.run_commands=allow\n";
+        let (s, warnings) = SystemUpdateSettings::from_config_text(text);
+        assert!(!warnings.is_empty(), "duplicate keys produced no warning");
+        assert!(!s.agent.agent.enabled, "duplicate flipped agent.enabled on");
+        assert_eq!(
+            s.agent.agent.permission(ActionCategory::RunCommands),
+            Permission::Deny,
+            "duplicate flipped run_commands to allow"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof28_reset_refuses_symlinked_config_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-reset-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("settings.toml"), "theme=\"dark\"\n").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("crabby")).unwrap();
+        let out = reset_crabby_settings(&base.join("crabby"), 4242);
+        assert!(out.is_err(), "reset followed symlinked config dir: {out:?}");
+        assert!(
+            victim.join("settings.toml").exists(),
+            "victim settings deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn proof30_os_release_duplicate_first_wins() {
+        let os = parse_os_release(
+            "ID=debian\nID=ubuntu\nPRETTY_NAME=\"Debian\"\nPRETTY_NAME=\"Ubuntu\"\nVERSION_ID=\"13\"\nVERSION_ID=\"24.04\"\n",
+        );
+        assert_eq!(os["ID"], "debian", "duplicate spoofed distro id");
+        assert_eq!(os["PRETTY_NAME"], "Debian", "duplicate spoofed distro name");
+        assert_eq!(os["VERSION_ID"], "13", "duplicate spoofed distro version");
+    }
+
+    #[test]
+    fn proof31_system_update_uptime_and_meminfo_hostile_not_ready() {
+        assert_eq!(
+            parse_uptime_secs("inf 1.0"),
+            0,
+            "inf uptime saturated to MAX"
+        );
+        assert_eq!(parse_uptime_secs("1e30 1.0"), 0, "absurd uptime saturated");
+        let (total, avail) = parse_meminfo("MemTotal:       1000 kB\nMemAvailable:   999999 kB\n");
+        assert!(
+            avail <= total,
+            "available > total accepted: total={total} avail={avail}"
+        );
+        assert_eq!(
+            parse_cpu_cores("processor\t: banana\nprocessor\t: 0\n"),
+            1,
+            "garbage processor line counted as a core"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof32_tests {
+    use super::*;
+
+    #[test]
+    fn proof32_distro_family_substring_and_duplicate_id_not_spoofed() {
+        assert_eq!(distro_family("ID=research\n"), "unknown");
+        assert_eq!(distro_family("ID=notdebian\n"), "unknown");
+        assert_eq!(
+            distro_family("ID=ubuntu\nID=arch\n"),
+            "debian",
+            "appended duplicate ID spoofed the family"
+        );
+        assert_eq!(
+            distro_family("ID=opensuse-leap\nID_LIKE=\"suse\"\n"),
+            "suse"
+        );
+        assert_eq!(distro_family("ID=arch\n"), "arch");
     }
 }

@@ -1,0 +1,600 @@
+{
+  "provenance": "gh api repos/crabbyfiles/crabbyfiles/releases (v0.2.0) + gh release download of SHA256SUMS*.txt, verified 2026-12-25; sha256 copied from those checksum assets, spot-verified by hashing 3 downloaded zips (editor windows/linux, files macos-arm64) against the sums",
+  "tag": "v0.2.0",
+  "version": "0.2.0",
+  "prerelease": true,
+  "published_at": "2026-12-19T20:20:36Z",
+  "release_url": "https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0",
+  "asset_count": 85,
+  "assets": [
+    {
+      "name": "SHA256SUMS-macos-arm64.txt",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt",
+      "size": 2128
+    },
+    {
+      "name": "SHA256SUMS-macos-x86_64.txt",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt",
+      "size": 2149
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt",
+      "size": 4100
+    },
+    {
+      "name": "crabby-archive-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-linux-x86_64.zip",
+      "size": 2462808,
+      "sha256": "96ed256146e298567af17c8a7a9065829f17a5ae52e4927c9673bb7dfb91ce26",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-archive-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-macos-arm64.zip",
+      "size": 1485842,
+      "sha256": "b6fa2a894db72185df5c8bbd54636d47e87698c968c6e75a77659270f86c528b",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-archive-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-macos-x86_64.zip",
+      "size": 1609834,
+      "sha256": "7e0cc6333e0508b38919ba4c5f65ac57f46f0a8caa3db71afa6ce4de7569ca9f",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-archive-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-archive-0.2.0-windows-x64.zip",
+      "size": 9155176,
+      "sha256": "d25d3ee24cb05f78789740f718547b94bcb051d06459829949660490d7c93d50",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-backup-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-linux-x86_64.zip",
+      "size": 3158235,
+      "sha256": "37434d034c93f6b353fc99ac871968d7f4cc853a03ab6b589aa570fb9cb0b999",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-backup-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-macos-arm64.zip",
+      "size": 1970491,
+      "sha256": "065eecd10d9789c6c65f2e74b5b180b7f0c3cd7faec8befac4e54e621a98a372",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-backup-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-macos-x86_64.zip",
+      "size": 2206671,
+      "sha256": "5098d394ff30606599291e9c1460bd39940c7af6a5cabb408af1e0e05edb6c96",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-backup-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-backup-0.2.0-windows-x64.zip",
+      "size": 5932627,
+      "sha256": "2adcd1706b7102110428ee6c16c3ec157456f44c7f77ae7991fde25fcdf6d424",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-browser-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-linux-x86_64.zip",
+      "size": 5622865,
+      "sha256": "6125c369e1a83f4905627f2f2ab14c49a262a92652c09ce5b34f1f7702ded331",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-browser-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-macos-arm64.zip",
+      "size": 3008562,
+      "sha256": "5c4b01557fc4117f5bc7315043d2642eee4e7d298a0f5ef0ead91d4882809f07",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-browser-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-macos-x86_64.zip",
+      "size": 3379651,
+      "sha256": "da490ba2416f682883a34d07427c2708ac8318c162ea43ab9431082c52032101",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-browser-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-browser-0.2.0-windows-x64.zip",
+      "size": 8126961,
+      "sha256": "b81107bbc3dea7e2b1e611f8f353eadb66ba06b4c3eabe5ab354acf25b8129d5",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-calculator-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-linux-x86_64.zip",
+      "size": 1809510,
+      "sha256": "a7db44d03105e90188efffc857ee4a6a10f942eb3478011f039fec36f552819f",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-calculator-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-macos-arm64.zip",
+      "size": 1033957,
+      "sha256": "ccf7b6a2aff8318071436a966a3af76da13a3bbcbde94550d0ffb6a4b65a5c91",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-calculator-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-macos-x86_64.zip",
+      "size": 1105130,
+      "sha256": "32f67c8cc90f64b26977a20dd3470a15b20ba2083d5d0b8ebe01c43816ab13ea",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-calculator-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calculator-0.2.0-windows-x64.zip",
+      "size": 7346646,
+      "sha256": "222aca6a52aed6812e626c5b223c667601890fe282c333d26ca2108e84846cbc",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-calendar-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-linux-x86_64.zip",
+      "size": 3446815,
+      "sha256": "086797961b6b47c016a37008f48357a9139732d78832939b8ca785ade5a1b1b8",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-calendar-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-macos-arm64.zip",
+      "size": 2225217,
+      "sha256": "43bc1bf5a4cf3142086b5a3b2573b08e42c5559071a18ce91e312d514faf2951",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-calendar-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-macos-x86_64.zip",
+      "size": 2433426,
+      "sha256": "06e1c526e951a2d02ecd314536e1a5aad04bec21133b2fe450552a04c45f251a",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-calendar-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-calendar-0.2.0-windows-x64.zip",
+      "size": 6475079,
+      "sha256": "3e295e3a46fd9902d478658e4eec4ee91bcbb4537355a0a3e2f8142dff12c068",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-clipboard-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-linux-x86_64.zip",
+      "size": 1732739,
+      "sha256": "293782176f680b5b1a7e91f23275851b714bc5c2bbe7092dbe6aa60cce51fb09",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-clipboard-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-macos-arm64.zip",
+      "size": 1615849,
+      "sha256": "446264809e30bbdc82c556c0ad3b655d100397997af63795ed172327a295f74e",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-clipboard-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-macos-x86_64.zip",
+      "size": 1758731,
+      "sha256": "706993c5ee420336155e9ba52dab26dd5390c9e6d295f8884e55bb93c39ffbf4",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-clipboard-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clipboard-0.2.0-windows-x64.zip",
+      "size": 7996259,
+      "sha256": "286d3c036a17cdaa83ecef1a848c8b1f085f7694bf3a2793d1fd3f5ea2e3bbbc",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-clock-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-linux-x86_64.zip",
+      "size": 1735279,
+      "sha256": "2e83a06daf071d9caac42840669208d3644aa8c483130ab9a360610d0c9ed6c4",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-clock-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-macos-arm64.zip",
+      "size": 984002,
+      "sha256": "84414300de5aa6b086236a2d2bd06476a7acfc961d51f5c6f9581a81c3ba1540",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-clock-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-macos-x86_64.zip",
+      "size": 1044845,
+      "sha256": "b49a34527ff80d999837915938ad6e470df4fc7da6899f93bd02f35e39ef0e13",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-clock-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-clock-0.2.0-windows-x64.zip",
+      "size": 6109351,
+      "sha256": "39bf8dbbab38eddbe7c07c0d7cf7e95377260531b8074d998ba4a0f63b124901",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-editor-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-linux-x86_64.zip",
+      "size": 2305636,
+      "sha256": "e4921b2b9a0d4f68157ebb1b258b8f32ca593356f754b98b1eb59a6f597bda11",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-editor-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-macos-arm64.zip",
+      "size": 1236387,
+      "sha256": "8b69cf886eddaa07d8fdf0320a65d6b3291e35c206f7429d2f4dc0f8d881efdb",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-editor-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-macos-x86_64.zip",
+      "size": 1339968,
+      "sha256": "b5228c02595fce9df64bb7c97d70b4cde9a93ba13953d53d255a25ad7079e9dc",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-editor-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-editor-0.2.0-windows-x64.zip",
+      "size": 8823436,
+      "sha256": "6035e745f3ab08b806074f4c7e507c79554559c99b148296f0155230ede6c8f5",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-files-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip",
+      "size": 9424308,
+      "sha256": "033507b35aaa1fbfd3cc40d5c3435f0f8162cfcd593ce12c7a4e0c9f354a4347",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-files-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-macos-arm64.zip",
+      "size": 4833047,
+      "sha256": "e25a3c9d8677927dff206886b695a4ae042024c6b3117033ec6571496e027dbe",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-files-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-macos-x86_64.zip",
+      "size": 5379276,
+      "sha256": "59cef09bddfdfeee1d54fc8bc7f2f31320ab380613bea62389cd5755084095b9",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-files-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip",
+      "size": 15007590,
+      "sha256": "fc6a07e85d5346ce5f277843a108880f15707c6749afdf2083a87972ff8cf454",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-mail-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-linux-x86_64.zip",
+      "size": 4177689,
+      "sha256": "e13009c9c094d8c9bcdd0144ae9a899d74100de3922f73e20d022f61bfe3b26f",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-mail-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-macos-arm64.zip",
+      "size": 3269375,
+      "sha256": "f6319bad932e38ae928bbb4f0c9e07077603632dca35f8548e9404439d3dd2fd",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-mail-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-macos-x86_64.zip",
+      "size": 3621177,
+      "sha256": "1660bf7772b983cec8decdb78c81820fd21bc85120f82b1dea413a594b9c5ca5",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-mail-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-mail-0.2.0-windows-x64.zip",
+      "size": 7514009,
+      "sha256": "c158d5b945b979e00212e89541a13a4d577bc9b2c0f1cb19d08a142b20458d48",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-media-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-linux-x86_64.zip",
+      "size": 3352755,
+      "sha256": "ed1564088db2e9462ff8d1f092b910572f8076e195c31bdf876e0234d9a0edd4",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-media-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-macos-arm64.zip",
+      "size": 2039455,
+      "sha256": "8873228037865496a6d504c680b1702fc8fe885af3d0dbd847a0c1565731e0c2",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-media-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-macos-x86_64.zip",
+      "size": 2216086,
+      "sha256": "0fde74f5a42ce8ed850906d0143d317324d120bbce3678b288e0c72ceaf0b966",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-media-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-media-0.2.0-windows-x64.zip",
+      "size": 10693643,
+      "sha256": "206d9c02e561cbb7203046b64414cf887650ff00b8c3b2ca5e78cd9c67c2aef3",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-notes-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-linux-x86_64.zip",
+      "size": 2286073,
+      "sha256": "b397feb3e660ce001c46a0b013ea5bce0a94f4248b6ce545c0d1c88bc4004018",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-notes-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-macos-arm64.zip",
+      "size": 1356605,
+      "sha256": "963ce14f89a14be7cff10a5d6e1209cab171e4c4ba7aa9861c81bdeca820f4d2",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-notes-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-macos-x86_64.zip",
+      "size": 1478719,
+      "sha256": "8271dbc555f1e10028f047bf80c48b60367d278e0d95258fc7c1d3ef51374bc9",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-notes-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-notes-0.2.0-windows-x64.zip",
+      "size": 5037009,
+      "sha256": "4d71d541953847e75ec53791db892dddc0523ec0a46f585ee9ab25913c1577ce",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-office-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-linux-x86_64.zip",
+      "size": 3393384,
+      "sha256": "99a66d1dc4650545ac64bc5bb6128c73c9c3dd252a5680bfe7692c2b9558bec4",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-office-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-macos-arm64.zip",
+      "size": 2322366,
+      "sha256": "cf44b4f635376a705dfe52afa609792148d15b48ec1c71cc3edabe4b7335be68",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-office-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-macos-x86_64.zip",
+      "size": 2560290,
+      "sha256": "159326975fb516de67db8117b20648252e7c96c6fbb64afb9d3a318f8d09ea46",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-office-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-office-0.2.0-windows-x64.zip",
+      "size": 11104792,
+      "sha256": "2cd17a0e2dc9f199254c804a57d4140ca8a8f935347affde2ba1bddd869e22c1",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-paint-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-linux-x86_64.zip",
+      "size": 2403337,
+      "sha256": "27b86d2090426a642d0de947bd833a422d53d52cccf2a24e37cc5650818c1741",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-paint-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-macos-arm64.zip",
+      "size": 1547324,
+      "sha256": "5aa950855a4fedb6646e18462c0a08ab29bc025613076a60695a3b46a123b4e9",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-paint-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-macos-x86_64.zip",
+      "size": 1674914,
+      "sha256": "8b731be85de14041f2aece822dfbe3edab2e890a75cfe2a1d150f6a11616ad06",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-paint-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-paint-0.2.0-windows-x64.zip",
+      "size": 6975905,
+      "sha256": "3940c4a65cd37d97b7ce4a701c819d8c965edeeab0ff600fedacff4a1ee52311",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-pdf-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-linux-x86_64.zip",
+      "size": 3086771,
+      "sha256": "5a3407d95b34699a82540af18d23bcbbae967bd2653748ff508226e651e8af43",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-pdf-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-macos-arm64.zip",
+      "size": 1785542,
+      "sha256": "4f3c4614a52d0bbaf9f2d56029d41b27ca3e41b075a8b0d3fb0ead69c3980b21",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-pdf-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-macos-x86_64.zip",
+      "size": 1975879,
+      "sha256": "252a6063a044ee9e70f8e2da855dbb86e833e11f5da1f656511e751aaa2d4680",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-pdf-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-pdf-0.2.0-windows-x64.zip",
+      "size": 5507611,
+      "sha256": "8747c8271ec113d89c031cd98f9ac76fc9ea115f82fec916d52732f8fd5ebd77",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-store-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-linux-x86_64.zip",
+      "size": 3237250,
+      "sha256": "8949a63bc02f16a15f7d50f69c694df7b0233e0dd10357c8cd33ce813d569570",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-store-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-macos-arm64.zip",
+      "size": 2023702,
+      "sha256": "1968650b640e720b8c9c14e8943b404c2f98782847a24c3f41c9f60774d540d5",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-store-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-macos-x86_64.zip",
+      "size": 2285712,
+      "sha256": "30bd1937373ce49a40036262ac9c946146a809b330f9c3afb12909c4859510e1",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-store-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-store-0.2.0-windows-x64.zip",
+      "size": 10304682,
+      "sha256": "f636579e247a6622056dc67c9c77e429a434b70ebb9131c812439ec838139529",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-suite-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip",
+      "size": 160680888,
+      "sha256": "f6c1308d1b8c6dc385ae2aa0f8e993187356845fb30020ca773dfa42ae587f8f",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-suite-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip",
+      "size": 423180364,
+      "sha256": "6d9ce55f7c039d17a19292ad746e203a7b6563a21da14506fa9b1d92e188831d",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-suite-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip",
+      "size": 89013515,
+      "sha256": "b3fa4493f7514aa2201e971a1302c0ee209b448101b3d9920d43abc88d3c5820",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-suite-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip",
+      "size": 98328678,
+      "sha256": "d6dc8b822d99a9f8a7d446ea625560f7d43b94a88ce59bdbf9d7d251ef39bdb3",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-tasks-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-linux-x86_64.zip",
+      "size": 2204609,
+      "sha256": "c348098a2873dc47f89290141cd3ac67fa4f1357e3a1cc682076c862bd6ba064",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-tasks-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-macos-arm64.zip",
+      "size": 1140622,
+      "sha256": "e46186a2682c43e8061e82cea4b08b43ebfff5be0dfbfdd104bc9f5fcc6ebafc",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-tasks-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-macos-x86_64.zip",
+      "size": 1240752,
+      "sha256": "8253ae48a87f748a1317ea62f2bf807f2c8f8ad7cc728c63f5ba6b69adb23341",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-tasks-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-tasks-0.2.0-windows-x64.zip",
+      "size": 4834169,
+      "sha256": "0e966be1e03ed2e2798343dc7c375f471708ca81f2f8ba4181f58ff5a1b10fbf",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-terminal-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-linux-x86_64.zip",
+      "size": 2085842,
+      "sha256": "a6efc1b7a19a9fd31923288122c1ed436dd8f9e4260b4f91f925d2ea7ba24fb4",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-terminal-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-macos-arm64.zip",
+      "size": 1202491,
+      "sha256": "cde0b4d0d23e7364d8da1beace80f23b8b15755093494d3993efc73ac6d722b0",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-terminal-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-macos-x86_64.zip",
+      "size": 1275842,
+      "sha256": "413ed18bd5a58d537f278039513df2231a1d00728ffac85893ada7db78ec3474",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-terminal-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-terminal-0.2.0-windows-x64.zip",
+      "size": 6344906,
+      "sha256": "c4d376266bccc50f684570f23aa3ea7ad3082b36b50adfd309c5d08c8f23fd35",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-viewer-0.2.0-linux-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-linux-x86_64.zip",
+      "size": 2639557,
+      "sha256": "94c12700d3e4278fe1b9f2a5eb6e69bf05a331e3ce582efebea48b1c5ed795f9",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabby-viewer-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-macos-arm64.zip",
+      "size": 1885351,
+      "sha256": "a1114008a68641f9685eff30cbb7a28e6e8e1fdda95f7bfcc60706b612332664",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabby-viewer-0.2.0-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-macos-x86_64.zip",
+      "size": 2051506,
+      "sha256": "60157e3123ddf7cbecd244bc679dd66b8f921b6115e24d9aa72c7f21ff32b6d8",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    },
+    {
+      "name": "crabby-viewer-0.2.0-windows-x64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-viewer-0.2.0-windows-x64.zip",
+      "size": 4872573,
+      "sha256": "b94021c5ac5dec79ea819546a4ec50727267ae97e8c1b8bf698a68ca3a1141c1",
+      "sha256_source": "SHA256SUMS.txt"
+    },
+    {
+      "name": "crabbyfiles-macos-arm64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-arm64.zip",
+      "size": 4832527,
+      "sha256": "e88e2963c85c6c4b3c4a24d860c01b21a716ada5fd3eaf344996b328154a486e",
+      "sha256_source": "SHA256SUMS-macos-arm64.txt"
+    },
+    {
+      "name": "crabbyfiles-macos-x86_64.zip",
+      "url": "https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-x86_64.zip",
+      "size": 5378756,
+      "sha256": "283621500c9a99e2673065169c53c0c5da6d58ac5a76964a7e4ed91db7393a64",
+      "sha256_source": "SHA256SUMS-macos-x86_64.txt"
+    }
+  ]
+}
