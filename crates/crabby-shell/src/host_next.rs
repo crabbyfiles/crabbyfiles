@@ -118,17 +118,19 @@ pub fn watch_snapshot(root: &Path) -> Result<Vec<WatchEntry>, String> {
                         "watch snapshot refused: corpus exceeds {WATCH_MAX_FILES} file cap"
                     ));
                 }
-                let bytes =
-                    std::fs::read(&path).map_err(|e| format!("watch snapshot refused: {e}"))?;
+                // Streamed hash: a huge/growing corpus file is
+                // never slurped whole; the no-follow regular-only
+                // open closes the swap race after the metadata
+                // check above (symlinks are skipped, never read).
+                let file = crate::core::open_regular_nonblocking(&path, false)
+                    .map_err(|e| format!("watch snapshot refused: {e}"))?;
+                let (hash, size) = crate::host_exec::hash_hex_reader(file)
+                    .map_err(|e| format!("watch snapshot refused: {e}"))?;
                 let rel = path
                     .strip_prefix(root)
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
-                out.push(WatchEntry {
-                    rel,
-                    size: md.len(),
-                    hash: hash_hex(&bytes),
-                });
+                out.push(WatchEntry { rel, size, hash });
             }
         }
     }
@@ -305,8 +307,9 @@ pub fn indexer_watch_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, St
         .map_err(|e| format!("corruption recovery refused: {e}"))?;
     let rebuilt = watch_snapshot(&corpus)?;
     write_scoped(&snapshot_path, &snapshot_text(&rebuilt, now))?;
-    let recovered = snapshot_verify(&std::fs::read_to_string(&snapshot_path).unwrap_or_default())
-        && rebuilt.len() == fresh.len();
+    let recovered = snapshot_verify(
+        &crate::read_text_capped(&snapshot_path, 16 * 1024 * 1024).unwrap_or_default(),
+    ) && rebuilt.len() == fresh.len();
 
     let rows = vec![
         format!(
@@ -356,7 +359,8 @@ pub fn indexer_watch_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, St
 }
 
 pub fn indexer_watch_counts(state_dir: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(state_dir.join(WATCH_SNAPSHOT_FILE)).unwrap_or_default();
+    let text = crate::read_text_capped(&state_dir.join(WATCH_SNAPSHOT_FILE), 16 * 1024 * 1024)
+        .unwrap_or_default();
     let files = text.lines().filter(|l| l.contains('|')).count();
     vec![format!(
         "watch-counts:{} file(s) in scoped watch snapshot, checksum verified={} (counts only)",
@@ -1556,7 +1560,7 @@ pub fn extension_wasm_deep_proof(state_dir: &Path, now: i64) -> Result<Vec<Strin
     // Capability-gate audit log execution: decisions appended
     // to a bounded scoped log (0600), counts only.
     let audit_path = state_dir.join("ext-runtime/gate-audit.txt");
-    let existing = std::fs::read_to_string(&audit_path).unwrap_or_default();
+    let existing = crate::read_text_capped(&audit_path, 1024 * 1024).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
     for (capability, decision) in [
         ("panel", "allowed"),
@@ -1583,7 +1587,7 @@ pub fn extension_wasm_deep_proof(state_dir: &Path, now: i64) -> Result<Vec<Strin
         )
     };
     let read_slot = |name: &str| -> Option<(String, bool)> {
-        let text = std::fs::read_to_string(slot(name)).ok()?;
+        let text = crate::read_text_capped(&slot(name), 64 * 1024)?;
         let version = text
             .lines()
             .find_map(|l| l.strip_prefix("version="))?
@@ -2143,8 +2147,9 @@ pub fn session_inhibit_rows(state_dir: &Path, now: i64) -> Result<Vec<String>, S
     let refused = model.acquire("poweroff", "block", "x").is_err()
         && model.acquire("sleep", "force", "x").is_err();
     write_scoped(&state_path, &model.to_text())?;
-    let reloaded =
-        InhibitorModel::from_text(&std::fs::read_to_string(&state_path).unwrap_or_default());
+    let reloaded = InhibitorModel::from_text(
+        &crate::read_text_capped(&state_path, 1024 * 1024).unwrap_or_default(),
+    );
     let sleep_decision = reloaded.decision("sleep");
     let shutdown_decision = reloaded.decision("shutdown");
     let mut released = reloaded.clone();
@@ -2465,6 +2470,23 @@ mod tests {
         assert!(!snapshot_verify("watch-snapshot v1\nchecksum=deadbeef\n"));
         let journal = std::fs::read_to_string(dir.join(crate::host_exec::JOURNAL_FILE)).unwrap();
         assert!(journal.contains("indexer-watch|proof|"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_snapshot_streams_hash_and_skips_symlinks() {
+        let dir = temp_dir("watch-stream");
+        let corpus = dir.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        // Larger than the 64 KiB hash chunk: streamed, not slurped.
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(corpus.join("big.bin"), &data).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(corpus.join("big.bin"), corpus.join("link.bin")).unwrap();
+        let snap = watch_snapshot(&corpus).unwrap();
+        assert_eq!(snap.len(), 1, "{snap:?}");
+        assert_eq!(snap[0].size, data.len() as u64);
+        assert_eq!(snap[0].hash, hash_hex(&data));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

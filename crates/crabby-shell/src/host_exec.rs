@@ -88,6 +88,27 @@ pub fn hash_hex(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// Streaming twin of [`hash_hex`]: same FNV-1a result and
+/// byte count without slurping a whole (possibly huge or
+/// growing) file into memory first.
+pub fn hash_hex_reader<R: std::io::Read>(mut reader: R) -> std::io::Result<(String, u64)> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        for b in &chunk[..n] {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok((format!("{h:016x}"), total))
+}
+
 /// Confirm token bound to a plan hash: executing requires
 /// presenting the token for the exact plan that was shown.
 pub fn confirm_token(plan_hash: &str) -> String {

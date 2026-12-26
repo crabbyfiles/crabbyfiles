@@ -75,26 +75,20 @@ fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(md) => {
-            if md.file_type().is_symlink() || !md.is_file() {
-                return Err(format!(
-                    "scoped read refused: {} is not a plain file",
-                    path.display()
-                ));
-            }
-            if md.len() > cap as u64 {
-                return Err(format!(
-                    "scoped read refused: {} exceeds {cap} byte cap",
-                    path.display()
-                ));
-            }
-            std::fs::read_to_string(path)
-                .map(Some)
-                .map_err(|e| format!("could not read {}: {e}", path.display()))
+    // Single-open bounded enforcement in core; vocabulary here.
+    // Oversize and non-regular share one refusal class there,
+    // so both keep the plain-file wording (the cap is still
+    // named in the message).
+    crate::core::read_text_no_follow_bounded(path, cap as u64).map_err(|e| match e {
+        crate::core::BoundedReadError::Symlink
+        | crate::core::BoundedReadError::NotRegularOrOversize => format!(
+            "scoped read refused: {} is not a plain file within {cap} byte cap",
+            path.display()
+        ),
+        crate::core::BoundedReadError::Io(e) => {
+            format!("could not read {}: {e}", path.display())
         }
-        Err(_) => Ok(None),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------

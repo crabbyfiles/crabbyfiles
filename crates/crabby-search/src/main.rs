@@ -50,8 +50,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
+    shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -253,7 +253,11 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 980.0 { 264.0 } else { 0.0 };
+    let sidebar_w = if w >= breakpoint::SIDEBAR_COMPACT_W {
+        264.0
+    } else {
+        0.0
+    };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
@@ -4290,5 +4294,18 @@ mod content_token_tests {
         // exact nominal cap this app used before adoption;
         // density does not scale a readability measure.
         assert_eq!(content::STANDARD, 1720.0);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use super::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_COMPACT_W, 980.0);
     }
 }

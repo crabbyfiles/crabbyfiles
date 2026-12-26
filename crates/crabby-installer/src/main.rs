@@ -33,7 +33,9 @@
 //! PAYLOAD_DIR is a staged flat payload: suite binaries plus
 //! LICENSE, README.md and docs/ (as the Inno [Files] list).
 
-use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    parse_render_size, theme_segment_rects, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{app_palette, chrome};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -116,22 +118,6 @@ fn layout(w: f32, h: f32) -> (Rect, Rect) {
         height,
     );
     (side, card)
-}
-
-/// Light/Dark/Glass segmented geometry: flush segments in
-/// one pill track at the header's right edge. Pure in `w`
-/// so tests exercise the real rects; segment width shrinks
-/// on narrow windows so the track never leaves the header.
-fn theme_segment_rects(w: f32) -> [Rect; 3] {
-    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
-    let track_w = seg_w * 3.0 + 6.0;
-    let x = (w - 16.0 - track_w).max(0.0);
-    let y = (HEADER_H - 36.0) / 2.0;
-    [
-        Rect::new(x + 3.0, y, seg_w, 36.0),
-        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
-        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
-    ]
 }
 
 struct App {
@@ -1437,7 +1423,7 @@ fn draw_header(
         9.5,
         Color::WHITE,
     );
-    let segs = theme_segment_rects(w);
+    let segs = theme_segment_rects(w, HEADER_H, 16.0);
     let title_x = tile.right() + 12.0;
     let title_max = (segs[0].x() - title_x - 18.0).max(0.0);
     text.draw_bold(
@@ -5745,7 +5731,7 @@ mod ui_overhaul_tests {
     #[test]
     fn theme_segmented_geometry_fits_header() {
         for w in [640.0, 800.0, 1280.0, 1366.0, 2560.0] {
-            let segs = theme_segment_rects(w);
+            let segs = theme_segment_rects(w, HEADER_H, 16.0);
             for r in segs {
                 assert!(r.x() >= 0.0 && r.right() <= w, "{w}: {r:?}");
                 assert!(r.y() >= 0.0 && r.bottom() <= HEADER_H, "{w}: {r:?}");
@@ -5770,7 +5756,7 @@ mod ui_overhaul_tests {
             let entries: Vec<_> = app.hits.entries().collect();
             let ids: Vec<&str> = entries.iter().map(|(_, id, _)| *id).collect();
             assert_eq!(&ids[..3], ["theme:light", "theme:dark", "theme:glass"]);
-            let segs = theme_segment_rects(1280.0);
+            let segs = theme_segment_rects(1280.0, HEADER_H, 16.0);
             for (i, (r, id, meta)) in entries[..3].iter().enumerate() {
                 assert_eq!(*r, segs[i], "{id} rect is the geometry rect");
                 assert_eq!(meta.role, ui::Role::RadioButton, "{id}");

@@ -3679,3 +3679,18 @@ mod content_token_tests {
         assert_eq!(content::COMPACT, 1680.0);
     }
 }
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use crabby_suite_ui::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // This app has no layout collapse breakpoint today
+        // (fixed/proportional sidebar); pin the shared
+        // layout.breakpoint.* levels a future collapse
+        // must use instead of a fresh literal.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
+    }
+}

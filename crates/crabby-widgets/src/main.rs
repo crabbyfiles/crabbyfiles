@@ -40,7 +40,9 @@
 //! labelled unavailable elsewhere; times use a fixed UTC
 //! offset (no DST database).
 
-use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    parse_render_size, theme_segment_rects, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{app_palette, chrome};
 mod view;
 
@@ -105,22 +107,6 @@ fn board_area(w: f32, h: f32) -> Rect {
     let (x, width) = content_column(w);
     let y = HEADER_H + COMMAND_H;
     Rect::new(x, y, width, (h - y - STATUS_RESERVE).max(0.0))
-}
-
-/// Light/Dark/Glass segmented geometry: flush segments in
-/// one pill track at the header's right edge. Pure in `w`
-/// so tests exercise the real rects; segment width shrinks
-/// on narrow windows so the track never leaves the header.
-fn theme_segment_rects(w: f32) -> [Rect; 3] {
-    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
-    let track_w = seg_w * 3.0 + 6.0;
-    let x = (w - BOARD_PAD - track_w).max(0.0);
-    let y = (HEADER_H - 36.0) / 2.0;
-    [
-        Rect::new(x + 3.0, y, seg_w, 36.0),
-        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
-        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
-    ]
 }
 
 /// Edit/Add command-pill rects in the row under the header,
@@ -1154,7 +1140,7 @@ fn draw_header(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
         9.5,
         Color::WHITE,
     );
-    let segs = theme_segment_rects(w);
+    let segs = theme_segment_rects(w, HEADER_H, BOARD_PAD);
     let title_x = tile.right() + 12.0;
     let title_max = (segs[0].x() - title_x - 18.0).max(0.0);
     text.draw_bold(
@@ -2668,7 +2654,7 @@ mod tests {
             (1280.0, 800.0),
             (1366.0, 768.0),
         ] {
-            let segs = theme_segment_rects(w);
+            let segs = theme_segment_rects(w, HEADER_H, BOARD_PAD);
             assert!(segs[0].x() >= 0.0 && segs[2].right() <= w, "{w}x{h}");
             assert!(segs[0].right() <= segs[1].x() && segs[1].right() <= segs[2].x());
             let pills = command_pill_rects(w);

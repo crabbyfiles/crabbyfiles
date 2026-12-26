@@ -2579,6 +2579,25 @@ pub fn draw_dialog(
     d
 }
 
+/// Light/Dark/Glass segmented geometry: flush segments in
+/// one pill track at the header's right edge. Pure in `w`
+/// so tests exercise the real rects; segment width shrinks
+/// on narrow windows so the track never leaves the header.
+/// (Previously byte-equivalent copies in installer and
+/// widgets; archive/media/notes/pdf keep their scaled or
+/// gapped local geometries.)
+pub fn theme_segment_rects(w: f32, header_h: f32, right_pad: f32) -> [Rect; 3] {
+    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
+    let track_w = seg_w * 3.0 + 6.0;
+    let x = (w - right_pad - track_w).max(0.0);
+    let y = (header_h - 36.0) / 2.0;
+    [
+        Rect::new(x + 3.0, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
+    ]
+}
+
 /// Strict `WxH` render-size parse shared by every app's
 /// headless screenshot harness: decimal digits only, no
 /// leading zeros, width 640..=5120, height 480..=2880.
@@ -2675,6 +2694,22 @@ impl DamagePresenter {
 mod tests {
     use super::*;
     use render::Framebuffer;
+
+    #[test]
+    fn theme_segment_rects_pin_installer_widgets_geometry() {
+        // Wide: 62px segments, track 192, right pad 16.
+        let r = theme_segment_rects(1280.0, 56.0, 16.0);
+        assert_eq!(
+            (r[0].x(), r[0].y(), r[0].width(), r[0].height()),
+            (1075.0, 10.0, 62.0, 36.0)
+        );
+        assert_eq!(r[1].x(), 1137.0);
+        assert_eq!(r[2].right(), 1261.0);
+        // Narrow: 52px segments; clamped at left edge.
+        let n = theme_segment_rects(800.0, 56.0, 16.0);
+        assert_eq!((n[0].x(), n[0].width(), n[2].right()), (625.0, 52.0, 781.0));
+        assert_eq!(theme_segment_rects(100.0, 56.0, 16.0)[0].x(), 3.0);
+    }
 
     #[test]
     fn parse_render_size_strict_bounds() {
