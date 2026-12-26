@@ -62,8 +62,13 @@
 //!   (full-document, debounced refresh), Shift+Alt+F format
 //!   selection/document. See
 //!   lsp.rs for the exact protocol subset; no server is bundled.
-//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex|locale-fr
+//!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex|locale-fr|empty
 //!     demo screenshot states (issue #11)
+//!   CRABBY_EDIT_RENDER_SIZE=2560x1440  render frame size
+//!     (default 1280x800; .png paths write PNG via the
+//!     shared suite encoder, anything else PPM)
+//!   --accent #rrggbb / CRABBY_TEXT_EDITOR_ACCENT  accent
+//!     override over the shared appearance.accent setting
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1919,7 +1924,7 @@ impl App {
         self.editor.doc_mut().reseed_multi();
     }
 
-    fn run_action(&mut self, action: Action) {
+    fn run_action(&mut self, action: TextEditorAction) {
         match action {
             Action::New => {
                 self.editor.new_tab();
@@ -3474,10 +3479,6 @@ fn path_layout(w: f32) -> (Rect, Rect) {
 }
 
 // ---------------------------------------------------------------- colours
-fn hex(v: u32) -> Color {
-    Color::from_argb_u32(0xff00_0000 | v)
-}
-
 fn severity_color(severity: LspSeverity, design: &TextEditorDesign) -> Color {
     match severity {
         LspSeverity::Error => design.danger,
@@ -4091,6 +4092,15 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.lang = "fr".into();
             app.status = app.s("ready").into();
         }
+        Some("empty") => {
+            // Fresh untitled buffer: the real empty state
+            // (ghost hints on the paper, outline rail quiet).
+            app.editor.tabs = vec![crabby_text_editor::Document::untitled(1)];
+            app.editor.active = 0;
+            app.find_open = false;
+            app.focus = Focus::Editor;
+            app.status = "New file \u{b7} Ctrl+O open \u{b7} Ctrl+Shift+P commands".into();
+        }
         Some("close-confirm") => {
             // Closing the dirty untitled tab arms the discard
             // confirmation instead of dropping the buffer.
@@ -4103,12 +4113,51 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
     }
 }
 
+/// `CRABBY_EDIT_RENDER_SIZE` value: `WxH` within sane
+/// screenshot bounds (same range the other overhauled apps
+/// accept), anything else refuses.
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once('x')?;
+    let w: u32 = a.parse().ok()?;
+    let h: u32 = b.parse().ok()?;
+    if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Partial-present decision over the shared damage set:
+/// `Some(region)` when the bounding damage is worth a
+/// `present_region`, `None` for a plain full present (the
+/// caller skips the present entirely when the set is
+/// empty). Same 3/4-area policy as Paint — the shared
+/// `DamageSet` only knows `covers_frame`; flagged to the
+/// chief as a shared-policy candidate so apps stop copying
+/// this threshold.
+fn partial_present_region(
+    damage: &render::framebuffer::DamageSet,
+    pw: u32,
+    ph: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if damage.covers_frame(pw, ph) {
+        return None;
+    }
+    let region = damage.bounding_rect()?.to_present_region(pw, ph)?;
+    let area = u64::from(region.2) * u64::from(region.3);
+    (area < u64::from(pw) * u64::from(ph) * 3 / 4).then_some(region)
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // --locale is strict: a missing or unsupported value is a
     // usage error (exit 2), never a silent English fallback.
     let mut cli_locale: Option<String> = None;
+    // `--accent #rrggbb` QA override (wins over the shared
+    // appearance.accent setting; invalid values exit 2 like
+    // --locale, never a silent fallback).
+    let mut cli_accent: Option<Color> = None;
     // Positional files, collected during the same scan so a
     // `--locale fr` value is never mistaken for a file named
     // "fr" (and does not suppress session-tab restore).
@@ -4126,6 +4175,18 @@ fn main() {
                 }
             } else if let Some(value) = arg.strip_prefix("--locale=") {
                 cli_locale = Some(value.to_string());
+            } else if arg == "--accent" || arg.starts_with("--accent=") {
+                let value = match arg.strip_prefix("--accent=") {
+                    Some(v) => Some(v.to_string()),
+                    None => it.next().cloned(),
+                };
+                match value.as_deref().and_then(theme::parse_accent) {
+                    Some(c) => cli_accent = Some(c),
+                    None => {
+                        eprintln!("crabby-text-editor: --accent needs a #rrggbb value");
+                        std::process::exit(2);
+                    }
+                }
             } else if !arg.starts_with('-') {
                 cli_files.push(arg.clone());
             }
@@ -4183,6 +4244,9 @@ Outline + minimap: click to jump/scroll."
     let mut app = if demo { demo_app(kind) } else { App::new(kind) };
     if let Some(lang) = &cli_lang {
         app.lang = lang.clone();
+    }
+    if let Some(accent) = cli_accent {
+        app.accent = Some(accent);
     }
     if demo && std::env::var_os("CRABBY_EDIT_DEPTH").is_some() {
         // Screenshot QA for multi-cursor + folding: select every
@@ -4516,7 +4580,21 @@ Outline + minimap: click to jump/scroll."
     let mono = Text::mono();
 
     if let Ok(path) = std::env::var("CRABBY_EDIT_RENDER") {
-        let (w, h) = (1280u32, 800u32);
+        // Screenshot QA sizes (2560x1440 desktop, 1366x768
+        // laptop); bounds keep a hostile env value from
+        // allocating an unbounded framebuffer.
+        let (w, h) = match std::env::var("CRABBY_EDIT_RENDER_SIZE") {
+            Err(_) => (1280u32, 800u32),
+            Ok(v) => match parse_render_size(&v) {
+                Some(sz) => sz,
+                None => {
+                    eprintln!(
+                        "crabby-text-editor: CRABBY_EDIT_RENDER_SIZE must be WxH within 1000x720..3840x2160"
+                    );
+                    std::process::exit(2);
+                }
+            },
+        };
         ensure_visible(&mut app, w as f32, h as f32, &mono);
         let mut fb = Framebuffer::new(w, h);
         draw(
@@ -4528,16 +4606,28 @@ Outline + minimap: click to jump/scroll."
                 &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
             );
         }
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for px in fb.pixels() {
-            ppm.extend_from_slice(&[
-                ((px >> 16) & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                (px & 0xff) as u8,
-            ]);
-        }
-        std::fs::write(&path, ppm).expect("write render");
-        println!("rendered {path}");
+        // .png paths write PNG via the shared suite encoder;
+        // anything else keeps the historical PPM output.
+        let bytes = if path.to_ascii_lowercase().ends_with(".png") {
+            let png = crabby_suite_ui::encode_png_argb(fb.pixels(), w, h);
+            if png.is_empty() {
+                eprintln!("crabby-text-editor: render encoding failed; nothing written");
+                std::process::exit(1);
+            }
+            png
+        } else {
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in fb.pixels() {
+                ppm.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                ]);
+            }
+            ppm
+        };
+        std::fs::write(&path, bytes).expect("write render");
+        println!("rendered {path} ({w}x{h})");
         return;
     }
 
@@ -4566,6 +4656,25 @@ Outline + minimap: click to jump/scroll."
     let start = Instant::now();
     let mut last_blink = true;
     let mut dirty = true;
+    // Shared damage + pacing (Glint checkpoint, same pickup
+    // as Paint): two retained framebuffers swapped after
+    // each present. draw() repaints every region over an
+    // opaque background, so the back buffer needs no
+    // clearing; `compute_damage` against the previously
+    // presented frame gives exact device-pixel damage
+    // (empty = skip the present). Exact pixel-diff damage
+    // cannot be downgraded by hover/coalescing, and the
+    // pacer only ever delays a present — `dirty` is never
+    // cleared without presenting, so a pending full redraw
+    // survives pacer deferral.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
+    // True when this iteration's redraw was triggered by
+    // pointer motion alone (hover/drag): those presents are
+    // paced to display rate; discrete actions (keys, clicks,
+    // blink, LSP) present immediately.
+    let mut pointer_dirty = false;
     loop {
         if app.poll_a11y_commands() {
             dirty = true;
@@ -4624,6 +4733,7 @@ Outline + minimap: click to jump/scroll."
                     }
                 }
                 dirty = true;
+                pointer_dirty = true;
             }
             Some(Event::MouseUp { .. }) => {
                 app.dragging = false;
@@ -4802,14 +4912,48 @@ Outline + minimap: click to jump/scroll."
             } else {
                 CursorShape::Default
             });
+            // Frame pacing (shared pacer, suite motion
+            // token): cap pointer-motion presents at display
+            // rate instead of pointer-event rate. The wait
+            // only delays; the redraw below still happens in
+            // full, so no damage is lost or downgraded.
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
             draw(
-                &mut app, &ui_text, &mono, &mut fb, w as f32, h as f32, scale, blink_on,
+                &mut app, &ui_text, &mono, fb, w as f32, h as f32, scale, blink_on,
             );
-            window.present(fb.pixels(), pw, ph);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            // The just-drawn frame is now the presented one
+            // (also when damage was empty: it is identical);
+            // the old presented buffer becomes the next back
+            // buffer and is fully repainted next frame.
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             dirty = false;
+            pointer_dirty = false;
         }
     }
     lsp_shutdown(&mut app);
@@ -6464,5 +6608,91 @@ mod wrap_tests {
         assert!(validate_rename_name("foo\u{202e}bar").is_err());
         assert!(validate_rename_name("foo\u{13430}bar").is_err());
         assert!(validate_rename_name("foo_bar").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{DamageRect, DamageSet};
+        // Empty damage: caller skips the present.
+        assert!(DamageSet::new().is_empty());
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        // Caret-sized damage presents as its bounding region,
+        // coalesced by the shared set.
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 10));
+        dmg.add_rect(DamageRect::new(50, 5, 10, 10));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 5, 50, 15))
+        );
+        // Off-frame damage clamps instead of wrapping.
+        let mut off = DamageSet::new();
+        off.add_rect(DamageRect::new(90, 90, 50, 50));
+        assert_eq!(
+            partial_present_region(&off, 100, 100),
+            Some((90, 90, 10, 10))
+        );
+        // Full damage is never downgraded to a region, even
+        // with a small hover rect coalesced in afterwards
+        // (the #1400 lesson), and near-full damage takes the
+        // full-present path too.
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        full.add_rect(DamageRect::new(10, 10, 4, 4));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        assert!(full.covers_frame(100, 100));
+        let mut near = DamageSet::new();
+        near.add_rect(DamageRect::new(0, 0, 100, 80));
+        assert_eq!(partial_present_region(&near, 100, 100), None);
+    }
+
+    #[test]
+    fn identical_frames_have_empty_damage() {
+        // The present-skip path: repainting the same state
+        // (e.g. a hover that changed nothing) diffs empty.
+        let mut app = demo_app(ThemeKind::Dark);
+        let ui_text = Text::ui();
+        let mono = Text::mono();
+        let mut a = Framebuffer::new(1280, 800);
+        let mut b = Framebuffer::new(1280, 800);
+        draw(&mut app, &ui_text, &mono, &mut a, 1280.0, 800.0, 1.0, true);
+        draw(&mut app, &ui_text, &mono, &mut b, 1280.0, 800.0, 1.0, true);
+        assert!(b.compute_damage(&a).is_empty());
+        // A caret blink is small, bounded damage — never a
+        // surprise full frame.
+        draw(&mut app, &ui_text, &mono, &mut b, 1280.0, 800.0, 1.0, false);
+        let dmg = b.compute_damage(&a);
+        assert!(!dmg.is_empty());
+        assert!(partial_present_region(&dmg, 1280, 800).is_some());
+    }
+
+    #[test]
+    fn frame_pacer_is_the_shared_motion_token() {
+        assert_eq!(
+            suite::motion::frame_pacer().interval(),
+            suite::motion::FRAME_INTERVAL
+        );
+    }
+
+    #[test]
+    fn render_size_is_bounded() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        for bad in [
+            "",
+            "2560",
+            "2560X1440",
+            "999x720",
+            "3841x2160",
+            "x800",
+            "1280x",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
     }
 }
