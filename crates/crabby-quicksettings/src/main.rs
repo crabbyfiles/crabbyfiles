@@ -8,6 +8,7 @@
 //!   crabby-quicksettings [--theme light|dark|glass] [--demo]
 //!                        [--view quick|tray|calendar|confirm|overflow]
 //!                        [--render out.png]
+//! CRABBY_SETTINGS_RENDER_SIZE=WxH sets the bounded screenshot size.
 //! Env equivalents: CRABBY_QS_THEME / CRABBY_QS_RENDER, plus
 //! CRABBY_QS_RENDER_STATE for the headless screenshot states
 //! (quick|tray|calendar|confirm|overflow).
@@ -26,6 +27,9 @@
 //! volume/mute honestly unprobed).
 
 use crabby_suite_ui::chrome;
+use crabby_suite_ui::SuiteA11y;
+
+mod design;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -53,6 +57,12 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 
 struct App {
     kind: ThemeKind,
+    /// Unified design tokens + bridged suite palette, cached
+    /// and re-resolved only when the theme kind changes.
+    a11y: SuiteA11y,
+    design: design::SettingsDesign,
+    pal: Pal,
+    design_kind: Option<ThemeKind>,
     tab: usize,
     hover: Point,
     hits: Hits,
@@ -138,6 +148,10 @@ impl App {
         };
         let selected_tray = tray.ordered().first().map(|i| i.key());
         Self {
+            a11y: SuiteA11y::load(),
+            design: design::SettingsDesign::from(kind, chrome::palette(kind)),
+            pal: chrome::palette(kind),
+            design_kind: None,
             kind,
             tab: 0,
             hover: Point::new(-10.0, -10.0),
@@ -996,24 +1010,123 @@ fn tray_glyph(p: &mut Painter, icon_name: &str, c: Point, color: Color, cut: Col
 
 // ---------- drawing ----------
 
+/// Floating navy command pill: small crab mark, title/subtitle
+/// and the Light/Dark/Glass segmented control (same hit ids
+/// and title-band geometry as the shared titlebar it replaces).
+fn draw_command_pill(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    pal: &Pal,
+    d: &design::SettingsDesign,
+) {
+    let th = chrome::title_h();
+    let pill = Rect::new(8.0, 6.0, w - 16.0, th - 12.0);
+    p.shadow(
+        pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 2.0),
+        8.0,
+        d.shadow,
+    );
+    p.rounded_rect_gradient(pill, design::RADIUS_PILL, d.chrome, d.chrome_bottom);
+    p.border(pill, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(36));
+    chrome::crab_mark(
+        p,
+        Point::new(34.0, th / 2.0 + 1.0),
+        design::LOGO_PX / 2.0,
+        CRAB,
+    );
+    text.draw_bold(
+        p,
+        "Crabby Quick Settings",
+        54.0,
+        th / 2.0 - 2.0,
+        16.0,
+        d.on_chrome,
+    );
+    text.draw(
+        p,
+        "Quick toggles, tray and calendar flyout",
+        54.0,
+        th / 2.0 + 14.0,
+        12.0,
+        d.on_chrome_muted,
+    );
+    let labels = [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ];
+    let bw = 62.0f32.max(text.width("Glass", 12.5) + 24.0);
+    let bh = 30.0;
+    let track = Rect::new(
+        w - 16.0 - bw * 3.0 - 8.0,
+        (th - bh - 8.0) / 2.0,
+        bw * 3.0 + 8.0,
+        bh + 8.0,
+    );
+    p.rounded_rect(
+        track,
+        design::RADIUS_PILL,
+        Color::WHITE.with_alpha(20).blend_over(d.chrome),
+    );
+    let mut x = track.x() + 4.0;
+    for (label, k) in labels {
+        let r = Rect::new(x, track.y() + 4.0, bw, bh);
+        let active = k == app.kind;
+        if active {
+            p.rounded_rect(r, design::RADIUS_PILL, d.active_pill);
+        }
+        text.draw_center(
+            p,
+            label,
+            x + bw / 2.0,
+            r.center().y + 4.5,
+            12.5,
+            if active {
+                Color::WHITE
+            } else {
+                d.on_chrome_muted
+            },
+            active,
+        );
+        app.hits
+            .push(r, format!("theme:{}", label.to_ascii_lowercase()));
+        x += bw;
+    }
+    let _ = pal;
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    // Unified tokens + bridged palette, cached per theme kind;
+    // accessibility palettes win verbatim (see design.rs).
+    if app.design_kind != Some(app.kind) {
+        app.pal = crabby_suite_ui::app_pal(&app.a11y, app.kind);
+        app.design = design::SettingsDesign::from(app.kind, app.a11y.palette(app.kind));
+        app.design_kind = Some(app.kind);
+    }
+    let pal = app.pal;
+    let d = app.design;
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     app.slider_rects.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Quick Settings",
-        "Quick toggles, tray and calendar flyout",
-        app.kind,
-        &pal,
-        &mut app.hits,
+    // Whole frame clipped to the window radius: no square
+    // background corners inside the rounded host window.
+    p.push_rounded_clip(
+        Rect::new(0.0, 0.0, w, h),
+        render::CornerRadii::uniform(design::WINDOW_RADIUS),
     );
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        design::WINDOW_RADIUS,
+        d.canvas,
+        d.canvas_bottom,
+    );
+    draw_command_pill(app, text, &mut p, w, &pal, &d);
     let tabs_y = chrome::title_h() + 12.0;
     chrome::tab_strip(
         text,
@@ -1057,15 +1170,37 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         1 => "StatusNotifierItem registry model; D-Bus transport in crabby-shell",
         _ => "Fixed UTC offset, no timezone database",
     };
-    chrome::draw_statusbar(
-        text,
+    // Floating status pill (same text, fitted like the bar).
+    let sh = chrome::status_h();
+    let pill = Rect::new(8.0, h - sh + 4.0, w - 16.0, sh - 8.0);
+    p.shadow(
+        pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 2.0),
+        8.0,
+        d.shadow,
+    );
+    p.rounded_rect_gradient(pill, design::RADIUS_PILL, d.chrome, d.chrome_bottom);
+    p.circle(Point::new(24.0, h - sh / 2.0), 3.0, d.teal);
+    let right_fit = text.fit(right, 12.0, (w * 0.45).max(0.0));
+    let right_w = text.width(&right_fit, 12.0);
+    let left_fit = text.fit(&app.status.clone(), 12.0, (w - right_w - 90.0).max(0.0));
+    text.draw(
         &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        right,
-        app.kind,
-        &pal,
+        &left_fit,
+        34.0,
+        h - sh / 2.0 + 4.0,
+        12.0,
+        d.on_chrome,
+    );
+    text.draw_right(
+        &mut p,
+        &right_fit,
+        w - 24.0,
+        h - sh / 2.0 + 4.0,
+        12.0,
+        d.on_chrome_muted,
+        false,
     );
 }
 
@@ -1107,7 +1242,7 @@ fn draw_quick(
                 6.0,
                 Color::BLACK.with_alpha(24),
             );
-            p.rounded_rect(r, 14.0, CRAB);
+            p.rounded_rect(r, design::RADIUS_CARD, app.design.active_pill);
         } else {
             chrome::card(p, r, pal, glass);
         }
@@ -1129,7 +1264,7 @@ fn draw_quick(
         } else {
             pal.muted
         };
-        let cut = if on { CRAB } else { pal.card };
+        let cut = if on { app.design.active_pill } else { pal.card };
         let icon_c = Point::new(r.x() + 34.0, r.y() + 36.0);
         p.circle(
             icon_c,
@@ -1207,7 +1342,11 @@ fn draw_quick(
         p.rounded_rect(bar, 5.0, pal.chip);
         let fill_w = bar.width() * value as f32 / 100.0;
         if fill_w > 8.0 {
-            p.rounded_rect(Rect::new(bar.x(), bar.y(), fill_w, 10.0), 5.0, CRAB);
+            p.rounded_rect(
+                Rect::new(bar.x(), bar.y(), fill_w, 10.0),
+                5.0,
+                app.design.active_pill,
+            );
         }
         let knob_x = bar.x() + fill_w;
         p.circle(Point::new(knob_x, bar.y() + 5.0), 11.0, Color::WHITE);
@@ -2648,7 +2787,18 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        let (w, h) = match std::env::var("CRABBY_SETTINGS_RENDER_SIZE") {
+            Ok(v) => match design::parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-quicksettings: invalid CRABBY_SETTINGS_RENDER_SIZE {v:?} (WxH)"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1280u32, 820u32),
+        };
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
