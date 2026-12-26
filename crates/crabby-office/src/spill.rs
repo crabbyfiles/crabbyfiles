@@ -47,6 +47,22 @@ use crate::sheet::CellValue;
 /// Most cells one dynamic-array result may hold.
 pub const MAX_SPILL_CELLS: usize = 100_000;
 
+/// Refuse a `rows` x `cols` result past [`MAX_SPILL_CELLS`]
+/// from its dimensions alone, before materialising it.
+/// [`ArrayGrid::new`] enforces the same cap, but only after
+/// the grid exists: a hostile formula dimension
+/// (`=EXPAND(1,10^9,10^9)`, `=WRAPCOLS(1,10^12)`) would
+/// otherwise attempt an unbounded allocation and abort the
+/// process instead of returning `#VALUE!`, the refusal
+/// `SEQUENCE`/`RANDARRAY`/`MUNIT`/`MAKEARRAY` already make
+/// up front.
+fn check_output_cells(rows: usize, cols: usize) -> Result<(), String> {
+    if rows.saturating_mul(cols) > MAX_SPILL_CELLS {
+        return Err("#VALUE!".into());
+    }
+    Ok(())
+}
+
 /// A rectangular grid of evaluated values, row-major.
 /// Invariant: every row has the same length, at least 1x1.
 #[derive(Clone, Debug, PartialEq)]
@@ -356,6 +372,10 @@ pub fn hstack(arrays: &[ArrayGrid]) -> Result<ArrayGrid, String> {
         return Err("#VALUE!".into());
     }
     let height = arrays.iter().map(|a| a.height()).max().unwrap();
+    let width = arrays
+        .iter()
+        .fold(0usize, |total, a| total.saturating_add(a.width()));
+    check_output_cells(height, width)?;
     let mut rows = Vec::with_capacity(height);
     for r in 0..height {
         let mut row = Vec::new();
@@ -381,6 +401,10 @@ pub fn vstack(arrays: &[ArrayGrid]) -> Result<ArrayGrid, String> {
         return Err("#VALUE!".into());
     }
     let width = arrays.iter().map(|a| a.width()).max().unwrap();
+    let height = arrays
+        .iter()
+        .fold(0usize, |total, a| total.saturating_add(a.height()));
+    check_output_cells(height, width)?;
     let mut rows = Vec::new();
     for a in arrays {
         for row in &a.rows {
@@ -442,6 +466,10 @@ pub fn wrap_rows(vector: &ArrayGrid, wrap_count: i64, pad: CellValue) -> Result<
     }
     let values = vector.flatten();
     let n = wrap_count as usize;
+    // Padding the last row out to `n` is the amplification:
+    // a one-cell vector with a hostile wrap count pads to
+    // the full count.
+    check_output_cells(values.len().div_ceil(n), n)?;
     let mut rows: Vec<Vec<CellValue>> = values.chunks(n).map(|c| c.to_vec()).collect();
     if let Some(last) = rows.last_mut() {
         while last.len() < n {
@@ -460,6 +488,7 @@ pub fn wrap_cols(vector: &ArrayGrid, wrap_count: i64, pad: CellValue) -> Result<
     let values = vector.flatten();
     let n = wrap_count as usize;
     let cols = values.len().div_ceil(n);
+    check_output_cells(n, cols)?;
     let mut rows = Vec::with_capacity(n);
     for r in 0..n {
         let mut row = Vec::with_capacity(cols);
@@ -492,6 +521,7 @@ pub fn expand(
         Some(c) => c as usize,
         None => array.width(),
     };
+    check_output_cells(rows as usize, width)?;
     let mut out = Vec::with_capacity(rows as usize);
     for r in 0..rows as usize {
         let mut row = Vec::with_capacity(width);
@@ -530,6 +560,8 @@ fn choose_indexes(len: usize, picks: &[i64]) -> Result<Vec<usize>, String> {
 
 /// `CHOOSECOLS(array, col_num, ...)`; duplicates allowed.
 pub fn choose_cols(array: &ArrayGrid, picks: &[i64]) -> Result<ArrayGrid, String> {
+    // Duplicate picks amplify: height x picks is the output.
+    check_output_cells(array.height(), picks.len())?;
     let idx = choose_indexes(array.width(), picks)?;
     ArrayGrid::new(
         array
@@ -542,6 +574,7 @@ pub fn choose_cols(array: &ArrayGrid, picks: &[i64]) -> Result<ArrayGrid, String
 
 /// `CHOOSEROWS(array, row_num, ...)`; duplicates allowed.
 pub fn choose_rows(array: &ArrayGrid, picks: &[i64]) -> Result<ArrayGrid, String> {
+    check_output_cells(picks.len(), array.width())?;
     let idx = choose_indexes(array.height(), picks)?;
     ArrayGrid::new(idx.into_iter().map(|r| array.rows[r].clone()).collect())
 }
@@ -752,6 +785,10 @@ pub fn text_split(
         return Err("#CALC!".into());
     }
     let width = rows.iter().map(|r| r.len()).max().unwrap();
+    // Padding short rows to the widest row is quadratic in
+    // the text (one wide row + many narrow rows); refuse
+    // from the dimensions before padding.
+    check_output_cells(rows.len(), width)?;
     for row in &mut rows {
         while row.len() < width {
             row.push(pad.clone());
@@ -1206,6 +1243,80 @@ mod tests {
         let yt = grid(vec![vec![text("x")], vec![CellValue::Number(2.0)]]);
         assert!(linest(&yt, None, true, false).is_err());
         assert!(is_spill_function("LINEST") && is_spill_function("RANDARRAY"));
+    }
+
+    #[test]
+    fn hostile_reshape_dimensions_refuse_before_materialising() {
+        // SEQUENCE/RANDARRAY/MUNIT/MAKEARRAY refuse past
+        // MAX_SPILL_CELLS before allocating; the reshaping
+        // functions must too. ArrayGrid::new caps only after
+        // the grid is built, so a hostile formula such as
+        // =EXPAND(1,10^9,10^9) or =WRAPCOLS(1,10^12) (typed,
+        // or imported from XLSX/ODS and recalculated) would
+        // attempt an unbounded allocation and abort the
+        // process instead of returning #VALUE!.
+        let one = nums(vec![vec![1.0]]);
+        let pad = CellValue::Error("#N/A".into());
+        assert_eq!(
+            wrap_cols(&one, 1_000_000_000_000, pad.clone()),
+            Err("#VALUE!".to_string())
+        );
+        assert_eq!(
+            wrap_rows(&one, 1_000_000_000_000, pad.clone()),
+            Err("#VALUE!".to_string())
+        );
+        assert_eq!(
+            expand(&one, 1_000_000_000, Some(1_000_000_000), pad.clone()),
+            Err("#VALUE!".to_string())
+        );
+        assert_eq!(
+            expand(&one, i64::MAX, None, pad.clone()),
+            Err("#VALUE!".to_string())
+        );
+        // Stacking / choosing duplicates amplifies past the
+        // cap from individually legal inputs: refuse from
+        // the dimensions, not after cloning every cell.
+        let tall = sequence(60_000, 1, 1.0, 1.0).unwrap();
+        assert_eq!(
+            vstack(&[tall.clone(), tall.clone()]),
+            Err("#VALUE!".to_string())
+        );
+        let wide = sequence(1, 60_000, 1.0, 1.0).unwrap();
+        assert_eq!(
+            hstack(&[wide.clone(), wide]),
+            Err("#VALUE!".to_string())
+        );
+        let thousand = sequence(1_000, 1, 1.0, 1.0).unwrap();
+        assert_eq!(
+            choose_cols(&thousand, &vec![1; 1_000]),
+            Err("#VALUE!".to_string())
+        );
+        let row = sequence(1, 1_000, 1.0, 1.0).unwrap();
+        assert_eq!(
+            choose_rows(&row, &vec![1; 1_000]),
+            Err("#VALUE!".to_string())
+        );
+        // TEXTSPLIT padding is quadratic in the text: one
+        // 400-column row plus 400 one-column rows pads to
+        // 401 x 400 cells, past the cap.
+        let text = format!("{};{}", "a,".repeat(399) + "a", "a;".repeat(399) + "a");
+        assert_eq!(
+            text_split(&text, &[",".into()], &[";".into()], false, false, pad.clone()),
+            Err("#VALUE!".to_string())
+        );
+        // Exactly at the cap still works.
+        assert_eq!(
+            expand(&one, MAX_SPILL_CELLS as i64, Some(1), pad.clone())
+                .unwrap()
+                .height(),
+            MAX_SPILL_CELLS
+        );
+        assert_eq!(
+            wrap_rows(&one, MAX_SPILL_CELLS as i64, pad)
+                .unwrap()
+                .width(),
+            MAX_SPILL_CELLS
+        );
     }
 
     #[test]
