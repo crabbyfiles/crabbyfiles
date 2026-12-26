@@ -22,7 +22,7 @@ use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -231,7 +231,7 @@ struct ViewCache {
 }
 /// Density-scaled (was const 36.0 at 100%).
 fn row_h() -> f32 {
-    36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::RULE)
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -4070,5 +4070,19 @@ mod panel_token_tests {
         // adoption; nominal, not density-scaled.
         assert_eq!(panel_size::HERO_H, 132.0);
         assert_eq!(panel_size::PROFILE_CARD_H, 118.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::RULE, 36.0);
     }
 }
