@@ -34,7 +34,7 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    breakpoint, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1433,7 +1433,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(16.0, 340.0, 216.0, 46.0),
     ];
     let avail = (w - 248.0 - 48.0).max(320.0);
-    let cw = avail.min(content::STANDARD);
+    let cw = avail.min(1720.0);
     let cx = 248.0 + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 0.0, cw, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
@@ -2119,8 +2119,8 @@ fn activate_a11y(app: &mut App, id: &str, w: f32, h: f32) {
 /// Minimum window size the layout supports. Below it, draw a
 /// warning and ignore clicks instead of rendering overlapping
 /// controls that can be mis-clicked.
-const MIN_WINDOW_W: f32 = 1000.0;
-const MIN_WINDOW_H: f32 = 720.0;
+const MIN_WINDOW_W: f32 = breakpoint::MIN_W;
+const MIN_WINDOW_H: f32 = breakpoint::MIN_H;
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     draw_clipped(app, text, fb, w, h, scale, None)
@@ -5985,14 +5985,15 @@ mod stroke_token_tests {
 }
 
 #[cfg(test)]
-mod content_token_tests {
-    use super::content;
+mod breakpoint_token_tests {
+    use super::breakpoint;
 
     #[test]
-    fn content_max_width_level_pinned() {
-        // Shared layout.content.max-width.* level pins the
-        // exact nominal cap this app used before adoption;
-        // density does not scale a readability measure.
-        assert_eq!(content::STANDARD, 1720.0);
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::MIN_W, 1000.0);
+        assert_eq!(breakpoint::MIN_H, 720.0);
     }
 }
