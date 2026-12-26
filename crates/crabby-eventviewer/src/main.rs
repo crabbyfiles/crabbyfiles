@@ -43,36 +43,44 @@ use ui::{Theme, ThemeKind};
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `motion.*` adoption: sidebar/command hover now
-/// fades via the shared `ui::HoverMap`
-/// (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps). The event-loop sleep
-/// cap below remains a wakeup bound — how long the
-/// loop may sleep before rechecking tick/expiry state
-/// with no following event — not a transition
-/// duration, so it stays a named local constant rather
-/// than borrowing a motion token with the wrong
-/// meaning; while a fade animates the wait is
-/// additionally capped at the frame interval
-/// (`motion.frame-interval`).
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
-
-/// Per-element sidebar/command hover fade for `slot`
-/// (category 0 = sidebar, 1 = command bar): register
-/// this frame's hover state with the shared
-/// `ui::HoverMap` and return its current opacity.
-/// Called unconditionally every frame for each element
-/// so fade-out progresses after the pointer leaves.
-fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
-    app.hover_fades.borrow_mut().set(slot, hovered)
+/// `space.*` token-plus-offset helper: resolve a nominal
+/// spacing/padding/gap to a density-scaled token,
+/// preserving its offset from the band base (shared
+/// scale xs/sm/md/lg/xl = 4/8/12/16/24 at 100%).
+/// Pixel-identical at default density; honours the
+/// padding/UI-scale sliders instead of freezing
+/// literals. Sub-8 detail offsets, sizes, font metrics
+/// and text baselines stay literal at call sites.
+fn space_token(nominal: f32) -> f32 {
+    space_token_with(crabby_suite_ui::density_metrics(), nominal)
 }
-
-/// Hover fill colour at fade opacity `fade`: the
-/// existing hover colour with its alpha scaled, so a
-/// settled fade is pixel-identical to the old instant
-/// hover fill.
-fn hover_fill(color: Color, fade: f32) -> Color {
-    color.scale_alpha(fade)
+fn space_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 24.0 {
+        (m.space_xl, 24.0)
+    } else if nominal >= 16.0 {
+        (m.space_lg, 16.0)
+    } else if nominal >= 12.0 {
+        (m.space_md, 12.0)
+    } else if nominal >= 8.0 {
+        (m.space_sm, 8.0)
+    } else {
+        (m.space_xs, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
 }
 
 /// Render/demo forced UI state (reload is synchronous, so
@@ -348,13 +356,6 @@ struct App {
     scroll: usize,
     source_scroll: usize,
     hover: Point,
-    /// Per-element sidebar/command hover fades, keyed
-    /// by (category, index) — 0 = sidebar, 1 = command
-    /// bar — via the shared `ui::HoverMap`
-    /// (`motion.hover-in` 120ms / `motion.hover-out`
-    /// 180ms; reduced motion snaps). Interior
-    /// mutability: draw takes `&App`.
-    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     status: String,
     confirm_clear: Option<ConfirmClear>,
     export_format: ExportFormat,
@@ -469,9 +470,6 @@ impl App {
             scroll: 0,
             source_scroll: 0,
             hover: Point::new(-100.0, -100.0),
-            hover_fades: RefCell::new(ui::HoverMap::new(
-                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
-            )),
             status: String::new(),
             confirm_clear: None,
             export_format: args.export.unwrap_or(ExportFormat::Csv),
@@ -1087,52 +1085,57 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let levels_h = 30.0 + level_row_h() * 5.0;
     let note_h = 86.0;
-    let sources_max_h = (h - 124.0 - levels_h - note_h - 12.0).max(source_row_h());
+    let sources_max_h = (h - 124.0 - levels_h - note_h - space_token(12.0)).max(source_row_h());
     let sources_area = Rect::new(
-        16.0,
+        space_token(16.0),
         124.0,
-        232.0,
+        264.0 - space_token(32.0),
         (source_count.max(1) as f32 * source_row_h()).min(sources_max_h),
     );
-    let levels_y = sources_area.bottom() + 12.0;
+    let levels_y = sources_area.bottom() + space_token(12.0);
     let levels = std::array::from_fn(|i| {
         Rect::new(
-            16.0,
+            space_token(16.0),
             levels_y + 30.0 + i as f32 * level_row_h(),
-            232.0,
+            264.0 - space_token(32.0),
             level_row_h() - 3.0,
         )
     });
 
-    let avail = (w - 264.0 - 48.0).max(320.0);
+    let avail = (w - 264.0 - space_token(48.0)).max(320.0);
     let cw = avail.min(1720.0);
-    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = 264.0 + space_token(24.0) + (avail - cw) / 2.0;
     let content = Rect::new(cx, 0.0, cw, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let accent_btn = Rect::new(tx - space_token(12.0) - 36.0, 20.0, 36.0, 36.0);
 
     let clear_btn = Rect::new(content.right() - 104.0, 84.0, 104.0, 38.0);
-    let export_btn = Rect::new(clear_btn.x() - 10.0 - 92.0, 84.0, 92.0, 38.0);
-    let fmt_x = export_btn.x() - 10.0 - 168.0;
+    let export_btn = Rect::new(clear_btn.x() - space_token(10.0) - 92.0, 84.0, 92.0, 38.0);
+    let fmt_x = export_btn.x() - space_token(10.0) - 168.0;
     let format_btns = [
         Rect::new(fmt_x, 84.0, 56.0, 38.0),
         Rect::new(fmt_x + 56.0, 84.0, 56.0, 38.0),
         Rect::new(fmt_x + 112.0, 84.0, 56.0, 38.0),
     ];
-    let search = Rect::new(cx, 84.0, (fmt_x - 12.0 - cx).max(120.0), 38.0);
+    let search = Rect::new(cx, 84.0, (fmt_x - space_token(12.0) - cx).max(120.0), 38.0);
 
-    let status_bar = Rect::new(cx, h - 42.0, cw, 32.0);
+    let status_bar = Rect::new(cx, h - space_token(10.0) - 32.0, cw, 32.0);
     let detail_h = 148.0;
-    let detail = Rect::new(cx, status_bar.y() - 12.0 - detail_h, cw, detail_h);
+    let detail = Rect::new(
+        cx,
+        status_bar.y() - space_token(12.0) - detail_h,
+        cw,
+        detail_h,
+    );
     let analytics = Rect::new(cx, 136.0, cw, 64.0);
     let table_y = 214.0;
-    let table = Rect::new(cx, table_y, cw, detail.y() - 14.0 - table_y);
+    let table = Rect::new(cx, table_y, cw, detail.y() - space_token(14.0) - table_y);
     let header = Rect::new(table.x(), table.y(), table.width(), header_h());
     let rows_area = Rect::new(
         table.x(),
@@ -1142,14 +1145,14 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
     );
     let dialog = Rect::new(w / 2.0 - 230.0, h / 2.0 - 115.0, 460.0, 230.0);
     let dialog_clear = Rect::new(
-        dialog.right() - 24.0 - 132.0,
-        dialog.bottom() - 62.0,
+        dialog.right() - space_token(24.0) - 132.0,
+        dialog.bottom() - space_token(24.0) - 38.0,
         132.0,
         38.0,
     );
     let dialog_cancel = Rect::new(
-        dialog_clear.x() - 12.0 - 104.0,
-        dialog.bottom() - 62.0,
+        dialog_clear.x() - space_token(12.0) - 104.0,
+        dialog.bottom() - space_token(24.0) - 38.0,
         104.0,
         38.0,
     );
@@ -1414,11 +1417,18 @@ fn draw_clipped(
     // small 18px crab mark, no tile, coral-active sources.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill);
-    text.draw(&mut p, "Event Viewer", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        &mut p,
+        "Event Viewer",
+        space_token(54.0),
+        42.0,
+        17.0,
+        Color::WHITE,
+    );
     text.draw(
         &mut p,
         "Crabby system logs",
-        28.0,
+        space_token(28.0),
         72.0,
         12.5,
         Color::WHITE.with_alpha(175),
@@ -1448,7 +1458,7 @@ fn draw_clipped(
         &text.fit(
             &title,
             26.0,
-            (l.accent_btn.x() - l.content.x() - 24.0).max(80.0),
+            (l.accent_btn.x() - l.content.x() - space_token(24.0)).max(80.0),
         ),
         l.content.x(),
         44.0,
@@ -1460,7 +1470,7 @@ fn draw_clipped(
         &text.fit(
             &sub,
             13.0,
-            (l.accent_btn.x() - l.content.x() - 24.0).max(80.0),
+            (l.accent_btn.x() - l.content.x() - space_token(24.0)).max(80.0),
         ),
         l.content.x(),
         66.0,
@@ -1483,8 +1493,12 @@ fn draw_clipped(
     let hint_w = text.width(hints, 12.0);
     text.draw(
         &mut p,
-        &text.fit(&app.status, 12.5, (fr.width() - hint_w - 64.0).max(60.0)),
-        fr.x() + 30.0,
+        &text.fit(
+            &app.status,
+            12.5,
+            (fr.width() - hint_w - space_token(64.0)).max(60.0),
+        ),
+        fr.x() + space_token(30.0),
         fr.center().y + 4.0,
         12.5,
         pal.muted,
@@ -1492,7 +1506,7 @@ fn draw_clipped(
     text.draw_right(
         &mut p,
         hints,
-        fr.right() - 16.0,
+        fr.right() - space_token(16.0),
         fr.center().y + 4.0,
         12.0,
         pal.muted,
@@ -1507,9 +1521,9 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
@@ -1519,15 +1533,10 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
-        let fade = hover_fade(
-            app,
-            (1, i),
-            !active && r.contains(app.hover) && app.confirm_clear.is_none(),
-        );
         if active {
             p.rounded_rect(r, r.height() / 2.0, accent_fill);
-        } else if fade > 0.001 {
-            p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
+        } else if r.contains(app.hover) && app.confirm_clear.is_none() {
+            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
         }
         text.draw_center(
             p,
@@ -1539,13 +1548,8 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     let r = l.refresh_btn;
-    let fade = hover_fade(
-        app,
-        (1, 16),
-        r.contains(app.hover) && app.confirm_clear.is_none(),
-    );
-    if fade > 0.001 {
-        p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
+    if r.contains(app.hover) && app.confirm_clear.is_none() {
+        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
     }
     text.draw_center(
         p,
@@ -1587,7 +1591,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw_center(p, title, card.center().x, card.y() + 104.0, 19.0, pal.ink);
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, 13.5, card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1613,7 +1617,14 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let white_a = Color::WHITE.with_alpha(175);
-    text.draw(p, tr(app.locale, Msg::Sources), 28.0, 112.0, 12.0, white_a);
+    text.draw(
+        p,
+        tr(app.locale, Msg::Sources),
+        space_token(28.0),
+        112.0,
+        12.0,
+        white_a,
+    );
 
     let page = visible_sources(l);
     p.push_clip(l.sources_area);
@@ -1631,15 +1642,10 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             source_row_h() - 4.0,
         );
         let selected = src.id == app.current;
-        let fade = hover_fade(
-            app,
-            (0, app.source_scroll + i),
-            !selected && r.contains(app.hover) && app.confirm_clear.is_none(),
-        );
         if selected {
             p.rounded_rect(r, radius_token(12.0), accent_fill);
-        } else if fade > 0.001 {
-            p.rounded_rect(r, radius_token(12.0), hover_fill(pal.teal_soft, fade));
+        } else if r.contains(app.hover) && app.confirm_clear.is_none() {
+            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
         }
         let fg = if selected {
             pal.on_accent
@@ -1648,12 +1654,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             white_a
         };
-        let tile = Rect::new(r.x() + 10.0, r.center().y - 15.0, 30.0, 30.0);
+        let tile = Rect::new(r.x() + space_token(10.0), r.center().y - 15.0, 30.0, 30.0);
         source_icon(p, tile, src.kind, fg);
         text.draw(
             p,
-            &text.fit(&src.label, 14.0, r.width() - 96.0),
-            r.x() + 50.0,
+            &text.fit(&src.label, 14.0, r.width() - space_token(96.0)),
+            r.x() + space_token(50.0),
             r.center().y - 2.0,
             14.0,
             fg,
@@ -1664,14 +1670,14 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             &src.note
         };
         let detail_w = if src.available {
-            r.width() - 104.0
+            r.width() - space_token(104.0)
         } else {
-            r.width() - 176.0
+            r.width() - space_token(176.0)
         };
         text.draw(
             p,
             &text.fit(detail, 11.5, detail_w),
-            r.x() + 50.0,
+            r.x() + space_token(50.0),
             r.center().y + 15.0,
             11.5,
             if selected { pal.on_accent } else { white_a },
@@ -1680,7 +1686,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw_right(
                 p,
                 &app.events.len().to_string(),
-                r.right() - 12.0,
+                r.right() - space_token(12.0),
                 r.center().y + 5.0,
                 13.0,
                 pal.on_accent,
@@ -1689,7 +1695,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw_right(
                 p,
                 "unavailable",
-                r.right() - 12.0,
+                r.right() - space_token(12.0),
                 r.center().y + 5.0,
                 11.5,
                 white_a,
@@ -1701,7 +1707,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw_right(
             p,
             &format!("{} sources · scroll", app.sources.len()),
-            248.0,
+            264.0 - space_token(16.0),
             112.0,
             11.5,
             white_a,
@@ -1711,7 +1717,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         tr(app.locale, Msg::Levels),
-        28.0,
+        space_token(28.0),
         l.levels_y + 18.0,
         12.0,
         white_a,
@@ -1724,7 +1730,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.rounded_rect(r, radius_token(10.0), pal.teal_soft);
         }
         let on = app.filter.levels.contains(level);
-        let box_r = Rect::new(r.x() + 8.0, r.center().y - 9.0, 18.0, 18.0);
+        let box_r = Rect::new(r.x() + space_token(8.0), r.center().y - 9.0, 18.0, 18.0);
         if on {
             p.rounded_rect(box_r, radius_token(5.0), accent_fill);
             p.line(
@@ -1752,7 +1758,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             level.label(),
-            r.x() + 66.0,
+            r.x() + space_token(66.0),
             r.center().y + 5.0,
             14.0,
             if on { Color::WHITE } else { white_a },
@@ -1760,7 +1766,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw_right(
             p,
             &count.to_string(),
-            r.right() - 12.0,
+            r.right() - space_token(12.0),
             r.center().y + 5.0,
             13.0,
             white_a,
@@ -1768,13 +1774,18 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Honest-clear note pinned to sidebar foot.
-    let note = Rect::new(16.0, l.sidebar.bottom() - 86.0, 232.0, 70.0);
+    let note = Rect::new(
+        space_token(16.0),
+        l.sidebar.bottom() - space_token(16.0) - 70.0,
+        264.0 - space_token(32.0),
+        70.0,
+    );
     p.rounded_rect(note, radius_token(12.0), pal.teal_soft);
     for (i, line) in text
         .wrap(
             "Clear only clears this view. System logs are never truncated.",
             12.0,
-            note.width() - 24.0,
+            note.width() - space_token(24.0),
             3,
         )
         .iter()
@@ -1783,7 +1794,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             line,
-            note.x() + 12.0,
+            note.x() + space_token(12.0),
             note.y() + 22.0 + i as f32 * 16.0,
             12.0,
             Color::WHITE.with_alpha(200),
@@ -1816,7 +1827,7 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
         text.draw(
             p,
             tr(app.locale, Msg::Search),
-            s.x() + 38.0,
+            s.x() + space_token(38.0),
             s.center().y + 5.0,
             14.0,
             t.text_faint,
@@ -1824,8 +1835,8 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
     } else {
         text.draw(
             p,
-            &text.fit(&app.filter.query, 14.0, s.width() - 52.0),
-            s.x() + 38.0,
+            &text.fit(&app.filter.query, 14.0, s.width() - space_token(52.0)),
+            s.x() + space_token(38.0),
             s.center().y + 5.0,
             14.0,
             t.text,
@@ -1874,7 +1885,7 @@ fn draw_analytics(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&L
     text.draw(
         p,
         &text.fit(&summary, 14.0, r.width() * 0.58),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 27.0,
         14.0,
         t.text,
@@ -1892,14 +1903,14 @@ fn draw_analytics(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&L
     text.draw(
         p,
         &text.fit(&sub, 12.5, r.width() * 0.58),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 49.0,
         12.5,
         t.text_muted,
     );
     let peak = hist.iter().max().copied().unwrap_or(0).max(1) as f32;
     let hx = r.x() + r.width() * 0.62;
-    let hw = r.right() - hx - 16.0;
+    let hw = r.right() - hx - space_token(16.0);
     text.draw(p, "EVENTS OVER TIME", hx, r.y() + 20.0, 11.0, t.text_faint);
     if !hist.is_empty() {
         let bw = hw / hist.len() as f32;
@@ -1909,7 +1920,7 @@ fn draw_analytics(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&L
                 p.rounded_rect(
                     Rect::new(
                         hx + i as f32 * bw + 1.0,
-                        r.bottom() - 10.0 - bh,
+                        r.bottom() - space_token(10.0) - bh,
                         (bw - 2.0).max(1.5),
                         bh,
                     ),
@@ -1925,13 +1936,20 @@ fn draw_analytics(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&L
 fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEvent]) {
     let t = &app.theme;
     panel(app, p, l.table, t.radius_lg);
-    let level_x = l.table.x() + 16.0;
+    let level_x = l.table.x() + space_token(16.0);
     let time_x = l.table.x() + 118.0;
     let provider_x = l.table.x() + 292.0;
     let message_x = l.table.x() + 452.0;
 
     let hy = l.header.center().y + 5.0;
-    text.draw(p, "Level", level_x + 18.0, hy, 13.0, t.text_muted);
+    text.draw(
+        p,
+        "Level",
+        level_x + space_token(18.0),
+        hy,
+        13.0,
+        t.text_muted,
+    );
     text.draw(p, "Time", time_x, hy, 13.0, t.text_muted);
     text.draw(p, "Provider", provider_x, hy, 13.0, t.text_muted);
     text.draw(p, "Message", message_x, hy, 13.0, t.text_muted);
@@ -1942,14 +1960,14 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
             vis.len(),
             app.sort.label()
         ),
-        l.table.right() - 16.0,
+        l.table.right() - space_token(16.0),
         hy,
         12.0,
         t.text_faint,
     );
     p.line(
-        Point::new(l.table.x() + 12.0, l.header.bottom()),
-        Point::new(l.table.right() - 12.0, l.header.bottom()),
+        Point::new(l.table.x() + space_token(12.0), l.header.bottom()),
+        Point::new(l.table.right() - space_token(12.0), l.header.bottom()),
         1.0,
         t.border,
     );
@@ -1966,7 +1984,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
             "No events match the current search and level filters.".into()
         };
         for (i, line) in text
-            .wrap(&msg, 14.0, l.table.width() - 120.0, 3)
+            .wrap(&msg, 14.0, l.table.width() - space_token(120.0), 3)
             .iter()
             .enumerate()
         {
@@ -2020,7 +2038,14 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
             e.level,
             level_color(e.level, t),
         );
-        text.draw(p, e.level.label(), level_x + 26.0, base, 13.0, t.text);
+        text.draw(
+            p,
+            e.level.label(),
+            level_x + space_token(26.0),
+            base,
+            13.0,
+            t.text,
+        );
         let time_short = time_short(&e.time);
         text.draw(
             p,
@@ -2045,7 +2070,11 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
         );
         text.draw(
             p,
-            &text.fit(&e.message, 13.5, l.table.right() - message_x - 28.0),
+            &text.fit(
+                &e.message,
+                13.5,
+                l.table.right() - message_x - space_token(28.0),
+            ),
             message_x,
             base,
             13.5,
@@ -2056,10 +2085,10 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
 
     if vis.len() > page {
         let track = Rect::new(
-            l.table.right() - 8.0,
+            l.table.right() - space_token(8.0),
             l.rows_area.y() + 6.0,
             4.0,
-            l.rows_area.height() - 12.0,
+            l.rows_area.height() - space_token(12.0),
         );
         p.rounded_rect(track, 2.0, t.border.with_alpha(90));
         let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
@@ -2085,7 +2114,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         tr(app.locale, Msg::EventDetail),
-        d.x() + 16.0,
+        d.x() + space_token(16.0),
         d.y() + 26.0,
         12.0,
         t.text_muted,
@@ -2094,7 +2123,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             "Select an event to see its full message, provider and raw line.",
-            d.x() + 16.0,
+            d.x() + space_token(16.0),
             d.y() + 58.0,
             14.0,
             t.text_muted,
@@ -2103,7 +2132,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     // Level pill, top right.
     let pill_w = 118.0;
-    let pill = Rect::new(d.right() - 16.0 - pill_w, d.y() + 12.0, pill_w, 26.0);
+    let pill = Rect::new(
+        d.right() - space_token(16.0) - pill_w,
+        d.y() + space_token(12.0),
+        pill_w,
+        26.0,
+    );
     p.rounded_rect(
         pill,
         radius_token(13.0),
@@ -2125,21 +2159,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         e.level.label(),
-        pill.x() + 34.0,
+        pill.x() + space_token(34.0),
         pill.center().y + 5.0,
         13.0,
         t.text,
     );
 
     for (i, line) in text
-        .wrap(&e.message, 15.0, d.width() - 32.0, 2)
+        .wrap(&e.message, 15.0, d.width() - space_token(32.0), 2)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 16.0,
+            d.x() + space_token(16.0),
             d.y() + 56.0 + i as f32 * 21.0,
             15.0,
             t.text,
@@ -2170,13 +2204,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             e.pid.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
         ),
     ];
-    let col_w = (d.width() - 32.0) / 4.0;
+    let col_w = (d.width() - space_token(32.0)) / 4.0;
     for (i, (k, v)) in cols.iter().enumerate() {
-        let x = d.x() + 16.0 + i as f32 * col_w;
+        let x = d.x() + space_token(16.0) + i as f32 * col_w;
         text.draw(p, k, x, meta_y, 11.5, t.text_faint);
         text.draw(
             p,
-            &text.fit(v, 13.0, col_w - 14.0),
+            &text.fit(v, 13.0, col_w - space_token(14.0)),
             x,
             meta_y + 19.0,
             13.0,
@@ -2185,8 +2219,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
     text.draw(
         p,
-        &text.fit(&format!("Raw: {}", e.raw), 11.5, d.width() - 32.0),
-        d.x() + 16.0,
+        &text.fit(
+            &format!("Raw: {}", e.raw),
+            11.5,
+            d.width() - space_token(32.0),
+        ),
+        d.x() + space_token(16.0),
         d.bottom() - 14.0,
         11.5,
         t.text_faint,
@@ -2219,7 +2257,7 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
     text.draw(
         p,
         "Clear this view?",
-        d.x() + 66.0,
+        d.x() + space_token(66.0),
         d.y() + 52.0,
         20.0,
         t.text,
@@ -2236,14 +2274,14 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
         sanitize_terminal_text(bound_source, 128)
     );
     for (i, line) in text
-        .wrap(&body, 14.0, d.width() - 48.0, 4)
+        .wrap(&body, 14.0, d.width() - space_token(48.0), 4)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 24.0,
+            d.x() + space_token(24.0),
             d.y() + 88.0 + i as f32 * 20.0,
             14.0,
             t.text_muted,
@@ -2966,37 +3004,12 @@ fn main() {
     let mut retained: Option<Framebuffer> = None;
     let mut pending = PendingRedraw::default();
     pending.request_full();
-    let mut hover_last_tick = Instant::now();
-    let mut hover_prev = app.hover;
     loop {
         // 200ms cap keeps follow polling + confirm expiry live.
-        // Advance hover fades; while one animates,
-        // repaint around the previous/current hover
-        // points (same damage rect as MouseMove) and
-        // cap the wait at the frame interval below.
-        // invalidate_region never downgrades a pending
-        // full redraw.
-        let hover_now = Instant::now();
-        let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
-        hover_last_tick = hover_now;
-        if app.hover_fades.borrow_mut().tick(hover_dt) {
-            for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
-            }
-            pending.invalidate_region();
-        }
-        let mut wait = pacer
+        let wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
-        if app.hover_fades.borrow().animating() {
-            wait = wait.min(suite::motion::FRAME_INTERVAL);
-        }
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -3014,7 +3027,6 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
-                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
                 if app.confirm_clear.is_none() {
                     for pt in [old, app.hover] {
@@ -3450,32 +3462,42 @@ mod audit_resume1_main_tests {
         let (counts, ..) = app.analytics();
         assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), 0);
     }
-
     #[test]
-    fn hover_fade_fill_alpha_and_slot_behaviour() {
-        // hover_fill scales alpha only.
-        let c = Color::rgba(10, 20, 30, 200);
-        assert_eq!(hover_fill(c, 0.0).a, 0);
-        assert_eq!(hover_fill(c, 0.5).a, 100);
-        assert_eq!(hover_fill(c, 1.0), c);
-        // Slot fade via the app helper: partial tick
-        // lands strictly between 0 and 1.
-        let mut app = sample_app();
-        app.hover_fades = RefCell::new(ui::HoverMap::new(false));
-        assert_eq!(hover_fade(&app, (0, 1), true), 0.0);
-        assert!(app.hover_fades.borrow_mut().tick(0.06));
-        let mid = hover_fade(&app, (0, 1), true);
-        assert!(mid > 0.0 && mid < 1.0, "{mid}");
-        // A different slot is independent.
-        assert_eq!(hover_fade(&app, (1, 16), false), 0.0);
-        // Reduced motion snaps straight to settled.
-        app.hover_fades = RefCell::new(ui::HoverMap::new(true));
-        assert_eq!(hover_fade(&app, (0, 1), true), 1.0);
-        assert!(!app.hover_fades.borrow().animating());
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Call sites resolve through the current density.
+        assert_eq!(
+            super::space_token(16.0),
+            super::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // Padding slider clamps to 60..=160, so build the
+        // 200%/50% equivalents by scaling the space fields
+        // of the default (100%) metrics directly.
+        let at = |scale: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= scale;
+            m.space_sm *= scale;
+            m.space_md *= scale;
+            m.space_lg *= scale;
+            m.space_xl *= scale;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(super::space_token_with(at(1.0), nominal), nominal);
+            assert_eq!(super::space_token_with(at(2.0), nominal), nominal * 2.0);
+            assert_eq!(super::space_token_with(at(0.5), nominal), nominal / 2.0);
+        }
+        assert_eq!(super::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), -8.0), 0.0);
     }
-
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
+        // Event call sites resolve to the shared suite-ui helper.
+        assert_eq!(
+            super::radius_token(16.0),
+            crabby_suite_ui::radius_token(16.0)
+        );
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
                 radius_pct,
