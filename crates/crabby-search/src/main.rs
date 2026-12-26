@@ -50,8 +50,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -253,11 +253,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= breakpoint::SIDEBAR_COMPACT_W {
-        264.0
-    } else {
-        0.0
-    };
+    let sidebar_w = if w >= 980.0 { 264.0 } else { 0.0 };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
@@ -1662,8 +1658,8 @@ fn draw_confirm_dialog(
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::LIGHT),
     );
-    let dw = 540.0_f32.min(w - 48.0);
-    let dh = 260.0;
+    let dw = dialog::CONFIRM_MD.width.min(w - dialog::EDGE_MARGIN);
+    let dh = dialog::CONFIRM_MD.height;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.rounded_rect(panel, radius_token(18.0), app_pal.content.with_alpha(255));
     p.border(panel, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
@@ -4298,14 +4294,16 @@ mod content_token_tests {
 }
 
 #[cfg(test)]
-mod breakpoint_token_tests {
-    use super::breakpoint;
+mod dialog_token_tests {
+    use super::dialog;
 
     #[test]
-    fn breakpoint_levels_pinned() {
-        // Shared layout.breakpoint.* levels pin the exact
-        // thresholds this app compared against before
-        // adoption; nominal logical pixels.
-        assert_eq!(breakpoint::SIDEBAR_COMPACT_W, 980.0);
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::CONFIRM_MD.width, 540.0);
+        assert_eq!(dialog::CONFIRM_MD.height, 260.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
