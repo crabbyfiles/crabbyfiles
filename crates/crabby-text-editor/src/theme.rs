@@ -296,10 +296,15 @@ impl TextEditorDesign {
         // rule): the shared Glass content token is 228 alpha,
         // the editor's reading surface takes it opaque.
         let paper = app.content.with_alpha(255);
+        // The shared Dark/Glass card token is a translucent
+        // white overlay (alpha 16/22), NOT an opaque surface:
+        // forcing alpha 255 turns dialogs/command pill solid
+        // white with white ink. Blend it over the paper to
+        // get the intended lifted opaque surface instead.
         let dialog = if glass {
             app.content.with_alpha(255)
         } else {
-            app.card.with_alpha(255)
+            app.card.blend_over(paper)
         };
         let ink = app.ink;
         let muted = app.muted;
@@ -337,7 +342,8 @@ impl TextEditorDesign {
             surface_command: if glass {
                 chrome_alpha(app.chrome_bottom.with_alpha(205))
             } else {
-                app.card.with_alpha(255)
+                // Blend, never with_alpha(255): see dialog.
+                app.card.blend_over(paper)
             },
             surface_command_border: app.line,
             surface_field: if glass {
@@ -660,6 +666,24 @@ mod tests {
             assert!((12.0..=18.0).contains(&d.radius_card));
             assert!((8.0..=12.0).contains(&d.radius_control));
             assert!((14.0..=20.0).contains(&d.radius_dialog));
+        }
+    }
+
+    #[test]
+    fn dialog_and_command_surfaces_carry_ink_in_every_theme() {
+        // Regression: Dark/Glass shared card is white at
+        // alpha 16/22; surfaces derived from it must blend,
+        // not force opaque (solid white + white ink).
+        for d in designs() {
+            for (name, bg) in [("dialog", d.surface_dialog), ("command", d.surface_command)] {
+                let eff = bg.blend_over(d.surface_canvas_bottom);
+                assert!(
+                    d.ink.contrast_ratio(eff) >= 4.5,
+                    "{:?} {name} ink {:.2}",
+                    d.kind,
+                    d.ink.contrast_ratio(eff)
+                );
+            }
         }
     }
 
