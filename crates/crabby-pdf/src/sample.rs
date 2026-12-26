@@ -279,7 +279,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
 /// catalog, page tree, pages, font, outline, AcroForm, field,
 /// widget and Info objects live inside a FlateDecode object
 /// stream, and the cross-reference is a FlateDecode xref
-/// stream (`/W [1 4 2]`, PNG predictor 12) with type-0/1/2
+/// stream (`/W [1 4 2]`, PNG predictor 10) with type-0/1/2
 /// entries. Only the two content streams, the object stream
 /// and the xref stream are plain indirect objects. Used by
 /// tests and screenshot QA (`CRABBY_PDF_SAMPLE=objstm`) so the
@@ -446,7 +446,7 @@ pub fn compressed_sample_pdf() -> Vec<u8> {
         format!(
             "16 0 obj\n<< /Type /XRef /Size 17 /Root 1 0 R /Info 14 0 R \
              /W [1 4 2] /Index [0 17] /Length {} /Filter /FlateDecode \
-             /DecodeParms << /Predictor 12 /Columns 7 >> >>\nstream\n",
+             /DecodeParms << /Predictor 10 /Columns 7 >> >>\nstream\n",
             xref_data.len()
         )
         .as_bytes(),
