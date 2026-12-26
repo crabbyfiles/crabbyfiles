@@ -92,6 +92,11 @@ pub fn expand_path_label(label: &str, what: &str, home: Option<&Path>) -> Result
             "{what} label {label:?} uses a `~user` form; refusing (use an absolute path or `~/...`)"
         ));
     }
+    if label.split('/').any(|part| part == ".." || part == ".") {
+        return Err(format!(
+            "{what} label {label:?} holds `.`/`..` segments; refusing"
+        ));
+    }
     let path = PathBuf::from(label);
     if !path.is_absolute() {
         return Err(format!(

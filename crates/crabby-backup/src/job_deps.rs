@@ -33,10 +33,40 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
         return Err(format!("job deps {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    for marker in [
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "apikey=",
+        "apikey:",
+        "private key",
+        "bearer ",
+        "authorization:",
+        "--token",
+        "--password",
+        "--secret",
+        "--api-key",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
                 "job deps {what} carries {marker} material; refusing to store secrets"
+            ));
+        }
+    }
+    if let Some(pos) = lower.find("://") {
+        if lower[pos + 3..]
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .contains('@')
+        {
+            return Err(format!(
+                "{} {what} carries URL credentials; refusing to store secrets",
+                "record"
             ));
         }
     }
@@ -94,7 +124,7 @@ impl JobNode {
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() != 5 {
             return Err(format!(
-                "job node spec {spec:?} wants name:deps:group:minutes:enabled"
+                "job node spec wants name:deps:group:minutes:enabled"
             ));
         }
         // Exact grammar (proof153): no trim repair, empty dep
@@ -109,7 +139,7 @@ impl JobNode {
             },
             group: parts[2].to_string(),
             est_minutes: crate::parse_canonical_u64(parts[3])
-                .ok_or_else(|| format!("job node spec {spec:?} has a bad minute estimate"))?,
+                .ok_or_else(|| format!("job node spec has a bad minute estimate"))?,
             enabled: match parts[4] {
                 "yes" => true,
                 "no" => false,

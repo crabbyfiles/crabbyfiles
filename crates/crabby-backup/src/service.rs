@@ -730,7 +730,29 @@ pub fn plan_service(
     }
     let exe_s = clean_path("executable", exe)?;
     let jobs_s = clean_path("jobs file", jobs_file)?;
-    let stop_file = jobs_file.with_extension("stop");
+    // backup6: relative exe/jobs paths resolve against the
+    // service manager's cwd/PATH — wrong-binary risk.
+    for (what, s) in [("executable", &exe_s), ("jobs file", &jobs_s)] {
+        let win_abs = s.len() >= 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && matches!(s.as_bytes()[2], b'\\' | b'/');
+        if !s.starts_with('/') && !win_abs && !s.starts_with("\\\\") {
+            return invalid(format!(
+                "{what} path {s:?} is relative; service plans need absolute paths"
+            ));
+        }
+    }
+    // Append, never replace extension: a.tar.gz and a.tar.txt
+    // must not share one stop file.
+    let stop_file = {
+        let mut name = jobs_file
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(".stop");
+        jobs_file.with_file_name(name)
+    };
     let stop_s = clean_path("stop file", &stop_file)?;
     let args = [
         "--daemon-loop".to_string(),
@@ -822,7 +844,7 @@ pub fn plan_service(
                 .collect::<Vec<_>>()
                 .join(" ");
             let xml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n  <RegistrationInfo>\n    <Description>Crabby Backup daemon loop</Description>\n  </RegistrationInfo>\n  <Triggers>\n    <LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>\n  </Triggers>\n  <Principals>\n    <Principal id=\"Author\">\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n    </Principal>\n  </Principals>\n  <Settings>\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n    <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n  </Settings>\n  <Actions Context=\"Author\">\n    <Exec>\n      <Command>{}</Command>\n      <Arguments>{}</Arguments>\n    </Exec>\n  </Actions>\n</Task>\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n  <RegistrationInfo>\n    <Description>Crabby Backup daemon loop</Description>\n  </RegistrationInfo>\n  <Triggers>\n    <LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>\n  </Triggers>\n  <Principals>\n    <Principal id=\"Author\">\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n    </Principal>\n  </Principals>\n  <Settings>\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n    <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n  </Settings>\n  <Actions Context=\"Author\">\n    <Exec>\n      <Command>{}</Command>\n      <Arguments>{}</Arguments>\n    </Exec>\n  </Actions>\n</Task>\n",
                 xml_escape(&exe_s),
                 xml_escape(&arguments)
             );
@@ -1035,7 +1057,7 @@ mod tests {
         let unit = &plan.files[0].contents;
         assert!(unit.contains("ExecStart=\"/opt/crabby/crabby-backup\" \"--daemon-loop\""));
         assert!(unit.contains("\"/home/u/My Jobs/backup-jobs.txt\""));
-        assert!(unit.contains("backup-jobs.stop"));
+        assert!(unit.contains("backup-jobs.txt.stop"));
         assert!(plan.render().contains("nothing written or installed"));
         // % specifier in a path is doubled, quote escaped.
         let plan = plan_service(

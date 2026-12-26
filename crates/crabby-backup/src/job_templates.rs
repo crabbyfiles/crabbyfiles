@@ -40,10 +40,40 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
         return Err(format!("job template {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    for marker in [
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "apikey=",
+        "apikey:",
+        "private key",
+        "bearer ",
+        "authorization:",
+        "--token",
+        "--password",
+        "--secret",
+        "--api-key",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
                 "job template {what} carries {marker} material; refusing to store secrets"
+            ));
+        }
+    }
+    if let Some(pos) = lower.find("://") {
+        if lower[pos + 3..]
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .contains('@')
+        {
+            return Err(format!(
+                "{} {what} carries URL credentials; refusing to store secrets",
+                "record"
             ));
         }
     }
@@ -117,7 +147,7 @@ impl JobTemplate {
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 6 {
             return Err(format!(
-                "job template spec {spec:?} wants name|sources|destination|schedule|retention|exclusions"
+                "job template spec wants name|sources|destination|schedule|retention|exclusions"
             ));
         }
         // Exact grammar (proof153): no trim repair, empty
@@ -129,7 +159,7 @@ impl JobTemplate {
             schedule: parts[3].to_string(),
             retention: parts[4].to_string(),
             exclusions: crate::parse_canonical_u64(parts[5])
-                .ok_or_else(|| format!("job template spec {spec:?} has a bad exclusion count"))?,
+                .ok_or_else(|| format!("job template spec has a bad exclusion count"))?,
         };
         template.validate()?;
         Ok(template)
