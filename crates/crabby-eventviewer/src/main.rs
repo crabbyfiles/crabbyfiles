@@ -30,7 +30,7 @@ use crabby_suite_ui::{
     wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    content, elevation, hover_fill, icon_token, panel_size, radius_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1070,7 +1070,7 @@ struct Layout {
 fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let levels_h = 30.0 + level_row_h() * 5.0;
-    let note_h = 86.0;
+    let note_h = panel_size::NOTE_H + 16.0;
     let sources_max_h = (h - 124.0 - levels_h - note_h - 12.0).max(source_row_h());
     let sources_area = Rect::new(
         16.0,
@@ -1112,9 +1112,9 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
     let search = Rect::new(cx, 84.0, (fmt_x - 12.0 - cx).max(120.0), 38.0);
 
     let status_bar = Rect::new(cx, h - 42.0, cw, 32.0);
-    let detail_h = 148.0;
+    let detail_h = panel_size::DETAIL_H;
     let detail = Rect::new(cx, status_bar.y() - 12.0 - detail_h, cw, detail_h);
-    let analytics = Rect::new(cx, 136.0, cw, 64.0);
+    let analytics = Rect::new(cx, 136.0, cw, panel_size::ANALYTICS_H);
     let table_y = 214.0;
     let table = Rect::new(cx, table_y, cw, detail.y() - 14.0 - table_y);
     let header = Rect::new(table.x(), table.y(), table.width(), header_h());
@@ -1124,12 +1124,7 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
         table.width(),
         table.height() - header_h(),
     );
-    let dialog = Rect::new(
-        w / 2.0 - dialog::COMPACT.width / 2.0,
-        h / 2.0 - dialog::COMPACT.height / 2.0,
-        dialog::COMPACT.width,
-        dialog::COMPACT.height,
-    );
+    let dialog = Rect::new(w / 2.0 - 230.0, h / 2.0 - 115.0, 460.0, 230.0);
     let dialog_clear = Rect::new(
         dialog.right() - 24.0 - 132.0,
         dialog.bottom() - 62.0,
@@ -1567,7 +1562,12 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
-    let card = Rect::new(l.content.center().x - 300.0, 260.0, 600.0, 220.0);
+    let card = Rect::new(
+        l.content.center().x - panel_size::STATE_W / 2.0,
+        260.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     panel(app, p, card, radius_token(18.0));
     suite::crab_mark(
         p,
@@ -1772,7 +1772,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Honest-clear note pinned to sidebar foot.
-    let note = Rect::new(16.0, l.sidebar.bottom() - 86.0, 232.0, 70.0);
+    let note = Rect::new(16.0, l.sidebar.bottom() - 86.0, 232.0, panel_size::NOTE_H);
     p.rounded_rect(note, radius_token(12.0), pal.teal_soft);
     for (i, line) in text
         .wrap(
@@ -3623,15 +3623,18 @@ mod breakpoint_token_tests {
 }
 
 #[cfg(test)]
-mod dialog_token_tests {
-    use super::dialog;
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
 
     #[test]
-    fn dialog_size_levels_pinned() {
-        // Shared layout.dialog.size.* levels pin the exact
-        // nominal card sizes this app drew before adoption;
-        // density does not scale dialog sizes.
-        assert_eq!(dialog::COMPACT.width, 460.0);
-        assert_eq!(dialog::COMPACT.height, 230.0);
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::DETAIL_H, 148.0);
+        assert_eq!(panel_size::ANALYTICS_H, 64.0);
+        assert_eq!(panel_size::NOTE_H, 70.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
     }
 }
