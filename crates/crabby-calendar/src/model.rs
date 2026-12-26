@@ -1145,14 +1145,22 @@ impl Event {
     /// spent on the queried window, not on decades of pre-window
     /// occurrences. Skipped occurrences still consume COUNT
     /// exactly (constant-shape periods by arithmetic, sub-daily
-    /// weekday/time-of-day limiting by weekly cycle, other
-    /// variable shapes by a count-only walk; see below).
+    /// weekday/time-of-day limiting by weekly cycle, sub-daily
+    /// BYMONTH/BYMONTHDAY limiting by qualifying days, 400-year
+    /// cycle or periodic intervals, variable-shape date
+    /// frequencies by 400-year cycle; see below).
     /// Residual bound, like the caps themselves: a COUNT series
-    /// whose skipped periods are variable-shape (or sub-daily
-    /// with BYMONTH/BYMONTHDAY limiting) and so old/dense that
-    /// the count walk's candidate budget plus the main loop's
-    /// pre-floor period cap cannot reach `floor` truncates
-    /// before the window rather than running unbounded.
+    /// whose skipped periods none of those analytic counts can
+    /// cover within their operation budget (for example a
+    /// sub-daily BYMONTH/BYMONTHDAY series with a fragmented
+    /// time-of-day limit over many millennia whose step does
+    /// not realign with the 400-year cycle, a YEARLY BYWEEKNO
+    /// series over a comparable span, or hand-built BY lists
+    /// long enough to blow the cycle enumeration estimate) and
+    /// so old/dense that the count walk's candidate budget plus
+    /// the main loop's pre-floor period cap cannot reach
+    /// `floor` truncates before the window rather than running
+    /// unbounded.
     fn series_starts(&self, floor: DateTime, hard_stop: DateTime) -> Vec<DateTime> {
         let Some(rule) = &self.recurrence else {
             return if floor <= self.start && self.start <= hard_stop {
@@ -1415,6 +1423,40 @@ impl Event {
                         || !rule.by_hour.is_empty()
                         || (rule.freq != Frequency::Hourly && !rule.by_minute.is_empty())
                         || (rule.freq == Frequency::Secondly && !rule.by_second.is_empty());
+                    // BYMONTH/BYMONTHDAY limiting over a span the
+                    // count walk plus the main loop's pre-floor
+                    // cap cannot reach: count passing skipped
+                    // periods analytically (qualifying days /
+                    // 400-year cycle / periodic intervals; see
+                    // `sub_daily_date_limited_passing`). `None`
+                    // keeps the walk below as the bounded
+                    // fallback. Shorter spans keep the walk,
+                    // which already reaches the window there.
+                    let date_limited_passing = if (!rule.by_month.is_empty()
+                        || !rule.by_month_day.is_empty())
+                        && first_period > MAX_SUB_DAILY_PERIODS
+                    {
+                        let before_start: u128 = if period_info(0).1 {
+                            u128::from(selected_count_before(
+                                selected.as_deref(),
+                                grid_len,
+                                &|idx| candidate(0, idx).unwrap_or(self.start),
+                                self.start,
+                                true,
+                            ))
+                        } else {
+                            0
+                        };
+                        // Passing count at which the credit
+                        // `1 + passing * selected_count -
+                        // before_start` reaches COUNT.
+                        let cap =
+                            (u128::from(count) - 1 + before_start).div_ceil(selected_count as u128);
+                        sub_daily_date_limited_passing(rule, self.start, step, first_period, cap)
+                            .map(|passing| (passing, before_start))
+                    } else {
+                        None
+                    };
                     if !limiting {
                         // Every period selects the same number of
                         // candidates; only period 0 can name any
@@ -1564,16 +1606,29 @@ impl Event {
                         // first_period, so the main loop starts
                         // at the window.
                         generated = credit as u32;
+                    } else if let Some((passing, before_start)) = date_limited_passing {
+                        // Same credit shape as the weekly cycle
+                        // above: DTSTART, plus passing periods'
+                        // selections, minus period 0's
+                        // at/before-DTSTART ones.
+                        let credit = 1u128 + passing * selected_count as u128 - before_start;
+                        if credit >= u128::from(count) {
+                            return Vec::new();
+                        }
+                        generated = credit as u32;
                     } else {
                         // BYMONTH/BYMONTHDAY limiting makes the
                         // per-period count vary with the calendar
-                        // date: count-only walk over the skipped
-                        // periods, bounded by the candidate
-                        // budget. On exhaustion the main loop
-                        // resumes at the reached period with the
-                        // exact credit so far and fast-forwards
-                        // whole pre-floor periods (see the
-                        // residual bound on `series_starts`).
+                        // date, and the analytic count above
+                        // declined (or the span is short enough
+                        // for this walk): count-only walk over
+                        // the skipped periods, bounded by the
+                        // candidate budget. On exhaustion the
+                        // main loop resumes at the reached period
+                        // with the exact credit so far and
+                        // fast-forwards whole pre-floor periods
+                        // (see the residual bound on
+                        // `series_starts`).
                         let by_scan_len = rule.by_month.len()
                             + rule.by_month_day.len()
                             + rule.by_weekday.len()
@@ -1621,7 +1676,7 @@ impl Event {
                 if skip && period < first_period {
                     // Count-walk fallback fast-forward: bound the
                     // pre-floor periods walked here too, so a
-                    // very old BYMONTH/BYMONTHDAY-limiting series
+                    // series the analytic credit could not cover
                     // truncates instead of iterating to `floor`
                     // period by period.
                     pre_floor_periods += 1;
@@ -1931,20 +1986,112 @@ impl Event {
                     }
                 } else {
                     // Variable per-period counts (MONTHLY/YEARLY,
-                    // or limiting filters): count-only walk over
-                    // the skipped periods reusing the same
-                    // candidate generation, bounded by the
-                    // candidate budget. On exhaustion the main
-                    // loop resumes at the reached period with
-                    // the exact credit so far and fast-forwards
-                    // whole pre-floor periods (see the residual
-                    // bound on `series_starts`).
+                    // or limiting filters). The per-period
+                    // selected count repeats with the 400-year
+                    // Gregorian cycle (146,097 days = 20,871
+                    // weeks = 4,800 months), so over a span
+                    // longer than one cycle the credit is whole
+                    // cycles plus a remainder, enumerating at
+                    // most one cycle of periods with the same
+                    // candidate generation as the walk below.
+                    // BYWEEKNO keeps the walk: its candidate
+                    // weeks spill across year boundaries, where
+                    // the walk's seen set guards COUNT credit
+                    // against any cross-period repeat. When the
+                    // cycle enumeration estimates past the
+                    // analytic budget, the bounded count-only
+                    // walk runs instead; on its exhaustion the
+                    // main loop resumes at the reached period
+                    // with the exact credit so far and
+                    // fast-forwards whole pre-floor periods (see
+                    // the residual bound on `series_starts`).
                     let weekno = rule.freq == Frequency::Yearly && !rule.by_week_no.is_empty();
+                    let (cycle_periods, dates_upper): (i64, i128) = match rule.freq {
+                        Frequency::Daily => (146_097 / gcd_i64(interval, 146_097), 1),
+                        Frequency::Weekly => (20_871 / gcd_i64(interval, 20_871), 7),
+                        Frequency::Monthly => (4_800 / gcd_i64(interval, 4_800), 31),
+                        Frequency::Yearly => (400 / gcd_i64(interval, 400), 366),
+                        _ => (0, 0),
+                    };
+                    let filter_scan = (rule.by_month.len()
+                        + rule.by_month_day.len()
+                        + rule.by_weekday.len()) as i128;
+                    let gen_scan: i128 = match rule.freq {
+                        Frequency::Monthly => {
+                            (rule.by_weekday.len() * 31 + rule.by_month_day.len()) as i128
+                        }
+                        Frequency::Yearly => {
+                            (rule.by_year_day.len()
+                                + rule.by_week_no.len() * 7
+                                + 12 * (rule.by_weekday.len() * 31 + rule.by_month_day.len()))
+                                as i128
+                        }
+                        _ => 0,
+                    };
+                    let cycle_cost = i128::from(cycle_periods)
+                        * (1 + dates_upper * (2 + filter_scan) + gen_scan + set_pos.len() as i128);
+                    let cycle_credit: Option<u128> = if !weekno
+                        && cycle_periods > 0
+                        && first_period > cycle_periods
+                        && cycle_cost <= ANALYTIC_CREDIT_BUDGET
+                        && Date::new(
+                            self.start.date.year,
+                            self.start.date.month,
+                            self.start.date.day,
+                        ) == Some(self.start.date)
+                        && self.start.date.year.abs() < i32::MAX - 1_000
+                        && floor.date.year.abs() < i32::MAX - 1_000
+                    {
+                        // Only period 0 can name candidates
+                        // at/before DTSTART (later periods'
+                        // candidate dates lie in later
+                        // days/weeks/months/years).
+                        let dates0 = filtered_dates(dates_for(0));
+                        let total0 = dates0.len().saturating_mul(times.len());
+                        let selected0 = selected_indices(&set_pos, total0);
+                        let before_start = selected_count_before(
+                            selected0.as_deref(),
+                            total0,
+                            &|idx| {
+                                DateTime::new(dates0[idx / times.len()], times[idx % times.len()])
+                            },
+                            self.start,
+                            true,
+                        );
+                        let mut counts: Vec<u64> = Vec::with_capacity(cycle_periods as usize);
+                        let mut sum_cycle: u128 = 0;
+                        for period in 0..cycle_periods {
+                            let filtered = filtered_dates(dates_for(period));
+                            let total = filtered.len().saturating_mul(times.len());
+                            let selected = selected_indices(&set_pos, total);
+                            let selected_count =
+                                selected.as_ref().map_or(total, |v| v.len()) as u64;
+                            counts.push(selected_count);
+                            sum_cycle += u128::from(selected_count);
+                        }
+                        let remainder: u128 = counts[..(first_period % cycle_periods) as usize]
+                            .iter()
+                            .map(|&c| u128::from(c))
+                            .sum();
+                        Some(
+                            1 + (first_period / cycle_periods) as u128 * sum_cycle + remainder
+                                - u128::from(before_start),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(credit) = cycle_credit {
+                        if credit >= u128::from(count) {
+                            return Vec::new();
+                        }
+                        generated = credit as u32;
+                        start_period = first_period;
+                    }
                     let mut seen_walk: BTreeSet<DateTime> = BTreeSet::new();
                     let mut examined_walk: usize = 0;
                     let mut credit: u64 = 1; // DTSTART
                     let mut period: i64 = 0;
-                    while period < first_period {
+                    while cycle_credit.is_none() && period < first_period {
                         let dates = dates_for(period);
                         let dates_len = dates.len();
                         let filtered = filtered_dates(dates);
@@ -1994,8 +2141,10 @@ impl Event {
                         }
                         period += 1;
                     }
-                    generated = credit as u32; // credit < count
-                    start_period = period;
+                    if cycle_credit.is_none() {
+                        generated = credit as u32; // credit < count
+                        start_period = period;
+                    }
                 }
             }
         }
@@ -2007,9 +2156,10 @@ impl Event {
             }
             if skip && period < first_period {
                 // Count-walk fallback fast-forward: bound the
-                // pre-floor periods walked here too, so a very
-                // old variable-shape series truncates instead
-                // of iterating to `floor` period by period.
+                // pre-floor periods walked here too, so a
+                // series the cycle credit could not cover
+                // truncates instead of iterating to `floor`
+                // period by period.
                 pre_floor_periods += 1;
                 if pre_floor_periods > MAX_PERIODS {
                     break;
@@ -2349,6 +2499,655 @@ fn constant_shape_credit(per_period: u64, c0: u64, first_period: i64, count: u32
         .saturating_add(c0)
         .saturating_add(per_period.saturating_mul((first_period - 1).max(0) as u64));
     (credit < u64::from(count)).then_some(credit as u32)
+}
+
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// `sum_{0 <= i < n} floor((a*i + b) / m)` for non-negative
+/// `n`/`a`/`b` and positive `m` (the AtCoder Library floor_sum
+/// recursion), in `i128` so span-scale arguments cannot overflow.
+fn floor_sum_i128(n: i128, m: i128, a: i128, b: i128) -> i128 {
+    let (mut n, mut m, mut a, mut b) = (n, m, a, b);
+    let mut ans: i128 = 0;
+    loop {
+        if a >= m {
+            ans += (n - 1) * n * (a / m) / 2;
+            a %= m;
+        }
+        if b >= m {
+            ans += n * (b / m);
+            b %= m;
+        }
+        let y_max = a * n + b;
+        if y_max < m {
+            return ans;
+        }
+        n = y_max / m;
+        b = y_max % m;
+        std::mem::swap(&mut m, &mut a);
+    }
+}
+
+/// Seconds in one 400-year Gregorian cycle: 146,097 days, a whole
+/// number of weeks, so month/month-day/weekday patterns and
+/// time-of-day patterns all repeat with this period.
+const CYCLE_400Y_SECONDS: i64 = 146_097 * 86_400;
+/// Operation budget for the analytic COUNT credits below, in the
+/// same spirit as `MAX_CANDIDATE_EXAMINATIONS_PER_EVENT_QUERY`:
+/// each strategy estimates its simple-operation count up front and
+/// declines (falling back to the bounded count walk) past this.
+const ANALYTIC_CREDIT_BUDGET: i128 = 4_000_000;
+
+/// The limiting predicate of a sub-daily rule carrying
+/// BYMONTH and/or BYMONTHDAY, factored by calendar day: a period
+/// anchor at absolute second `t` passes iff its date qualifies
+/// (month / month-day / weekday) and its time of day lies in the
+/// structured set `hours x minutes x seconds` (a component the
+/// frequency expands rather than limits is the full range, exactly
+/// as `period_info` in `series_starts` evaluates it, including
+/// out-of-range hand-built values never matching).
+struct SubDailyDateLimit {
+    months: Vec<u32>,
+    pos_days: Vec<u32>,
+    neg_days: Vec<u32>,
+    has_month_day: bool,
+    weekday_ok: [bool; 7],
+    hour_ok: [bool; 24],
+    minute_ok: [bool; 60],
+    second_ok: [bool; 60],
+    hours: Vec<i64>,
+    minutes: Vec<i64>,
+    seconds: Vec<i64>,
+    tod_full: bool,
+    step: i64,
+    t0: i128,
+    d_first: i64,
+    d_last: i64,
+    s_first_lo: i64,
+    s_last_hi: i64,
+    /// For `step <= 86_400`: `hist[x]` = number of qualifying
+    /// times of day congruent to `x` modulo `step`.
+    hist: Option<Vec<u32>>,
+}
+
+impl SubDailyDateLimit {
+    fn tod_member(&self, s: i64) -> bool {
+        self.hour_ok[(s / 3_600) as usize]
+            && self.minute_ok[((s % 3_600) / 60) as usize]
+            && self.second_ok[(s % 60) as usize]
+    }
+
+    /// Qualifying times of day `s` in `[0, 86_400)` with
+    /// `s == rho (mod step)`, for `rho` in `[0, step)`: the
+    /// number of period anchors landing on a day whose phase is
+    /// `rho` (anchors are `t0 + k*step`, so on day `D` they are
+    /// the `s == t0 - 86_400*D (mod step)`).
+    fn tod_count(&self, rho: i64) -> u128 {
+        if let Some(hist) = &self.hist {
+            u128::from(hist[rho as usize])
+        } else if self.step <= 86_400 {
+            // tod_full: every s in the residue class qualifies.
+            ((86_399 - rho) / self.step + 1) as u128
+        } else if rho < 86_400 && self.tod_member(rho) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn rho_for_day(&self, day: i64) -> i64 {
+        (self.t0 - 86_400 * i128::from(day)).rem_euclid(i128::from(self.step)) as i64
+    }
+
+    /// Passing anchors on `day` with time of day in `[lo, hi)`.
+    fn day_count(&self, day: i64, lo: i64, hi: i64) -> u128 {
+        let rho = self.rho_for_day(day);
+        if lo <= 0 && hi >= 86_400 {
+            return self.tod_count(rho);
+        }
+        if self.step > 86_400 {
+            return u128::from(rho >= lo && rho < hi && self.tod_member(rho));
+        }
+        let first = lo + (rho - lo).rem_euclid(self.step);
+        if first >= hi {
+            return 0;
+        }
+        if self.tod_full {
+            return ((hi - 1 - first) / self.step + 1) as u128;
+        }
+        let mut count: u128 = 0;
+        let mut s = first;
+        while s < hi {
+            if self.tod_member(s) {
+                count += 1;
+            }
+            s += self.step;
+        }
+        count
+    }
+
+    /// Whether one specific day number is a qualifying date.
+    fn day_qualifies(&self, day: i64) -> bool {
+        let date = Date::from_days(day);
+        if !self.months.contains(&date.month) {
+            return false;
+        }
+        if self.has_month_day {
+            let dim = days_in_month(date.year, date.month);
+            let pos = self.pos_days.contains(&date.day);
+            let neg = self.neg_days.contains(&(dim + 1 - date.day));
+            if !pos && !neg {
+                return false;
+            }
+        }
+        self.weekday_ok[(day + 3).rem_euclid(7) as usize]
+    }
+
+    /// Call `f(day_number)` for every qualifying date in years
+    /// `year_a..=year_b`, chronologically; `f` returns true to
+    /// stop early.
+    fn for_each_qualifying_day(&self, year_a: i32, year_b: i32, f: &mut dyn FnMut(i64) -> bool) {
+        if year_a > year_b {
+            return;
+        }
+        for year in year_a..=year_b {
+            for &month in &self.months {
+                let dim = days_in_month(year, month);
+                let mut days = [0u32; 62];
+                let mut len = 0usize;
+                if self.has_month_day {
+                    for &d in &self.pos_days {
+                        if d <= dim {
+                            days[len] = d;
+                            len += 1;
+                        }
+                    }
+                    for &n in &self.neg_days {
+                        if n <= dim {
+                            days[len] = dim + 1 - n;
+                            len += 1;
+                        }
+                    }
+                    days[..len].sort_unstable();
+                    // Dedup in place (a day can be named from
+                    // both ends, e.g. 15 and -16 in a 30-day
+                    // month).
+                    let mut kept = 0usize;
+                    for i in 0..len {
+                        if kept == 0 || days[i] != days[kept - 1] {
+                            days[kept] = days[i];
+                            kept += 1;
+                        }
+                    }
+                    len = kept;
+                } else {
+                    for d in 1..=dim {
+                        days[len] = d;
+                        len += 1;
+                    }
+                }
+                let month_start = Date {
+                    year,
+                    month,
+                    day: 1,
+                }
+                .to_days();
+                for &d in &days[..len] {
+                    let day = month_start + i64::from(d) - 1;
+                    // 1970-01-01 (day 0) was a Thursday (index 3).
+                    if !self.weekday_ok[(day + 3).rem_euclid(7) as usize] {
+                        continue;
+                    }
+                    if f(day) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add passing anchors on qualifying days in years
+    /// `year_a..=year_b` (clipped to the skipped span, whose
+    /// first/last days may be partial) into `total`, stopping
+    /// once `total >= cap`.
+    fn add_year_range(&self, year_a: i32, year_b: i32, cap: u128, total: &mut u128) {
+        if *total >= cap {
+            return;
+        }
+        let (d_first, d_last) = (self.d_first, self.d_last);
+        let (s_first_lo, s_last_hi) = (self.s_first_lo, self.s_last_hi);
+        self.for_each_qualifying_day(year_a, year_b, &mut |day| {
+            if day < d_first || day > d_last {
+                return false;
+            }
+            let lo = if day == d_first { s_first_lo } else { 0 };
+            let hi = if day == d_last { s_last_hi } else { 86_400 };
+            *total += self.day_count(day, lo, hi);
+            *total >= cap
+        });
+    }
+
+    /// Qualifying times of day as merged `[start, end)` runs.
+    fn tod_runs(&self) -> Vec<(i64, i64)> {
+        let mut runs: Vec<(i64, i64)> = Vec::new();
+        for &h in &self.hours {
+            for &m in &self.minutes {
+                for &s in &self.seconds {
+                    let v = h * 3_600 + m * 60 + s;
+                    match runs.last_mut() {
+                        Some(last) if last.1 == v => last.1 = v + 1,
+                        _ => runs.push((v, v + 1)),
+                    }
+                }
+            }
+        }
+        runs
+    }
+
+    /// `class[x]` = number of qualifying times of day congruent
+    /// to `x` modulo `d0` (for `d0 <= 86_400`).
+    fn class_hist(&self, d0: i64) -> Vec<u32> {
+        let mut class = vec![0u32; d0 as usize];
+        for &h in &self.hours {
+            for &m in &self.minutes {
+                for &s in &self.seconds {
+                    class[((h * 3_600 + m * 60 + s) % d0) as usize] += 1;
+                }
+            }
+        }
+        class
+    }
+}
+
+/// Exact number of passing periods among the skipped sub-daily
+/// periods `[0, first_period)` of a rule with BYMONTH and/or
+/// BYMONTHDAY limiting, or `None` when every strategy below
+/// estimates past [`ANALYTIC_CREDIT_BUDGET`] operations (the
+/// caller then keeps the bounded count walk). Counting stops
+/// early once the total reaches `cap` (the passing count at
+/// which COUNT is exhausted), so a returned value `>= cap` is a
+/// lower bound, not necessarily the exact total.
+///
+/// Strategies, chosen by estimated cost: iterate the qualifying
+/// days of the skipped span directly; or decompose the span into
+/// 400-year cycles (the date pattern repeats, and a day's anchor
+/// phase shifts by a fixed amount per cycle, so grouped phases
+/// are summed over cycles in closed form); or, when the
+/// qualifying set is a modest union of intervals per 400 years,
+/// count arithmetic-progression anchors in those periodic
+/// intervals with a floor sum. All three count the same
+/// predicate `period_info` evaluates, so the credit is exact
+/// whenever one of them runs.
+fn sub_daily_date_limited_passing(
+    rule: &RecurrenceRule,
+    start: DateTime,
+    step: i64,
+    first_period: i64,
+    cap: u128,
+) -> Option<u128> {
+    if step <= 0 || first_period <= 0 {
+        return None;
+    }
+    // A hand-built invalid DTSTART date/time keeps the count
+    // walk, whose per-period at/before-DTSTART accounting it
+    // already matched; the day factoring below assumes the
+    // anchor sequence is the civil calendar sequence.
+    if Date::new(start.date.year, start.date.month, start.date.day) != Some(start.date)
+        || start.time.hour > 23
+        || start.time.minute > 59
+        || start.time.second > 59
+    {
+        return None;
+    }
+    let t0 = i128::from(start.epoch_seconds_as_utc());
+    let t_end = t0 + i128::from(first_period) * i128::from(step);
+    let d_first = t0.div_euclid(86_400);
+    let d_last = (t_end - 1).div_euclid(86_400);
+    // `Date::from_days` clamps outside this range and anchor
+    // arithmetic saturates near it; keep the analytic count
+    // inside the range where it matches `add_seconds` exactly.
+    if d_first < -784_353_015_833 || d_last > 784_351_576_776 {
+        return None;
+    }
+    let (d_first, d_last) = (d_first as i64, d_last as i64);
+    let y1 = Date::from_days(d_first).year;
+    let y2 = Date::from_days(d_last).year;
+    if y1 < i32::MIN + 1_000 || y2 > i32::MAX - 1_000 {
+        return None;
+    }
+
+    let mut month_ok = [rule.by_month.is_empty(); 13];
+    for &m in &rule.by_month {
+        if (1..=12).contains(&m) {
+            month_ok[usize::from(m)] = true;
+        }
+    }
+    let months: Vec<u32> = (1..=12).filter(|&m| month_ok[m as usize]).collect();
+    let mut pos_days: Vec<u32> = Vec::new();
+    let mut neg_days: Vec<u32> = Vec::new();
+    for &md in &rule.by_month_day {
+        if (1..=31).contains(&md) {
+            pos_days.push(md as u32);
+        } else if (-31..=-1).contains(&md) {
+            neg_days.push((-md) as u32);
+        }
+        // 0 and magnitudes past 31 name no day of any month.
+    }
+    pos_days.sort_unstable();
+    pos_days.dedup();
+    neg_days.sort_unstable();
+    neg_days.dedup();
+    let mut weekday_ok = [rule.by_weekday.is_empty(); 7];
+    for w in &rule.by_weekday {
+        weekday_ok[w.weekday.index() as usize] = true;
+    }
+    let pick = |values: &[u8], full: i64| -> Vec<i64> {
+        if values.is_empty() {
+            (0..full).collect()
+        } else {
+            let mut v: Vec<i64> = values
+                .iter()
+                .map(|&n| i64::from(n))
+                .filter(|&n| n < full)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+    };
+    let hours = pick(&rule.by_hour, 24);
+    let minutes = if rule.freq == Frequency::Hourly {
+        (0..60).collect()
+    } else {
+        pick(&rule.by_minute, 60)
+    };
+    let seconds = if rule.freq != Frequency::Secondly {
+        (0..60).collect()
+    } else {
+        pick(&rule.by_second, 60)
+    };
+    if months.is_empty()
+        || hours.is_empty()
+        || minutes.is_empty()
+        || seconds.is_empty()
+        || (!rule.by_month_day.is_empty() && pos_days.is_empty() && neg_days.is_empty())
+    {
+        return Some(0); // no period can pass the limiting filters
+    }
+    let mut hour_ok = [false; 24];
+    for &h in &hours {
+        hour_ok[h as usize] = true;
+    }
+    let mut minute_ok = [false; 60];
+    for &m in &minutes {
+        minute_ok[m as usize] = true;
+    }
+    let mut second_ok = [false; 60];
+    for &s in &seconds {
+        second_ok[s as usize] = true;
+    }
+    let tod_full = hours.len() == 24 && minutes.len() == 60 && seconds.len() == 60;
+    let hist = if step <= 86_400 && !tod_full {
+        let mut hist = vec![0u32; step as usize];
+        for &h in &hours {
+            for &m in &minutes {
+                for &s in &seconds {
+                    hist[((h * 3_600 + m * 60 + s) % step) as usize] += 1;
+                }
+            }
+        }
+        Some(hist)
+    } else {
+        None
+    };
+    let limit = SubDailyDateLimit {
+        months,
+        pos_days,
+        neg_days,
+        has_month_day: !rule.by_month_day.is_empty(),
+        weekday_ok,
+        hour_ok,
+        minute_ok,
+        second_ok,
+        hours,
+        minutes,
+        seconds,
+        tod_full,
+        step,
+        t0,
+        d_first,
+        d_last,
+        s_first_lo: (t0 - 86_400 * i128::from(d_first)) as i64,
+        s_last_hi: (t_end - 86_400 * i128::from(d_last)) as i64,
+        hist,
+    };
+
+    // Cost estimates (upper bounds on simple operations).
+    let months_per_year = limit.months.len() as i128;
+    let max_days_per_month = if limit.has_month_day {
+        ((limit.pos_days.len() + limit.neg_days.len()) as i128).min(31)
+    } else {
+        31
+    };
+    let q_per_year = months_per_year * max_days_per_month;
+    let per_year = months_per_year + q_per_year;
+    let years_span = i128::from(y2) - i128::from(y1) + 1;
+    // Histogram build plus the two partial boundary days.
+    let fixed: i128 = 86_400 + 172_800;
+    let cost_days = years_span * per_year + fixed;
+
+    // 400-year decomposition aligned to years divisible by 400.
+    let mut y_block = y1.div_euclid(400) * 400;
+    if y_block < y1 {
+        y_block += 400;
+    }
+    let cycles: i64 = if y2 >= y_block {
+        i64::from(y2 - y_block + 1) / 400
+    } else {
+        0
+    };
+    let tail_start = i64::from(y_block) + cycles * 400;
+    let head_years = i128::from(y_block.min(y2 + 1) - y1);
+    let tail_years = if tail_start <= i64::from(y2) {
+        i128::from(y2) - i128::from(tail_start) + 1
+    } else {
+        0
+    };
+    let q_400 = (400 * q_per_year).min(146_097);
+    let distinct_upper = q_400.min(i128::from(step / gcd_i64(step, 86_400)));
+    let cycle_periods = step / gcd_i64(step, CYCLE_400Y_SECONDS);
+    let remainder = if cycles <= cycle_periods {
+        cycles
+    } else {
+        cycles % cycle_periods
+    };
+    let d0 = gcd_i64(step, CYCLE_400Y_SECONDS);
+    let class_cost: i128 = if cycles > cycle_periods && d0 <= 86_400 {
+        86_400
+    } else {
+        0
+    };
+    let cost_cycle = if cycles == 0 {
+        i128::MAX
+    } else {
+        (head_years + tail_years + 400) * per_year
+            + q_400 * 8
+            + distinct_upper * (i128::from(remainder) + 1)
+            + class_cost
+            + fixed
+    };
+
+    if cost_days <= ANALYTIC_CREDIT_BUDGET && cost_days <= cost_cycle {
+        let mut total: u128 = 0;
+        limit.add_year_range(y1, y2, cap, &mut total);
+        return Some(total);
+    }
+    if cost_cycle <= ANALYTIC_CREDIT_BUDGET {
+        let mut total: u128 = 0;
+        limit.add_year_range(y1, y_block.min(y2 + 1) - 1, cap, &mut total);
+        // The cycle sum below counts whole days; if a partial
+        // boundary day of the skipped span lies inside the cycle
+        // blocks (rather than the head/tail ranges, which clip
+        // it), its out-of-span anchors must come back off. The
+        // early-exit threshold carries the adjustment so a
+        // partial sum is never mistaken for reaching `cap`.
+        let mut boundary_adjust: u128 = 0;
+        if cycles > 0 {
+            for (day, lo, hi) in [
+                (limit.d_first, limit.s_first_lo, 86_400),
+                (limit.d_last, 0, limit.s_last_hi),
+            ] {
+                let year = i64::from(Date::from_days(day).year);
+                if year >= i64::from(y_block) && year < tail_start && limit.day_qualifies(day) {
+                    boundary_adjust +=
+                        limit.day_count(day, 0, 86_400) - limit.day_count(day, lo, hi);
+                }
+            }
+        }
+        if total < cap && cycles > 0 {
+            // Qualifying days of one cycle block, grouped by
+            // anchor phase. In cycle `c` a day's phase shifts by
+            // `-c * CYCLE_400Y_SECONDS (mod step)`, a sequence
+            // with period `cycle_periods`; whole periods of it
+            // sum to the count of qualifying times of day in the
+            // phase's residue class modulo `d0`.
+            let mut rhos: Vec<i64> = Vec::new();
+            limit.for_each_qualifying_day(y_block, y_block + 399, &mut |day| {
+                rhos.push(limit.rho_for_day(day));
+                false
+            });
+            rhos.sort_unstable();
+            let class = if cycles > cycle_periods && d0 <= 86_400 {
+                Some(limit.class_hist(d0))
+            } else {
+                None
+            };
+            let mut i = 0usize;
+            while i < rhos.len() && total < cap + boundary_adjust {
+                let rho = rhos[i];
+                let mut mult: u128 = 0;
+                while i < rhos.len() && rhos[i] == rho {
+                    mult += 1;
+                    i += 1;
+                }
+                let mut sum_cycles: u128 = 0;
+                if cycles > cycle_periods {
+                    let class_count = match &class {
+                        Some(class) => u128::from(class[rho.rem_euclid(d0) as usize]),
+                        None => {
+                            // d0 > 86_400: at most the single
+                            // time of day `rho mod d0` qualifies.
+                            let s = rho.rem_euclid(d0);
+                            u128::from(s < 86_400 && limit.tod_member(s))
+                        }
+                    };
+                    sum_cycles += (cycles / cycle_periods) as u128 * class_count;
+                }
+                for c in 0..remainder {
+                    let shifted = (i128::from(rho) - i128::from(c) * i128::from(CYCLE_400Y_SECONDS))
+                        .rem_euclid(i128::from(step)) as i64;
+                    sum_cycles += limit.tod_count(shifted);
+                }
+                total += mult * sum_cycles;
+            }
+            total -= boundary_adjust;
+        }
+        if total < cap && tail_start <= i64::from(y2) {
+            limit.add_year_range(tail_start as i32, y2, cap, &mut total);
+        }
+        return Some(total);
+    }
+
+    // Interval strategy: the qualifying set within one 400-year
+    // block as merged intervals, repeated every cycle; count
+    // anchors `t0 + k*step` in the periodic union over the
+    // skipped span. Worth building only when the interval count
+    // is modest (a fragmented time-of-day set over many
+    // qualifying days is the residual case).
+    let runs = limit.tod_runs();
+    let intervals_upper = q_400 * runs.len() as i128;
+    let cost_intervals = 86_400 + 400 * per_year + intervals_upper * 64;
+    if cost_intervals > ANALYTIC_CREDIT_BUDGET {
+        return None;
+    }
+    let y_base = y1.div_euclid(400) * 400;
+    let block_start_day = Date {
+        year: y_base,
+        month: 1,
+        day: 1,
+    }
+    .to_days();
+    let mut intervals: Vec<(i128, i128)> = Vec::new();
+    limit.for_each_qualifying_day(y_base, y_base + 399, &mut |day| {
+        let day_offset = i128::from(day - block_start_day) * 86_400;
+        for &(a, b) in &runs {
+            let (a, b) = (day_offset + i128::from(a), day_offset + i128::from(b));
+            match intervals.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => intervals.push((a, b)),
+            }
+        }
+        false
+    });
+    let period = i128::from(CYCLE_400Y_SECONDS);
+    let step128 = i128::from(step);
+    let n_periods = i128::from(first_period);
+    let span = n_periods * step128;
+    let ceil_div = |a: i128, b: i128| -((-a).div_euclid(b));
+    let mut total: u128 = 0;
+    for (a, b) in intervals {
+        // Anchors in cycle `c`'s copy: `alpha + c*period <=
+        // k*step < beta + c*period` for `k` in `[0, n_periods)`.
+        let alpha = i128::from(block_start_day) * 86_400 + a - t0;
+        let beta = i128::from(block_start_day) * 86_400 + b - t0;
+        let c_lo = (-beta).div_euclid(period) + 1;
+        let c_hi = ceil_div(span - alpha, period) - 1;
+        if c_lo > c_hi {
+            continue;
+        }
+        // Interior cycles lie wholly inside the span; at most
+        // one cycle on each side is partial (an interval is at
+        // most one period long), counted directly.
+        let c_in_lo = c_lo.max(ceil_div(-alpha, period));
+        let c_in_hi = c_hi.min((span - beta).div_euclid(period));
+        let mut boundary: Vec<i128> = Vec::new();
+        for c in c_lo..c_in_lo {
+            boundary.push(c);
+        }
+        for c in (c_in_hi + 1)..=c_hi {
+            boundary.push(c);
+        }
+        if boundary.len() > 4 {
+            return None; // unreachable by the length argument
+        }
+        for c in boundary {
+            let k1 = ceil_div(alpha + c * period, step128).clamp(0, n_periods);
+            let k2 = ceil_div(beta + c * period, step128).clamp(0, n_periods);
+            if k2 > k1 {
+                total += (k2 - k1) as u128;
+            }
+        }
+        if c_in_lo <= c_in_hi {
+            let n = c_in_hi - c_in_lo + 1;
+            // Sum of ceil((x + (c_in_lo+i)*period) / step) over
+            // i in [0, n), as a floor sum; interior `x` terms are
+            // non-negative by construction.
+            let sum_ceil =
+                |x: i128| floor_sum_i128(n, step128, period, x + c_in_lo * period + step128 - 1);
+            total += (sum_ceil(beta) - sum_ceil(alpha)) as u128;
+        }
+        if total >= cap {
+            return Some(total);
+        }
+    }
+    Some(total)
 }
 
 /// RFC 5545 `BYSETPOS` selection over one period's sorted,
@@ -4879,6 +5678,361 @@ mod tests {
             vec!["2026-12-07 09:00", "2026-12-14 09:00", "2026-12-21 09:00"]
         );
         assert!(starts(&e, dt(2027, 1, 1, 0, 0), dt(2027, 2, 1, 0, 0)).is_empty());
+    }
+
+    #[test]
+    fn old_sub_daily_date_limiting_count_credit_is_exact() {
+        // HOURLY limited to June (BYMONTH limits sub-daily):
+        // 720 starts each June, and June 1880 from the 09:00
+        // DTSTART contributes 711, so 711 + 145 x 720 = 105,111
+        // starts precede June 2026 and COUNT ending three starts
+        // later leaves 2026-06-01 00:00/01:00/02:00. The skipped
+        // span is ~1.28M hourly periods, past the count walk's
+        // candidate budget plus the main loop's pre-floor cap,
+        // which previously truncated before the window.
+        let start = dt(1880, 6, 1, 9, 0);
+        let mut e = Event::new("1", "c", "June hourly", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_month = vec![6];
+        r.count = Some(105_114);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 6, 1, 0, 0), dt(2026, 6, 2, 0, 0)),
+            vec!["2026-06-01 00:00", "2026-06-01 01:00", "2026-06-01 02:00"]
+        );
+        assert!(starts(&e, dt(2026, 6, 2, 0, 0), dt(2026, 7, 1, 0, 0)).is_empty());
+
+        // MINUTELY limited to the 15th (BYMONTHDAY limits):
+        // 1,440 starts on each 15th. Jan 2000..Nov 2026 is 323
+        // such days, but the first contributes only 09:00..23:59
+        // (900 starts), so 323 x 1,440 - 540 = 464,580 starts
+        // precede 2026-12-15 and COUNT ending three later leaves
+        // that day's first three minutes.
+        let start = dt(2000, 1, 15, 9, 0);
+        let mut e = Event::new("2", "c", "Fifteenth", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Minutely);
+        r.by_month_day = vec![15];
+        r.count = Some(464_583);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 15, 0, 0), dt(2026, 12, 16, 0, 0)),
+            vec!["2026-12-15 00:00", "2026-12-15 00:01", "2026-12-15 00:02"]
+        );
+        assert!(starts(&e, dt(2026, 12, 16, 0, 0), dt(2027, 2, 1, 0, 0)).is_empty());
+
+        // SECONDLY limited to June 15 at 09:00 (BYMONTH +
+        // BYMONTHDAY + BYHOUR all limit): 3,600 starts a year
+        // from 2000, so 26 x 3,600 = 93,600 precede 2026-06-15
+        // and COUNT ending 60 later leaves its first minute.
+        let start = dt(2000, 6, 15, 9, 0);
+        let mut e = Event::new("3", "c", "June 15 9am", start, start.add_seconds(1));
+        let mut r = RecurrenceRule::new(Frequency::Secondly);
+        r.by_month = vec![6];
+        r.by_month_day = vec![15];
+        r.by_hour = vec![9];
+        r.count = Some(93_660);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 6, 15, 9, 0), dt(2026, 6, 15, 10, 0));
+        assert_eq!(occ.len(), 60);
+        assert_eq!(occ[0].start, dt(2026, 6, 15, 9, 0));
+        assert_eq!(occ[59].start.time.second, 59);
+
+        // HOURLY limited to the last day of February
+        // (BYMONTHDAY=-1, so Feb 29 in leap years, still one
+        // start a year at BYHOUR=9) from 1900-02-28: the 127th
+        // start is 2026-02-28 09:00.
+        let start = dt(1900, 2, 28, 9, 0);
+        let mut e = Event::new("4", "c", "Feb last", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_month = vec![2];
+        r.by_month_day = vec![-1];
+        r.by_hour = vec![9];
+        r.count = Some(127);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 2, 1, 0, 0), dt(2026, 3, 1, 0, 0)),
+            vec!["2026-02-28 09:00"]
+        );
+
+        // Off-pattern DTSTART (1900-01-01, outside February)
+        // still counts once toward COUNT on top of the same
+        // yearly February start, so reaching Feb 2026 needs
+        // COUNT one larger.
+        let start = dt(1900, 1, 1, 9, 0);
+        let mut e = Event::new("5", "c", "Feb last off", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_month = vec![2];
+        r.by_month_day = vec![-1];
+        r.by_hour = vec![9];
+        r.count = Some(128);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 2, 1, 0, 0), dt(2026, 3, 1, 0, 0)),
+            vec!["2026-02-28 09:00"]
+        );
+
+        // HOURLY limited to June with a dense BYMINUTE x
+        // BYSECOND grid expanding each passing period: June
+        // 1990 from the 09:00 DTSTART contributes 711 passing
+        // hours and each later June 720, so (711 + 35 x 720) x
+        // 3,600 = 93,279,600 starts precede June 2026 and COUNT
+        // ending three later leaves its first three seconds.
+        let start = dt(1990, 6, 1, 9, 0);
+        let mut e = Event::new("6", "c", "Dense June", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_month = vec![6];
+        r.by_minute = (0..60).collect();
+        r.by_second = (0..60).collect();
+        r.count = Some(93_279_603);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 6, 1, 0, 0), dt(2026, 6, 1, 1, 0));
+        assert_eq!(occ.len(), 3);
+        assert_eq!(occ[0].start, dt(2026, 6, 1, 0, 0));
+        assert_eq!(occ[2].start.time.second, 2);
+
+        // SECONDLY every 11 seconds limited to June: summing
+        // the anchors in each June interval [Jun 1, Jul 1) for
+        // 2000..2025 (endpoints rounded up to the 11-second grid
+        // from the 2000-06-01 00:00:00 DTSTART) gives 6,126,551
+        // starts before June 2026, whose first anchor lands at
+        // 00:00:04. COUNT ending three later leaves 00:00:04,
+        // 00:00:15 and 00:00:26.
+        let start = dt(2000, 6, 1, 0, 0);
+        let mut e = Event::new("7", "c", "June 11s", start, start.add_seconds(1));
+        let mut r = RecurrenceRule::every(Frequency::Secondly, 11);
+        r.by_month = vec![6];
+        r.count = Some(6_126_554);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 6, 1, 0, 0), dt(2026, 6, 1, 1, 0));
+        assert_eq!(occ.len(), 3);
+        assert_eq!(occ[0].start.time.second, 4);
+        assert_eq!(occ[1].start.time.second, 15);
+        assert_eq!(occ[2].start.time.second, 26);
+
+        // HOURLY limited to June from year -130000: the same
+        // 711 + 132,025 x 720 = 95,058,711 starts precede June
+        // 2026. The span is too long to iterate qualifying days
+        // within budget, so this exercises the 400-year cycle
+        // credit.
+        let start = dt(-130_000, 6, 1, 9, 0);
+        let mut e = Event::new("8", "c", "Ancient June", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_month = vec![6];
+        r.count = Some(95_058_714);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 6, 1, 0, 0), dt(2026, 6, 2, 0, 0)),
+            vec!["2026-06-01 00:00", "2026-06-01 01:00", "2026-06-01 02:00"]
+        );
+
+        // HOURLY every 65,521 hours limited to June at 09:00,
+        // from June of year -2,000,000. The interval is
+        // 1 mod 24, so 09:00 anchors recur every 65,521 days;
+        // of those before June 2026, 917 fall in June (the
+        // first is DTSTART), and the next June one is
+        // 3432-06-17. The step does not realign with the
+        // 400-year cycle within budget, so this exercises the
+        // periodic-interval credit.
+        let start = dt(-2_000_000, 6, 1, 9, 0);
+        let mut e = Event::new("9", "c", "Sparse June", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::every(Frequency::Hourly, 65_521);
+        r.by_month = vec![6];
+        r.by_hour = vec![9];
+        r.count = Some(918);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(3432, 6, 1, 0, 0), dt(3432, 7, 1, 0, 0)),
+            vec!["3432-06-17 09:00"]
+        );
+
+        // HOURLY limited to June 09:00 with BYMINUTE=0,30
+        // expanding the grid and BYSETPOS=-1 selecting only
+        // 09:30 of each passing period: one start per June day
+        // from 1990, so 36 x 30 = 1,080 starts precede June
+        // 2026 and COUNT=1,081 ends on 2026-06-01 09:30.
+        let start = dt(1990, 6, 1, 9, 30);
+        let mut e = Event::new("10", "c", "June setpos", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_month = vec![6];
+        r.by_hour = vec![9];
+        r.by_minute = vec![0, 30];
+        r.by_set_pos = vec![-1];
+        r.count = Some(1_081);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 6, 1, 0, 0), dt(2026, 6, 2, 0, 0)),
+            vec!["2026-06-01 09:30"]
+        );
+    }
+
+    #[test]
+    fn sub_daily_date_limited_passing_matches_brute_force() {
+        // Cross-check the analytic passing count against direct
+        // period-by-period evaluation of the limiting predicate
+        // (the `period_info` semantics) for odd intervals and
+        // combined BYMONTH/BYMONTHDAY/BYDAY/time-of-day limits,
+        // including steps longer than a day.
+        let mut cases: Vec<(RecurrenceRule, DateTime, i64, i64)> = Vec::new();
+        let mut r = RecurrenceRule::every(Frequency::Secondly, 7);
+        r.by_month = vec![2];
+        r.by_month_day = vec![-1, 15];
+        r.by_weekday = vec![
+            WeekdayRule::every(Weekday::Mon),
+            WeekdayRule::every(Weekday::Fri),
+        ];
+        r.by_hour = vec![9, 17];
+        r.by_minute = vec![0, 30];
+        r.by_second = vec![0, 15, 30, 45];
+        cases.push((r, dt(2023, 1, 31, 8, 59).add_seconds(58), 7, 2_000_000));
+        let mut r = RecurrenceRule::every(Frequency::Minutely, 11);
+        r.by_month_day = vec![1, -1];
+        r.by_hour = vec![0, 23];
+        r.by_minute = vec![59];
+        cases.push((r, dt(2024, 2, 28, 23, 50), 660, 200_000));
+        let mut r = RecurrenceRule::every(Frequency::Hourly, 5);
+        r.by_month = vec![6, 7];
+        r.by_month_day = vec![15, -15];
+        r.by_weekday = vec![WeekdayRule::every(Weekday::Sun)];
+        r.by_hour = vec![9];
+        r.by_minute = vec![0, 30]; // expands under HOURLY, never limits
+        cases.push((r, dt(2026, 5, 31, 9, 30), 18_000, 20_000));
+        let mut r = RecurrenceRule::every(Frequency::Secondly, 90_061);
+        r.by_month = vec![1];
+        r.by_second = vec![0];
+        cases.push((r, dt(2020, 12, 31, 23, 59).add_seconds(59), 90_061, 5_000));
+        let mut r = RecurrenceRule::every(Frequency::Minutely, 2_000);
+        r.by_month_day = vec![-1];
+        r.by_minute = vec![0];
+        cases.push((r, dt(2019, 6, 15, 12, 0), 120_000, 10_000));
+
+        for (rule, start, step, first_period) in cases {
+            let mut brute: u128 = 0;
+            for period in 0..first_period {
+                let anchor = start.add_seconds(period * step);
+                let dim = days_in_month(anchor.date.year, anchor.date.month) as i32;
+                let passes = (rule.by_month.is_empty()
+                    || rule.by_month.contains(&(anchor.date.month as u8)))
+                    && (rule.by_month_day.is_empty()
+                        || rule.by_month_day.iter().any(|&md| {
+                            let d = if md > 0 {
+                                i32::from(md)
+                            } else {
+                                dim + i32::from(md) + 1
+                            };
+                            d == anchor.date.day as i32
+                        }))
+                    && (rule.by_weekday.is_empty()
+                        || rule
+                            .by_weekday
+                            .iter()
+                            .any(|w| w.weekday == anchor.date.weekday()))
+                    && (rule.by_hour.is_empty()
+                        || rule.by_hour.contains(&(anchor.time.hour as u8)))
+                    && (rule.freq == Frequency::Hourly
+                        || rule.by_minute.is_empty()
+                        || rule.by_minute.contains(&(anchor.time.minute as u8)))
+                    && (rule.freq != Frequency::Secondly
+                        || rule.by_second.is_empty()
+                        || rule.by_second.contains(&(anchor.time.second as u8)));
+                if passes {
+                    brute += 1;
+                }
+            }
+            assert_eq!(
+                sub_daily_date_limited_passing(&rule, start, step, first_period, u128::MAX / 2),
+                Some(brute),
+                "rule {rule:?} start {} step {step}",
+                start.iso()
+            );
+        }
+    }
+
+    #[test]
+    fn old_variable_shape_date_count_credit_is_exact() {
+        // DAILY limited to June with every second of the day
+        // expanding: 30 x 86,400 starts each June from 1200, so
+        // 826 Junes (2,140,992,000 starts) precede June 2026 and
+        // COUNT ending three later leaves its first three
+        // seconds. The skipped span is ~302k daily periods,
+        // past the count walk plus the main loop's pre-floor
+        // period cap.
+        let start = dt(1200, 6, 1, 0, 0);
+        let mut e = Event::new("1", "c", "June daily", start, start.add_seconds(1));
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_month = vec![6];
+        r.by_hour = (0..24).collect();
+        r.by_minute = (0..60).collect();
+        r.by_second = (0..60).collect();
+        r.count = Some(2_140_992_003);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 6, 1, 0, 0), dt(2026, 6, 1, 1, 0));
+        assert_eq!(occ.len(), 3);
+        assert_eq!(occ[0].start, dt(2026, 6, 1, 0, 0));
+        assert_eq!(occ[2].start.time.second, 2);
+
+        // WEEKLY every weekday limited to June, every minute
+        // expanding: the same 30 x 1,440 starts each June, from
+        // June of year -2500, so 4,526 Junes (195,523,200
+        // starts) precede June 2026 and COUNT ending one day
+        // later leaves exactly 2026-06-01.
+        let start = dt(-2500, 6, 1, 0, 0);
+        let mut e = Event::new("2", "c", "June weekly", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = Weekday::ALL
+            .iter()
+            .map(|&w| WeekdayRule::every(w))
+            .collect();
+        r.by_month = vec![6];
+        r.by_hour = (0..24).collect();
+        r.by_minute = (0..60).collect();
+        r.count = Some(195_524_640);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 6, 1, 0, 0), dt(2026, 6, 2, 0, 0));
+        assert_eq!(occ.len(), 1_440);
+        assert_eq!(occ[0].start, dt(2026, 6, 1, 0, 0));
+        assert_eq!(occ[1_439].start.iso(), "2026-06-01 23:59");
+
+        // MONTHLY every weekday (every day of the month), every
+        // minute expanding, from Jan of year -3000: the days
+        // before Dec 2026 are 5,026 years (1,835,709 days with
+        // 1,219 leap years) plus Jan..Nov 2026 (334 days), so
+        // 1,836,043 x 1,440 = 2,643,901,920 starts precede
+        // December and COUNT ending one day later leaves exactly
+        // 2026-12-01.
+        let start = dt(-3000, 1, 1, 0, 0);
+        let mut e = Event::new("3", "c", "Daily monthly", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = Weekday::ALL
+            .iter()
+            .map(|&w| WeekdayRule::every(w))
+            .collect();
+        r.by_hour = (0..24).collect();
+        r.by_minute = (0..60).collect();
+        r.count = Some(2_643_903_360);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 1, 0, 0), dt(2026, 12, 2, 0, 0));
+        assert_eq!(occ.len(), 1_440);
+        assert_eq!(occ[0].start, dt(2026, 12, 1, 0, 0));
+        assert_eq!(occ[1_439].start.iso(), "2026-12-01 23:59");
+
+        // YEARLY every day of the year (BYYEARDAY=1..366),
+        // every minute expanding, from Jan of year -1000: the
+        // years -1000..2025 hold 3,026 x 365 + 734 leap days =
+        // 1,105,224 days, so 1,105,224 x 1,440 = 1,591,522,560
+        // starts precede 2026 and COUNT ending one day later
+        // leaves exactly 2026-01-01.
+        let start = dt(-1000, 1, 1, 0, 0);
+        let mut e = Event::new("4", "c", "Daily yearly", start, start.add_seconds(60));
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_year_day = (1..=366).collect();
+        r.by_hour = (0..24).collect();
+        r.by_minute = (0..60).collect();
+        r.count = Some(1_591_524_000);
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 1, 1, 0, 0), dt(2026, 1, 2, 0, 0));
+        assert_eq!(occ.len(), 1_440);
+        assert_eq!(occ[0].start, dt(2026, 1, 1, 0, 0));
+        assert_eq!(occ[1_439].start.iso(), "2026-01-01 23:59");
     }
 
     #[test]
