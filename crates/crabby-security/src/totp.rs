@@ -16,7 +16,10 @@
 //! has already been accepted is never accepted again. The
 //! in-memory guard alone does **not** survive a restart, so
 //! verifiers must use [`TotpAccount::verify_persistent`] with a
-//! replay-state file initialized at enrollment
+//! replay-state file initialized at enrollment, **plus persisted
+//! guessing throttling** (`crate::totp_verify` is the production
+//! verifier that adds it): replay persistence alone leaves a
+//! 6-digit code open to unlimited online guesses.
 //! ([`TotpAccount::initialize_replay_state`]): the accepted
 //! counter is persisted atomically (private temp file, fsync,
 //! rename, parent fsync) *before* acceptance is reported, the
@@ -179,6 +182,19 @@ pub const MAX_ENROLL_PERIOD_SECS: u64 = 120;
 /// enrollment.
 pub(crate) const MAX_STORED_PERIOD_SECS: u64 = 3600;
 
+/// Predictable-secret shape refused at enrollment: fewer
+/// than five distinct bytes, or a short-period repetition.
+pub(crate) fn degenerate_secret(secret: &[u8]) -> bool {
+    let mut distinct = [false; 256];
+    for b in secret {
+        distinct[*b as usize] = true;
+    }
+    let distinct_count = distinct.iter().filter(|d| **d).count();
+    let periodic = (1..=4usize)
+        .any(|p| secret.len() > p && secret.iter().enumerate().all(|(i, b)| *b == secret[i % p]));
+    distinct_count < 5 || periodic
+}
+
 fn validate_digits(digits: u32) -> TotpResult<()> {
     if !(6..=8).contains(&digits) {
         return Err(TotpError::Validation(format!(
@@ -197,9 +213,12 @@ pub fn hotp(
     algorithm: TotpAlgorithm,
 ) -> TotpResult<String> {
     validate_digits(digits)?;
-    if secret.is_empty() || secret.len() > MAX_SECRET_LEN {
+    // Same 80-bit floor as enrollment: a public primitive that
+    // happily codes from a 1-byte secret invites callers to
+    // build a verifier on a guessable key.
+    if !(10..=MAX_SECRET_LEN).contains(&secret.len()) {
         return Err(TotpError::InvalidSecret(
-            "secret length out of range".into(),
+            "secret must be 80..=2048 bits".into(),
         ));
     }
     let counter_bytes = counter.to_be_bytes();
@@ -656,15 +675,7 @@ impl TotpAccount {
                     "enrollment period must be at least 15 seconds".into(),
                 ));
             }
-            let mut distinct = [false; 256];
-            for b in &secret {
-                distinct[*b as usize] = true;
-            }
-            let distinct_count = distinct.iter().filter(|d| **d).count();
-            let periodic = (1..=4usize).any(|p| {
-                secret.len() > p && secret.iter().enumerate().all(|(i, b)| *b == secret[i % p])
-            });
-            if distinct_count < 5 || periodic {
+            if degenerate_secret(&secret) {
                 refuse!(TotpError::InvalidSecret(
                     "secret is degenerate (too few distinct bytes or a repeated pattern); refusing predictable enrollment".into(),
                 ));
@@ -679,6 +690,34 @@ impl TotpAccount {
             period_secs,
             last_accepted_counter: None,
         })
+    }
+
+    /// Enrollment gates for an account built through the
+    /// stored-entry constructor: production enrollment must
+    /// refuse a tiny period or degenerate secret exactly as
+    /// [`TotpAccount::new`] does, or a crafted/imported vault
+    /// entry enrolls a publicly computable code. Stored
+    /// legacy entries still verify; only *new* enrollment
+    /// calls this.
+    pub(crate) fn validate_enrollment(&self) -> TotpResult<()> {
+        validate_digits(self.digits)?;
+        if self.period_secs > MAX_ENROLL_PERIOD_SECS {
+            return Err(TotpError::Validation(format!(
+                "TOTP period {}s exceeds the {MAX_ENROLL_PERIOD_SECS}s enrollment cap; refusing to enroll",
+                self.period_secs
+            )));
+        }
+        if self.period_secs < 15 {
+            return Err(TotpError::Validation(
+                "enrollment period must be at least 15 seconds".into(),
+            ));
+        }
+        if !(10..=MAX_SECRET_LEN).contains(&self.secret.len()) || degenerate_secret(&self.secret) {
+            return Err(TotpError::InvalidSecret(
+                "secret is degenerate (too few distinct bytes or a repeated pattern); refusing predictable enrollment".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Parse an `otpauth://totp/...` URI (the QR-code payload
@@ -928,29 +967,36 @@ impl TotpAccount {
         let current = counter_at(unix_secs, self.period_secs);
         let start = current.saturating_sub(window);
         let end = current.saturating_add(window);
+        // Earliest match wins, and the earliest *unmatched*
+        // counter is what acceptance records: on a code
+        // collision across the window, recording the highest
+        // match would burn the next period's code and accept
+        // a replayed string as the future code.
         let mut matched: Option<u64> = None;
+        let mut matched_fresh: Option<u64> = None;
         for counter in start..=end {
             if let Ok(mut expected) = hotp(&self.secret, counter, self.digits, self.algorithm) {
                 if constant_time_eq(expected.as_bytes(), cleaned.as_bytes()) {
-                    matched = Some(counter);
+                    if matched.is_none() {
+                        matched = Some(counter);
+                    }
+                    if matched_fresh.is_none()
+                        && self.last_accepted_counter.is_none_or(|last| counter > last)
+                    {
+                        matched_fresh = Some(counter);
+                    }
                 }
                 wipe_string(&mut expected);
             }
         }
         wipe_string(&mut cleaned);
-        match matched {
-            None => VerifyOutcome::Rejected,
-            Some(counter) => {
-                if self
-                    .last_accepted_counter
-                    .map_or(false, |last| counter <= last)
-                {
-                    VerifyOutcome::Replay { counter }
-                } else {
-                    self.last_accepted_counter = Some(counter);
-                    VerifyOutcome::Accepted { counter }
-                }
+        match (matched, matched_fresh) {
+            (_, Some(counter)) => {
+                self.last_accepted_counter = Some(counter);
+                VerifyOutcome::Accepted { counter }
             }
+            (Some(counter), None) => VerifyOutcome::Replay { counter },
+            (None, None) => VerifyOutcome::Rejected,
         }
     }
 
@@ -1297,6 +1343,31 @@ pub(crate) fn claim_lock_dir(dir: &std::path::Path) -> Result<String, String> {
 /// operator is mid-cleanup, the token is unreadable) leaves
 /// the directory untouched.
 pub(crate) fn release_lock_dir(dir: &std::path::Path, token: &str) {
+    // Rename first, verify inside the renamed directory, then
+    // delete: check-then-delete on the live path can land on a
+    // successor's lock (operator cleared ours as stale, a new
+    // verifier re-acquired, our removes delete theirs). The
+    // trash name is unique per release; a token mismatch
+    // renames back when the live path is still free.
+    static RELEASE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = RELEASE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut trash_os = dir.as_os_str().to_os_string();
+    trash_os.push(format!(".release-{}-{n}", std::process::id()));
+    let trash = std::path::PathBuf::from(trash_os);
+    if std::fs::rename(dir, &trash).is_err() {
+        return;
+    }
+    if lock_owner_matches(&trash, token) {
+        let _ = std::fs::remove_file(trash.join(LOCK_OWNER_FILE));
+        let _ = std::fs::remove_dir(&trash);
+    } else if std::fs::rename(&trash, dir).is_err() {
+        // Live path was re-acquired meanwhile; leave the
+        // renamed directory for the operator rather than
+        // deleting a lock that is not ours.
+    }
+}
+
+fn lock_owner_matches(dir: &std::path::Path, token: &str) -> bool {
     use std::io::Read;
     let owner_path = dir.join(LOCK_OWNER_FILE);
     let mut buf = Vec::new();
@@ -1326,10 +1397,7 @@ pub(crate) fn release_lock_dir(dir: &std::path::Path, token: &str) {
         // already proves it is not ours.
         file.take(token.len() as u64 + 1).read_to_end(&mut buf)
     });
-    if read.is_ok() && buf == token.as_bytes() {
-        let _ = std::fs::remove_file(&owner_path);
-        let _ = std::fs::remove_dir(dir);
-    }
+    read.is_ok() && buf == token.as_bytes()
 }
 
 /// Cross-process verifier lock: an atomically created
@@ -2288,5 +2356,41 @@ mod security6_tests {
             1
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod security7_tests {
+    use super::*;
+    #[test]
+    fn hotp_weak_secret_and_enrollment_validation() {
+        assert!(hotp(b"a", 0, 6, TotpAlgorithm::Sha256).is_err());
+        assert!(hotp(b"123456789", 0, 6, TotpAlgorithm::Sha256).is_err());
+        assert!(hotp(b"1234567890", 0, 6, TotpAlgorithm::Sha256).is_ok());
+        for (secret, period) in [
+            (vec![0u8; 20], 30),
+            (b"kX9$mQ2!vR7#zL4&pW8@".to_vec(), 1),
+            (b"kX9$mQ2!vR7#zL4&pW8@".to_vec(), 3600),
+        ] {
+            let account =
+                TotpAccount::from_stored("Bank", "alice", secret, TotpAlgorithm::Sha256, 6, period)
+                    .unwrap();
+            assert!(account.validate_enrollment().is_err(), "period {period}");
+        }
+    }
+    #[test]
+    fn lock_release_leaves_successor_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security-s7-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LOCK_OWNER_FILE), "successor-token").unwrap();
+        release_lock_dir(&dir, "our-token");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LOCK_OWNER_FILE)).unwrap(),
+            "successor-token"
+        );
+        release_lock_dir(&dir, "successor-token");
+        assert!(!dir.exists());
     }
 }

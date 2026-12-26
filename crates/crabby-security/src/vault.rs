@@ -923,6 +923,27 @@ impl Drop for VaultEntry {
     }
 }
 
+/// Scheme+host projection of a URL for Debug output: path,
+/// query, fragment, and userinfo are dropped (reset links
+/// carry tokens there). A non-URL value is fully redacted.
+fn debug_url(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if scheme.is_empty() || host.is_empty() {
+        return "<redacted>".to_string();
+    }
+    format!("{scheme}://{host}/<redacted>")
+}
+
 // Never print secrets in debug output.
 impl std::fmt::Debug for VaultEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -932,7 +953,9 @@ impl std::fmt::Debug for VaultEntry {
             .field("title", &self.title)
             .field("username", &self.username)
             .field("secret", &"<redacted>")
-            .field("url", &self.url)
+            // URL path/query/fragment can carry reset tokens;
+            // Debug shows scheme+host only.
+            .field("url", &debug_url(&self.url))
             .field(
                 "totp_secret_base32",
                 &self.totp_secret_base32.as_ref().map(|_| "<redacted>"),
@@ -3290,7 +3313,9 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     wipe_string(&mut lower);
     wipe_string(&mut leet);
     let repeated = chars.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]);
-    let sequential = chars.windows(4).any(|w| {
+    // Case-folded: Abcd is a sequence however it is cased.
+    let seq_chars: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let sequential = seq_chars.windows(4).any(|w| {
         let v = [w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32];
         (v[1] == v[0] + 1 && v[2] == v[1] + 1 && v[3] == v[2] + 1)
             || (v[1] == v[0] - 1 && v[2] == v[1] - 1 && v[3] == v[2] - 1)
@@ -3340,6 +3365,40 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
         points -= 1;
         suggestions.push("Avoid repeated or sequential characters (aaa, abcd).");
     }
+    // Mostly-sequential passwords (Abcd1234!@#$) are
+    // rule-based cracking staples: when sequential runs cover
+    // at least half the password, cap at Weak however many
+    // classes/length points it collected.
+    let sequential_coverage = {
+        let mut covered = vec![false; seq_chars.len()];
+        let mut run_start = 0usize;
+        let mut run_dir: i32 = 0;
+        for i in 1..=seq_chars.len() {
+            let step = if i < seq_chars.len() {
+                seq_chars[i] as i32 - seq_chars[i - 1] as i32
+            } else {
+                0
+            };
+            if (step == 1 || step == -1) && (run_dir == 0 || step == run_dir) {
+                run_dir = step;
+                continue;
+            }
+            if i - run_start >= 4 {
+                for slot in &mut covered[run_start..i] {
+                    *slot = true;
+                }
+            }
+            run_start = i.saturating_sub(1);
+            run_dir = if step == 1 || step == -1 { step } else { 0 };
+            if step != 1 && step != -1 {
+                run_start = i;
+            }
+        }
+        covered.iter().filter(|c| **c).count()
+    };
+    if len >= 8 && sequential_coverage * 2 >= len {
+        points = points.min(1);
+    }
     if keyboard_walk {
         points = points.min(1);
         suggestions.push("Avoid keyboard walks (qwerty, 1qaz2wsx); they are guessed early.");
@@ -3351,6 +3410,8 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
         suggestions.push("Mix cases, digits and symbols, or use a longer passphrase.");
     }
     wipe_char_vec(&mut chars);
+    let mut seq_chars = seq_chars;
+    wipe_char_vec(&mut seq_chars);
     let score = points.clamp(0, 4) as u8;
     let label = match score {
         0 => "Very weak",
@@ -5498,5 +5559,24 @@ mod security6_tests {
         )
         .unwrap();
         assert_eq!(report.entries[0].notes, "  recovery code  ");
+    }
+}
+
+#[cfg(test)]
+mod security7_tests {
+    use super::*;
+    #[test]
+    fn debug_url_and_sequential_strength() {
+        let mut e = VaultEntry::new_login("Bank", "alice", "hunter2", 1);
+        e.url = "https://bank.example/reset?token=supersecretvalue".into();
+        let dbg = format!("{e:?}");
+        assert!(!dbg.contains("supersecretvalue"), "{dbg}");
+        assert!(dbg.contains("bank.example"), "{dbg}");
+        assert!(
+            estimate_strength("Abcd1234!@#$").score <= 1,
+            "{:?}",
+            estimate_strength("Abcd1234!@#$")
+        );
+        assert!(estimate_strength("correct horse battery staple 9!").score >= 2);
     }
 }

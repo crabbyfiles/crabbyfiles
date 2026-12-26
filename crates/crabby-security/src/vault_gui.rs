@@ -1199,12 +1199,9 @@ impl VaultForm {
     ) -> VaultFormMessage {
         // A submit arriving after the locked-secret idle
         // window (no tick fired) must not use the stale typed
-        // password. Only a stamp at/before `now_unix` can be
-        // judged idle here; a future stamp is left for the
-        // tick's fail-closed expiry.
-        if matches!(self.locked_secret_typed_unix, Some(last) if last <= now_unix) {
-            self.expire_locked_secrets(now_unix);
-        }
+        // password; a future stamp (clock rollback) fails
+        // closed here too, exactly as the tick does.
+        self.expire_locked_secrets(now_unix);
         let message = self.submit_inner(state_dir, now_unix, lock_timeout);
         if self.unlocked.is_some() {
             self.last_activity_unix = Some(now_unix);
@@ -1870,9 +1867,16 @@ mod tests {
     }
 
     fn type_into(form: &mut VaultForm, field: VaultFormField, text: &str) {
-        assert!(form.focus_field(field), "field {field:?} not focusable");
+        type_into_at(form, field, text, NOW)
+    }
+
+    fn type_into_at(form: &mut VaultForm, field: VaultFormField, text: &str, at: u64) {
+        assert!(
+            form.focus_field_at(field, at),
+            "field {field:?} not focusable"
+        );
         for c in text.chars() {
-            assert!(form.type_char(c), "refused {c:?}");
+            assert!(form.type_char_at(c, at), "refused {c:?}");
         }
     }
 
@@ -2247,12 +2251,12 @@ mod tests {
         assert!(!form.type_char('\0'));
         type_into(&mut form, VaultFormField::Password, "p@ss word");
         assert_eq!(form.masked_password(), "*********");
-        form.focus_next();
+        form.focus_next_at(NOW);
         assert_eq!(form.focus(), VaultFormField::Confirm);
-        form.focus_next();
+        form.focus_next_at(NOW);
         assert_eq!(form.focus(), VaultFormField::Password);
         // Backspace edits the focused field.
-        form.backspace();
+        form.backspace_at(NOW);
         assert_eq!(form.masked_password(), "********");
         // Debug never echoes the password.
         let debug = format!("{form:?}");
@@ -2354,7 +2358,7 @@ mod tests {
             VaultFormMessage::Revealed(id)
         );
         assert_eq!(form.revealed_secret(deadline - 1), Some(ENTRY_SECRET));
-        type_into(&mut form, VaultFormField::Title, "Leftover");
+        type_into_at(&mut form, VaultFormField::Title, "Leftover", deadline - 1);
         // Typing re-masked the reveal; reveal again so the
         // auto-lock itself is what wipes it. (Reveal is
         // activity, so the deadline moves to this stamp.)
@@ -2384,7 +2388,7 @@ mod tests {
             None,
             "locked tick is inert"
         );
-        type_into(&mut form, VaultFormField::Password, MASTER);
+        type_into_at(&mut form, VaultFormField::Password, MASTER, lock_at);
         assert_eq!(
             form.submit(Some(&dir), lock_at),
             VaultFormMessage::Unlocked(1)
@@ -2423,7 +2427,7 @@ mod tests {
         assert_eq!(form.message(), Some(&VaultFormMessage::AutoLocked));
         // The entry is still on disk; unlocking again works
         // and the same reveal inside the deadline succeeds.
-        type_into(&mut form, VaultFormField::Password, MASTER);
+        type_into_at(&mut form, VaultFormField::Password, MASTER, NOW + 3600);
         assert_eq!(
             form.submit(Some(&dir), NOW + 3600),
             VaultFormMessage::Unlocked(1)
@@ -2438,7 +2442,12 @@ mod tests {
         // after the deadline lock and report failure.
         assert!(!form.select_entry(id, NOW + 3600 + AUTO_LOCK_SECS));
         assert!(!form.is_unlocked());
-        type_into(&mut form, VaultFormField::Password, MASTER);
+        type_into_at(
+            &mut form,
+            VaultFormField::Password,
+            MASTER,
+            NOW + 3600 + AUTO_LOCK_SECS,
+        );
         assert_eq!(
             form.submit(Some(&dir), NOW + 3600 + AUTO_LOCK_SECS),
             VaultFormMessage::Unlocked(1)
@@ -2757,7 +2766,12 @@ mod tests {
         );
         assert!(other.vault_lock.is_none());
         let mut third = VaultForm::new(VaultFormMode::Unlock);
-        type_into(&mut third, VaultFormField::Password, MASTER);
+        type_into_at(
+            &mut third,
+            VaultFormField::Password,
+            MASTER,
+            NOW + AUTO_LOCK_SECS,
+        );
         assert_eq!(
             third.submit_with_lock_timeout(
                 Some(&dir),
@@ -2769,7 +2783,12 @@ mod tests {
         // Dropping the form releases the lock as well.
         drop(third);
         let mut fourth = VaultForm::new(VaultFormMode::Unlock);
-        type_into(&mut fourth, VaultFormField::Password, MASTER);
+        type_into_at(
+            &mut fourth,
+            VaultFormField::Password,
+            MASTER,
+            NOW + AUTO_LOCK_SECS,
+        );
         assert_eq!(
             fourth.submit_with_lock_timeout(
                 Some(&dir),
@@ -2882,9 +2901,9 @@ mod security3_tests {
     }
 
     fn type_into(form: &mut VaultForm, field: VaultFormField, text: &str) {
-        assert!(form.focus_field(field));
+        assert!(form.focus_field_at(field, NOW));
         for c in text.chars() {
-            assert!(form.type_char(c));
+            assert!(form.type_char_at(c, NOW));
         }
     }
 
