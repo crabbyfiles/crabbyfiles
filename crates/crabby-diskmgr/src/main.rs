@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
-    stroke, wash_alpha, HoverFades,
+    content, elevation, hover_fill, icon_token, panel_size, radius_token, scrim_alpha,
+    shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -872,7 +872,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         pill_h,
     );
     let card_y = 76.0;
-    let card_h = 96.0;
+    let card_h = panel_size::STAT_H_LG;
     let card_w = (content_w - pad * 2.0 - gap * 3.0) / 4.0;
     let cards = [
         Rect::new(ox + pad, card_y, card_w, card_h),
@@ -895,9 +895,9 @@ fn layout_content(w: f32, h: f32) -> Layout {
         detail.x() + 20.0,
         detail.y() + 104.0,
         detail.width() - 40.0,
-        48.0,
+        panel_size::MAP_BAR_H,
     );
-    let volumes_h = (main_h * 0.30).clamp(104.0, 380.0);
+    let volumes_h = (main_h * 0.30).clamp(panel_size::VOLUMES_H_MIN, panel_size::VOLUMES_H_MAX);
     let volumes = Rect::new(
         detail.x() + 20.0,
         detail.bottom() - volumes_h - 16.0,
@@ -968,7 +968,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
 }
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    let (dw, dh) = (dialog::DESTRUCTIVE.width, dialog::DESTRUCTIVE.height);
+    let (dw, dh) = (540.0, 360.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -3696,15 +3696,17 @@ mod breakpoint_token_tests {
 }
 
 #[cfg(test)]
-mod dialog_token_tests {
-    use super::dialog;
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
 
     #[test]
-    fn dialog_size_levels_pinned() {
-        // Shared layout.dialog.size.* levels pin the exact
-        // nominal card sizes this app drew before adoption;
-        // density does not scale dialog sizes.
-        assert_eq!(dialog::DESTRUCTIVE.width, 540.0);
-        assert_eq!(dialog::DESTRUCTIVE.height, 360.0);
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::STAT_H_LG, 96.0);
+        assert_eq!(panel_size::MAP_BAR_H, 48.0);
+        assert_eq!(panel_size::VOLUMES_H_MIN, 104.0);
+        assert_eq!(panel_size::VOLUMES_H_MAX, 380.0);
     }
 }
