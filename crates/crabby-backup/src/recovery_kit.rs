@@ -36,8 +36,9 @@ pub enum EscrowChoice {
     TrustedPerson,
     /// Bank safe-deposit / lawyer.
     Institution,
-    /// Split shares among several holders (plan only;
-    /// share generation is not implemented and says so).
+    /// Split shares among several holders (real threshold
+    /// shares via `--recovery-shares-split`; the kit itself
+    /// still records only the choice + fingerprint).
     SplitShares,
 }
 
@@ -67,14 +68,15 @@ impl EscrowChoice {
             EscrowChoice::TrustedPerson => "sealed copy with a trusted person",
             EscrowChoice::Institution => "bank safe-deposit or lawyer",
             EscrowChoice::SplitShares => {
-                "split shares among holders (plan only; share generation not implemented)"
+                "split shares among holders (threshold shares; any t of n reconstruct)"
             }
         }
     }
 }
 
 /// Validate a key fingerprint: hex, optionally grouped by
-/// spaces/colons/dashes, 16..=64 hex digits. Anything with
+/// spaces/colons/dashes, 16..=32 hex digits (64 would be a
+/// raw 32-byte seed in hex). Anything with
 /// non-hex words (a passphrase) or over-length material (a
 /// raw key dump) refuses — secrets never enter this path.
 pub fn validate_fingerprint(text: &str) -> Result<String, String> {
@@ -92,9 +94,9 @@ pub fn validate_fingerprint(text: &str) -> Result<String, String> {
                 .into(),
         );
     }
-    if !(16..=64).contains(&hex.len()) || hex.len() % 2 != 0 {
+    if !(16..=32).contains(&hex.len()) || hex.len() % 2 != 0 {
         return Err(format!(
-            "key fingerprint has {} hex digits; 16..=64 (even) required, refusing",
+            "key fingerprint has {} hex digits; 16..=32 (even) required, refusing",
             hex.len()
         ));
     }
@@ -117,8 +119,13 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "recovery kit {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("recovery kit {what} holds control characters"));
+    }
+    if crate::looks_like_secret_material(text) {
+        return Err(format!(
+            "recovery kit {what} looks like secret material; refusing to store/print it"
+        ));
     }
     Ok(())
 }
@@ -158,6 +165,18 @@ impl RecoveryKitPlan {
             snapshot_count,
             created_unix,
         })
+    }
+
+    /// Re-validate a directly constructed plan (public
+    /// fields bypass `new`); save/encode paths call this.
+    pub fn validate(&self) -> Result<(), String> {
+        valid_label(&self.job_id, "job id")?;
+        valid_label(&self.job_label, "job label")?;
+        valid_label(&self.target_label, "target label")?;
+        if validate_fingerprint(&self.fingerprint)? != self.fingerprint {
+            return Err("recovery kit fingerprint is not in canonical grouped form".into());
+        }
+        Ok(())
     }
 
     pub fn summary(&self) -> String {
@@ -224,12 +243,10 @@ impl RecoveryKitPlan {
             &unesc(parts[2])?,
             &unesc(parts[3])?,
             EscrowChoice::parse(parts[4])?,
-            parts[5]
-                .parse()
-                .map_err(|_| format!("recovery-kit record {line:?} has a bad count"))?,
-            parts[6]
-                .parse()
-                .map_err(|_| format!("recovery-kit record {line:?} has a bad time"))?,
+            crate::parse_canonical(parts[5])
+                .ok_or_else(|| format!("recovery-kit record {line:?} has a bad count"))?,
+            crate::parse_canonical(parts[6])
+                .ok_or_else(|| format!("recovery-kit record {line:?} has a bad time"))?,
         )
     }
 }
@@ -242,18 +259,32 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| format!("bad escape %{hex} in recovery-kit file"))?;
-            out.push(byte as char);
-        } else {
-            out.push(c);
-        }
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of recovery_kit file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in recovery_kit file"
+                ))
+            }
+        });
+        rest = &rest[idx + 3..];
     }
+    out.push_str(rest);
     Ok(out)
 }
 
@@ -274,7 +305,8 @@ pub fn load_kit(job_dir: &Path) -> Result<Option<RecoveryKitPlan>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_KIT_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -288,6 +320,15 @@ pub fn load_kit(job_dir: &Path) -> Result<Option<RecoveryKitPlan>, String> {
 }
 
 pub fn save_kit(job_dir: &Path, plan: &RecoveryKitPlan) -> Result<PathBuf, String> {
+    plan.validate()?;
+    if let Ok(meta) = fs::symlink_metadata(job_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "recovery kit directory {} is not a real directory; refusing",
+                job_dir.display()
+            ));
+        }
+    }
     fs::create_dir_all(job_dir).map_err(|e| e.to_string())?;
     let path = kit_path(job_dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {

@@ -33,15 +33,93 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("readability {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("readability {what} holds control characters"));
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded identity must not visually impersonate
+    // another or hide credential material from review.
+    let format = |c: char| {
+        (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    if text
+        .chars()
+        .any(|c| c.is_control() || format(c) || (c.is_whitespace() && c != ' '))
+    {
+        return Err(format!(
+            "readability {what} holds control or format characters"
+        ));
     }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so
+    // "password = x" and fullwidth spellings cannot slip a
+    // secret into a recorded model past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+        "bearer",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
-                "readability {what} carries {marker} material; refusing to store secrets"
+                "readability {what} carries credential-shaped material; refusing to store secrets"
             ));
+        }
+    }
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(pos) = lower.find(marker) {
+            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "readability {what} carries URL credentials; refusing to store secrets"
+                ));
+            }
         }
     }
     Ok(())
@@ -308,13 +386,24 @@ impl ReadabilityBook {
             snapshots: Vec::new(),
         };
         for part in snapshots.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(Snapshot::parse_spec(part.trim())?)?;
+            book.record_candidate(Snapshot::parse_spec(part.trim())?)?;
         }
         book.validate()?;
         Ok(book)
     }
 
     pub fn record(&mut self, snap: Snapshot) -> Result<String, String> {
+        // Clone-and-commit: a directly-constructed
+        // invalid/credential-bearing book refuses
+        // whole-book validation and stays unchanged.
+        let mut candidate = self.clone();
+        let out = candidate.record_candidate(snap)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(out)
+    }
+
+    fn record_candidate(&mut self, snap: Snapshot) -> Result<String, String> {
         snap.validate()?;
         if self
             .snapshots
@@ -337,6 +426,18 @@ impl ReadabilityBook {
     /// Record one snapshot measured from supplied text under
     /// an exact label. Counts only; text is not stored.
     pub fn apply_record_text(&mut self, label: &str, text: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_text_candidate(label, text)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_text_candidate(
+        &mut self,
+        label: &str,
+        text: &str,
+    ) -> Result<Vec<String>, String> {
         let analysis = analyse(text)?;
         let snap = Snapshot {
             label: label.trim().to_string(),
@@ -344,7 +445,8 @@ impl ReadabilityBook {
             sentences: analysis.sentences,
             grade_x10: (analysis.grade * 10.0).round() as i64,
         };
-        let line = self.record(snap)?;
+        let line = self.record_candidate(snap)?;
+        self.validate()?;
         Ok(vec![
             format!("Recorded snapshot {line} for {:?}.", self.document),
             "Counts only: the analysed text was not stored and no document was edited.".into(),
@@ -495,7 +597,7 @@ impl ReadabilityBook {
                 if parts.len() != 4 {
                     return Err(format!("readability record {line:?} is malformed"));
                 }
-                book.record(Snapshot {
+                book.record_candidate(Snapshot {
                     label: unesc(parts[0])?,
                     words: parse_u64(parts[1], "snapshot words", MAX_GOAL_WORDS)?,
                     sentences: parse_u64(parts[2], "snapshot sentences", MAX_GOAL_WORDS)?,
@@ -689,5 +791,54 @@ mod tests {
             assert!(save_readability(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_apply_record_text_leaves_book_unchanged() {
+        let mut book = ReadabilityBook::demo();
+        book.document = " field-report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .apply_record_text("draft-3", "Short clear text. It reads well.")
+            .is_err());
+        assert_eq!(book, snapshot);
+    }
+    #[test]
+    fn seed_invalid_book_refuses_direct_record_and_save() {
+        // Directly-constructed invalid book (padded header):
+        // a fresh valid record must refuse whole-book and
+        // leave the book byte-identical, and save must refuse.
+        let mut book = ReadabilityBook::demo();
+        book.document = " field-report ".into();
+        let snapshot = book.clone();
+        assert!(book
+            .record(Snapshot::parse_spec("draft-3:900:50:88").unwrap())
+            .is_err());
+        assert_eq!(book, snapshot);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-readability-seed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(save_readability(&dir, &book).is_err());
+        assert!(!readability_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn seed_spaced_fullwidth_credential_and_format_chars_refuse() {
+        // Spaced/fullwidth credential spellings and invisible
+        // format chars must refuse whole-book validation, not
+        // slip past the plain "password=" pattern into a
+        // recorded/saved book.
+        for bad in [
+            "password = hunter2",
+            "pass\u{200b}word=hunter2",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2",
+            "Report\u{202e}2026",
+            "https://user:pass@example.invalid/x",
+        ] {
+            let mut book = ReadabilityBook::demo();
+            book.document = bad.into();
+            assert!(book.validate().is_err(), "{bad:?} must refuse");
+        }
     }
 }

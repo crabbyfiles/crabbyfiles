@@ -87,7 +87,9 @@ pub fn month_view(
     today: Date,
     selected: Date,
 ) -> MonthView {
-    let first = Date::new(year, month, 1).expect("valid month");
+    let month = month.clamp(1, 12);
+    let year = year.clamp(1, 9999);
+    let first = Date::new(year, month, 1).expect("clamped month");
     let grid_start = first.start_of_week(week_start);
     let occs = store.occurrences_between(
         DateTime::midnight(grid_start),
@@ -337,6 +339,9 @@ pub fn year_view(
     // One expansion for the whole year (plus grid spill), then
     // count per day. Recurrence expansion is window-bounded, so
     // this stays proportional to occurrences in the year.
+    // Clamp like month_view: an extreme --date year must
+    // not overflow `year + 1` or panic on Date::new.
+    let year = year.clamp(1, 9999);
     let jan1 = Date::new(year, 1, 1).expect("valid year");
     let start = jan1.start_of_week(week_start).add_days(-7);
     let occs = store.occurrences_between(
@@ -422,8 +427,13 @@ pub fn plan_drag(
         }
         DragMode::ResizeEnd => {
             let start_minute = orig_start.time.minutes_since_midnight();
-            let minute = snap_drag_minutes(target_minute)
-                .clamp(start_minute + DRAG_SNAP_MINUTES, window_end);
+            // An event starting inside the last snap step of
+            // the window has start+15 > window_end: clamp
+            // bounds must stay ordered or clamp panics.
+            let minute = snap_drag_minutes(target_minute).clamp(
+                (start_minute + DRAG_SNAP_MINUTES).min(window_end),
+                window_end,
+            );
             DragPlan {
                 start: orig_start,
                 end: DateTime::at(

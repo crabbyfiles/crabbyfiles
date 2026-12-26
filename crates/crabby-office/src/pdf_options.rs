@@ -10,8 +10,8 @@
 //! options and produces an approver plan naming the output;
 //! the shipped model exporter writes core-Helvetica PDFs, so
 //! tagged structure and embedded fonts are labelled plans,
-//! never claimed as written. Password protection is refused
-//! outright (no secret is ever accepted or stored), metadata
+//! never claimed as written. There is no password-protection
+//! option (no secret is ever accepted or stored), metadata
 //! carrying credential material refuses, and recording
 //! options exports nothing. Persistence is strict atomic
 //! owner-only (0600); symlink / corrupt / oversized files
@@ -28,6 +28,118 @@ pub const MAX_PAGES: u64 = 100_000;
 pub const MIN_DPI: u64 = 36;
 pub const MAX_DPI: u64 = 1200;
 
+fn is_format_char(c: char) -> bool {
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded label must not visually impersonate another
+    // or hide credential material from review.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}'
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+// Credential scan on a normalized copy: fullwidth ASCII
+// folded, percent-escapes decoded once, lowercased,
+// whitespace/control removed, backslashes folded to
+// slashes, so spaced, fullwidth, encoded, or
+// backslash-spelled secrets cannot slip into a recorded
+// label past the plain patterns. Bare "bearer" is not a
+// marker: it is ordinary finance/policy wording in a
+// title or subject; header-shaped "authorization:" is.
+fn credential_scan(text: &str) -> bool {
+    let folded: Vec<char> = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut lower = String::new();
+    let mut i = 0;
+    while i < folded.len() {
+        let decoded = if folded[i] == '%' && i + 2 < folded.len() {
+            let hex: String = folded[i + 1..i + 3].iter().collect();
+            u8::from_str_radix(&hex, 16)
+                .ok()
+                .filter(|b| *b < 0x80)
+                .map(|b| b as char)
+        } else {
+            None
+        };
+        match decoded {
+            Some(c) => {
+                lower.push(c);
+                i += 3;
+            }
+            None => {
+                lower.push(folded[i]);
+                i += 1;
+            }
+        }
+    }
+    let lower: String = lower
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_key=",
+        "access_key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    // URL credentials in any authority, with or without a
+    // scheme (protocol-relative and nested redirect targets
+    // included): an authority carrying '@' before the path,
+    // query, or fragment. '@' in a path stays legitimate.
+    for (pos, _) in lower.match_indices("//") {
+        let authority = lower[pos + 2..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
+}
+
 fn valid_label(text: &str, what: &str, allow_empty: bool) -> Result<(), String> {
     if text.is_empty() && allow_empty {
         return Ok(());
@@ -40,16 +152,18 @@ fn valid_label(text: &str, what: &str, allow_empty: bool) -> Result<(), String> 
             "pdf options {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("pdf options {what} holds control characters"));
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
+        return Err(format!(
+            "pdf options {what} holds control or format characters"
+        ));
     }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "pdf options {what} carries {marker} material; refusing to store secrets"
-            ));
-        }
+    if credential_scan(text) {
+        return Err(format!(
+            "pdf options {what} carries credential-shaped material; refusing to store secrets"
+        ));
     }
     Ok(())
 }
@@ -176,14 +290,11 @@ impl PdfOptions {
     /// Spec: `pages|range|title|author|subject|keywords|tagged|fonts|dpi|grayscale|bookmarks|annotations`
     /// where range is `all` or `first-last`, booleans are
     /// `yes`/`no`, and empty metadata fields stay empty.
-    /// A `password` field anywhere refuses: no secret is
-    /// accepted by this surface.
+    /// There is no password field: a credential-shaped
+    /// value in any field refuses via validation, while
+    /// honest metadata merely mentioning passwords (a
+    /// "password policy" subject) round-trips.
     pub fn parse_spec(document: &str, spec: &str) -> Result<PdfOptions, String> {
-        if spec.to_ascii_lowercase().contains("password") {
-            return Err(
-                "pdf options refuse password protection: no secret is accepted or stored".into(),
-            );
-        }
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 12 {
             return Err(format!(
@@ -581,5 +692,62 @@ mod tests {
             assert!(save_pdf_options(&dir, &options).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_credential_and_format_spellings_refuse_validate_decode_and_save() {
+        // Spaced / fullwidth / percent-encoded credential
+        // spellings, protocol-relative URL credentials, and
+        // invisible format chars must refuse whole-book
+        // validation, not slip past the plain "token=" list
+        // into recorded/saved metadata (the hardening the
+        // other manager books already carry).
+        let bad = [
+            "token = abc",
+            "api-key=abc",
+            "token%3Dabc",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff1d}abc",
+            "//user:pass@example.invalid/x",
+            "authorization: Bearer abc",
+            "-----BEGIN PRIVATE KEY-----",
+            "Report\u{202e}2026",
+            "Budget\u{200b} workbook",
+            "Quarterly\u{00a0}report",
+        ];
+        for bad in bad {
+            for field in 0..5 {
+                let mut options = PdfOptions::demo();
+                match field {
+                    0 => options.document = bad.into(),
+                    1 => options.title = bad.into(),
+                    2 => options.author = bad.into(),
+                    3 => options.subject = bad.into(),
+                    _ => options.keywords = bad.into(),
+                }
+                assert!(
+                    options.validate().is_err(),
+                    "field {field} {bad:?} must refuse validate"
+                );
+                assert!(
+                    PdfOptions::decode(&options.encode()).is_err(),
+                    "field {field} {bad:?} must refuse decode"
+                );
+                let dir = std::env::temp_dir()
+                    .join(format!("crabby-office-pdf-cred-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                assert!(save_pdf_options(&dir, &options).is_err());
+                assert!(!pdf_options_path(&dir).exists());
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        // Credential-shaped output name refuses the plan too.
+        assert!(PdfOptions::demo().export_plan("token = abc.pdf").is_err());
+        // Legitimate metadata stays recordable: '@' in a
+        // path, finance/policy wording without a secret.
+        let mut options = PdfOptions::demo();
+        options.subject = "Bearer bonds and password policy".into();
+        options.keywords = "https://example.invalid/@team/policy?version=2".into();
+        options.validate().unwrap();
+        assert_eq!(PdfOptions::decode(&options.encode()).unwrap(), options);
     }
 }

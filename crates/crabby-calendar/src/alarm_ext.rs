@@ -272,7 +272,12 @@ pub fn parse_extended_alarms(raw: &str) -> AlarmExtResult<Vec<ExtendedAlarm>> {
             }
             "REPEAT" => alarm.repeat = Some(value.trim().to_string()),
             "DURATION" => alarm.duration = Some(value.trim().to_string()),
-            _ => alarm.unknown_properties.push(line.trim().to_string()),
+            _ => {
+                let upper = line.trim().to_ascii_uppercase();
+                if !upper.starts_with("BEGIN:") && !upper.starts_with("END:") {
+                    alarm.unknown_properties.push(line.trim().to_string());
+                }
+            }
         }
     }
     if current.is_some() {
@@ -299,6 +304,26 @@ fn fold_line(line: &str, out: &mut String) {
 /// Serialize one alarm back to a `VALARM` component, preserving
 /// unknown properties verbatim. Field values are escaped so a
 /// stored description cannot inject ICS lines.
+/// Token fields (ACTION, RELTYPE): alphanumerics and `-`
+/// only, so stored data cannot inject parameters/lines.
+fn safe_token(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+/// Raw value fields (TRIGGER, REPEAT, ...): strip controls
+/// and structural separators that could break the line.
+fn safe_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | ',' | ':'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn write_extended_alarm(alarm: &ExtendedAlarm) -> String {
     let mut out = String::new();
     fold_line("BEGIN:VALARM", &mut out);
@@ -306,10 +331,10 @@ pub fn write_extended_alarm(alarm: &ExtendedAlarm) -> String {
         fold_line(&format!("UID:{}", escape_text(uid)), &mut out);
     }
     if !alarm.action.is_empty() {
-        fold_line(&format!("ACTION:{}", alarm.action), &mut out);
+        fold_line(&format!("ACTION:{}", safe_token(&alarm.action)), &mut out);
     }
     if let Some(trigger) = &alarm.trigger {
-        fold_line(&format!("TRIGGER:{trigger}"), &mut out);
+        fold_line(&format!("TRIGGER:{}", safe_value(trigger)), &mut out);
     }
     if let Some(description) = &alarm.description {
         fold_line(
@@ -321,7 +346,10 @@ pub fn write_extended_alarm(alarm: &ExtendedAlarm) -> String {
         fold_line(&format!("SUMMARY:{}", escape_text(summary)), &mut out);
     }
     if let Some(acknowledged) = &alarm.acknowledged {
-        fold_line(&format!("ACKNOWLEDGED:{acknowledged}"), &mut out);
+        fold_line(
+            &format!("ACKNOWLEDGED:{}", safe_value(acknowledged)),
+            &mut out,
+        );
     }
     if let Some(proximity) = &alarm.proximity {
         fold_line(&format!("PROXIMITY:{}", proximity.as_str()), &mut out);
@@ -330,19 +358,29 @@ pub fn write_extended_alarm(alarm: &ExtendedAlarm) -> String {
         fold_line(
             &format!(
                 "RELATED-TO;RELTYPE={}:{}",
-                relation.reltype,
+                safe_token(&relation.reltype),
                 escape_text(&relation.uid)
             ),
             &mut out,
         );
     }
     if let Some(repeat) = &alarm.repeat {
-        fold_line(&format!("REPEAT:{repeat}"), &mut out);
+        fold_line(&format!("REPEAT:{}", safe_value(repeat)), &mut out);
     }
     if let Some(duration) = &alarm.duration {
-        fold_line(&format!("DURATION:{duration}"), &mut out);
+        fold_line(&format!("DURATION:{}", safe_value(duration)), &mut out);
     }
     for unknown in &alarm.unknown_properties {
+        // Unknown properties are preserved, never as
+        // structure: BEGIN/END lines and control-bearing
+        // lines are dropped, not emitted.
+        let upper = unknown.trim().to_ascii_uppercase();
+        if upper.starts_with("BEGIN:") || upper.starts_with("END:") {
+            continue;
+        }
+        if unknown.chars().any(|c| c.is_control()) {
+            continue;
+        }
         fold_line(unknown, &mut out);
     }
     fold_line("END:VALARM", &mut out);

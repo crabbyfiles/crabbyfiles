@@ -100,7 +100,7 @@ impl VerifySchedule {
     /// Parse `7d`, `weekly`, `daily`, `monthly`, or
     /// `every:<days>d[:<tier>][@HH:MM+<mins>m]`.
     pub fn parse(text: &str) -> Result<VerifySchedule, String> {
-        let text = text.trim();
+        // Exact grammar (proof153): no trim repair.
         let mut schedule = VerifySchedule::default();
         match text {
             "daily" => schedule.interval_days = 1,
@@ -120,9 +120,8 @@ impl VerifySchedule {
                             "verify schedule {text:?} needs daily|weekly|monthly|off|every:<days>d[:tier][@HH:MM+<mins>m]"
                         )
                     })?;
-                schedule.interval_days = days
-                    .parse()
-                    .map_err(|_| format!("verify interval {days:?} is not a day count"))?;
+                schedule.interval_days = crate::parse_canonical(days)
+                    .ok_or_else(|| format!("verify interval {days:?} is not a day count"))?;
                 if let Some(tail) = tail {
                     let (tier_part, window) = match tail.split_once('@') {
                         Some((t, w)) => (Some(t), Some(w)),
@@ -138,20 +137,24 @@ impl VerifySchedule {
                         let (hh, mm) = start
                             .split_once(':')
                             .ok_or_else(|| "verify window start needs HH:MM".to_string())?;
-                        let hh: u32 = hh
-                            .parse()
-                            .map_err(|_| format!("window hour {hh:?} is not a number"))?;
-                        let mm: u32 = mm
-                            .parse()
-                            .map_err(|_| format!("window minute {mm:?} is not a number"))?;
+                        // Canonical HH:MM only, as the label
+                        // emits: `1:00`/`+1:00` are not clock
+                        // spellings and must not alias 01:00.
+                        let clock = |v: &str, what: &str| -> Result<u32, String> {
+                            if v.len() != 2 || !v.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(format!("window {what} {v:?} is not canonical HH:MM"));
+                            }
+                            Ok(v.parse().expect("two digits"))
+                        };
+                        let hh: u32 = clock(hh, "hour")?;
+                        let mm: u32 = clock(mm, "minute")?;
                         if hh > 23 || mm > 59 {
                             return Err("verify window start must be HH:MM within a day".into());
                         }
                         schedule.window_start_min = hh * 60 + mm;
                         let len = len.strip_suffix('m').unwrap_or(len);
-                        schedule.window_len_min = len
-                            .parse()
-                            .map_err(|_| format!("window length {len:?} is not minutes"))?;
+                        schedule.window_len_min = crate::parse_canonical(len)
+                            .ok_or_else(|| format!("window length {len:?} is not minutes"))?;
                     }
                 }
             }
@@ -202,16 +205,47 @@ impl IntegrityRecord {
         if !self.healthy && self.failures == 0 {
             return Err("an unhealthy record must count at least one failure".into());
         }
+        // Manifest tier re-hashes nothing: it must record zero
+        // checked files, never the manifest's listed count
+        // dressed up as checked. Its only failure is the
+        // manifest identity mismatch (1).
+        if self.tier == VerifyTier::Manifest {
+            if self.checked_files != 0 {
+                return Err(
+                    "a manifest-tier record checked no file bytes; checked_files must be 0".into(),
+                );
+            }
+            if self.failures > 1 {
+                return Err("a manifest-tier record can carry at most one failure".into());
+            }
+            return Ok(());
+        }
+        // Full-hash over an empty snapshot honestly checks zero
+        // files; that record is allowed (healthy, no failures)
+        // instead of forcing a fabricated count or refusing to
+        // record a real verification. Failures with zero
+        // checked are the extra/missing-directory counts.
+        // Failures include extra/missing-empty-dir entries,
+        // which are not checked files: a 1-file snapshot with
+        // 10 extra files honestly records failures=10 and must
+        // be recordable (backup5), so no checked bound here.
         Ok(())
     }
 
     pub fn label(&self) -> String {
+        let checked = if self.tier == VerifyTier::Manifest {
+            "0 file(s) checked (manifest only; listed files were not re-hashed)".to_string()
+        } else if self.checked_files == 0 {
+            "0 file(s) checked (empty snapshot)".to_string()
+        } else {
+            format!("{} file(s) checked", self.checked_files)
+        };
         format!(
-            "{} {} {}: {} file(s) checked, {} failure(s)",
+            "{} {} {}: {}, {} failure(s)",
             self.at_unix,
             self.snapshot_id,
             self.tier.token(),
-            self.checked_files,
+            checked,
             self.failures
         )
     }
@@ -229,6 +263,8 @@ pub enum VerifyDueState {
     NoSchedule,
     Disabled,
     NeverVerified,
+    /// Latest record failed; never reported as current.
+    Failed,
     Ok,
     Due,
     Overdue,
@@ -251,6 +287,7 @@ impl VerifyAssessment {
             VerifyDueState::NoSchedule => "no verification schedule set",
             VerifyDueState::Disabled => "verification schedule off",
             VerifyDueState::NeverVerified => "never verified under this schedule",
+            VerifyDueState::Failed => "latest verification failed",
             VerifyDueState::Ok => "verification current",
             VerifyDueState::Due => "verification due",
             VerifyDueState::Overdue => "verification overdue",
@@ -269,9 +306,75 @@ impl VerifyAssessment {
 }
 
 impl VerifyHistory {
+    /// Whole-history validation for save: schedule valid,
+    /// records within cap, each record valid, timestamps
+    /// non-decreasing (the invariants `record`/decode enforce).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(schedule) = &self.schedule {
+            schedule.validate()?;
+        }
+        if self.records.len() > MAX_VERIFY_RECORDS {
+            return Err(format!(
+                "integrity history holds {} records, over {MAX_VERIFY_RECORDS}; refusing",
+                self.records.len()
+            ));
+        }
+        let mut previous: Option<u64> = None;
+        for record in &self.records {
+            record.validate()?;
+            if let Some(prev) = previous {
+                if record.at_unix < prev {
+                    return Err("integrity history timestamps go backwards; refusing".into());
+                }
+            }
+            previous = Some(record.at_unix);
+        }
+        Ok(())
+    }
     pub fn set_schedule(&mut self, schedule: VerifySchedule) -> Result<(), String> {
         schedule.validate()?;
         self.schedule = Some(schedule);
+        Ok(())
+    }
+
+    /// Preflight a future record *before* running a
+    /// verification: capacity, timestamp order, snapshot id
+    /// shape, and encoded-size headroom. Running an expensive
+    /// full re-hash and only then discovering the result
+    /// cannot be recorded wastes the run and loses evidence.
+    pub fn preflight_record(&self, at_unix: u64, snapshot_id: &str) -> Result<(), String> {
+        // Reuse record validation for the id shape.
+        IntegrityRecord {
+            at_unix,
+            snapshot_id: snapshot_id.to_string(),
+            tier: VerifyTier::Manifest,
+            healthy: true,
+            checked_files: 0,
+            failures: 0,
+        }
+        .validate()?;
+        if self.records.len() >= MAX_VERIFY_RECORDS {
+            return Err(format!(
+                "integrity history is full ({MAX_VERIFY_RECORDS} records); refusing before verification runs"
+            ));
+        }
+        if let Some(last) = self.records.last() {
+            if at_unix < last.at_unix {
+                return Err(format!(
+                    "verification time {at_unix} is before the last record {}; refusing before verification runs",
+                    last.at_unix
+                ));
+            }
+        }
+        // One record line is well under 256 bytes (bounded id);
+        // refuse now if appending could push the encoded
+        // history over the load cap.
+        if self.encode().len() + 256 > MAX_VERIFY_BYTES {
+            return Err(
+                "integrity history is too large to record another verification; refusing before verification runs"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -314,14 +417,25 @@ impl VerifyHistory {
                 Some(last) => {
                     let interval = u64::from(s.interval_days) * 86_400;
                     let due = last.at_unix.saturating_add(interval);
-                    let state = if now_unix < due {
-                        VerifyDueState::Ok
-                    } else if now_unix < due.saturating_add(interval) {
-                        VerifyDueState::Due
+                    // A failed, future-dated, or weaker-tier-than-
+                    // scheduled latest record is not currency:
+                    // future/weak evidence is due again now.
+                    if !last.healthy {
+                        (VerifyDueState::Failed, Some(now_unix))
+                    } else if last.at_unix > now_unix
+                        || (s.tier == VerifyTier::FullHash && last.tier == VerifyTier::Manifest)
+                    {
+                        (VerifyDueState::Due, Some(now_unix))
                     } else {
-                        VerifyDueState::Overdue
-                    };
-                    (state, Some(due))
+                        let state = if now_unix < due {
+                            VerifyDueState::Ok
+                        } else if now_unix < due.saturating_add(interval) {
+                            VerifyDueState::Due
+                        } else {
+                            VerifyDueState::Overdue
+                        };
+                        (state, Some(due))
+                    }
                 }
             },
         };
@@ -405,8 +519,8 @@ impl VerifyHistory {
                 if history.schedule.is_some() {
                     return Err("verify-schedule file duplicates the schedule".into());
                 }
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() != 5 {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                if parts.len() != 5 || parts.iter().any(|p| p.is_empty()) {
                     return Err(format!("schedule record {line:?} is malformed"));
                 }
                 let schedule = VerifySchedule {
@@ -419,11 +533,11 @@ impl VerifyHistory {
                 schedule.validate()?;
                 history.schedule = Some(schedule);
             } else if let Some(rest) = line.strip_prefix("record: ") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() != 6 {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                if parts.len() != 6 || parts.iter().any(|p| p.is_empty()) {
                     return Err(format!("integrity record {line:?} is malformed"));
                 }
-                let record = IntegrityRecord {
+                let mut record = IntegrityRecord {
                     at_unix: parse_num(parts[0], line)?,
                     snapshot_id: parts[1].to_string(),
                     tier: VerifyTier::parse(parts[2])?,
@@ -431,6 +545,17 @@ impl VerifyHistory {
                     checked_files: parse_num(parts[4], line)?,
                     failures: parse_num(parts[5], line)?,
                 };
+                // Legacy manifest-tier records stored the listed
+                // count as checked_files. Normalize to the honest
+                // 0 on load (rewritten on next save) instead of
+                // bricking existing history files.
+                if record.tier == VerifyTier::Manifest {
+                    record.checked_files = 0;
+                    if record.failures > 1 {
+                        record.failures = 1;
+                        record.healthy = false;
+                    }
+                }
                 history.record(record)?;
             } else {
                 return Err(format!(
@@ -450,9 +575,13 @@ fn parse_flag(text: &str, line: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_num<T: std::str::FromStr>(text: &str, line: &str) -> Result<T, String> {
-    text.parse()
-        .map_err(|_| format!("record {line:?} has a bad number {text:?}"))
+fn parse_num<T>(text: &str, line: &str) -> Result<T, String>
+where
+    T: TryFrom<u64>,
+{
+    crate::parse_canonical_u64(text)
+        .and_then(|v| T::try_from(v).ok())
+        .ok_or_else(|| format!("record {line:?} has a bad number {text:?}"))
 }
 
 pub fn verify_schedule_path(job_dir: &Path) -> PathBuf {
@@ -474,7 +603,8 @@ pub fn load_verify_history(job_dir: &Path) -> Result<Option<VerifyHistory>, Stri
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_VERIFY_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -492,7 +622,42 @@ pub fn load_verify_history(job_dir: &Path) -> Result<Option<VerifyHistory>, Stri
 
 /// Atomic owner-only save. Refuses to replace a symlink.
 pub fn save_verify_history(job_dir: &Path, history: &VerifyHistory) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
+    history.validate()?;
+    let encoded = history.encode();
+    if encoded.len() > MAX_VERIFY_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_VERIFY_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    VerifyHistory::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(job_dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                job_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(job_dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(job_dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                job_dir.display()
+            ));
+        }
+    }
     let path = verify_schedule_path(job_dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -518,8 +683,7 @@ pub fn save_verify_history(job_dir: &Path, history: &VerifyHistory) -> Result<Pa
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(history.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -564,14 +728,27 @@ pub fn run_and_record_verification(
             .find(|s| s.id == snapshot_id)
             .ok_or_else(|| format!("no snapshot {snapshot_id:?} for job {:?}", job.id))?
     };
+    // Preflight history capacity/timestamp and the save
+    // destination before any verification work runs.
+    history.preflight_record(now_unix, &snapshot.id)?;
+    if let Ok(md) = fs::symlink_metadata(&job_dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(format!(
+                "job directory {} is not a real directory; refusing before verification runs",
+                job_dir.display()
+            ));
+        }
+    }
     let record = match tier {
         VerifyTier::FullHash => {
             let report = crate::verify_snapshot(&snapshot.dir).map_err(|e| e.to_string())?;
-            let failures = report.missing.len()
-                + report.corrupt.len()
-                + report.extra.len()
-                + report.missing_empty_dirs.len()
-                + report.extra_empty_dirs.len();
+            let failures = report
+                .missing
+                .len()
+                .saturating_add(report.corrupt.len())
+                .saturating_add(report.extra.len())
+                .saturating_add(report.missing_empty_dirs.len())
+                .saturating_add(report.extra_empty_dirs.len());
             IntegrityRecord {
                 at_unix: now_unix,
                 snapshot_id: snapshot.id.clone(),
@@ -584,12 +761,15 @@ pub fn run_and_record_verification(
         VerifyTier::Manifest => {
             let ok =
                 snapshot.manifest.snapshot_id == snapshot.id && snapshot.manifest.job_id == job.id;
+            // Manifest tier checked no file bytes: record 0,
+            // not the listed count. The listed count is not
+            // stored (format unchanged); the label says so.
             IntegrityRecord {
                 at_unix: now_unix,
                 snapshot_id: snapshot.id.clone(),
                 tier,
                 healthy: ok,
-                checked_files: snapshot.manifest.files.len(),
+                checked_files: 0,
                 failures: if ok { 0 } else { 1 },
             }
         }
@@ -629,6 +809,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-verify-schedule-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_verify_history(&link, &VerifyHistory::default()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proof79_verify_history_canonical_numbers() {
+        let mut h = VerifyHistory::default();
+        h.set_schedule(VerifySchedule::default()).unwrap();
+        h.record(record(42, true)).unwrap();
+        let text = h.encode();
+        assert!(VerifyHistory::decode(&text).is_ok());
+        for bad in [text.replace("42", "042"), text.replace("42", "+42")] {
+            assert!(VerifyHistory::decode(&bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
     fn schedule_parse_assess_and_record_bounds() {
         let s = VerifySchedule::parse("every:14d:manifest@03:30+90m").unwrap();
         assert_eq!(s.interval_days, 14);
@@ -659,6 +871,55 @@ mod tests {
         let mut bad = record(due + 1, true);
         bad.failures = 1;
         assert!(h.record(bad).is_err());
+    }
+
+    #[test]
+    fn legacy_manifest_record_loads_normalized_to_zero_checked() {
+        let text = "crabby-backup-verify-schedule v1\nrecord: 100 snap-1 manifest 1 42 0\n";
+        let h = VerifyHistory::decode(text).unwrap();
+        assert_eq!(h.records[0].checked_files, 0);
+        assert!(h.encode().contains("manifest 1 0 0"));
+    }
+
+    #[test]
+    fn preflight_refuses_full_or_backwards_history_before_recording() {
+        let mut h = VerifyHistory::default();
+        for i in 0..MAX_VERIFY_RECORDS {
+            h.record(record(1_000 + i as u64, true)).unwrap();
+        }
+        assert!(h.preflight_record(999_999, "snap-1").is_err());
+        let mut h = VerifyHistory::default();
+        h.record(record(5_000, true)).unwrap();
+        assert!(h.preflight_record(4_999, "snap-1").is_err());
+        assert!(h.preflight_record(5_000, "snap-1").is_ok());
+        assert!(h.preflight_record(5_000, "bad id!").is_err());
+    }
+
+    #[test]
+    fn manifest_tier_records_zero_checked_and_empty_snapshot_records_honestly() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup-verify-manifest-tier-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "alpha").unwrap();
+        let job = crate::BackupJob::new("Docs", vec![src.clone()], dir.join("dest"));
+        crate::run_backup(&job, 1_700_000_000).unwrap();
+        let (record, _) =
+            run_and_record_verification(&job, "", VerifyTier::Manifest, 1_700_100_000).unwrap();
+        assert_eq!(
+            record.checked_files, 0,
+            "listed files are not checked files"
+        );
+        assert!(record.healthy);
+        assert!(record.label().contains("manifest only"));
+        // Backwards timestamp refuses at preflight.
+        assert!(
+            run_and_record_verification(&job, "", VerifyTier::FullHash, 1_700_000_000).is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -695,5 +956,82 @@ mod tests {
             assert!(save_verify_history(&dir, &h).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    fn hist(rec: IntegrityRecord) -> VerifyHistory {
+        let mut h = VerifyHistory::default();
+        h.set_schedule(VerifySchedule::parse("weekly").unwrap())
+            .unwrap();
+        h.record(rec).unwrap();
+        h
+    }
+    fn rec(
+        at: u64,
+        tier: VerifyTier,
+        healthy: bool,
+        checked: usize,
+        failures: usize,
+    ) -> IntegrityRecord {
+        IntegrityRecord {
+            at_unix: at,
+            snapshot_id: "snap-1".into(),
+            tier,
+            healthy,
+            checked_files: checked,
+            failures,
+        }
+    }
+    #[test]
+    fn proof23_failed_future_and_weak_tier_are_not_current() {
+        // Latest verification failed yesterday: not "current".
+        let h = hist(rec(1_000_000, VerifyTier::FullHash, false, 10, 2));
+        let a = h.assess(1_000_000 + 86_400);
+        assert_ne!(a.state, VerifyDueState::Ok, "{}", a.summary());
+        assert!(
+            !a.summary().contains("verification current"),
+            "{}",
+            a.summary()
+        );
+        // Future-dated healthy record cannot prove currency now.
+        let h = hist(rec(2_000_000, VerifyTier::FullHash, true, 10, 0));
+        assert_ne!(h.assess(1_000_000).state, VerifyDueState::Ok);
+        // Schedule wants full-hash; a manifest-only record is weaker evidence.
+        let h = hist(rec(1_000_000, VerifyTier::Manifest, true, 0, 0));
+        assert_ne!(h.assess(1_000_000 + 86_400).state, VerifyDueState::Ok);
+    }
+    #[test]
+    fn proof23_empty_or_impossible_records_refuse() {
+        // Empty snapshot, full-hash: honestly zero checked.
+        assert!(rec(1, VerifyTier::FullHash, true, 0, 0).validate().is_ok());
+        // Failures include extra/missing-dir entries beyond
+        // checked files (backup5): recordable, not impossible.
+        assert!(rec(1, VerifyTier::FullHash, false, 2, 3).validate().is_ok());
+        // Extra/missing dirs with zero checked files.
+        assert!(rec(1, VerifyTier::FullHash, false, 0, 1).validate().is_ok());
+        // Manifest tier must not claim checked files, and
+        // carries at most the identity-mismatch failure.
+        assert!(rec(1, VerifyTier::Manifest, true, 10, 0)
+            .validate()
+            .is_err());
+        assert!(rec(1, VerifyTier::Manifest, true, 0, 0).validate().is_ok());
+        assert!(rec(1, VerifyTier::Manifest, false, 0, 1).validate().is_ok());
+        assert!(rec(1, VerifyTier::Manifest, false, 0, 2)
+            .validate()
+            .is_err());
+        assert!(rec(1, VerifyTier::Manifest, true, 0, 0)
+            .label()
+            .contains("manifest only"));
+    }
+
+    #[test]
+    fn proof153_verify_schedule_exact_no_trim_repair() {
+        for bad in [" weekly", "weekly ", "\u{a0}weekly", " every:7d"] {
+            assert!(VerifySchedule::parse(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(VerifySchedule::parse("weekly").is_ok());
     }
 }

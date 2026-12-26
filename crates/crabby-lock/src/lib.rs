@@ -42,11 +42,11 @@ pub use live::{
 pub use model::{
     caps_lock_hint, format_media_time, notification_is_sensitive, preview_notification,
     relative_age, shake_offset_ms, should_lock, AccessibilitySettings, AuthOutcome, Authenticator,
-    AutoLockPolicy, BatteryState, BatteryStatus, CredentialEntry, CredentialKind,
-    DemoAuthenticator, EntryFeedback, LockController, LockNotification, LockPhase, LockTrigger,
-    LockoutPolicy, LockoutState, MediaSession, NetworkKind, NetworkStatus, NotificationPreview,
-    NotificationPrivacy, PlaybackState, SecureAuthenticator, SecureEntry, SubmitResult,
-    UnavailableAuthenticator, UserAccount,
+    AutoLockPolicy, BatteryState, BatteryStatus, ConfiguredMethods, CredentialEntry,
+    CredentialKind, DemoAuthenticator, EntryFeedback, LockController, LockNotification, LockPhase,
+    LockTrigger, LockoutPolicy, LockoutState, MediaSession, NetworkKind, NetworkStatus,
+    NotificationPreview, NotificationPrivacy, PlaybackState, SecureAuthenticator, SecureEntry,
+    SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 pub use persist::{
     default_path, default_path_from, IdleDecision, IdleTracker, LockInhibitor, LockPrefs,

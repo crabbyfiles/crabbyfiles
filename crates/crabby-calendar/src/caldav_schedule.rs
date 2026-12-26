@@ -137,6 +137,11 @@ fn element_texts(xml: &str, want: &str) -> Vec<String> {
                 rest = &after[end..];
                 continue;
             }
+            // Unclosed element: scanning again from the next
+            // nested open would repeat the to-EOF scan per
+            // tag (quadratic on hostile input). The document
+            // is malformed; keep what was found.
+            break;
         }
         rest = &tail[gt + 1..];
     }
@@ -310,6 +315,9 @@ fn element_chunks(xml: &str, want: &str) -> Vec<String> {
                 rest = &after[end..];
                 continue;
             }
+            // Unclosed element: see element_texts — break
+            // instead of rescanning to EOF per nested open.
+            break;
         }
         rest = &tail[gt + 1..];
     }
@@ -671,6 +679,9 @@ pub fn run_schedule_discovery(
     base: &ServerUrl,
     authorization: Option<&str>,
 ) -> Result<ScheduleDiscovery, String> {
+    if !base.is_same_origin_url(principal_url) {
+        return Err("schedule principal URL is off the configured origin; refused".into());
+    }
     let request = schedule_discovery_request(principal_url.to_string());
     let response = transport.send(&request, authorization)?;
     check_status(response.status, "scheduling discovery")?;
@@ -686,6 +697,7 @@ pub fn run_schedule_discovery(
 pub fn run_freebusy_query(
     transport: &dyn CalDavTransport,
     discovery: &ScheduleDiscovery,
+    base: &ServerUrl,
     organizer: &str,
     attendees: &[String],
     start_utc: DateTime,
@@ -698,6 +710,9 @@ pub fn run_freebusy_query(
         .outbox_url
         .as_deref()
         .ok_or("server offers no schedule outbox; free/busy query unavailable")?;
+    if !base.is_same_origin_url(outbox) {
+        return Err("schedule outbox URL is off the configured origin; refused".into());
+    }
     let ics = freebusy_query_ics(organizer, attendees, start_utc, end_utc, dtstamp_utc, uid)?;
     let request = freebusy_post_request(outbox.to_string(), organizer, attendees, &ics);
     let response = transport.send(&request, authorization)?;
@@ -713,6 +728,7 @@ pub fn run_freebusy_query(
 pub fn run_itip_delivery(
     transport: &dyn CalDavTransport,
     discovery: &ScheduleDiscovery,
+    base: &ServerUrl,
     organizer: &str,
     recipients: &[String],
     method: &str,
@@ -729,6 +745,9 @@ pub fn run_itip_delivery(
         .outbox_url
         .as_deref()
         .ok_or("server offers no schedule outbox; iTIP delivery unavailable")?;
+    if !base.is_same_origin_url(outbox) {
+        return Err("schedule outbox URL is off the configured origin; refused".into());
+    }
     let request = itip_post_request(outbox.to_string(), organizer, recipients, method, ics)?;
     let response = transport.send(&request, authorization)?;
     check_status(response.status, "iTIP outbox delivery")?;
@@ -745,6 +764,9 @@ pub fn run_schedule_inbox(
         .inbox_url
         .as_deref()
         .ok_or("server offers no schedule inbox")?;
+    if !base.is_same_origin_url(inbox) {
+        return Err("schedule inbox URL is off the configured origin; refused".into());
+    }
     let request = schedule_inbox_query_request(inbox.to_string());
     let response = transport.send(&request, authorization)?;
     check_status(response.status, "schedule inbox query")?;
@@ -864,6 +886,7 @@ mod tests {
         let err = run_itip_delivery(
             &mock,
             &discovery,
+            &base(),
             "ada@example.com",
             &["bob@example.com".into()],
             "REQUEST",
@@ -878,6 +901,7 @@ mod tests {
         let response = run_itip_delivery(
             &mock,
             &discovery,
+            &base(),
             "ada@example.com",
             &["bob@example.com".into()],
             "REQUEST",

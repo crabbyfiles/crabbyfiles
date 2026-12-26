@@ -397,6 +397,19 @@ impl AgentApi {
         }
     }
 
+    /// Origin-only form of a feed URL for callers without
+    /// the details grant: private feed tokens live in the
+    /// path/query and must not leak through listings/audit.
+    fn url_origin(url: &str) -> String {
+        match url.split_once("://") {
+            Some((scheme, rest)) => {
+                let authority = rest.split('/').next().unwrap_or("");
+                format!("{scheme}://{authority}/")
+            }
+            None => String::new(),
+        }
+    }
+
     fn summary(e: &Event) -> EventSummary {
         EventSummary {
             id: e.id.clone(),
@@ -1291,16 +1304,27 @@ impl AgentApi {
         }
     }
 
-    /// List tentative holds (Leap-9), expiring due ones first
-    /// against `now_utc`. Read-only; expiry is bookkeeping the
-    /// hold contract already promised, not a new decision.
+    /// List tentative holds (Leap-9) as of `now_utc`.
+    /// Read-only in fact: due holds are reported Expired in
+    /// the returned copy, but a caller-supplied far-future
+    /// clock cannot mutate/delete the stored book.
     pub fn list_tentative_holds(
         &mut self,
         now_utc: DateTime,
     ) -> Result<Vec<TentativeHold>, String> {
         self.read_gate()?;
-        self.holds.expire_due(now_utc);
-        Ok(self.holds.holds().to_vec())
+        Ok(self
+            .holds
+            .holds()
+            .iter()
+            .cloned()
+            .map(|mut hold| {
+                if hold.status == crate::scheduling::HoldStatus::Active && hold.expires <= now_utc {
+                    hold.status = crate::scheduling::HoldStatus::Expired;
+                }
+                hold
+            })
+            .collect())
     }
 
     /// Cross-calendar conflict audit (Leap-11) over the store's
@@ -1722,7 +1746,7 @@ impl AgentApi {
             now,
             "grant_share",
             format!(
-                "{calendar_id} shared with {grantee} as {} (local grant; no server ACL changed)",
+                "{calendar_id} shared as {} (local grant; no server ACL changed)",
                 permission.name()
             ),
             true,
@@ -2149,7 +2173,13 @@ impl AgentApi {
             true,
             "read-only",
         );
-        Ok(self.webcal_subscriptions.clone())
+        let mut out = self.webcal_subscriptions.clone();
+        if !self.permissions.can_read_details {
+            for sub in &mut out {
+                sub.url = Self::url_origin(&sub.url);
+            }
+        }
+        Ok(out)
     }
 
     /// Add a WebCal subscription record (Leap-28). The URL
@@ -2175,8 +2205,18 @@ impl AgentApi {
         {
             return Err("already subscribed to that feed URL".into());
         }
-        let calendar_id = format!("webcal-{}", self.next_id);
-        self.next_id += 1;
+        let calendar_id = loop {
+            let candidate = format!("webcal-{}", self.next_id);
+            self.next_id += 1;
+            if self.store.calendar(&candidate).is_none()
+                && !self
+                    .webcal_subscriptions
+                    .iter()
+                    .any(|s| s.calendar_id == candidate)
+            {
+                break candidate;
+            }
+        };
         let sub = crate::webcal::WebCalSubscription::new(&calendar_id, name, &normalized)?;
         self.store.calendars.push(crate::model::Calendar::new(
             calendar_id.clone(),
@@ -2191,7 +2231,10 @@ impl AgentApi {
         self.log(
             now,
             "add_webcal_subscription",
-            format!("subscribed to {} (fetch pending)", sub.url),
+            format!(
+                "subscribed to {} (fetch pending)",
+                Self::url_origin(&sub.url)
+            ),
             true,
             "remove_webcal_subscription undoes",
         );
@@ -2479,7 +2522,16 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out = self.polls.clone();
+        let mut out = self.polls.clone();
+        if !self.permissions.can_read_details {
+            for poll in &mut out {
+                poll.organizer.clear();
+                poll.invitees.clear();
+                for vote in &mut poll.votes {
+                    vote.invitee.clear();
+                }
+            }
+        }
         self.log(
             now,
             "poll_list",
@@ -2514,13 +2566,20 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let poll = self
+        let mut poll = self
             .polls
             .iter()
             .find(|p| p.id == id)
             .cloned()
             .ok_or_else(|| format!("no poll {id}"))?;
         let tally = poll.tally();
+        if !self.permissions.can_read_details {
+            poll.organizer.clear();
+            poll.invitees.clear();
+            for vote in &mut poll.votes {
+                vote.invitee.clear();
+            }
+        }
         let zone = if zone_id.is_empty() { "UTC" } else { zone_id };
         let slots = poll
             .slots
@@ -2601,7 +2660,13 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out = self.templates.clone();
+        let mut out = self.templates.clone();
+        if !self.permissions.can_read_details {
+            for tpl in &mut out {
+                tpl.description.clear();
+                tpl.attendees.clear();
+            }
+        }
         self.log(
             now,
             "template_list",
@@ -2634,10 +2699,14 @@ impl AgentApi {
             .find(|t| t.id == id)
             .cloned()
             .ok_or_else(|| format!("no template {id}"))?;
-        let ev = tpl.apply(
+        let mut ev = tpl.apply(
             "template-plan-preview",
             DateTime::from_epoch_seconds_utc(start_unix),
         )?;
+        if !self.permissions.can_read_details {
+            ev.description.clear();
+            ev.attendees.clear();
+        }
         self.log(
             now,
             "template_apply_plan",
@@ -3044,7 +3113,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("resource_book_apply", confirmed, now)?;
+        self.gate_inner("resource_book_apply", confirmed, now, true)?;
         let title = self
             .store
             .event(event_id)
@@ -3094,12 +3163,17 @@ impl AgentApi {
         } else {
             calendar_id.to_string()
         };
-        let out: Vec<crate::leap32::CalendarInvitee> = self
+        let mut out: Vec<crate::leap32::CalendarInvitee> = self
             .sharing_book
             .invitees_for(&cal)
             .into_iter()
             .cloned()
             .collect();
+        if !self.permissions.can_read_details {
+            for invitee in &mut out {
+                invitee.address.clear();
+            }
+        }
         self.log(
             now,
             "sharing_assess",
@@ -3161,7 +3235,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("sharing_apply", confirmed, now)?;
+        self.gate_inner("sharing_apply", confirmed, now, true)?;
         let new_role = if role.trim().is_empty() || role == "revoke" {
             None
         } else {
@@ -3170,6 +3244,19 @@ impl AgentApi {
                     .ok_or_else(|| format!("unknown role {role:?}"))?,
             )
         };
+        if new_role == Some(crate::sharing::SharePermission::Owner) {
+            self.log(
+                now,
+                "sharing_apply",
+                "refused: owner cannot be granted locally".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "owner cannot be granted locally; ownership transfer is a server/account operation"
+                    .into(),
+            );
+        }
         // Split borrow: sharing_book + shares are distinct fields.
         let mut shares = std::mem::take(&mut self.shares);
         let result = self.sharing_book.apply_change(
@@ -3272,7 +3359,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("invitee_create", confirmed, now)?;
+        self.gate_inner("invitee_create", confirmed, now, true)?;
         let cal = if calendar_id.trim().is_empty() {
             self.store
                 .calendars
@@ -3317,13 +3404,19 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out: Vec<_> = self
+        let mut out: Vec<_> = self
             .leap33_state
             .attachments
             .for_event(event_id)
             .into_iter()
             .cloned()
             .collect();
+        if !self.permissions.can_read_details {
+            for attachment in &mut out {
+                attachment.reference = None;
+                attachment.inline.clear();
+            }
+        }
         self.log(
             now,
             "event_attachment_list",
@@ -3344,7 +3437,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("event_attachment_add", confirmed, now)?;
+        self.gate_inner("event_attachment_add", confirmed, now, true)?;
         if self.store.event(event_id).is_none() {
             return Err(format!("no event {event_id}"));
         }
@@ -3396,9 +3489,29 @@ impl AgentApi {
             category: category.into(),
             ..crate::leap33::EventFilter::default()
         };
-        let hits = crate::leap33::search_events_filtered(&self.store, &filter, 50);
+        // Without the details grant this must not be an
+        // oracle for description/organizer/attendee
+        // contents (the rule search_events already applies):
+        // an attendee filter matches nothing, and a text
+        // hit must be explained by title/location/category.
+        let details = self.permissions.can_read_details;
+        let hits = if !details && !attendee.trim().is_empty() {
+            Vec::new()
+        } else {
+            crate::leap33::search_events_filtered(&self.store, &filter, 50)
+        };
+        let text_l = text.trim().to_ascii_lowercase();
         let out: Vec<String> = hits
             .iter()
+            .filter(|e| {
+                details
+                    || text_l.is_empty()
+                    || e.title.to_ascii_lowercase().contains(&text_l)
+                    || e.location.to_ascii_lowercase().contains(&text_l)
+                    || e.categories
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&text_l))
+            })
             .map(|e| format!("{} {} {}", e.id, e.start.iso(), e.title))
             .collect();
         self.log(
@@ -3454,7 +3567,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("planner_move_apply", confirmed, now)?;
+        self.gate_inner("planner_move_apply", confirmed, now, true)?;
         let plan = crate::leap33::plan_planner_move(
             &self.store,
             event_id,
@@ -3564,7 +3677,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("reminder_escalation_apply", confirmed, now)?;
+        self.gate_inner("reminder_escalation_apply", confirmed, now, true)?;
         let at = DateTime::from_epoch_seconds_utc(now);
         let out = match action {
             "dismiss" => self
@@ -3668,7 +3781,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
-        self.gate("focus_block_apply", confirmed, now)?;
+        self.gate_inner("focus_block_apply", confirmed, now, true)?;
         let id = crate::leap34::book_focus_block(
             &mut self.store,
             calendar_id,
@@ -3702,8 +3815,13 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out =
+        let mut out =
             crate::leap34::rsvp_tracker(&self.store, DateTime::from_epoch_seconds_utc(now), days);
+        if !self.permissions.can_read_details {
+            for row in &mut out {
+                row.pending.clear();
+            }
+        }
         self.log(
             now,
             "rsvp_tracker",
@@ -3911,8 +4029,13 @@ impl AgentApi {
         if priority > 9 {
             return Err(refuse(self, "task priority must be 0..=9".into()));
         }
-        self.next_id += 1;
-        let uid = format!("task-{}@crabby-calendar", self.next_id);
+        let uid = loop {
+            self.next_id += 1;
+            let candidate = format!("task-{}@crabby-calendar", self.next_id);
+            if !self.tasks.iter().any(|t| t.uid == candidate) {
+                break candidate;
+            }
+        };
         let mut task = Task::new(uid, calendar_id, summary.trim());
         task.description = description.to_string();
         task.due = due;
@@ -3945,6 +4068,11 @@ impl AgentApi {
         now: i64,
     ) -> Result<Task, String> {
         self.gate("complete_task", confirmed, now)?;
+        if self.tasks.iter().filter(|t| t.uid == uid).count() > 1 {
+            return Err(format!(
+                "ambiguous task uid {uid}: duplicates exist; refusing to act on the first"
+            ));
+        }
         let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
             let msg = format!("no task with uid {uid}");
             self.log(
@@ -3987,6 +4115,11 @@ impl AgentApi {
     /// task for undo.
     pub fn delete_task(&mut self, uid: &str, confirmed: bool, now: i64) -> Result<Task, String> {
         self.gate_inner("delete_task", confirmed, now, true)?;
+        if self.tasks.iter().filter(|t| t.uid == uid).count() > 1 {
+            return Err(format!(
+                "ambiguous task uid {uid}: duplicates exist; refusing to act on the first"
+            ));
+        }
         let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
             let msg = format!("no task with uid {uid}");
             self.log(
@@ -4040,8 +4173,13 @@ impl AgentApi {
         if body.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
             return Err(refuse(self, "journal body too long".into()));
         }
-        self.next_id += 1;
-        let uid = format!("journal-{}@crabby-calendar", self.next_id);
+        let uid = loop {
+            self.next_id += 1;
+            let candidate = format!("journal-{}@crabby-calendar", self.next_id);
+            if !self.journal.iter().any(|e| e.uid == candidate) {
+                break candidate;
+            }
+        };
         let mut entry = JournalEntry::new(uid, calendar_id, summary.trim(), starts);
         entry.created = Some(starts);
         if !body.trim().is_empty() {
@@ -4072,6 +4210,11 @@ impl AgentApi {
         now: i64,
     ) -> Result<JournalEntry, String> {
         self.gate("publish_journal_entry", confirmed, now)?;
+        if self.journal.iter().filter(|e| e.uid == uid).count() > 1 {
+            return Err(format!(
+                "ambiguous journal entry uid {uid}: duplicates exist; refusing to act on the first"
+            ));
+        }
         let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
             let msg = format!("no journal entry with uid {uid}");
             self.log(
@@ -4104,6 +4247,11 @@ impl AgentApi {
         now: i64,
     ) -> Result<JournalEntry, String> {
         self.gate_inner("delete_journal_entry", confirmed, now, true)?;
+        if self.journal.iter().filter(|e| e.uid == uid).count() > 1 {
+            return Err(format!(
+                "ambiguous journal entry uid {uid}: duplicates exist; refusing to act on the first"
+            ));
+        }
         let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
             let msg = format!("no journal entry with uid {uid}");
             self.log(
@@ -5576,7 +5724,13 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit details carry titles/queries/addresses:
+        // empty without can_read, like other crates.
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -6144,7 +6298,8 @@ mod tests {
         assert!(denied
             .upcoming_reminders(at(2026, 12, 16, 0, 0), None, now)
             .is_err());
-        assert!(denied.audit().iter().any(|e| !e.ok));
+        // Audit is empty without can_read (details leak).
+        assert!(denied.audit().is_empty());
     }
 
     #[test]

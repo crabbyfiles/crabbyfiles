@@ -781,20 +781,35 @@ impl App {
     /// Reopen the most recently closed tab (Ctrl+Shift+T),
     /// restoring its folder, history, pin, and title.
     pub(crate) fn reopen_closed_tab(&mut self) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            // TabBar::open at the cap returns the active id;
+            // inserting state for it would clobber that tab.
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
         let Some(mut closed) = self.closed_tabs.pop() else {
             self.tab().status = crate::i18n::t("tab.no_closed");
             return;
         };
         closed.normalize();
+        // The folder may have been deleted since the tab was
+        // closed (possibly in a previous run): prune dead
+        // history instead of reopening into a dead folder.
+        let fallback = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        closed.prune_missing(|p| p.is_dir(), &fallback);
         let title = closed
             .title
             .clone()
             .unwrap_or_else(|| closed.path.display().to_string());
         let id = self.tabs.open(&title);
         self.tabs.set_pinned(id, closed.pinned);
+        self.tabs.set_locked(id, closed.locked);
         let mut state = TabState::new(closed.path.clone());
-        state.history = closed.history;
+        state.history = closed.history.clone();
         state.hist_idx = closed.hist_idx;
+        state.current = closed.path.clone();
+        state.scroll = closed.view_state.scroll_px as f32;
+        state.selected = closed.view_state.selected.iter().cloned().collect();
         self.states.insert(id, state);
         self.search.set_text("");
         self.reload();
@@ -2938,7 +2953,20 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         fallback: RefCell::new(None),
         glyph_cache: RefCell::new(HashMap::new()),
     };
-    let (w, h) = (1280.0f32, 820.0f32);
+    // CRABBY_RENDER_W/H override the frame size so narrow-window
+    // layout (toolbar/status responsive behaviour) can be
+    // screenshot-verified headlessly, not only at 1280x820.
+    let dim = |name: &str, default: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 120.0)
+            .unwrap_or(default)
+    };
+    let (w, h) = (
+        dim("CRABBY_RENDER_W", 1280.0),
+        dim("CRABBY_RENDER_H", 820.0),
+    );
     app.win_w = w;
     match scene {
         "explorer-home" => {
@@ -2995,6 +3023,16 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 batch.replace.set_text("final");
                 batch.case = crabby_core::RenameCase::Title;
             }
+        }
+        "address-edit" => {
+            // Address field focused mid-edit (Ctrl+L state) with
+            // a long indexing notice in the status bar: the
+            // narrow-window overlap repro from #1333, renderable
+            // at any CRABBY_RENDER_W.
+            app.focus = Focus::Address;
+            app.sync_address();
+            app.address.select_all();
+            app.index_status = "Indexing 12,408 items in the background".into();
         }
         "breadcrumb-overflow" => {
             app.navigate(
@@ -3299,6 +3337,38 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 pending: None,
                 prompt: None,
             });
+        }
+        "archive-search" => {
+            // Whole-archive search results over a seeded
+            // listing: ranked hits with full in-archive paths,
+            // the folder underneath untouched.
+            let entry = |name: &str, size: u64| crabby_core::archive::ArchiveEntry {
+                name: name.to_string(),
+                size,
+                is_dir: false,
+                modified_unix: Some(1_700_000_000),
+                mode: None,
+                encrypted: false,
+                decryptable: true,
+            };
+            app.open_archive_session(
+                root.join("Projects.zip"),
+                "Projects.zip".to_string(),
+                "ZIP",
+                std::sync::Arc::from(&[][..]),
+                vec![
+                    entry("docs/2026-report.pdf", 48_000),
+                    entry("docs/2025-report.pdf", 39_000),
+                    entry("reports/summary.txt", 2_400),
+                    entry("img/report-cover.png", 812_000),
+                    entry("src/main.rs", 12_000),
+                ],
+                None,
+                false,
+            );
+            app.archive_search_start();
+            app.archive_search_text("report");
+            app.archive_key(Key::Enter, Modifiers::NONE);
         }
         "network-job" => {
             // Network download progress dialog over the FTP
@@ -3611,22 +3681,26 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             // the render harness): two items, one whose
             // original spot is occupied again.
             let entry = |name: &str, original: &str, bytes: u64, date: &str, occupied: bool| {
-                crabby_core::TrashEntry {
-                    item: crabby_core::TrashItem {
-                        name: name.to_string(),
-                        trashed_path: root.join("Trash/files").join(name),
-                        original_path: PathBuf::from(original),
-                        deletion_date: date.to_string(),
-                        is_dir: false,
+                crabby_core::RootedTrashEntry {
+                    root: crabby_core::TrashRootRef::home(root.join("Trash")),
+                    entry: crabby_core::TrashEntry {
+                        item: crabby_core::TrashItem {
+                            name: name.to_string(),
+                            name_os: std::ffi::OsString::from(name),
+                            trashed_path: root.join("Trash/files").join(name),
+                            original_path: PathBuf::from(original),
+                            deletion_date: date.to_string(),
+                            is_dir: false,
+                        },
+                        size: crabby_core::TrashSize {
+                            bytes,
+                            files: 1,
+                            dirs: 0,
+                            truncated: false,
+                        },
+                        deleted_unix: crabby_core::parse_deletion_date(date),
+                        original_occupied: occupied,
                     },
-                    size: crabby_core::TrashSize {
-                        bytes,
-                        files: 1,
-                        dirs: 0,
-                        truncated: false,
-                    },
-                    deleted_unix: crabby_core::parse_deletion_date(date),
-                    original_occupied: occupied,
                 }
             };
             app.trash_dlg = Some(crate::trash_ui::TrashDlg::new(vec![
@@ -3646,7 +3720,11 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 ),
             ]));
             if let Some(dlg) = &mut app.trash_dlg {
-                dlg.checked.insert("report.pdf".to_string());
+                dlg.checked.insert(crabby_core::TrashEntryKey {
+                    root: root.join("Trash"),
+                    name: "report.pdf".to_string(),
+                    name_os: std::ffi::OsString::from("report.pdf"),
+                });
             }
         }
         "properties-metadata" => {
@@ -3678,6 +3756,23 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.navigate(dir);
             app.wait_for_load(Duration::from_secs(5));
             app.open_properties(vec![photo], 4);
+            app.tab().status.clear();
+        }
+        "properties-customize" => {
+            // Customize tab over a seeded folder carrying a real
+            // desktop.ini (display name, info tip, icon, type).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-cust-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let folder = dir.join("IMG_2026");
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(
+                folder.join("desktop.ini"),
+                "[.ShellClassInfo]\nLocalizedResourceName=Summer 2026\nInfoTip=Family trip photos\nIconResource=icons\\trip.ico,0\n[ViewState]\nFolderType=Pictures\n",
+            );
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_properties(vec![folder], 5);
             app.tab().status.clear();
         }
         "clipboard-inspector" => {

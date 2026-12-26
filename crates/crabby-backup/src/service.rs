@@ -99,7 +99,13 @@ fn parse_offset(text: &str) -> Option<i32> {
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
     let (h, m) = rest.split_once(':')?;
-    if h.len() != 2 || m.len() != 2 {
+    // Digits only inside HH:MM: a second sign (`--1:00`,
+    // `+01:+0`) parsed as a different offset (proof100).
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let (h, m) = (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?);
@@ -438,13 +444,33 @@ pub fn assess_job_local(
     let mut latest = None;
     let mut capped = false;
     let mut cursor = last;
+    let mut jumped = false;
     while let Some(next) = next_after_local(job.schedule, zone, cursor) {
         if next > now_unix {
             break;
         }
         if missed >= MAX_COUNTED_MISSED {
+            // Keep latest/overdue honest like planning.rs
+            // without iterating a hostile span (backup5).
             capped = true;
-            break;
+            if !jumped {
+                jumped = true;
+                let window = match job.schedule {
+                    Schedule::Hourly => 2 * 3600,
+                    Schedule::Daily { .. } => 3 * 86_400,
+                    Schedule::Weekly { .. } => 9 * 86_400,
+                    Schedule::Monthly { .. } => 41 * 86_400,
+                    Schedule::Manual => 0,
+                };
+                let target = now_unix.saturating_sub(window);
+                if target > cursor {
+                    cursor = target;
+                    continue;
+                }
+            }
+            latest = Some(next);
+            cursor = next;
+            continue;
         }
         missed += 1;
         first.get_or_insert(next);
@@ -629,6 +655,7 @@ fn clean_path(what: &str, path: &Path) -> Result<String> {
     };
     let s = s.to_string();
     if s.is_empty()
+        || crate::has_invisible_format(&s)
         || s.chars()
             .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
     {
@@ -1152,5 +1179,21 @@ mod tests {
         );
         assert_eq!(a.missed_occurrences, 1);
         assert_eq!(a.latest_missed_unix, Some(unix(2026, 3, 8, 7, 30)));
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_service_clean_path_refuses_format() {
+        for c in ['\u{202e}', '\u{fe0f}', '\u{e0100}'] {
+            assert!(
+                clean_path("exe", Path::new(&format!("/bin/a{c}b"))).is_err(),
+                "{c:?}"
+            );
+        }
+        assert!(clean_path("exe", Path::new("/bin/crabby-backup")).is_ok());
     }
 }

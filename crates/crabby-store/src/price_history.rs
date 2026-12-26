@@ -82,7 +82,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "price history {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("price history {what} holds control characters"));
     }
     Ok(())
@@ -250,6 +253,13 @@ impl PriceHistory {
             .iter_mut()
             .find(|a| a.app_id == alert.app_id && a.currency == alert.currency)
         {
+            if matches!(existing.state, AlertState::Triggered | AlertState::Expired) {
+                return Err(format!(
+                    "sale alert for {} is {} (terminal); record a fresh alert instead, refusing overwrite",
+                    alert.app_id,
+                    existing.state.token()
+                ));
+            }
             if !existing.state.can_move_to(alert.state) {
                 return Err(format!(
                     "sale alert for {} cannot move {} -> {}; record a fresh alert instead, refusing",
@@ -284,8 +294,10 @@ impl PriceHistory {
         valid_currency(currency)?;
         valid_price(target_cents, "alert target")?;
         let current = self
-            .latest(app_id)
-            .filter(|o| o.currency == currency)
+            .observations
+            .iter()
+            .filter(|o| o.app_id == app_id && o.currency == currency)
+            .max_by_key(|o| o.observed_unix)
             .map(|o| money(o.price_cents, currency))
             .unwrap_or_else(|| "no recorded price".into());
         let lowest = self
@@ -450,13 +462,13 @@ impl PriceHistory {
                 let observation = PriceObservation {
                     app_id: unesc(parts[0])?,
                     currency: parts[1].into(),
-                    price_cents: parts[2].parse().map_err(|_| {
+                    price_cents: crate::parse_canonical_u64(parts[2]).ok_or_else(|| {
                         format!("price observation record {line:?} has a bad price")
                     })?,
                     source: unesc(parts[3])?,
-                    observed_unix: parts[4]
-                        .parse()
-                        .map_err(|_| format!("price observation record {line:?} has a bad time"))?,
+                    observed_unix: crate::parse_canonical_u64(parts[4]).ok_or_else(|| {
+                        format!("price observation record {line:?} has a bad time")
+                    })?,
                 };
                 valid_label(&observation.app_id, "app id")?;
                 valid_label(&observation.source, "source label")?;
@@ -484,21 +496,17 @@ impl PriceHistory {
                 history.record_alert(SaleAlert {
                     app_id,
                     currency: parts[1].into(),
-                    target_cents: parts[2]
-                        .parse()
-                        .map_err(|_| format!("sale alert record {line:?} has a bad target"))?,
+                    target_cents: crate::parse_canonical_u64(parts[2])
+                        .ok_or_else(|| format!("sale alert record {line:?} has a bad target"))?,
                     state: AlertState::parse(parts[3])?,
-                    created_unix: parts[4]
-                        .parse()
-                        .map_err(|_| format!("sale alert record {line:?} has a bad time"))?,
+                    created_unix: crate::parse_canonical_u64(parts[4])
+                        .ok_or_else(|| format!("sale alert record {line:?} has a bad time"))?,
                     expires_unix: if parts[5] == "-" {
                         None
                     } else {
-                        Some(
-                            parts[5].parse().map_err(|_| {
-                                format!("sale alert record {line:?} has a bad expiry")
-                            })?,
-                        )
+                        Some(crate::parse_canonical_u64(parts[5]).ok_or_else(|| {
+                            format!("sale alert record {line:?} has a bad expiry")
+                        })?)
                     },
                 })?;
             } else {
@@ -517,27 +525,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of price history file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in price history file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in price history file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "price history file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 
 pub fn price_history_path(home: &Path) -> PathBuf {
@@ -557,7 +545,8 @@ pub fn load_price_history(home: &Path) -> Result<Option<PriceHistory>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_PRICE_HISTORY_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -574,6 +563,9 @@ pub fn load_price_history(home: &Path) -> Result<Option<PriceHistory>, String> {
 }
 
 pub fn save_price_history(home: &Path, history: &PriceHistory) -> Result<PathBuf, String> {
+    // Round-trip first: public fields must never persist a
+    // book the strict decoder (and next load) would refuse.
+    PriceHistory::decode(&history.encode())?;
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = price_history_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {

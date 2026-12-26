@@ -11,10 +11,13 @@
 //! power pauses transfers. Assessment is pure: given the
 //! minute of day, metered/battery state and a byte count
 //! it says allowed or paused, the effective rate, an ETA
-//! and the next allowed minute. Honest scope: this records
-//! and assesses the policy; the daemon does not yet enforce
-//! throttling or windows during a run, and the assessment
-//! says so. Persistence is strict atomic owner-only (0600)
+//! and the next allowed minute. Enforcement lives in
+//! `transfer_enforce`: the stated-zone daemon tick gates on
+//! the hours/pause policies and `run_backup` paces ingested
+//! bytes at the throttle; a manual run is paced but not
+//! hours-gated, and metered/battery state is caller-supplied
+//! (unknown fails closed/slow) until a host probe exists.
+//! Persistence is strict atomic owner-only (0600)
 //! in the job directory; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
@@ -61,13 +64,18 @@ pub fn parse_clock(text: &str) -> Result<u32, String> {
     let (h, m) = text
         .split_once(':')
         .ok_or_else(|| format!("clock {text:?} is not HH:MM"))?;
-    let hour: u32 = h
-        .parse()
-        .map_err(|_| format!("clock {text:?} has a bad hour"))?;
-    let minute: u32 = m
-        .parse()
-        .map_err(|_| format!("clock {text:?} has a bad minute"))?;
-    if hour > 23 || minute > 59 || h.len() != 2 || m.len() != 2 {
+    // Canonical HH:MM only: `+1:00` is not a clock spelling
+    // the writer emits, and a sign must not alias 01:00.
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("clock {text:?} is not canonical HH:MM; refusing"));
+    }
+    let hour: u32 = h.parse().unwrap();
+    let minute: u32 = m.parse().unwrap();
+    if hour > 23 || minute > 59 {
         return Err(format!("clock {text:?} is outside 00:00..=23:59; refusing"));
     }
     Ok(hour * 60 + minute)
@@ -104,27 +112,7 @@ impl TransferWindow {
         pause_on_battery: bool,
         updated_unix: u64,
     ) -> Result<TransferWindow, String> {
-        if job_id.trim().is_empty() || job_id.trim() != job_id || job_id.chars().count() > 96 {
-            return Err("transfer window job id is empty, padded or over 96 chars".into());
-        }
-        if job_id.chars().any(|c| c.is_control()) {
-            return Err("transfer window job id holds control characters".into());
-        }
-        if max_kib_per_sec > MAX_KIB_PER_SEC || metered_kib_per_sec > MAX_KIB_PER_SEC {
-            return Err(format!(
-                "throttle over {MAX_KIB_PER_SEC} KiB/s; refusing rather than clamping"
-            ));
-        }
-        if start_minute >= MINUTES_PER_DAY || end_minute >= MINUTES_PER_DAY {
-            return Err("transfer window minutes outside a day; refusing".into());
-        }
-        if metered == MeteredPolicy::Throttle && metered_kib_per_sec == 0 {
-            return Err("metered=throttle needs a non-zero metered throttle".into());
-        }
-        if max_kib_per_sec > 0 && metered_kib_per_sec > max_kib_per_sec {
-            return Err("metered throttle is faster than the normal throttle; refusing".into());
-        }
-        Ok(TransferWindow {
+        let window = TransferWindow {
             job_id: job_id.to_string(),
             max_kib_per_sec,
             metered_kib_per_sec,
@@ -133,7 +121,39 @@ impl TransferWindow {
             metered,
             pause_on_battery,
             updated_unix,
-        })
+        };
+        window.validate()?;
+        Ok(window)
+    }
+
+    /// Whole-value validation (also run before save, so a
+    /// directly-constructed invalid window is never persisted).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.job_id.trim().is_empty()
+            || self.job_id.trim() != self.job_id
+            || self.job_id.chars().count() > 96
+        {
+            return Err("transfer window job id is empty, padded or over 96 chars".into());
+        }
+        if self.job_id.chars().any(|c| c.is_control()) || crate::has_invisible_format(&self.job_id)
+        {
+            return Err("transfer window job id holds control/format characters".into());
+        }
+        if self.max_kib_per_sec > MAX_KIB_PER_SEC || self.metered_kib_per_sec > MAX_KIB_PER_SEC {
+            return Err(format!(
+                "throttle over {MAX_KIB_PER_SEC} KiB/s; refusing rather than clamping"
+            ));
+        }
+        if self.start_minute >= MINUTES_PER_DAY || self.end_minute >= MINUTES_PER_DAY {
+            return Err("transfer window minutes outside a day; refusing".into());
+        }
+        if self.metered == MeteredPolicy::Throttle && self.metered_kib_per_sec == 0 {
+            return Err("metered=throttle needs a non-zero metered throttle".into());
+        }
+        if self.max_kib_per_sec > 0 && self.metered_kib_per_sec > self.max_kib_per_sec {
+            return Err("metered throttle is faster than the normal throttle; refusing".into());
+        }
+        Ok(())
     }
 
     /// Parse `rate=512,metered_rate=64,start=22:00,end=06:00,
@@ -146,7 +166,12 @@ impl TransferWindow {
         let mut metered = MeteredPolicy::Allow;
         let mut battery = false;
         let mut seen: Vec<&str> = Vec::new();
-        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        // Exact grammar (proof153): padded parts refuse
+        // instead of trimming into key=value identity.
+        for part in spec.split(',') {
+            if part.is_empty() {
+                return Err("transfer window spec has an empty part; refusing".into());
+            }
             let (key, value) = part
                 .split_once('=')
                 .ok_or_else(|| format!("transfer window spec part {part:?} is not key=value"))?;
@@ -156,14 +181,12 @@ impl TransferWindow {
             seen.push(key);
             match key {
                 "rate" => {
-                    rate = value
-                        .parse()
-                        .map_err(|_| format!("rate {value:?} is not KiB/s"))?
+                    rate = crate::parse_canonical_u64(value)
+                        .ok_or_else(|| format!("rate {value:?} is not canonical KiB/s"))?
                 }
                 "metered_rate" => {
-                    metered_rate = value
-                        .parse()
-                        .map_err(|_| format!("metered_rate {value:?} is not KiB/s"))?
+                    metered_rate = crate::parse_canonical_u64(value)
+                        .ok_or_else(|| format!("metered_rate {value:?} is not canonical KiB/s"))?
                 }
                 "start" => start = parse_clock(value)?,
                 "end" => end = parse_clock(value)?,
@@ -270,6 +293,7 @@ impl TransferWindow {
             allowed,
             effective_kib_per_sec: effective,
             reasons,
+            notes: Vec::new(),
             eta_seconds,
             next_allowed_minute: next_allowed,
         })
@@ -306,7 +330,7 @@ impl TransferWindow {
         vec![
             self.summary(),
             format!("Spec: {}", self.spec()),
-            "Assessment only: the daemon does not yet enforce throttling or windows during a run."
+            "Enforced by the stated-zone daemon tick (hours/pause gate) and run pacing (throttle); manual runs are paced, not hours-gated."
                 .into(),
         ]
     }
@@ -352,16 +376,21 @@ impl TransferWindow {
             return Err(format!("transfer-window record {line:?} is malformed"));
         }
         let num = |i: usize| -> Result<u64, String> {
-            parts[i]
-                .parse()
-                .map_err(|_| format!("transfer-window record {line:?} has a bad number"))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("transfer-window record {line:?} has a bad number"))
+        };
+        // Minutes are u32 in the model: a u64 spelling must not
+        // truncate (2^32+60 wrapping to 01:00) into a valid one.
+        let minute = |i: usize| -> Result<u32, String> {
+            u32::try_from(num(i)?)
+                .map_err(|_| format!("transfer-window record {line:?} minute out of range"))
         };
         TransferWindow::new(
             &unesc(parts[0])?,
             num(1)?,
             num(2)?,
-            num(3)? as u32,
-            num(4)? as u32,
+            minute(3)?,
+            minute(4)?,
             MeteredPolicy::parse(parts[5])?,
             match parts[6] {
                 "0" => false,
@@ -378,6 +407,9 @@ pub struct WindowAssessment {
     pub allowed: bool,
     pub effective_kib_per_sec: u64,
     pub reasons: Vec<String>,
+    /// Non-blocking notes (e.g. unknown metered state paced
+    /// at the metered rate); empty for a plain assessment.
+    pub notes: Vec<String>,
     pub eta_seconds: Option<u64>,
     pub next_allowed_minute: Option<u32>,
 }
@@ -418,27 +450,33 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of transfer-window file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of transfer_window file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in transfer_window file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in transfer-window file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in transfer-window file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "transfer-window file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn window_path(job_dir: &Path) -> PathBuf {
@@ -458,7 +496,8 @@ pub fn load_window(job_dir: &Path) -> Result<Option<TransferWindow>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_WINDOW_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -475,7 +514,42 @@ pub fn load_window(job_dir: &Path) -> Result<Option<TransferWindow>, String> {
 }
 
 pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
+    window.validate()?;
+    let encoded = window.encode();
+    if encoded.len() > MAX_WINDOW_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_WINDOW_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    TransferWindow::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(job_dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                job_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(job_dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(job_dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                job_dir.display()
+            ));
+        }
+    }
     let path = window_path(job_dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -501,8 +575,7 @@ pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, S
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(window.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -523,6 +596,27 @@ pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-transfer-window-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_window(&link, &TransferWindow::demo("docs")).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn spec_round_trip_and_bad_specs_refuse() {
@@ -606,5 +700,47 @@ mod tests {
             assert!(save_window(&dir, &w).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof54_clock_spec_and_decode_canonical() {
+        for bad in ["+1:00", "01:+0", " 01:00", "01:00 ", "1:00"] {
+            assert!(parse_clock(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_clock("01:00").unwrap(), 60);
+        for bad in [
+            "rate=+512",
+            "rate=0512",
+            "rate=512,",
+            ",rate=512",
+            "rate=512,,start=01:00",
+        ] {
+            assert!(TransferWindow::parse_spec("j", bad, 1).is_err(), "{bad:?}");
+        }
+        // u64 minutes must not truncate into a valid minute.
+        let text = "crabby-backup-transfer-window v1\nwindow: j|0|0|4294967356|0|allow|0|1\n";
+        assert!(TransferWindow::decode(text).is_err());
+        let text = "crabby-backup-transfer-window v1\nwindow: j|0512|0|0|0|allow|0|001\n";
+        assert!(TransferWindow::decode(text).is_err());
+        assert!(
+            TransferWindow::new("j\u{200b}", 0, 0, 0, 0, MeteredPolicy::Allow, false, 1).is_err()
+        );
+    }
+
+    #[test]
+    fn proof153_transfer_window_spec_exact_no_trim_repair() {
+        for bad in [
+            " rate=512",
+            "rate=512 ",
+            "rate=512, metered=pause",
+            "rate= 512",
+            "rate =512",
+        ] {
+            assert!(
+                TransferWindow::parse_spec("j", bad, 1).is_err(),
+                "spec {bad:?}"
+            );
+        }
+        assert!(TransferWindow::parse_spec("j", "rate=512,metered=pause", 1).is_ok());
     }
 }

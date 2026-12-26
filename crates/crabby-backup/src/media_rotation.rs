@@ -31,7 +31,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("media rotation {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("media rotation {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -67,7 +67,8 @@ pub enum MediaKind {
 
 impl MediaKind {
     pub fn parse(text: &str) -> Result<MediaKind, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): no trim/case repair.
+        match text {
             "tape" => Ok(MediaKind::Tape),
             "disk" => Ok(MediaKind::Disk),
             "usb" => Ok(MediaKind::Usb),
@@ -93,7 +94,7 @@ pub enum MediaState {
 
 impl MediaState {
     pub fn parse(text: &str) -> Result<MediaState, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "available" => Ok(MediaState::Available),
             "in-use" => Ok(MediaState::InUse),
             "offsite" => Ok(MediaState::Offsite),
@@ -149,14 +150,12 @@ impl MediaItem {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("media {what} wants a whole number, got {:?}", parts[i]))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("media {what} wants a whole number, got {:?}", parts[i]))
         };
         let item = MediaItem {
-            id: parts[0].trim().to_string(),
-            label: parts[1].trim().to_string(),
+            id: parts[0].to_string(),
+            label: parts[1].to_string(),
             kind: MediaKind::parse(parts[2])?,
             capacity_gb: num(3, "capacity")?,
             state: MediaState::parse(parts[4])?,
@@ -452,12 +451,10 @@ impl MediaRotationBook {
                 }
                 book = Some(MediaRotationBook {
                     pool: unesc(parts[0])?,
-                    cadence_days: parts[1]
-                        .parse()
-                        .map_err(|_| "media rotation cadence is malformed".to_string())?,
-                    offsite_within_days: parts[2]
-                        .parse()
-                        .map_err(|_| "media rotation offsite window is malformed".to_string())?,
+                    cadence_days: crate::parse_canonical(parts[1])
+                        .ok_or_else(|| "media rotation cadence is malformed".to_string())?,
+                    offsite_within_days: crate::parse_canonical(parts[2])
+                        .ok_or_else(|| "media rotation offsite window is malformed".to_string())?,
                     items: Vec::new(),
                 });
             } else if let Some(rest) = line.strip_prefix("media: ") {
@@ -469,9 +466,8 @@ impl MediaRotationBook {
                     return Err(format!("media rotation record {line:?} is malformed"));
                 }
                 let num = |i: usize| -> Result<u64, String> {
-                    parts[i]
-                        .parse()
-                        .map_err(|_| "media rotation number is malformed".to_string())
+                    crate::parse_canonical_u64(parts[i])
+                        .ok_or_else(|| "media rotation number is malformed".to_string())
                 };
                 book.record(MediaItem {
                     id: unesc(parts[0])?,
@@ -503,27 +499,34 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of media_rotation file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of media_rotation file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in media_rotation file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in media_rotation file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in media_rotation file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "media_rotation file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn media_rotation_path(dir: &Path) -> PathBuf {
@@ -543,7 +546,8 @@ pub fn load_media_rotation(dir: &Path) -> Result<Option<MediaRotationBook>, Stri
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_MEDIA_ROTATION_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -560,8 +564,42 @@ pub fn load_media_rotation(dir: &Path) -> Result<Option<MediaRotationBook>, Stri
 }
 
 pub fn save_media_rotation(dir: &Path, book: &MediaRotationBook) -> Result<PathBuf, String> {
+    // Validate + encode + prove the encoded form loads back,
+    // all before touching the destination: a save must never
+    // replace a readable book with an unreadable/oversize one.
     book.validate()?;
+    let encoded = book.encode();
+    if encoded.len() > MAX_MEDIA_ROTATION_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_MEDIA_ROTATION_BYTES} load cap; refusing to save an unreadable book",
+            encoded.len()
+        ));
+    }
+    MediaRotationBook::decode(&encoded)
+        .map_err(|e| format!("refusing to save a book that would not load back: {e}"))?;
+    // Refuse a symlinked destination directory: create_dir_all
+    // would happily follow it and write outside the named tree.
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing to save through it",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        _ => {
+            return Err(format!(
+                "destination directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = media_rotation_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -587,8 +625,7 @@ pub fn save_media_rotation(dir: &Path, book: &MediaRotationBook) -> Result<PathB
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -609,6 +646,27 @@ pub fn save_media_rotation(dir: &Path, book: &MediaRotationBook) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_symlinked_destination_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup-save-symlink-media-rotation-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_media_rotation(&link, &MediaRotationBook::demo()).is_err());
+        assert_eq!(
+            fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn next_media_oldest_first_and_offsite_due() {
@@ -668,5 +726,23 @@ mod tests {
             assert!(save_media_rotation(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof148_media_tokens_and_spec_exact_no_trim_repair() {
+        for bad in ["TAPE", " tape", "usb "] {
+            assert!(MediaKind::parse(bad).is_err(), "kind {bad:?}");
+        }
+        for bad in ["AVAILABLE", " in-use", "offsite\t"] {
+            assert!(MediaState::parse(bad).is_err(), "state {bad:?}");
+        }
+        for bad in [
+            " tape-a|Weekly A|tape|400|available|19000|12",
+            "tape-a| Weekly A|tape|400|available|19000|12",
+            "tape-a|Weekly A|tape| 400|available|19000|12",
+            "tape-a|Weekly A|TAPE|400|available|19000|12",
+        ] {
+            assert!(MediaItem::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(MediaItem::parse_spec("tape-a|Weekly A|tape|400|available|19000|12").is_ok());
     }
 }

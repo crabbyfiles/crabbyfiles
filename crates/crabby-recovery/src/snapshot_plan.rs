@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{format_bytes, sanitize_text, RestorePoint, SnapshotKind};
+use crate::{format_bytes, now_unix, sane_point_time, sanitize_text, RestorePoint, SnapshotKind};
 
 /// One file in a snapshot manifest. `sha256_hex` is `None` when the
 /// source provider did not record a checksum — verification then
@@ -51,6 +51,24 @@ pub struct Manifest {
     pub entries: Vec<ManifestEntry>,
 }
 
+/// Hard cap on manifest entries considered by any audit, diff,
+/// verify or restore plan. Entries past the cap are not silently
+/// dropped: every report carries `truncated` and plans block on
+/// it, so a hostile or corrupt manifest cannot pin unbounded
+/// clones/sorts or smuggle unexamined entries into a plan.
+pub const MAX_MANIFEST_ENTRIES: usize = 65_536;
+/// Hard cap on paths in any single report list. Counts beside
+/// the lists are exact (distinct paths among considered
+/// entries); only the spelled-out examples are capped, and the
+/// cap is applied before cloning or sorting, never after.
+pub const MAX_REPORT_PATHS: usize = 1_024;
+/// Hard cap on characters per reported path.
+pub const MAX_REPORT_PATH_CHARS: usize = 1_024;
+/// Hard cap on a manifest path's bytes for alias computation;
+/// longer paths are invalid and refused without building an
+/// alias key from them.
+pub const MAX_MANIFEST_PATH_BYTES: usize = 4_096;
+
 impl Manifest {
     pub fn total_bytes(&self) -> u64 {
         // Saturating: hostile sizes must not overflow-panic or wrap.
@@ -58,82 +76,284 @@ impl Manifest {
             .iter()
             .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes))
     }
-    /// Paths appearing more than once (sorted, unique). A
-    /// duplicate is reported, never silently collapsed.
+    /// Entries past [`MAX_MANIFEST_ENTRIES`] were not examined.
+    pub fn entries_truncated(&self) -> bool {
+        self.entries.len() > MAX_MANIFEST_ENTRIES
+    }
+    fn considered(&self) -> &[ManifestEntry] {
+        &self.entries[..self.entries.len().min(MAX_MANIFEST_ENTRIES)]
+    }
+    /// Paths appearing more than once (sorted, unique, capped
+    /// at [`MAX_REPORT_PATHS`]; see `duplicate_path_count` for
+    /// the exact count). A duplicate is reported, never
+    /// silently collapsed. Exact duplicates AND aliases that
+    /// collide on the filesystems a restore may land on:
+    /// case-insensitive (Windows/macOS), separator-insensitive,
+    /// trailing dot/space stripping (Windows), and decomposed
+    /// vs precomposed accents (macOS). Two entries that would
+    /// write the same file are duplicates, however spelled.
     pub fn duplicate_paths(&self) -> Vec<String> {
-        // Exact duplicates AND aliases that collide on the
-        // filesystems a restore may land on: case-insensitive
-        // (Windows/macOS), separator-insensitive, trailing
-        // dot/space stripping (Windows), and decomposed vs
-        // precomposed accents (macOS). Two entries that would
-        // write the same file are duplicates, however spelled.
-        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for e in &self.entries {
-            groups
-                .entry(path_alias_key(&e.path))
-                .or_default()
-                .push(e.path.clone());
-        }
-        let mut dup = std::collections::BTreeSet::new();
-        for paths in groups.values() {
-            if paths.len() > 1 {
-                // Exact-duplicate spelling collapses to one
-                // reported path; distinct alias spellings are
-                // each reported so the collision is visible.
-                for p in paths {
-                    dup.insert(p.clone());
-                }
-            }
-        }
-        dup.into_iter().collect()
+        self.audit().duplicate_paths
+    }
+    pub fn duplicate_path_count(&self) -> usize {
+        self.audit().duplicate_count
     }
     /// Entries whose recorded checksum is present but malformed
     /// (not 64 lower-case hex): present-but-unusable is not
     /// "checksummed", and must never verify or diff as equal.
     pub fn malformed_checksum_paths(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                e.sha256_hex
-                    .as_deref()
-                    .is_some_and(|h| !valid_sha256_hex(h))
-            })
-            .map(|e| e.path.clone())
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+        self.audit().malformed_paths
+    }
+    pub fn malformed_checksum_count(&self) -> usize {
+        self.audit().malformed_count
     }
     /// Paths that escape the snapshot root or are unusable:
     /// absolute, `..` components, empty, or control characters.
     /// Manifest paths are relative to the snapshot root.
     pub fn invalid_paths(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .entries
-            .iter()
-            .map(|e| e.path.clone())
-            .filter(|path| !manifest_path_ok(path))
-            .collect();
-        out.sort();
-        out.dedup();
-        out
+        self.audit().invalid_paths
+    }
+    pub fn invalid_path_count(&self) -> usize {
+        self.audit().invalid_count
+    }
+    /// Paths colliding with an ancestor/descendant entry
+    /// (`a` beside `a/b`, alias spellings included): one entry
+    /// claims a file where another needs a directory, so a
+    /// restore cannot write both.
+    pub fn ancestor_collision_paths(&self) -> Vec<String> {
+        self.audit().ancestor_paths
+    }
+    pub fn ancestor_collision_count(&self) -> usize {
+        self.audit().ancestor_count
     }
     pub fn checksummed_entries(&self) -> usize {
-        self.entries
+        self.considered()
             .iter()
             .filter(|e| e.sha256_hex.as_deref().is_some_and(valid_sha256_hex))
             .count()
+    }
+    /// Canonical content digest over considered entries:
+    /// same snapshot id with a different digest is a
+    /// different snapshot, however times/counts line up.
+    fn content_digest(&self) -> String {
+        let mut rows: Vec<String> = self
+            .considered()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}:{}|{}|{}|{}:{}",
+                    e.path.len(),
+                    e.path,
+                    e.size_bytes,
+                    e.modified_unix,
+                    e.sha256_hex.as_deref().map(|h| h.len()).unwrap_or(0),
+                    e.sha256_hex.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        rows.sort();
+        sha256_hex(
+            format!(
+                "{}|{}|{}",
+                self.created_unix,
+                self.entries.len(),
+                rows.join("\n")
+            )
+            .as_bytes(),
+        )
     }
     fn by_path(&self) -> BTreeMap<&str, &ManifestEntry> {
         // First occurrence wins; duplicates are reported via
         // duplicate_paths(), not collapsed silently.
         let mut map = BTreeMap::new();
-        for e in &self.entries {
+        for e in self.considered() {
             map.entry(e.path.as_str()).or_insert(e);
         }
         map
     }
+    fn audit(&self) -> ManifestAudit {
+        ManifestAudit::of(self)
+    }
+}
+
+/// One pass over the considered entries computing every refusal
+/// set uncapped (bounded by the entry/path caps) plus capped
+/// report lists with exact counts. Refusal decisions in diff,
+/// verify and plan_restore read these sets, never the capped
+/// lists — capping a report must not un-refuse the entries
+/// past the cap.
+
+/// Aliases that are a proper component-prefix of another
+/// alias, or have such an ancestor. Sorted-stack scan:
+/// hashing every ancestor prefix of every alias was
+/// quadratic in path length (~16 GiB of prefix hashing for
+/// 4096 deep 4 KiB paths).
+fn ancestor_collision_aliases<'a>(
+    aliases: impl Iterator<Item = &'a String>,
+) -> std::collections::HashSet<String> {
+    let mut sorted: Vec<&str> = aliases.map(|a| a.as_str()).collect();
+    // Component-wise order, not byte order: "a-b/c" sorts
+    // between "a" and "a/b" bytewise ('-' < '/') and would
+    // evict the ancestor from the stack before its children.
+    sorted.sort_by(|x, y| x.split('/').cmp(y.split('/')));
+    sorted.dedup();
+    let mut involved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for alias in sorted {
+        while let Some(top) = stack.last() {
+            if alias.len() > top.len()
+                && alias.starts_with(top)
+                && alias.as_bytes()[top.len()] == b'/'
+            {
+                break;
+            }
+            stack.pop();
+        }
+        if !stack.is_empty() {
+            for ancestor in &stack {
+                involved.insert((*ancestor).to_string());
+            }
+            involved.insert(alias.to_string());
+        }
+        stack.push(alias);
+    }
+    involved
+}
+
+struct ManifestAudit {
+    entries_truncated: bool,
+    duplicate_paths: Vec<String>,
+    duplicate_count: usize,
+    invalid_paths: Vec<String>,
+    invalid_count: usize,
+    malformed_paths: Vec<String>,
+    malformed_count: usize,
+    ancestor_paths: Vec<String>,
+    ancestor_count: usize,
+    /// Alias keys refused outright: duplicate aliases and
+    /// ancestor-collision aliases.
+    refused_aliases: std::collections::HashSet<String>,
+    report_truncated: bool,
+}
+
+impl ManifestAudit {
+    fn of(manifest: &Manifest) -> Self {
+        let entries = manifest.considered();
+        let mut alias_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        // Alias per entry, computed once; `None` for over-long
+        // paths (invalid and refused without an alias key).
+        let mut aliases: Vec<Option<String>> = Vec::with_capacity(entries.len());
+        for e in entries {
+            let alias = if e.path.len() <= MAX_MANIFEST_PATH_BYTES {
+                let alias = path_alias_key(&e.path);
+                *alias_counts.entry(alias.clone()).or_default() += 1;
+                Some(alias)
+            } else {
+                None
+            };
+            aliases.push(alias);
+        }
+        let duplicate_aliases: std::collections::HashSet<&str> = alias_counts
+            .iter()
+            .filter(|(_, n)| **n > 1)
+            .map(|(a, _)| a.as_str())
+            .collect();
+        // Ancestor collisions: an alias that is a proper
+        // component-prefix of another alias.
+        let ancestor_aliases = ancestor_collision_aliases(alias_counts.keys());
+        let mut duplicate_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut invalid_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut malformed_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut ancestor_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (e, alias) in entries.iter().zip(&aliases) {
+            if let Some(alias) = alias {
+                if duplicate_aliases.contains(alias.as_str()) {
+                    duplicate_refs.insert(e.path.as_str());
+                }
+                if ancestor_aliases.contains(alias) {
+                    ancestor_refs.insert(e.path.as_str());
+                }
+            }
+            if !manifest_path_ok(&e.path) {
+                invalid_refs.insert(e.path.as_str());
+            }
+            if e.sha256_hex
+                .as_deref()
+                .is_some_and(|h| !valid_sha256_hex(h))
+            {
+                malformed_refs.insert(e.path.as_str());
+            }
+        }
+        let (duplicate_paths, duplicate_count) = capped_report(duplicate_refs);
+        let (invalid_paths, invalid_count) = capped_report(invalid_refs);
+        let (malformed_paths, malformed_count) = capped_report(malformed_refs);
+        let (ancestor_paths, ancestor_count) = capped_report(ancestor_refs);
+        let report_truncated = manifest.entries_truncated()
+            || duplicate_count > duplicate_paths.len()
+            || invalid_count > invalid_paths.len()
+            || malformed_count > malformed_paths.len()
+            || ancestor_count > ancestor_paths.len();
+        let mut refused_aliases: std::collections::HashSet<String> =
+            duplicate_aliases.iter().map(|a| a.to_string()).collect();
+        refused_aliases.extend(ancestor_aliases);
+        Self {
+            entries_truncated: manifest.entries_truncated(),
+            duplicate_paths,
+            duplicate_count,
+            invalid_paths,
+            invalid_count,
+            malformed_paths,
+            malformed_count,
+            ancestor_paths,
+            ancestor_count,
+            refused_aliases,
+            report_truncated,
+        }
+    }
+
+    /// An entry a restore must not write: invalid/escaping,
+    /// a duplicate alias, or an ancestor collision. Decided
+    /// from the uncapped sets, never the capped report lists.
+    fn refuses(&self, entry: &ManifestEntry) -> bool {
+        !manifest_path_ok(&entry.path)
+            || entry.path.len() > MAX_MANIFEST_PATH_BYTES
+            || self.refused_aliases.contains(&path_alias_key(&entry.path))
+    }
+}
+
+/// Exact distinct count plus the smallest [`MAX_REPORT_PATHS`]
+/// spellings, selected with a bounded set so neither cloning
+/// nor sorting ever sees the uncapped collection. Reported
+/// paths are character-capped; the count is not.
+fn capped_report<'a>(refs: impl IntoIterator<Item = &'a str>) -> (Vec<String>, usize) {
+    let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in refs {
+        distinct.insert(r);
+    }
+    capped_report_distinct(&distinct)
+}
+
+fn capped_report_distinct(distinct: &std::collections::HashSet<&str>) -> (Vec<String>, usize) {
+    let count = distinct.len();
+    // Bounded selection of the smallest spellings: the set
+    // never holds more than the cap plus one candidate.
+    let mut smallest: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for r in distinct {
+        if smallest.len() < MAX_REPORT_PATHS {
+            smallest.insert(r);
+        } else if let Some(&largest) = smallest.iter().next_back() {
+            if *r < largest {
+                smallest.remove(largest);
+                smallest.insert(r);
+            }
+        }
+    }
+    let list = smallest
+        .into_iter()
+        .map(|p| p.chars().take(MAX_REPORT_PATH_CHARS).collect())
+        .collect();
+    (list, count)
 }
 
 pub fn valid_sha256_hex(h: &str) -> bool {
@@ -142,47 +362,170 @@ pub fn valid_sha256_hex(h: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn path_alias_key(path: &str) -> String {
-    // Lower-case, strip combining marks, and fold common
-    // precomposed Latin letters to their base letter, so NFC
-    // and NFD spellings of one name alias.
-    fn base(c: char) -> char {
-        match c {
-            '\u{e0}'..='\u{e5}' => 'a',
-            '\u{e8}'..='\u{eb}' => 'e',
-            '\u{ec}'..='\u{ef}' => 'i',
-            '\u{f2}'..='\u{f6}' | '\u{f8}' => 'o',
-            '\u{f9}'..='\u{fc}' => 'u',
-            '\u{fd}' | '\u{ff}' => 'y',
-            '\u{f1}' => 'n',
-            '\u{e7}' => 'c',
-            _ => c,
+pub(crate) fn path_alias_key(path: &str) -> String {
+    // Fold spellings that collide on case-insensitive /
+    // normalization-insensitive filesystems a restore may land
+    // on: case, precomposed vs decomposed accents (Latin-1 and
+    // Latin Extended-A), ß/ss, æ/ae, œ/oe, ligatures, and
+    // fullwidth ASCII. Two entries that would write the same
+    // file are duplicates, however spelled.
+    fn fold(c: char, out: &mut String) {
+        // Fullwidth ASCII folds to ASCII (incl. separators,
+        // handled by the split below via their folded form).
+        let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+            char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+        } else {
+            c
+        };
+        for c in c.to_lowercase() {
+            match c {
+                // Combining marks: decomposed accents alias the
+                // precomposed spelling folded below.
+                '\u{300}'..='\u{36f}'
+                | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20ff}'
+                | '\u{fe20}'..='\u{fe2f}' => {}
+                '\u{df}' => out.push_str("ss"),
+                '\u{3c2}' => out.push('\u{3c3}'),
+                '\u{131}' => out.push('i'),
+                '\u{e6}' => out.push_str("ae"),
+                '\u{153}' => out.push_str("oe"),
+                '\u{133}' => out.push_str("ij"),
+                '\u{fe}' => out.push_str("th"),
+                '\u{fb00}' => out.push_str("ff"),
+                '\u{fb01}' => out.push_str("fi"),
+                '\u{fb02}' => out.push_str("fl"),
+                '\u{fb03}' => out.push_str("ffi"),
+                '\u{fb04}' => out.push_str("ffl"),
+                '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+                '\u{e0}'..='\u{e5}' | '\u{100}'..='\u{105}' => out.push('a'),
+                '\u{e7}' | '\u{106}'..='\u{10d}' => out.push('c'),
+                '\u{f0}' | '\u{10e}'..='\u{111}' => out.push('d'),
+                '\u{e8}'..='\u{eb}' | '\u{112}'..='\u{11b}' => out.push('e'),
+                '\u{11c}'..='\u{123}' => out.push('g'),
+                '\u{124}'..='\u{127}' => out.push('h'),
+                '\u{ec}'..='\u{ef}' | '\u{128}'..='\u{131}' => out.push('i'),
+                '\u{134}' | '\u{135}' => out.push('j'),
+                '\u{136}'..='\u{138}' => out.push('k'),
+                '\u{139}'..='\u{142}' => out.push('l'),
+                '\u{f1}' | '\u{143}'..='\u{14b}' => out.push('n'),
+                '\u{f2}'..='\u{f6}' | '\u{f8}' | '\u{14c}'..='\u{151}' => out.push('o'),
+                '\u{154}'..='\u{159}' => out.push('r'),
+                '\u{15a}'..='\u{161}' | '\u{17f}' => out.push('s'),
+                '\u{162}'..='\u{167}' => out.push('t'),
+                '\u{f9}'..='\u{fc}' | '\u{168}'..='\u{173}' => out.push('u'),
+                '\u{174}' | '\u{175}' => out.push('w'),
+                '\u{fd}' | '\u{ff}' | '\u{176}'..='\u{178}' => out.push('y'),
+                '\u{179}'..='\u{17e}' => out.push('z'),
+                c => out.push(c),
+            }
         }
     }
-    path.split(['/', '\\'])
+    path.split(['/', '\\', '\u{ff0f}', '\u{ff3c}'])
         .map(|part| {
-            part.trim_end_matches(['.', ' '])
-                .chars()
-                .flat_map(|c| c.to_lowercase())
-                .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
-                .map(base)
-                .collect::<String>()
+            let mut key = String::new();
+            for c in part.trim_end_matches(['.', ' ']).chars() {
+                fold(c, &mut key);
+            }
+            key
         })
         .collect::<Vec<_>>()
         .join("/")
 }
 
+/// `NAME~<digit>` / `NAME~<digit>.EXT` 8.3 alias shape.
+fn is_short_name_alias(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("");
+    let Some((base, tail)) = stem.rsplit_once('~') else {
+        return false;
+    };
+    !base.is_empty()
+        && base.len() <= 6
+        && !tail.is_empty()
+        && tail.len() <= 4
+        && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn manifest_path_ok(path: &str) -> bool {
-    if path.is_empty() || path.len() > 4096 {
+    if path.is_empty() || path.len() > MAX_MANIFEST_PATH_BYTES {
         return false;
     }
-    if path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
+    // ':' (ADS/drive) and the rest of the Windows-invalid set:
+    // a restore landing on Windows cannot create these names,
+    // so the manifest entry is invalid, not merely unusual.
+    if path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains([':', '<', '>', '"', '|', '?', '*'])
+    {
         return false;
     }
+    if path
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
+        return false;
+    }
+    // Alias folding covers Latin precomposed/combining only.
+    // A path carrying combining marks, or precomposed letters
+    // outside that coverage (Greek/Cyrillic tonos/breve etc.),
+    // can alias a differently-spelled twin on a
+    // normalization-insensitive filesystem while folding to a
+    // distinct key here: fail closed instead of verifying
+    // both spellings as distinct files.
     if path.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+            || (c as u32) >= 0x370 && (c as u32) <= 0x52f && c.is_alphabetic()
+    }) {
+        // Combining marks after a Latin base are folded
+        // correctly; only refuse when a non-Latin letter is
+        // present or a mark follows a non-Latin base. The
+        // simple rule above would refuse plain Greek names,
+        // so refine: refuse only if any combining mark is
+        // present alongside a non-Latin letter, or the path
+        // mixes precomposed non-Latin letters that have
+        // canonical decompositions we cannot fold. Plain
+        // non-Latin names without marks are accepted.
+        let has_mark = path.chars().any(|c| {
+            matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        });
+        let has_non_latin = path
+            .chars()
+            .any(|c| (0x370..=0x52f).contains(&(c as u32)) && c.is_alphabetic());
+        if has_mark && has_non_latin {
+            return false;
+        }
+        // Precomposed Greek/Cyrillic letters with canonical
+        // decompositions (tonos/dialytika/breve families):
+        // their decomposed twins fold differently here.
+        if path.chars().any(|c| {
+            matches!(c, '\u{386}' | '\u{388}'..='\u{38a}' | '\u{38c}' | '\u{38e}'..='\u{390}' | '\u{3ac}'..='\u{3b0}' | '\u{3ca}'..='\u{3d7}' | '\u{400}'..='\u{40f}' | '\u{419}' | '\u{439}' | '\u{450}'..='\u{45f}')
+        }) {
+            return false;
+        }
+    }
+    // Canonical-decomposition families the alias fold does
+    // not cover (Latin Extended Additional, Greek Extended,
+    // Hangul syllables/jamo, Indic precomposed nukta forms):
+    // a decomposed twin aliases these on APFS while folding
+    // to a distinct key here. Fail closed.
+    if path.chars().any(|c| {
+        matches!(c,
+            '\u{1e00}'..='\u{1fff}'
+            | '\u{1100}'..='\u{11ff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{958}'..='\u{95f}'
+            | '\u{9dc}'..='\u{9dd}'
+            | '\u{a33}' | '\u{a36}' | '\u{a59}'..='\u{a5e}'
+            | '\u{b5c}'..='\u{b5d}')
+            // Combining marks outside the folded ranges.
+            || matches!(c,
+                '\u{483}'..='\u{489}' | '\u{591}'..='\u{5bd}' | '\u{5bf}'
+                | '\u{5c1}'..='\u{5c2}' | '\u{5c4}'..='\u{5c7}'
+                | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{65f}' | '\u{670}'
+                | '\u{6d6}'..='\u{6dc}' | '\u{900}'..='\u{902}' | '\u{93a}'
+                | '\u{93c}' | '\u{941}'..='\u{948}' | '\u{94d}'
+                | '\u{951}'..='\u{957}' | '\u{962}'..='\u{963}')
     }) {
         return false;
     }
@@ -196,10 +539,27 @@ pub fn manifest_path_ok(path: &str) -> bool {
             && part.len() <= 255
             && !part.ends_with('.')
             && !part.ends_with(' ')
+            // Leading space: some Windows APIs/tools trim it,
+            // aliasing the unspaced name on restore.
+            && !part.starts_with(' ')
+            // 8.3 short-name spelling (PROGRA~1): on a Windows
+            // restore target this can alias a different long
+            // name, so it is not a safe manifest identity.
+            && !is_short_name_alias(part)
+            // NTFS metadata names are reserved by the
+            // filesystem itself, wherever they appear.
+            && !matches!(
+                part.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
+                "$MFT" | "$MFTMIRR" | "$LOGFILE" | "$VOLUME" | "$ATTRDEF"
+                    | "$BITMAP" | "$BOOT" | "$BADCLUS" | "$SECURE" | "$UPCASE"
+                    | "$EXTEND" | "$QUOTA" | "$OBJID" | "$REPARSE" | "$RMETA"
+                    | "$TXF" | "$TXFLOG" | "$TOPS" | "$USNJRNL"
+            )
             && !matches!(
                 part.split('.')
                     .next()
                     .unwrap_or("")
+                    .trim_end_matches(['.', ' '])
                     .to_ascii_uppercase()
                     .as_str(),
                 "CON"
@@ -246,100 +606,280 @@ pub fn manifest_path_ok(path: &str) -> bool {
 /// why restore stays gated).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManifestDiff {
+    /// Capped report lists (see [`MAX_REPORT_PATHS`]); the
+    /// `*_count` fields beside them are exact.
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub changed: Vec<String>,
+    /// Same path and size, but content equality is unproven:
+    /// a checksum is missing or malformed on at least one
+    /// side. Never reported as unchanged, and not claimed as
+    /// proven-changed either.
+    pub unproven: Vec<String>,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub changed_count: usize,
+    pub unproven_count: usize,
+    /// Proven unchanged: same size and same valid checksum.
     pub unchanged: usize,
-    /// Bytes that differ (added + removed + new size of changed).
+    /// Bytes proven to differ (added + removed + new size of
+    /// proven-changed). Unproven entries contribute nothing:
+    /// their difference is not established.
     pub differing_bytes: u64,
     /// Duplicate paths in either manifest (reported, not collapsed).
     pub duplicates: Vec<String>,
-    /// Escaping/invalid paths in either manifest.
+    pub duplicate_count: usize,
+    /// Escaping/invalid paths in either manifest (malformed
+    /// checksums ride here too, counted in `malformed_count`).
     pub invalid_paths: Vec<String>,
+    pub invalid_count: usize,
+    pub malformed_count: usize,
+    /// Ancestor/descendant collisions within or across the
+    /// two manifests (`a` beside `a/b`).
+    pub ancestor_collisions: Vec<String>,
+    pub ancestor_count: usize,
+    /// A report list was capped, or a manifest exceeded
+    /// [`MAX_MANIFEST_ENTRIES`] and was only partly examined.
+    /// Counts stay exact for the examined entries; the diff
+    /// as a whole is partial and must not read as clean.
+    pub truncated: bool,
+    pub identity_blockers: Vec<String>,
 }
 
 impl ManifestDiff {
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty()
-            && self.removed.is_empty()
-            && self.changed.is_empty()
-            && self.duplicates.is_empty()
-            && self.invalid_paths.is_empty()
+        self.added_count == 0
+            && self.removed_count == 0
+            && self.changed_count == 0
+            && self.unproven_count == 0
+            && self.duplicate_count == 0
+            && self.invalid_count == 0
+            && self.ancestor_count == 0
+            && self.identity_blockers.is_empty()
+            && !self.truncated
     }
     pub fn summary(&self) -> String {
         if self.is_empty() {
             return format!("No differences ({} files unchanged)", self.unchanged);
         }
-        format!(
-            "{} added, {} removed, {} changed, {} unchanged ({} differ)",
-            self.added.len(),
-            self.removed.len(),
-            self.changed.len(),
+        let mut out = format!(
+            "{} added, {} removed, {} changed, {} unproven, {} unchanged ({} proven differ)",
+            self.added_count,
+            self.removed_count,
+            self.changed_count,
+            self.unproven_count,
             self.unchanged,
             format_bytes(self.differing_bytes)
-        )
+        );
+        if self.duplicate_count > 0 {
+            out.push_str(&format!("; {} duplicate", self.duplicate_count));
+        }
+        if self.invalid_count > 0 {
+            out.push_str(&format!("; {} invalid", self.invalid_count));
+        }
+        if self.ancestor_count > 0 {
+            out.push_str(&format!("; {} ancestor-collision", self.ancestor_count));
+        }
+        if !self.identity_blockers.is_empty() {
+            out.push_str(&format!(
+                "; {} identity blocker(s)",
+                self.identity_blockers.len()
+            ));
+        }
+        if self.truncated {
+            out.push_str("; report truncated (counts exact for examined entries)");
+        }
+        out
     }
 }
 
-/// Diff two manifests. An entry counts as changed when its size or
-/// checksum differs; when neither side has a checksum, mtime is
-/// the fallback signal and is labelled as such by callers.
+/// How one path present on both sides compares. Only a valid
+/// checksum pair proves equality or change at equal size;
+/// anything else at equal size is unproven, however the
+/// mtimes line up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryComparison {
+    Unchanged,
+    Changed,
+    Unproven,
+}
+
+fn compare_entries(prev: &ManifestEntry, entry: &ManifestEntry) -> EntryComparison {
+    if prev.size_bytes != entry.size_bytes {
+        return EntryComparison::Changed;
+    }
+    match (&prev.sha256_hex, &entry.sha256_hex) {
+        (Some(a), Some(b)) if valid_sha256_hex(a) && valid_sha256_hex(b) => {
+            if a == b {
+                EntryComparison::Unchanged
+            } else {
+                EntryComparison::Changed
+            }
+        }
+        // Missing or malformed checksum on either side (the
+        // identical-garbage case included): equality is
+        // unproven, never "unchanged" by mtime.
+        _ => EntryComparison::Unproven,
+    }
+}
+
+/// Diff two manifests. An entry counts as changed when its size
+/// or valid checksum provably differs; at equal size without a
+/// valid checksum pair it is `unproven`, not unchanged.
 pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
     let old = older.by_path();
     let new = newer.by_path();
-    let mut diff = ManifestDiff::default();
+    let mut added: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut removed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut changed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unproven: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unchanged = 0usize;
+    let mut differing_bytes = 0u64;
     for (path, entry) in &new {
         match old.get(path) {
             None => {
-                diff.added.push(path.to_string());
-                diff.differing_bytes = diff.differing_bytes.saturating_add(entry.size_bytes);
+                added.insert(path);
+                differing_bytes = differing_bytes.saturating_add(entry.size_bytes);
             }
-            Some(prev) => {
-                let changed = prev.size_bytes != entry.size_bytes
-                    || match (&prev.sha256_hex, &entry.sha256_hex) {
-                        // Malformed checksums prove nothing:
-                        // identical garbage on both sides is
-                        // changed/unproven, never unchanged.
-                        (Some(a), Some(b)) if valid_sha256_hex(a) && valid_sha256_hex(b) => a != b,
-                        (Some(_), Some(_)) => true,
-                        (None, None) => prev.modified_unix != entry.modified_unix,
-                        // One-sided checksum: content equality is
-                        // unproven, never "unchanged" by mtime.
-                        _ => true,
-                    };
-                if changed {
-                    diff.changed.push(path.to_string());
-                    diff.differing_bytes = diff.differing_bytes.saturating_add(entry.size_bytes);
-                } else {
-                    diff.unchanged += 1;
+            Some(prev) => match compare_entries(prev, entry) {
+                EntryComparison::Changed => {
+                    changed.insert(path);
+                    differing_bytes = differing_bytes.saturating_add(entry.size_bytes);
                 }
-            }
+                EntryComparison::Unproven => {
+                    unproven.insert(path);
+                }
+                EntryComparison::Unchanged => unchanged += 1,
+            },
         }
     }
     for (path, entry) in &old {
         if !new.contains_key(path) {
-            diff.removed.push(path.to_string());
-            diff.differing_bytes = diff.differing_bytes.saturating_add(entry.size_bytes);
+            removed.insert(path);
+            differing_bytes = differing_bytes.saturating_add(entry.size_bytes);
         }
     }
-    diff.added.sort();
-    diff.removed.sort();
-    diff.changed.sort();
-    let mut duplicates = older.duplicate_paths();
-    duplicates.extend(newer.duplicate_paths());
-    duplicates.sort();
-    duplicates.dedup();
-    diff.duplicates = duplicates;
-    let mut invalid = older.invalid_paths();
-    invalid.extend(newer.invalid_paths());
-    // Malformed-checksum entries ride in invalid_paths so
-    // is_empty()/summary consumers cannot read the diff clean.
-    invalid.extend(older.malformed_checksum_paths());
-    invalid.extend(newer.malformed_checksum_paths());
-    invalid.sort();
-    invalid.dedup();
-    diff.invalid_paths = invalid;
-    diff
+    // Alias collisions within and across the two manifests:
+    // 'Docs/A.txt' vs 'docs/a.txt' write the same file on a
+    // case-insensitive restore target, however clean each
+    // side looks alone; likewise an ancestor on one side
+    // against a descendant on the other.
+    let mut alias_spellings: BTreeMap<String, std::collections::HashSet<&str>> = BTreeMap::new();
+    for e in older.considered().iter().chain(newer.considered()) {
+        if e.path.len() <= MAX_MANIFEST_PATH_BYTES {
+            alias_spellings
+                .entry(path_alias_key(&e.path))
+                .or_default()
+                .insert(e.path.as_str());
+        }
+    }
+    let mut duplicate_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Within-side duplicates (same alias twice on one side,
+    // even with one spelling) come from each side's audit;
+    // cross-side distinct spellings are added here.
+    for manifest in [older, newer] {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for e in manifest.considered() {
+            if e.path.len() <= MAX_MANIFEST_PATH_BYTES {
+                *counts.entry(path_alias_key(&e.path)).or_default() += 1;
+            }
+        }
+        for e in manifest.considered() {
+            if e.path.len() <= MAX_MANIFEST_PATH_BYTES
+                && counts.get(&path_alias_key(&e.path)).copied().unwrap_or(0) > 1
+            {
+                duplicate_refs.insert(e.path.as_str());
+            }
+        }
+    }
+    for spellings in alias_spellings.values() {
+        if spellings.len() > 1 {
+            duplicate_refs.extend(spellings.iter().copied());
+        }
+    }
+    let ancestor_aliases = ancestor_collision_aliases(alias_spellings.keys());
+    let mut ancestor_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (alias, spellings) in &alias_spellings {
+        if ancestor_aliases.contains(alias) {
+            ancestor_refs.extend(spellings.iter().copied());
+        }
+    }
+    // Invalid union malformed, exact distinct count.
+    let mut invalid_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut malformed_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for e in older.considered().iter().chain(newer.considered()) {
+        if !manifest_path_ok(&e.path) {
+            invalid_refs.insert(e.path.as_str());
+        }
+        if e.sha256_hex
+            .as_deref()
+            .is_some_and(|h| !valid_sha256_hex(h))
+        {
+            malformed_refs.insert(e.path.as_str());
+            invalid_refs.insert(e.path.as_str());
+        }
+    }
+    let (added, added_count) = capped_report_distinct(&added);
+    let (removed, removed_count) = capped_report_distinct(&removed);
+    let (changed, changed_count) = capped_report_distinct(&changed);
+    let (unproven, unproven_count) = capped_report_distinct(&unproven);
+    let (duplicates, duplicate_count) = capped_report_distinct(&duplicate_refs);
+    let (invalid_paths, invalid_count) = capped_report_distinct(&invalid_refs);
+    let (ancestor_collisions, ancestor_count) = capped_report_distinct(&ancestor_refs);
+    let truncated = older.entries_truncated()
+        || newer.entries_truncated()
+        || added_count > added.len()
+        || removed_count > removed.len()
+        || changed_count > changed.len()
+        || unproven_count > unproven.len()
+        || duplicate_count > duplicates.len()
+        || invalid_count > invalid_paths.len()
+        || ancestor_count > ancestor_collisions.len();
+    ManifestDiff {
+        added,
+        removed,
+        changed,
+        unproven,
+        added_count,
+        removed_count,
+        changed_count,
+        unproven_count,
+        unchanged,
+        differing_bytes,
+        duplicates,
+        duplicate_count,
+        invalid_paths,
+        invalid_count,
+        malformed_count: malformed_refs.len(),
+        ancestor_collisions,
+        ancestor_count,
+        truncated,
+        identity_blockers: {
+            let mut blockers = Vec::new();
+            for (label, m) in [("older", older), ("newer", newer)] {
+                if m.snapshot_id.trim().is_empty() {
+                    blockers.push(format!("{label} manifest has an empty snapshot id"));
+                }
+                if !sane_point_time(m.created_unix, now_unix()) {
+                    blockers.push(format!(
+                        "{label} manifest creation time is insane or future-dated"
+                    ));
+                }
+                if m.entries.is_empty() {
+                    blockers.push(format!("{label} manifest is empty: no coverage proven"));
+                }
+            }
+            if !older.snapshot_id.trim().is_empty()
+                && older.snapshot_id == newer.snapshot_id
+                && older.content_digest() != newer.content_digest()
+            {
+                blockers.push(
+                    "both manifests claim the same snapshot id with different contents".to_string(),
+                );
+            }
+            blockers
+        },
+    }
 }
 
 /// Outcome of verifying a manifest against actual contents handed
@@ -348,83 +888,185 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifyReport {
     pub verified: usize,
+    /// Capped report lists; the `*_count` fields are exact.
     pub mismatched: Vec<String>,
     pub missing: Vec<String>,
-    /// Entries with no recorded checksum: cannot be verified.
+    /// Entries with no (or a malformed) recorded checksum:
+    /// cannot be verified.
     pub unverifiable: Vec<String>,
     /// Duplicate paths (only the first occurrence is verified).
     pub duplicates: Vec<String>,
     /// Escaping/invalid manifest paths.
     pub invalid_paths: Vec<String>,
+    /// Ancestor/descendant collisions (`a` beside `a/b`).
+    pub ancestor_collisions: Vec<String>,
     /// Files present in `actual` but absent from the manifest:
     /// a superset tree is not the snapshot that was verified.
     pub extra: Vec<String>,
+    pub mismatched_count: usize,
+    pub missing_count: usize,
+    pub unverifiable_count: usize,
+    pub duplicate_count: usize,
+    pub invalid_count: usize,
+    pub ancestor_count: usize,
+    pub extra_count: usize,
+    /// Manifest identity/coverage problems (empty id, insane
+    /// creation time, entries modified after creation):
+    /// clean requires none.
+    pub identity_blockers: Vec<String>,
+    /// A report list was capped, or the manifest exceeded
+    /// [`MAX_MANIFEST_ENTRIES`]: the verification is partial
+    /// and must not read as clean.
+    pub truncated: bool,
 }
 
 impl VerifyReport {
     pub fn is_clean(&self) -> bool {
-        // Unverifiable, duplicate or escaping entries mean the
-        // manifest is NOT clean, however the rest checked out.
+        // Unverifiable, duplicate, escaping, ancestor-colliding
+        // or unexamined (truncated) entries mean the manifest
+        // is NOT clean, however the rest checked out.
         self.verified > 0
-            && self.mismatched.is_empty()
-            && self.missing.is_empty()
-            && self.unverifiable.is_empty()
-            && self.duplicates.is_empty()
-            && self.invalid_paths.is_empty()
-            && self.extra.is_empty()
+            && self.mismatched_count == 0
+            && self.missing_count == 0
+            && self.unverifiable_count == 0
+            && self.duplicate_count == 0
+            && self.invalid_count == 0
+            && self.ancestor_count == 0
+            && self.extra_count == 0
+            && self.identity_blockers.is_empty()
+            && !self.truncated
     }
     pub fn summary(&self) -> String {
-        format!(
-            "{} verified, {} mismatched, {} missing, {} without checksum, {} extra, {} duplicate, {} invalid",
+        let mut out = format!(
+            "{} verified, {} mismatched, {} missing, {} without checksum, {} extra, {} duplicate, {} invalid, {} ancestor-collision",
             self.verified,
-            self.mismatched.len(),
-            self.missing.len(),
-            self.unverifiable.len(),
-            self.extra.len(),
-            self.duplicates.len(),
-            self.invalid_paths.len()
-        )
+            self.mismatched_count,
+            self.missing_count,
+            self.unverifiable_count,
+            self.extra_count,
+            self.duplicate_count,
+            self.invalid_count,
+            self.ancestor_count
+        );
+        if !self.identity_blockers.is_empty() {
+            out.push_str(&format!(
+                "; {} identity blocker(s)",
+                self.identity_blockers.len()
+            ));
+        }
+        if self.truncated {
+            out.push_str("; report truncated (counts exact for examined entries)");
+        }
+        out
     }
 }
 
 pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) -> VerifyReport {
-    let mut report = VerifyReport {
-        duplicates: manifest.duplicate_paths(),
-        invalid_paths: manifest.invalid_paths(),
-        ..VerifyReport::default()
-    };
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in &manifest.entries {
-        if !seen.insert(entry.path.as_str()) {
-            continue; // duplicate: reported above, not re-verified
+    let audit = manifest.audit();
+    let mut verified = 0usize;
+    let mut mismatched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut missing: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unverifiable: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut seen_alias = std::collections::HashSet::new();
+    for entry in manifest.considered() {
+        if !seen.insert(entry.path.as_str())
+            || (entry.path.len() <= MAX_MANIFEST_PATH_BYTES
+                && !seen_alias.insert(path_alias_key(&entry.path)))
+        {
+            continue; // duplicate/alias: reported, not re-verified
+        }
+        if !manifest_path_ok(&entry.path) {
+            // An escaping/invalid entry never counts verified,
+            // however well its bytes match: it is reported in
+            // invalid_paths and refused, not proven safe.
+            continue;
         }
         let Some(expected) = &entry.sha256_hex else {
-            report.unverifiable.push(entry.path.clone());
+            unverifiable.insert(entry.path.as_str());
             continue;
         };
         if !valid_sha256_hex(expected) {
-            report.unverifiable.push(entry.path.clone());
+            unverifiable.insert(entry.path.as_str());
             continue;
         }
         match actual.get(&entry.path) {
-            None => report.missing.push(entry.path.clone()),
+            None => {
+                missing.insert(entry.path.as_str());
+            }
             Some(bytes) => {
                 if bytes.len() as u64 == entry.size_bytes && &sha256_hex(bytes) == expected {
-                    report.verified += 1;
+                    verified += 1;
                 } else {
-                    report.mismatched.push(entry.path.clone());
+                    mismatched.insert(entry.path.as_str());
                 }
             }
         }
     }
-    let manifest_paths: std::collections::BTreeSet<&str> =
-        manifest.entries.iter().map(|e| e.path.as_str()).collect();
-    report.extra = actual
-        .keys()
-        .filter(|k| !manifest_paths.contains(k.as_str()))
-        .cloned()
+    // Extra files: exact count over the caller's map without
+    // cloning or sorting it whole; only the capped report
+    // list is materialised.
+    let manifest_paths: std::collections::HashSet<&str> = manifest
+        .considered()
+        .iter()
+        .map(|e| e.path.as_str())
         .collect();
-    report
+    // Bounded scan: an oversized actual map is truncated
+    // evidence, not a licence to build an unbounded set.
+    let extra_refs: std::collections::HashSet<&str> = actual
+        .keys()
+        .take(MAX_MANIFEST_ENTRIES)
+        .map(|k| k.as_str())
+        .filter(|k| !manifest_paths.contains(k))
+        .collect();
+    let (mismatched, mismatched_count) = capped_report_distinct(&mismatched);
+    let (missing, missing_count) = capped_report_distinct(&missing);
+    let (unverifiable, unverifiable_count) = capped_report_distinct(&unverifiable);
+    let (extra, extra_count) = capped_report_distinct(&extra_refs);
+    let mut identity_blockers = Vec::new();
+    if manifest.snapshot_id.trim().is_empty() {
+        identity_blockers.push("manifest has an empty snapshot id".to_string());
+    }
+    if !sane_point_time(manifest.created_unix, now_unix()) {
+        identity_blockers.push("manifest creation time is insane or future-dated".to_string());
+    }
+    if manifest
+        .considered()
+        .iter()
+        .any(|e| e.modified_unix > manifest.created_unix.saturating_add(86_400))
+    {
+        identity_blockers.push("an entry was modified after the snapshot was created".to_string());
+    }
+    if manifest.entries.is_empty() {
+        identity_blockers.push("manifest is empty: no coverage proven".to_string());
+    }
+    // Bounded actual map: extras beyond the cap are partial.
+    let actual_truncated = actual.len() > MAX_MANIFEST_ENTRIES;
+    let truncated = actual_truncated
+        || audit.report_truncated
+        || mismatched_count > mismatched.len()
+        || missing_count > missing.len()
+        || unverifiable_count > unverifiable.len()
+        || extra_count > extra.len();
+    VerifyReport {
+        verified,
+        mismatched,
+        missing,
+        unverifiable,
+        duplicates: audit.duplicate_paths,
+        invalid_paths: audit.invalid_paths,
+        ancestor_collisions: audit.ancestor_paths,
+        extra,
+        mismatched_count,
+        missing_count,
+        unverifiable_count,
+        duplicate_count: audit.duplicate_count,
+        invalid_count: audit.invalid_count,
+        ancestor_count: audit.ancestor_count,
+        extra_count,
+        identity_blockers,
+        truncated,
+    }
 }
 
 /// Retention policy: how many snapshots to keep, with grandfather-
@@ -454,15 +1096,89 @@ impl Default for RetentionPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionDecision {
     pub point_id: String,
+    /// Provider the decision is bound to: a prune proposal must
+    /// never be applied to another provider's point that happens
+    /// to share an id spelling.
+    pub provider_id: String,
     pub keep: bool,
     pub reason: String,
 }
 
+/// Normalised point identity for retention: ids name GUIDs
+/// (VSS), paths (Time Machine) and timestamps (Timeshift) on
+/// case-insensitive tools/filesystems, so spellings that name
+/// the same point must collide — case, surrounding whitespace,
+/// GUID braces, separator direction/repetition, `.`
+/// components and a trailing separator are not distinct
+/// points, one of which could be pruned while its twin is
+/// kept. Decisions still carry the original id/provider.
+fn normalize_point_id(id: &str) -> String {
+    let lowered = id.trim().to_lowercase().replace('\\', "/");
+    // Strip GUID braces around the whole id or the segment
+    // after a provider prefix ("windows-restore:{GUID}").
+    let unbraced = match lowered.rsplit_once(':') {
+        Some((prefix, rest)) if rest.starts_with('{') && rest.ends_with('}') => {
+            format!("{prefix}:{}", &rest[1..rest.len() - 1])
+        }
+        _ if lowered.starts_with('{') && lowered.ends_with('}') => {
+            lowered[1..lowered.len() - 1].to_string()
+        }
+        _ => lowered,
+    };
+    // GUID hyphenation is spelling, not identity.
+    let unbraced = {
+        let hexish = unbraced
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-');
+        if hexish && unbraced.contains('-') {
+            unbraced.replace('-', "")
+        } else {
+            unbraced
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for part in unbraced.split('/') {
+        // Windows strips trailing dots/spaces per component.
+        let part = part.trim_end_matches(['.', ' ']);
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            // Lexical parent resolution: /a/../a/x is /a/x.
+            parts.pop();
+            continue;
+        }
+        parts.push(part.to_string());
+    }
+    let mut out = parts.join("/");
+    if unbraced.starts_with('/') {
+        out.insert(0, '/');
+    }
+    // Accent/case alias folding (NFC vs NFD spellings of the
+    // same point must collide).
+    path_alias_key(&out)
+}
+
+fn normalize_provider_id(provider_id: &str) -> String {
+    provider_id.trim().to_lowercase()
+}
+
+/// Creation times before 2000-01-01 are not sane restore-point
+/// dates (mirrors `sane_point_time`'s floor): an insane-old
+/// point is kept, never thinned as merely ancient.
+const SANE_POINT_TIME_FLOOR: i64 = 946_684_800;
+
 /// Plan retention over `points` at `now_unix`. Safety rules that
-/// override thinning: the newest point is always kept, manual
-/// points are always kept (a human made them on purpose), and
-/// points with unknown creation time are kept (never prune what
-/// you cannot date).
+/// override thinning: the newest point per provider is always
+/// kept, the newest *verified* point per provider is always
+/// kept (a newer unverified point must not let thinning prune
+/// the last proven one), manual and unknown-kind points are
+/// always kept, and points with unknown, future or insane-old
+/// creation times are kept (never prune what you cannot date
+/// sanely).
 pub fn plan_retention(
     points: &[RestorePoint],
     policy: &RetentionPolicy,
@@ -475,8 +1191,27 @@ pub fn plan_retention(
             .iter()
             .map(|p| RetentionDecision {
                 point_id: p.id.clone(),
+                provider_id: p.provider_id.clone(),
                 keep: true,
                 reason: "Invalid retention policy (negative window); nothing pruned".into(),
+            })
+            .collect();
+    }
+    // Bounded work: an unbounded point list or identity
+    // strings must not pin quadratic normalization. Over
+    // cap, keep everything (never prune from a partial view).
+    if points.len() > 65_536
+        || points
+            .iter()
+            .any(|p| p.id.len() > 4096 || p.provider_id.len() > 512)
+    {
+        return points
+            .iter()
+            .map(|p| RetentionDecision {
+                point_id: p.id.clone(),
+                provider_id: p.provider_id.clone(),
+                keep: true,
+                reason: "Retention input over examination cap; nothing pruned".into(),
             })
             .collect();
     }
@@ -490,28 +1225,116 @@ pub fn plan_retention(
         .map(|(i, _)| i)
         .collect();
     dated.sort_by_key(|&i| std::cmp::Reverse(points[i].created_unix.unwrap()));
-    let newest_idx = dated.first().copied();
-    // Every point sharing a duplicated id is kept: pruning the
-    // first occurrence while keeping a later one would emit
-    // keep+prune decisions for the same point_id.
-    let mut id_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for point in points {
-        *id_counts.entry(point.id.as_str()).or_default() += 1;
+    let provider_key: Vec<String> = points
+        .iter()
+        .map(|p| normalize_provider_id(&p.provider_id))
+        .collect();
+    // Every point sharing a duplicated normalised identity
+    // (provider + id) is kept: pruning one spelling while
+    // keeping another would emit keep+prune decisions for the
+    // same point. An empty/blank id is ambiguous by itself.
+    let mut id_counts: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    for (i, point) in points.iter().enumerate() {
+        *id_counts
+            .entry((provider_key[i].clone(), normalize_point_id(&point.id)))
+            .or_default() += 1;
     }
     let duplicate_idx: std::collections::BTreeSet<usize> = points
         .iter()
         .enumerate()
-        .filter(|(_, p)| id_counts.get(p.id.as_str()).copied().unwrap_or(0) > 1)
+        .filter(|(i, p)| {
+            let normalized = normalize_point_id(&p.id);
+            normalized.is_empty()
+                || provider_key[*i].is_empty()
+                || p.provider_id
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+                || p.id
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+                || id_counts
+                    .get(&(provider_key[*i].clone(), normalized))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+        })
         .map(|(i, _)| i)
         .collect();
+    // Retention is per provider: pooling all providers let
+    // recent Snapper points fill keep_last/daily buckets and
+    // propose pruning every Timeshift point including its
+    // newest. Newest, rank and buckets are provider-scoped
+    // (on the normalised provider identity).
+    // Newest *sane* point: a future-dated or insane-old point
+    // is kept by its own rule and must not displace the newest
+    // real point.
+    let sane_dated = |i: usize| {
+        let created = points[i].created_unix.unwrap();
+        created >= SANE_POINT_TIME_FLOOR && created <= now_unix
+    };
+    // Newest *timestamp* per provider: every point tied for
+    // newest (or newest-verified) is kept; input order must
+    // not decide which twin is pruned.
+    let mut newest_by_provider: std::collections::BTreeMap<&str, i64> =
+        std::collections::BTreeMap::new();
+    let mut newest_verified_by_provider: std::collections::BTreeMap<&str, i64> =
+        std::collections::BTreeMap::new();
+    for &i in &dated {
+        if sane_dated(i) {
+            let created = points[i].created_unix.unwrap();
+            newest_by_provider
+                .entry(provider_key[i].as_str())
+                .or_insert(created);
+            if points[i].verified {
+                newest_verified_by_provider
+                    .entry(provider_key[i].as_str())
+                    .or_insert(created);
+            }
+        }
+    }
+    let is_newest = |i: usize| {
+        newest_by_provider.get(provider_key[i].as_str()) == points[i].created_unix.as_ref()
+    };
+    let is_newest_verified = |i: usize| {
+        points[i].verified
+            && newest_verified_by_provider.get(provider_key[i].as_str())
+                == points[i].created_unix.as_ref()
+    };
+    // Points kept by an overriding safety rule do not consume
+    // keep_last rank or daily/weekly buckets: they must not
+    // shrink the window for ordinary points.
+    let always_kept = |i: usize| {
+        let point = &points[i];
+        let created = point.created_unix.unwrap();
+        duplicate_idx.contains(&i)
+            || created > now_unix
+            || created < SANE_POINT_TIME_FLOOR
+            || matches!(point.kind, SnapshotKind::Manual | SnapshotKind::Unknown)
+            || is_newest_verified(i)
+    };
+    let mut eligible_rank: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    let mut rank_by_provider: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for &i in &dated {
+        if sane_dated(i) && !always_kept(i) {
+            let rank = rank_by_provider
+                .entry(provider_key[i].as_str())
+                .or_insert(0);
+            eligible_rank.insert(i, *rank);
+            *rank += 1;
+        }
+    }
     let daily_window = policy.keep_daily_days;
     let weekly_window = policy
         .keep_daily_days
         .saturating_add(policy.keep_weekly_weeks.saturating_mul(7));
-    let mut kept_days: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    let mut kept_weeks: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut kept_days: std::collections::BTreeSet<(&str, i64)> = std::collections::BTreeSet::new();
+    let mut kept_weeks: std::collections::BTreeSet<(&str, i64)> = std::collections::BTreeSet::new();
     let mut decisions: Vec<Option<RetentionDecision>> = vec![None; points.len()];
-    for (rank, &idx) in dated.iter().enumerate() {
+    for &idx in &dated {
+        let rank = eligible_rank.get(&idx).copied().unwrap_or(usize::MAX);
         let point = &points[idx];
         let created = point.created_unix.unwrap();
         let age_days = now_unix.saturating_sub(created) / day;
@@ -525,14 +1348,32 @@ pub fn plan_retention(
                 true,
                 "Future-dated point (never prune what cannot be dated sanely)".to_string(),
             )
-        } else if Some(idx) == newest_idx {
-            (true, "Newest restore point (always kept)".to_string())
+        } else if created < SANE_POINT_TIME_FLOOR {
+            (
+                true,
+                "Insane-old creation time (never prune what cannot be dated sanely)".to_string(),
+            )
+        } else if point.kind == SnapshotKind::Unknown {
+            (
+                true,
+                "Unknown-kind restore point (never prune what cannot be classified)".to_string(),
+            )
+        } else if is_newest(idx) {
+            (
+                true,
+                "Newest restore point for its provider (always kept)".to_string(),
+            )
+        } else if is_newest_verified(idx) {
+            (
+                true,
+                "Newest verified restore point for its provider (always kept)".to_string(),
+            )
         } else if point.kind == SnapshotKind::Manual {
             (true, "Manual restore point (always kept)".to_string())
         } else if rank < policy.keep_last {
             (true, format!("Within newest {} points", policy.keep_last))
-        } else if age_days <= daily_window {
-            let day_bucket = created.div_euclid(day);
+        } else if daily_window > 0 && age_days <= daily_window {
+            let day_bucket = (provider_key[idx].as_str(), created.div_euclid(day));
             if kept_days.contains(&day_bucket) {
                 (
                     false,
@@ -542,8 +1383,8 @@ pub fn plan_retention(
                 kept_days.insert(day_bucket);
                 (true, "Daily keeper".to_string())
             }
-        } else if age_days <= weekly_window {
-            let week_bucket = created.div_euclid(day * 7);
+        } else if policy.keep_weekly_weeks > 0 && age_days <= weekly_window {
+            let week_bucket = (provider_key[idx].as_str(), created.div_euclid(day * 7));
             if kept_weeks.contains(&week_bucket) {
                 (
                     false,
@@ -558,6 +1399,7 @@ pub fn plan_retention(
         };
         decisions[idx] = Some(RetentionDecision {
             point_id: point.id.clone(),
+            provider_id: point.provider_id.clone(),
             keep,
             reason,
         });
@@ -566,9 +1408,12 @@ pub fn plan_retention(
         if point.created_unix.is_none() {
             decisions[idx] = Some(RetentionDecision {
                 point_id: point.id.clone(),
+                provider_id: point.provider_id.clone(),
                 keep: true,
                 reason: if duplicate_idx.contains(&idx) {
                     "Duplicate point id (reported, never pruned on ambiguous identity)".into()
+                } else if point.kind == SnapshotKind::Unknown {
+                    "Unknown-kind restore point (never prune what cannot be classified)".into()
                 } else {
                     "Creation time unknown (never prune undated points)".into()
                 },
@@ -587,9 +1432,18 @@ pub struct RestorePlan {
     pub steps: Vec<String>,
     pub files_to_restore: usize,
     pub files_to_remove: usize,
+    /// No current manifest: removals are unknown, and
+    /// `files_to_remove == 0` must not read as proven none.
+    pub removals_unknown: bool,
+    pub target_created_unix: i64,
+    pub current_snapshot_id: Option<String>,
+    pub current_created_unix: Option<i64>,
     pub bytes_to_write: u64,
     pub blockers: Vec<String>,
     pub executable: bool,
+    /// A manifest exceeded [`MAX_MANIFEST_ENTRIES`]: counts
+    /// cover examined entries only and the plan is partial.
+    pub truncated: bool,
 }
 
 /// Plan restoring `target` over a system currently matching
@@ -600,41 +1454,109 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
     let mut steps = vec![
         format!(
             "Verify {} checksums in snapshot {} before touching anything",
-            target.checksummed_entries(),
-            sanitize_text(&target.snapshot_id)
+            0,
+            sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>())
         ),
         "Create a fresh pre-restore snapshot of the current state".to_string(),
     ];
+    // Refused entries (invalid/escaping, duplicate-alias or
+    // ancestor-colliding) are blockers below and must not
+    // inflate the counts or bytes the plan claims it would
+    // write/remove. Refusal is decided from the audit's
+    // uncapped sets — never from a capped report list, which
+    // would un-refuse every entry past the cap.
+    let target_audit = target.audit();
+    let current_audit = current.map(|c| c.audit());
+    // Cross-manifest collisions: an alias spelled differently
+    // on the two sides, or an ancestor on one side against a
+    // descendant on the other, cannot be written/removed
+    // unambiguously either.
+    let mut cross_refused_aliases: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if let Some(current) = current {
+        let mut spellings: BTreeMap<String, std::collections::HashSet<&str>> = BTreeMap::new();
+        for e in target.considered().iter().chain(current.considered()) {
+            if e.path.len() <= MAX_MANIFEST_PATH_BYTES {
+                spellings
+                    .entry(path_alias_key(&e.path))
+                    .or_default()
+                    .insert(e.path.as_str());
+            }
+        }
+        for (alias, paths) in &spellings {
+            if paths.len() > 1 {
+                cross_refused_aliases.insert(alias.clone());
+            }
+        }
+        cross_refused_aliases.extend(ancestor_collision_aliases(spellings.keys()));
+    }
+    let cross_refuses = |entry: &ManifestEntry| {
+        entry.path.len() <= MAX_MANIFEST_PATH_BYTES
+            && cross_refused_aliases.contains(&path_alias_key(&entry.path))
+    };
+    // Checksum step counts only entries the plan would
+    // actually write-check: refused/malformed excluded.
+    let verify_count = target
+        .considered()
+        .iter()
+        .filter(|e| {
+            !target_audit.refuses(e)
+                && !cross_refuses(e)
+                && e.sha256_hex.as_deref().is_some_and(valid_sha256_hex)
+        })
+        .count();
+    steps[0] = format!(
+        "Verify {verify_count} checksums in snapshot {} before touching anything",
+        sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>())
+    );
     let (files_to_restore, files_to_remove, bytes_to_write) = match current {
         Some(current) => {
-            let diff = diff_manifests(target, current);
+            let current_audit = current_audit.as_ref().unwrap();
+            let target_by_path = target.by_path();
+            let current_by_path = current.by_path();
+            // Restore: target entries not refused whose content
+            // is not proven already present (changed, unproven,
+            // or absent from current). Remove: current entries
+            // not refused and absent from target. Counted
+            // directly over examined entries, so report caps
+            // cannot shrink or inflate the plan.
+            let mut restore_count = 0usize;
+            let mut bytes = 0u64;
+            for entry in target.considered() {
+                if target_audit.refuses(entry) || cross_refuses(entry) {
+                    continue;
+                }
+                // Only the first spelling of an exact path is
+                // the entry by_path would name; exact duplicates
+                // are refused as duplicate aliases above.
+                let needs_restore = match current_by_path.get(entry.path.as_str()) {
+                    None => true,
+                    Some(cur) => compare_entries(entry, cur) != EntryComparison::Unchanged,
+                };
+                if needs_restore {
+                    restore_count += 1;
+                    bytes = bytes.saturating_add(entry.size_bytes);
+                }
+            }
+            let mut remove_count = 0usize;
+            for entry in current.considered() {
+                if current_audit.refuses(entry) || cross_refuses(entry) {
+                    continue;
+                }
+                if !target_by_path.contains_key(entry.path.as_str()) {
+                    remove_count += 1;
+                }
+            }
             steps.push(format!(
-                "Revert {} changed file(s), bring back {} removed file(s)",
-                diff.changed.len(),
-                diff.removed.len()
+                "Revert/bring back {restore_count} file(s) (refused entries excluded, see blockers)"
             ));
-            if !diff.added.is_empty() {
+            if remove_count > 0 {
                 steps.push(format!(
-                    "Remove {} file(s) added since the snapshot (listed for review first)",
-                    diff.added.len()
+                    "Remove {remove_count} file(s) added since the snapshot (listed for review first)"
                 ));
             }
             steps.push("Re-verify checksums after restore and report mismatches".to_string());
-            // Bytes to write are target-side (changed + removed
-            // target sizes); differing_bytes also counts files
-            // being removed, which are not written.
-            let target_by_path = target.by_path();
-            let bytes_to_write = diff
-                .changed
-                .iter()
-                .chain(diff.removed.iter())
-                .filter_map(|path| target_by_path.get(path.as_str()))
-                .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
-            (
-                diff.changed.len().saturating_add(diff.removed.len()),
-                diff.added.len(),
-                bytes_to_write,
-            )
+            (restore_count, remove_count, bytes)
         }
         None => {
             steps.push(
@@ -643,7 +1565,16 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                     .to_string(),
             );
             steps.push("Re-verify checksums after restore and report mismatches".to_string());
-            (target.entries.len(), 0, target.total_bytes())
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for e in target.considered() {
+                if target_audit.refuses(e) {
+                    continue;
+                }
+                count += 1;
+                bytes = bytes.saturating_add(e.size_bytes);
+            }
+            (count, 0, bytes)
         }
     };
     let mut blockers = vec![
@@ -651,46 +1582,144 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
          cannot be executed from Crabby Recovery"
             .to_string(),
     ];
+    if target.snapshot_id.trim().is_empty() {
+        blockers.push(
+            "Snapshot manifest has an empty snapshot id; which snapshot this is cannot be verified"
+                .to_string(),
+        );
+    }
+    if !sane_point_time(target.created_unix, now_unix()) {
+        blockers.push(
+            "Snapshot manifest creation time is not sane (before 2000 or future-dated); which snapshot this is cannot be verified"
+                .to_string(),
+        );
+    }
     if target.entries.is_empty() {
         blockers.push(
             "Snapshot manifest is empty: restoring it would write nothing and proves no coverage"
                 .to_string(),
         );
     }
-    let malformed = target.malformed_checksum_paths();
-    if !malformed.is_empty() {
+    if target_audit.entries_truncated {
         blockers.push(format!(
-            "{} file(s) carry a malformed checksum (e.g. {}) and cannot be integrity-checked",
-            malformed.len(),
-            sanitize_text(&malformed[0])
+            "Snapshot manifest has {} entries, over the {MAX_MANIFEST_ENTRIES}-entry examination cap; entries past the cap were not examined and this plan is partial",
+            target.entries.len()
         ));
     }
-    let unverifiable = target.entries.len() - target.checksummed_entries();
+    if target_audit.malformed_count > 0 {
+        blockers.push(format!(
+            "{} file(s) carry a malformed checksum (e.g. {}) and cannot be integrity-checked",
+            target_audit.malformed_count,
+            sanitize_text(&target_audit.malformed_paths[0])
+        ));
+    }
+    let unverifiable = target
+        .considered()
+        .iter()
+        .filter(|e| e.sha256_hex.is_none())
+        .count();
     if unverifiable > 0 {
         blockers.push(format!(
             "{unverifiable} file(s) have no recorded checksum and cannot be integrity-checked"
         ));
     }
-    let invalid = target.invalid_paths();
-    if !invalid.is_empty() {
+    if target_audit.invalid_count > 0 {
         blockers.push(format!(
             "{} manifest path(s) escape the snapshot root or are invalid (e.g. {}); restore refused for those entries",
-            invalid.len(),
-            sanitize_text(&invalid[0])
+            target_audit.invalid_count,
+            sanitize_text(&target_audit.invalid_paths[0])
         ));
     }
-    let duplicates = target.duplicate_paths();
-    if !duplicates.is_empty() {
+    if target_audit.duplicate_count > 0 {
         blockers.push(format!(
             "{} duplicate manifest path(s) (e.g. {}); which entry is authoritative is ambiguous",
-            duplicates.len(),
-            sanitize_text(&duplicates[0])
+            target_audit.duplicate_count,
+            sanitize_text(&target_audit.duplicate_paths[0])
         ));
     }
+    if target_audit.ancestor_count > 0 {
+        blockers.push(format!(
+            "{} manifest path(s) collide with an ancestor/descendant entry (e.g. {}); a file and a directory cannot both be written there, restore refused for those entries",
+            target_audit.ancestor_count,
+            sanitize_text(&target_audit.ancestor_paths[0])
+        ));
+    }
+    if target
+        .considered()
+        .iter()
+        .any(|e| e.modified_unix > target.created_unix.saturating_add(86_400))
+    {
+        blockers.push(
+            "A target entry was modified after the snapshot was created; the manifest does not describe one point in time"
+                .to_string(),
+        );
+    }
+    if target.snapshot_id.chars().count() > 256
+        || current.is_some_and(|c| c.snapshot_id.chars().count() > 256)
+    {
+        blockers.push(
+            "A snapshot id exceeds 256 characters and would be truncated in this plan; identity cannot be bound exactly"
+                .to_string(),
+        );
+    }
     if let Some(current) = current {
-        if !current.invalid_paths().is_empty() || !current.duplicate_paths().is_empty() {
+        let current_audit = current_audit.as_ref().unwrap();
+        if current.entries.is_empty() {
             blockers.push(
-                "Current-state manifest has escaping or duplicate paths; diff cannot be trusted"
+                "Current-state manifest is empty: removals are unknown, not proven none"
+                    .to_string(),
+            );
+        }
+        if current.snapshot_id.trim().is_empty()
+            || !sane_point_time(current.created_unix, now_unix())
+        {
+            blockers.push(
+                "Current-state manifest has an empty snapshot id or insane creation time; which state the diff describes cannot be verified"
+                    .to_string(),
+            );
+        }
+        if current_audit.entries_truncated {
+            blockers.push(format!(
+                "Current-state manifest has {} entries, over the {MAX_MANIFEST_ENTRIES}-entry examination cap; the diff is partial",
+                current.entries.len()
+            ));
+        }
+        if current_audit.invalid_count > 0
+            || current_audit.duplicate_count > 0
+            || current_audit.ancestor_count > 0
+        {
+            blockers.push(format!(
+                "Current-state manifest has {} escaping/invalid, {} duplicate and {} ancestor-collision path(s); diff cannot be trusted",
+                current_audit.invalid_count,
+                current_audit.duplicate_count,
+                current_audit.ancestor_count
+            ));
+        }
+        if current_audit.malformed_count > 0 {
+            blockers.push(format!(
+                "Current-state manifest has {} malformed checksum(s); which files actually changed cannot be proven",
+                current_audit.malformed_count
+            ));
+        }
+        if !current.snapshot_id.trim().is_empty()
+            && current.snapshot_id == target.snapshot_id
+            && current.content_digest() != target.content_digest()
+        {
+            blockers.push(
+                "Target and current manifests claim the same snapshot id with different contents; which state is which cannot be verified".to_string(),
+            );
+        }
+        if sane_point_time(target.created_unix, now_unix())
+            && sane_point_time(current.created_unix, now_unix())
+            && target.created_unix > current.created_unix
+        {
+            blockers.push(
+                "Target snapshot is newer than the current-state manifest; restoring forward is not a rollback and the diff direction cannot be trusted".to_string(),
+            );
+        }
+        if !cross_refused_aliases.is_empty() {
+            blockers.push(
+                "Target and current manifests collide on alias or ancestor/descendant paths; those entries are refused until the collision is resolved"
                     .to_string(),
             );
         }
@@ -700,9 +1729,16 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         steps,
         files_to_restore,
         files_to_remove,
+        removals_unknown: current.is_none_or(|c| c.entries.is_empty()),
+        target_created_unix: target.created_unix,
+        current_snapshot_id: current
+            .map(|c| sanitize_text(&c.snapshot_id.chars().take(256).collect::<String>())),
+        current_created_unix: current.map(|c| c.created_unix),
         bytes_to_write,
         blockers,
         executable: false,
+        truncated: target_audit.entries_truncated
+            || current_audit.as_ref().is_some_and(|a| a.entries_truncated),
     }
 }
 
@@ -713,7 +1749,7 @@ mod tests {
     fn manifest(id: &str, files: &[(&str, &[u8], i64)]) -> Manifest {
         Manifest {
             snapshot_id: id.into(),
-            created_unix: 1_800_000_000,
+            created_unix: 1_700_000_000,
             entries: files
                 .iter()
                 .map(|(p, c, t)| ManifestEntry::from_contents(p, c, *t))
@@ -974,10 +2010,11 @@ mod hostile_audit_tests {
             created_unix: 0,
             entries: vec![entry("a", 2, None)],
         };
-        assert_eq!(
-            diff_manifests(&older, &newer).changed,
-            vec!["a".to_string()]
-        );
+        // One-sided checksum at equal size: unproven, neither
+        // unchanged nor proven-changed.
+        let diff = diff_manifests(&older, &newer);
+        assert_eq!(diff.unproven, vec!["a".to_string()]);
+        assert!(diff.changed.is_empty() && diff.unchanged == 0);
         for bad in [".", "a/./b", "ab:c", "CON.txt", "a/b.", "a/b ", "nul"] {
             assert!(!manifest_path_ok(bad), "{bad}");
         }
@@ -1032,5 +2069,732 @@ mod hostile_audit_tests {
         assert!(plan_retention(&pts, &bad_policy, now)
             .iter()
             .all(|d| d.keep));
+    }
+
+    #[test]
+    fn proof33_future_and_duplicate_do_not_displace_retention() {
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let policy = RetentionPolicy {
+            keep_last: 1,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let pts = vec![
+            point("future", Some(now + 400 * day), SnapshotKind::Scheduled),
+            point(
+                "sane-newest",
+                Some(now - 400 * day),
+                SnapshotKind::Scheduled,
+            ),
+            point("older", Some(now - 401 * day), SnapshotKind::Scheduled),
+        ];
+        let d = plan_retention(&pts, &policy, now);
+        assert!(d[0].keep && d[1].keep && !d[2].keep, "{d:?}");
+        let pts = vec![
+            point("dup", Some(now - day), SnapshotKind::Scheduled),
+            point("dup", Some(now - 2 * day), SnapshotKind::Scheduled),
+            point("sane", Some(now - 400 * day), SnapshotKind::Scheduled),
+        ];
+        let d = plan_retention(&pts, &policy, now);
+        assert!(d.iter().all(|x| x.keep), "{d:?}");
+    }
+
+    #[test]
+    fn proof33_alias_and_path_format_depth() {
+        let m = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![
+                entry("\u{101}.txt", 1, None),
+                entry("a\u{304}.txt", 1, None),
+                entry("stra\u{df}e.txt", 1, None),
+                entry("strasse.txt", 1, None),
+                entry("\u{ff21}.txt", 1, None),
+                entry("a.txt", 1, None),
+            ],
+        };
+        assert_eq!(m.duplicate_paths().len(), 6, "{:?}", m.duplicate_paths());
+        for bad in [
+            "CON .txt",
+            "con..txt",
+            "a\u{61c}b",
+            "a\u{206a}b",
+            "a\u{180e}b",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad:?}");
+        }
+        // Current-state malformed checksum + empty target id block.
+        let target = Manifest {
+            snapshot_id: String::new(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+        };
+        let mut current = Manifest {
+            snapshot_id: "cur".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+        };
+        current.entries[0].sha256_hex = Some("ZZZ".into());
+        let plan = plan_restore(&target, Some(&current));
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("Current-state") && b.contains("malformed")),
+            "{:?}",
+            plan.blockers
+        );
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("empty snapshot id")),
+            "{:?}",
+            plan.blockers
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    fn point(id: &str, created: Option<i64>) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: created,
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn proof49_retention_case_variant_duplicate_ids_kept() {
+        // Provider ids collide case-insensitively on the
+        // filesystems/tools they name (VSS GUIDs, TM paths):
+        // pruning one spelling while keeping the other emits
+        // keep+prune for one identity.
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let pts = vec![
+            point("timeshift:2025-01-01", Some(now - 400 * day)),
+            point("TIMESHIFT:2025-01-01", Some(now - 400 * day)),
+            point("newest", Some(now - day)),
+        ];
+        let policy = RetentionPolicy {
+            keep_last: 1,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let d = plan_retention(&pts, &policy, now);
+        assert!(d[0].keep && d[1].keep, "{d:?}");
+        assert!(d[0].reason.contains("Duplicate"), "{d:?}");
+    }
+
+    #[test]
+    fn proof49_restore_plan_insane_creation_time_blocked() {
+        for created in [0, -1, i64::MAX / 2] {
+            let target = Manifest {
+                snapshot_id: "snap".into(),
+                created_unix: created,
+                entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+            };
+            let plan = plan_restore(&target, None);
+            assert!(
+                plan.blockers.iter().any(|b| b.contains("creation time")),
+                "{created}: {:?}",
+                plan.blockers
+            );
+        }
+        let sane = Manifest {
+            snapshot_id: "snap".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+        };
+        assert!(!plan_restore(&sane, None)
+            .blockers
+            .iter()
+            .any(|b| b.contains("creation time")));
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    fn one(id: &str, created: i64, path: &str) -> Manifest {
+        Manifest {
+            snapshot_id: id.into(),
+            created_unix: created,
+            entries: vec![ManifestEntry::from_contents(path, b"x", 1)],
+        }
+    }
+    #[test]
+    fn proof65_snapshot_format_alias_and_current_identity() {
+        for bad in [
+            "a\u{2061}b",
+            "a\u{fff9}b",
+            "a\u{3164}b",
+            "a\u{ffa0}b",
+            "a\u{2800}b",
+            "a\u{17b4}b",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad:?}");
+        }
+        let older = one("old", 1_700_000_000, "Docs/A.txt");
+        let newer = one("new", 1_700_000_100, "docs/a.txt");
+        let diff = diff_manifests(&older, &newer);
+        assert!(!diff.duplicates.is_empty(), "{diff:?}");
+        let current = one("", 0, "Docs/A.txt");
+        let plan = plan_restore(&older, Some(&current));
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("Current-state")),
+            "{:?}",
+            plan.blockers
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_manifest_windows_invalid_chars() {
+        for bad in [
+            "a<b.txt", "a>b.txt", "a\"b.txt", "a|b.txt", "a?b.txt", "a*b.txt", "dir/a|b",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        assert!(manifest_path_ok("dir/ok-name_1.txt"));
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn ntfs_metadata_short_name_and_leading_space_paths_refused() {
+        for bad in [
+            "$MFT",
+            "dir/$Extend",
+            "$UsnJrnl:$J",
+            "PROGRA~1",
+            "dir/LONGFI~1.TXT",
+            " leading.txt",
+            "dir/ also.txt",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        // Ordinary $ and ~ names stay valid.
+        assert!(manifest_path_ok("dir/$notes.txt"));
+        assert!(manifest_path_ok("dir/backup~final.txt"));
+        assert!(manifest_path_ok("dir/file~1-backup.txt"));
+    }
+    #[test]
+    fn refused_entries_not_counted_or_verified() {
+        let mut m = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![
+                ManifestEntry::from_contents("../escape", b"evil", 1),
+                ManifestEntry::from_contents("ok", b"fine", 1),
+                ManifestEntry::from_contents("OK", b"fine", 1),
+            ],
+        };
+        let mut actual = BTreeMap::new();
+        actual.insert("../escape".to_string(), b"evil".to_vec());
+        actual.insert("ok".to_string(), b"fine".to_vec());
+        actual.insert("OK".to_string(), b"fine".to_vec());
+        let report = verify_manifest(&m, &actual);
+        assert_eq!(report.verified, 1, "{report:?}");
+        assert!(!report.is_clean());
+        let plan = plan_restore(&m, None);
+        assert_eq!(plan.files_to_restore, 0, "{plan:?}");
+        assert_eq!(plan.bytes_to_write, 0);
+        m.entries.retain(|e| e.path != "OK");
+        let plan = plan_restore(&m, None);
+        assert_eq!(plan.files_to_restore, 1);
+        assert_eq!(plan.bytes_to_write, 4);
+    }
+}
+
+#[cfg(test)]
+mod recovery2_tests {
+    use super::*;
+    use crate::{RestorePoint, SnapshotKind};
+
+    fn pt(id: &str, provider: &str, created: i64) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: id.into(),
+            created_unix: Some(created),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: true,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retention_is_per_provider() {
+        let now = 1_800_000_000i64;
+        let day = 86_400i64;
+        let mut points = Vec::new();
+        // Recent snapper points must not evict timeshift's newest.
+        for i in 0..5 {
+            points.push(pt(&format!("snapper:{i}"), "snapper", now - i * day));
+        }
+        points.push(pt("timeshift:old", "timeshift", now - 200 * day));
+        let decisions = plan_retention(&points, &RetentionPolicy::default(), now);
+        let ts = decisions
+            .iter()
+            .find(|d| d.point_id == "timeshift:old")
+            .unwrap();
+        assert!(ts.keep, "{ts:?}");
+        assert_eq!(ts.provider_id, "timeshift");
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    fn entry(path: &str) -> ManifestEntry {
+        ManifestEntry::from_contents(path, b"x", 1)
+    }
+
+    fn manifest(entries: Vec<ManifestEntry>) -> Manifest {
+        Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 1_700_000_000,
+            entries,
+        }
+    }
+
+    #[test]
+    fn refusal_uses_uncapped_sets_with_exact_counts() {
+        // 1500 duplicate paths: the report list caps at 1024,
+        // but refusal and the count must not. Previously the
+        // capped list was the refusal set, so duplicates past
+        // the cap were counted as restorable.
+        let mut entries = vec![entry("ok.txt")];
+        for i in 0..1500 {
+            entries.push(entry(&format!("dup{i}.txt")));
+            entries.push(entry(&format!("dup{i}.txt")));
+        }
+        let m = manifest(entries);
+        assert_eq!(m.duplicate_paths().len(), MAX_REPORT_PATHS);
+        assert_eq!(m.duplicate_path_count(), 1500);
+        let plan = plan_restore(&m, None);
+        assert_eq!(plan.files_to_restore, 1, "{plan:?}");
+        assert_eq!(plan.bytes_to_write, 1);
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("1500 duplicate")),
+            "{:?}",
+            plan.blockers
+        );
+        // Same for invalid paths past the report cap.
+        let mut entries = vec![entry("ok.txt")];
+        for i in 0..1500 {
+            entries.push(entry(&format!("../escape{i}")));
+        }
+        let m = manifest(entries);
+        assert_eq!(m.invalid_paths().len(), MAX_REPORT_PATHS);
+        assert_eq!(m.invalid_path_count(), 1500);
+        assert_eq!(plan_restore(&m, None).files_to_restore, 1);
+        // Verify extra list caps, count stays exact, not clean.
+        let m = manifest(vec![entry("a.txt")]);
+        let mut actual = BTreeMap::new();
+        actual.insert("a.txt".to_string(), b"x".to_vec());
+        for i in 0..1500 {
+            actual.insert(format!("extra{i}.txt"), b"x".to_vec());
+        }
+        let report = verify_manifest(&m, &actual);
+        assert_eq!(report.extra.len(), MAX_REPORT_PATHS);
+        assert_eq!(report.extra_count, 1500);
+        assert!(report.truncated && !report.is_clean());
+        assert!(
+            report.summary().contains("1500 extra"),
+            "{}",
+            report.summary()
+        );
+    }
+
+    #[test]
+    fn entry_cap_is_partial_not_clean() {
+        let entries: Vec<ManifestEntry> = (0..MAX_MANIFEST_ENTRIES + 5)
+            .map(|i| entry(&format!("f{i}.txt")))
+            .collect();
+        let m = manifest(entries);
+        assert!(m.entries_truncated());
+        let diff = diff_manifests(&m, &m);
+        assert!(diff.truncated && !diff.is_empty(), "{diff:?}");
+        let plan = plan_restore(&m, None);
+        assert!(plan.truncated);
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("examination cap")),
+            "{:?}",
+            plan.blockers
+        );
+        assert_eq!(plan.files_to_restore, MAX_MANIFEST_ENTRIES);
+        assert!(!verify_manifest(&m, &BTreeMap::new()).is_clean());
+    }
+
+    #[test]
+    fn ancestor_collision_blocks_and_refuses() {
+        let m = manifest(vec![
+            entry("a"),
+            entry("a/b.txt"),
+            entry("Docs"),
+            entry("docs/a.txt"),
+            entry("ok.txt"),
+        ]);
+        assert_eq!(
+            m.ancestor_collision_count(),
+            4,
+            "{:?}",
+            m.ancestor_collision_paths()
+        );
+        let plan = plan_restore(&m, None);
+        assert_eq!(plan.files_to_restore, 1, "{plan:?}");
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("ancestor")),
+            "{:?}",
+            plan.blockers
+        );
+        let diff = diff_manifests(&m, &m);
+        assert_eq!(diff.ancestor_count, 4);
+        assert!(!diff.is_empty());
+        assert!(diff.summary().contains("ancestor"), "{}", diff.summary());
+        // Cross-manifest: target file vs current descendant.
+        let target = manifest(vec![entry("a"), entry("ok.txt")]);
+        let current = manifest(vec![entry("a/b.txt"), entry("ok.txt")]);
+        let plan = plan_restore(&target, Some(&current));
+        assert_eq!(plan.files_to_restore, 0, "{plan:?}");
+        assert_eq!(plan.files_to_remove, 0, "{plan:?}");
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("collide")),
+            "{:?}",
+            plan.blockers
+        );
+    }
+
+    #[test]
+    fn diff_unproven_is_honest() {
+        let bare = |path: &str, hash: Option<String>| ManifestEntry {
+            path: path.into(),
+            size_bytes: 2,
+            modified_unix: 100,
+            sha256_hex: hash,
+        };
+        // No checksums, same size and mtime: not unchanged.
+        let older = manifest(vec![bare("a", None)]);
+        let newer = manifest(vec![bare("a", None)]);
+        let diff = diff_manifests(&older, &newer);
+        assert_eq!(diff.unproven_count, 1);
+        assert_eq!(diff.unchanged, 0);
+        assert_eq!(diff.differing_bytes, 0);
+        assert!(!diff.is_empty());
+        assert!(diff.summary().contains("1 unproven"), "{}", diff.summary());
+        // Identical malformed checksums prove nothing either.
+        let older = manifest(vec![bare("a", Some("ZZZ".into()))]);
+        let newer = manifest(vec![bare("a", Some("ZZZ".into()))]);
+        let diff = diff_manifests(&older, &newer);
+        assert_eq!(diff.unproven_count, 1);
+        assert_eq!(diff.malformed_count, 1);
+        assert!(diff.summary().contains("invalid"), "{}", diff.summary());
+        // Proven equality still diffs clean.
+        let m = manifest(vec![entry("a")]);
+        assert!(diff_manifests(&m, &m).is_empty());
+    }
+
+    fn point(
+        id: &str,
+        provider: &str,
+        created: i64,
+        kind: SnapshotKind,
+        verified: bool,
+    ) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: id.into(),
+            created_unix: Some(created),
+            created_label: String::new(),
+            kind,
+            size_bytes: None,
+            description: String::new(),
+            verified,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retention_normalizes_ids_and_protects() {
+        let now = 1_800_000_000i64;
+        let day = 86_400i64;
+        let policy = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let points = vec![
+            // Same GUID identity, different spellings/providers case.
+            point(
+                "windows-restore:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+                "windows-restore",
+                now - 400 * day,
+                SnapshotKind::Scheduled,
+                false,
+            ),
+            point(
+                " WINDOWS-RESTORE:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee ",
+                "Windows-Restore",
+                now - 401 * day,
+                SnapshotKind::Scheduled,
+                false,
+            ),
+            // Same path identity, separator/trailing variants.
+            point(
+                "/Volumes/Backup//2026-01-01/",
+                "time-machine",
+                now - 400 * day,
+                SnapshotKind::Scheduled,
+                false,
+            ),
+            point(
+                "/volumes/backup/2026-01-01",
+                "time-machine",
+                now - 401 * day,
+                SnapshotKind::Scheduled,
+                false,
+            ),
+            // Unknown kind and insane-old are never thinned.
+            point(
+                "mystery",
+                "timeshift",
+                now - 400 * day,
+                SnapshotKind::Unknown,
+                false,
+            ),
+            point("epoch", "timeshift", 100, SnapshotKind::Scheduled, false),
+            point("negative", "timeshift", -5, SnapshotKind::Scheduled, false),
+        ];
+        let d = plan_retention(&points, &policy, now);
+        assert!(d.iter().all(|x| x.keep), "{d:?}");
+        assert!(d[0].reason.contains("Duplicate"), "{d:?}");
+        assert!(d[4].reason.contains("Unknown-kind"), "{d:?}");
+        assert!(d[5].reason.contains("Insane-old"), "{d:?}");
+    }
+
+    #[test]
+    fn retention_protects_newest_verified_per_provider() {
+        let now = 1_800_000_000i64;
+        let day = 86_400i64;
+        let policy = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let points = vec![
+            point(
+                "new-unverified",
+                "snapper",
+                now - day,
+                SnapshotKind::Scheduled,
+                false,
+            ),
+            point(
+                "last-verified",
+                "snapper",
+                now - 400 * day,
+                SnapshotKind::Scheduled,
+                true,
+            ),
+            point(
+                "older-verified",
+                "snapper",
+                now - 401 * day,
+                SnapshotKind::Scheduled,
+                true,
+            ),
+            point(
+                "ts-verified",
+                "timeshift",
+                now - 400 * day,
+                SnapshotKind::Scheduled,
+                true,
+            ),
+            point(
+                "ts-new",
+                "timeshift",
+                now - day,
+                SnapshotKind::Scheduled,
+                false,
+            ),
+        ];
+        let d = plan_retention(&points, &policy, now);
+        let get = |id: &str| d.iter().find(|x| x.point_id == id).unwrap();
+        assert!(get("new-unverified").keep);
+        assert!(get("last-verified").keep, "{d:?}");
+        assert!(get("last-verified").reason.contains("verified"), "{d:?}");
+        assert!(!get("older-verified").keep, "{d:?}");
+        assert!(get("ts-verified").keep, "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod recovery4_tests {
+    use super::*;
+
+    fn pt(id: &str, provider: &str, created: i64) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: id.into(),
+            created_unix: Some(created),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: true,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retention_alias_ties_and_empty_provider_kept() {
+        let now = 1_800_000_000;
+        let old = now - 400 * 86_400;
+        // NFC/NFD + .. spellings of one point: both kept.
+        let points = vec![
+            pt("/Volumes/caf\u{e9}/2026-01-01", "tm", old),
+            pt("/Volumes/cafe\u{301}/../cafe\u{301}/2026-01-01", "tm", old),
+            pt("x", "", old),
+        ];
+        let decisions = plan_retention(&points, &RetentionPolicy::default(), now);
+        assert!(decisions.iter().all(|d| d.keep), "{decisions:?}");
+        // Newest tie beyond window: both kept.
+        let points = vec![pt("a", "tm", old), pt("b", "tm", old)];
+        let decisions = plan_retention(&points, &RetentionPolicy::default(), now);
+        assert!(decisions.iter().all(|d| d.keep), "{decisions:?}");
+    }
+
+    #[test]
+    fn verify_identity_and_restore_unknown_removals() {
+        let m = Manifest {
+            snapshot_id: String::new(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("a.txt", b"hi", 1_700_000_000)],
+        };
+        let mut actual = BTreeMap::new();
+        actual.insert("a.txt".to_string(), b"hi".to_vec());
+        let report = verify_manifest(&m, &actual);
+        assert!(!report.is_clean());
+        assert!(!report.identity_blockers.is_empty());
+        let plan = plan_restore(&m, None);
+        assert!(plan.removals_unknown);
+        assert_eq!(plan.files_to_remove, 0);
+        // Non-Latin decomposed alias path refused.
+        assert!(!manifest_path_ok("\u{3b1}\u{301}.txt"));
+        assert!(!manifest_path_ok("\u{3ac}.txt"));
+        assert!(manifest_path_ok("\u{3b1}.txt"));
+    }
+}
+
+#[cfg(test)]
+mod recovery5_tests {
+    use super::*;
+    fn m(id: &str, files: &[(&str, &[u8], i64)]) -> Manifest {
+        Manifest {
+            snapshot_id: id.into(),
+            created_unix: 1_700_000_000,
+            entries: files
+                .iter()
+                .map(|(p, c, t)| ManifestEntry::from_contents(p, c, *t))
+                .collect(),
+        }
+    }
+    #[test]
+    fn identity_alias_and_zero_window_honesty() {
+        // Same id/time/count, different content: blocker.
+        let a = m("snap", &[("a", b"1", 1)]);
+        let b = m("snap", &[("b", b"2", 1)]);
+        let d = diff_manifests(&a, &b);
+        assert!(!d.identity_blockers.is_empty());
+        assert!(d.summary().contains("identity blocker"));
+        let plan = plan_restore(&a, Some(&b));
+        assert!(
+            plan.blockers.iter().any(|x| x.contains("same snapshot id")),
+            "{:?}",
+            plan.blockers
+        );
+        // Empty current: removals unknown, blocker.
+        let empty = m("cur", &[]);
+        let plan = plan_restore(&a, Some(&empty));
+        assert!(plan.removals_unknown);
+        assert!(
+            plan.blockers.iter().any(|x| x.contains("empty")),
+            "{:?}",
+            plan.blockers
+        );
+        // Post-creation modified target entry blocks.
+        let late = m("snap", &[("a", b"1", 1_700_000_000 + 200_000)]);
+        let plan = plan_restore(&late, None);
+        assert!(
+            plan.blockers.iter().any(|x| x.contains("modified after")),
+            "{:?}",
+            plan.blockers
+        );
+        // Canonical-decomposition families fail closed.
+        for p in [
+            "\u{1ea1}.txt",
+            "\u{ac00}.txt",
+            "\u{1f00}.txt",
+            "\u{958}.txt",
+        ] {
+            assert!(!manifest_path_ok(p), "{p:?}");
+        }
+        // Ancestor stack cases.
+        let keys: Vec<String> = ["a", "a/b", "a/b/c", "a/c", "ab", "a-b/c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let inv = ancestor_collision_aliases(keys.iter());
+        for k in ["a", "a/b", "a/b/c", "a/c"] {
+            assert!(inv.contains(k), "{k}");
+        }
+        assert!(!inv.contains("ab") && !inv.contains("a-b/c"));
+        // Zero windows keep nothing via daily/weekly.
+        let now = 1_700_000_000i64;
+        let mk = |id: &str, age: i64| RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: Some(now - age),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        };
+        let pts = vec![mk("new", 3600), mk("old", 7200)];
+        let pol = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let dec = plan_retention(&pts, &pol, now);
+        // Newest always kept; the other must not be a daily keeper.
+        assert!(dec.iter().filter(|d| !d.keep).count() >= 1, "{dec:?}");
+        assert!(!dec.iter().any(|d| d.reason.contains("Daily keeper")));
     }
 }

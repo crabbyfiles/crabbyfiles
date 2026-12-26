@@ -66,6 +66,15 @@ pub fn can_transition(state: ServiceState, action: Action) -> bool {
 /// that fails does not block this unit, a `Requires=` unit does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitDependencies {
+    /// True when input exceeded the line/entry caps and later
+    /// entries were dropped: the lists are a prefix, not the whole
+    /// truth, and callers must not treat missing deps as absent.
+    pub truncated: bool,
+    /// True when any token/line was dropped or malformed (invalid
+    /// or suffixless id, bad separator grammar, duplicate key
+    /// line), or the lists were truncated: the lists are not the
+    /// whole truth even when `truncated` (caps only) is false.
+    pub incomplete: bool,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
     pub after: Vec<String>,
@@ -78,24 +87,73 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     // Bounded, validated, de-duplicated: hostile `show` text must not
     // allocate an unbounded list or smuggle path/flag-shaped ids into
     // the graph (where they would read as missing-but-plausible deps).
+    // Exact show grammar (proof147): unpadded `Key=` lines and
+    // single-ASCII-space separated values. A padded key does not
+    // claim ahead of the real line; a tab/NBSP/double-space join
+    // mints no list at all.
     let mut seen_keys: HashSet<&str> = HashSet::new();
-    for line in show_text.lines().take(4096) {
+    let mut lines = show_text.split('\n');
+    for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
+            // A bare recognised key with no `=` is garbled
+            // dependency evidence, not an absent list.
+            if matches!(
+                line.trim_matches([' ', '\t']),
+                "Requires" | "Wants" | "After" | "Before" | "Conflicts"
+            ) {
+                deps.incomplete = true;
+            }
             continue;
         };
-        // First occurrence wins: a duplicated key must not replace
-        // the real dependency list with a spoofed one.
-        if !seen_keys.insert(key.trim()) {
+        if !matches!(key, "Requires" | "Wants" | "After" | "Before" | "Conflicts") {
+            // A padded recognised key (` Requires=`, `Requires =`)
+            // does not claim the key, but its tokens were dropped:
+            // flag the reading incomplete rather than clean.
+            if matches!(
+                key.trim_matches([' ', '\t']),
+                "Requires" | "Wants" | "After" | "Before" | "Conflicts"
+            ) {
+                deps.incomplete = true;
+            }
             continue;
         }
+        if !seen_keys.insert(key) {
+            // Duplicate key line: its tokens are dropped
+            // (first-wins anti-spoof), so this is not complete.
+            deps.incomplete = true;
+            continue;
+        }
+        let malformed = !value.is_empty()
+            && (value.starts_with(' ')
+                || value.ends_with(' ')
+                || value.contains("  ")
+                || value.chars().any(|c| c.is_whitespace() && c != ' '));
+        if malformed {
+            deps.incomplete = true;
+        }
         let mut seen: HashSet<&str> = HashSet::new();
-        let list: Vec<String> = value
-            .split_whitespace()
-            .filter(|v| validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v))
-            .take(256)
-            .map(str::to_string)
-            .collect();
-        match key.trim() {
+        let mut list: Vec<String> = Vec::new();
+        if !malformed && !value.is_empty() {
+            for v in value.split(' ') {
+                if validate_service_id(v).is_ok() && v.contains('.') {
+                    // A duplicate token carries no new information;
+                    // dropping it is not incompleteness.
+                    if seen.insert(v) {
+                        if list.len() >= 256 {
+                            deps.truncated = true;
+                            deps.incomplete = true;
+                            break;
+                        }
+                        list.push(v.to_string());
+                    }
+                } else {
+                    // Invalid/suffixless token dropped: the list
+                    // must not read as the complete dependency set.
+                    deps.incomplete = true;
+                }
+            }
+        }
+        match key {
             "Requires" => deps.requires = list,
             "Wants" => deps.wants = list,
             "After" => deps.after = list,
@@ -103,6 +161,10 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
             "Conflicts" => deps.conflicts = list,
             _ => {}
         }
+    }
+    if lines.any(|l| !l.is_empty()) {
+        deps.truncated = true;
+        deps.incomplete = true;
     }
     deps
 }
@@ -259,8 +321,25 @@ impl DependencyGraph {
                 }
             }
         }
-        let affected_refs: Vec<&str> = affected.iter().map(String::as_str).collect();
-        let mut order = self.start_order(&affected_refs)?;
+        // Topologically sort only the affected subgraph: sorting
+        // the whole closure pulled in sibling dependencies of
+        // affected nodes (app->db, app->cache stopping db also
+        // stopped cache, which does not depend on db).
+        // Deterministic: HashSet iteration order must not leak into
+        // the stop sequence for independent services.
+        let mut affected_sorted: Vec<String> = affected.iter().cloned().collect();
+        affected_sorted.sort_unstable();
+        let mut sub = DependencyGraph::default();
+        for id in &affected_sorted {
+            sub.deps.entry(id.clone()).or_default();
+            for d in self.dependencies_of(id) {
+                if affected.contains(d) {
+                    sub.add_dependency(id, d)?;
+                }
+            }
+        }
+        let affected_refs: Vec<&str> = affected_sorted.iter().map(String::as_str).collect();
+        let mut order = sub.start_order(&affected_refs)?;
         order.reverse();
         order.retain(|id| {
             !matches!(
@@ -327,26 +406,48 @@ pub fn start_plan(
         .blocked_by_failure(targets, &failed)?
         .into_iter()
         .collect();
-    Ok(order
-        .into_iter()
-        .map(|id| {
-            let skip_reason = if blocked.contains(&id) {
-                Some("a dependency failed; fix it before starting this".into())
-            } else {
-                match states.get(&id) {
-                    Some(ServiceState::Running) => Some("already running".into()),
-                    Some(ServiceState::Paused) => {
-                        Some("paused; resume it instead of starting".into())
-                    }
-                    Some(ServiceState::Failed) => {
-                        Some("failed; inspect its logs, then restart".into())
-                    }
-                    _ => None,
+    // Dependencies come first in `order`, so a dependency's skip
+    // is known before its dependents are planned. Any dependency
+    // that will not be running after this plan — paused, unknown,
+    // transitional, or missing from the state evidence — blocks
+    // dependents too; previously only failure propagated, so an
+    // app was planned to start on top of a paused/absent db.
+    let mut plan: Vec<PlannedStart> = Vec::with_capacity(order.len());
+    // Ids already planned with a blocking skip (HashSet lookup;
+    // scanning `plan` per dependency is quadratic on large graphs).
+    let mut blocking: HashSet<String> = HashSet::new();
+    for id in order {
+        let dep_blocked = graph
+            .dependencies_of(&id)
+            .iter()
+            .any(|dep| blocking.contains(dep));
+        let skip_reason = if blocked.contains(&id) {
+            Some("a dependency failed; fix it before starting this".into())
+        } else if dep_blocked {
+            Some("a dependency will not be running; resolve it before starting this".into())
+        } else {
+            match states.get(&id) {
+                Some(ServiceState::Running) => Some("already running".into()),
+                Some(ServiceState::Paused) => Some("paused; resume it instead of starting".into()),
+                Some(ServiceState::Failed) => Some("failed; inspect its logs, then restart".into()),
+                Some(ServiceState::Stopped | ServiceState::Exited) => None,
+                Some(ServiceState::Starting | ServiceState::Stopping) => {
+                    Some("state is transitional; wait for it to settle".into())
                 }
-            };
-            PlannedStart { id, skip_reason }
-        })
-        .collect())
+                Some(ServiceState::Unknown) | None => {
+                    Some("state is unknown; refresh before starting".into())
+                }
+            }
+        };
+        if skip_reason
+            .as_deref()
+            .is_some_and(|r| r != "already running")
+        {
+            blocking.insert(id.clone());
+        }
+        plan.push(PlannedStart { id, skip_reason });
+    }
+    Ok(plan)
 }
 
 // ------------------------------------------------------------ restart policy
@@ -364,7 +465,8 @@ impl RestartMode {
     /// count as failure restarts here; the distinction needs exit
     /// signal detail this model does not carry).
     pub fn parse_systemd(s: &str) -> Option<RestartMode> {
-        match s.trim() {
+        // Exact value only: padded spellings are not systemd's.
+        match s {
             "no" => Some(RestartMode::Never),
             "on-failure" | "on-abnormal" | "on-abort" | "on-watchdog" => {
                 Some(RestartMode::OnFailure)
@@ -418,13 +520,34 @@ pub enum RestartDecision {
 }
 
 impl RestartPolicy {
+    /// A policy is only meaningful with a non-zero base delay and
+    /// a cap at least the base: base 0 is a zero-delay restart
+    /// loop, and max < base makes the stated cap a lie.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.base_delay_secs == 0 {
+            return Err("restart base delay must be at least 1s".into());
+        }
+        if self.max_delay_secs < self.base_delay_secs {
+            return Err(format!(
+                "restart max delay {}s is below base delay {}s",
+                self.max_delay_secs, self.base_delay_secs
+            ));
+        }
+        Ok(())
+    }
+
     /// Delay before restart attempt `attempt` (1-based): base,
-    /// doubling, capped. Saturating so huge attempts cannot wrap.
+    /// doubling, capped at `max_delay_secs` (a hard ceiling, never
+    /// raised to the base). Saturating so huge attempts cannot
+    /// wrap; an unvalidated zero base/cap floors at 1s here so a
+    /// struct literal can never mint a zero-delay loop, while
+    /// [`Self::validate`]/[`Self::decide`] refuse it outright.
     pub fn delay_for_attempt(&self, attempt: u32) -> u64 {
         let shift = attempt.saturating_sub(1).min(32);
         self.base_delay_secs
+            .max(1)
             .saturating_mul(1u64 << shift)
-            .min(self.max_delay_secs.max(self.base_delay_secs))
+            .min(self.max_delay_secs.max(1))
     }
 
     /// Decide after an exit. `restarts_so_far` counts consecutive
@@ -435,6 +558,11 @@ impl RestartPolicy {
         restarts_so_far: u32,
         uptime_secs: u64,
     ) -> RestartDecision {
+        if let Err(e) = self.validate() {
+            return RestartDecision::GiveUp {
+                reason: format!("invalid restart policy ({e}); leaving it failed for a human"),
+            };
+        }
         let wanted = match self.mode {
             RestartMode::Never => false,
             RestartMode::OnFailure => !exit_success,
@@ -487,28 +615,53 @@ impl RestartPolicy {
 /// plain seconds and `Ns`/`Nmin` are handled, anything else keeps
 /// the default delay rather than guessing.
 pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
-    let mut policy = RestartPolicy::default();
+    parse_restart_policy_checked(show_text).0
+}
+
+/// As [`parse_restart_policy`], plus whether input past the
+/// 4096-line cap was dropped (a later Restart=/RestartSec= line
+/// may have been missed, so the policy is a prefix reading).
+pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
+    // systemd's default is Restart=no: a missing/malformed
+    // Restart= must not invent an on-failure rapid-restart policy.
+    let mut policy = RestartPolicy {
+        mode: RestartMode::Never,
+        ..RestartPolicy::default()
+    };
     // First occurrence wins (even when malformed): a duplicated
     // key later in hostile `show` text must not replace the real
     // restart mode/delay with a spoofed one.
     let mut seen: HashSet<&str> = HashSet::new();
-    for line in show_text.lines().take(4096) {
+    let mut unparseable_restart_sec = false;
+    let mut lines = show_text.split('\n');
+    for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if !seen.insert(key.trim()) {
+        // Exact key claims even with a malformed/padded value;
+        // a padded key does not claim ahead of the real line.
+        if !matches!(key, "Restart" | "RestartSec") || !seen.insert(key) {
             continue;
         }
-        match key.trim() {
+        match key {
             "Restart" => {
                 if let Some(mode) = RestartMode::parse_systemd(value) {
                     policy.mode = mode;
                 }
             }
             "RestartSec" => {
+                if parse_systemd_span_secs_clamped(value).is_none() && !value.is_empty() {
+                    // Present but unparseable: signal incomplete
+                    // (the checked bool) instead of silently
+                    // keeping the 1s default restart loop.
+                    unparseable_restart_sec = true;
+                }
                 // Clamped variant: a syntactically valid huge span
                 // must not collapse to the 1s default (rapid loop).
-                if let Some(secs) = parse_systemd_span_secs_clamped(value.trim()) {
+                if let Some(secs) = parse_systemd_span_secs_clamped(value) {
+                    // RestartSec=0 / sub-second spans floor at 1s:
+                    // a zero-delay restart loop is never intended.
+                    let secs = secs.max(1);
                     policy.base_delay_secs = secs;
                     policy.max_delay_secs = policy.max_delay_secs.max(secs);
                 }
@@ -516,7 +669,8 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
             _ => {}
         }
     }
-    policy
+    let truncated = lines.any(|l| !l.is_empty()) || unparseable_restart_sec;
+    (policy, truncated)
 }
 
 /// Canonical unsigned spelling: digits only, no sign, no leading
@@ -532,6 +686,7 @@ fn parse_canonical_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+#[cfg(test)]
 fn parse_systemd_span_secs(s: &str) -> Option<u64> {
     // Exact parser: an overflowing span is refused, not wrapped.
     match parse_systemd_span_secs_inner(s) {
@@ -565,16 +720,74 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
     let mut total = 0u64;
     let mut any = false;
     let mut seen_units: HashSet<&str> = HashSet::new();
-    for (i, part) in s.split_whitespace().enumerate() {
-        if i >= 64 {
+    for (i, part) in s.split(' ').enumerate() {
+        if i >= 64 || part.is_empty() {
             return None;
         }
-        let (num, unit, mult) = if let Some(n) = part.strip_suffix("min") {
-            (n, "min", 60u64)
+        // Full systemd span units; sub-second values ceil to 1s
+        // (handled by the caller's floor), never collapse to a
+        // guessed 1s-from-malformed or a zero delay. Longest
+        // suffix first (`months`/`years` must not parse as `s`),
+        // and the unit key is canonical so `1month 2months` or
+        // `1y 1year` is a duplicate, not a sum. systemd defines
+        // month = 30.44d and year = 365.25d; both clamp to the
+        // sanity cap above like every other unit.
+        let (num, unit, mult) = if let Some(n) = part.strip_suffix("months") {
+            (n, "month", 2_630_016u64)
+        } else if let Some(n) = part.strip_suffix("month") {
+            (n, "month", 2_630_016)
+        } else if let Some(n) = part.strip_suffix("years") {
+            (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix("year") {
+            (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix("seconds") {
+            (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix("second") {
+            (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix("sec") {
+            (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix("minutes") {
+            (n, "min", 60)
+        } else if let Some(n) = part.strip_suffix("minute") {
+            (n, "min", 60)
+        } else if let Some(n) = part.strip_suffix("hours") {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix("hour") {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix("hr") {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix("days") {
+            (n, "d", 86_400)
+        } else if let Some(n) = part.strip_suffix("day") {
+            (n, "d", 86_400)
+        } else if let Some(n) = part.strip_suffix("weeks") {
+            (n, "w", 604_800)
+        } else if let Some(n) = part.strip_suffix("week") {
+            (n, "w", 604_800)
+        } else if let Some(n) = part.strip_suffix("usec") {
+            (n, "us", 0)
+        } else if let Some(n) = part.strip_suffix("msec") {
+            (n, "ms", 0)
+        } else if let Some(n) = part.strip_suffix("min") {
+            (n, "min", 60)
+        } else if let Some(n) = part.strip_suffix("ms") {
+            (n, "ms", 0)
+        } else if let Some(n) = part.strip_suffix("us") {
+            (n, "us", 0)
+        } else if let Some(n) = part.strip_suffix('M') {
+            (n, "month", 2_630_016)
+        } else if let Some(n) = part.strip_suffix('y') {
+            (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix('m') {
+            (n, "min", 60)
         } else if let Some(n) = part.strip_suffix('s') {
             (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix('h') {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix('d') {
+            (n, "d", 86_400)
         } else {
-            (part.strip_suffix('h')?, "h", 3600)
+            (part.strip_suffix('w')?, "w", 604_800)
         };
         // `5s 5s` is not a span systemd prints; refuse rather
         // than summing a spliced value.
@@ -767,9 +980,12 @@ mod tests {
             p.decide(false, u32::MAX, 0),
             RestartDecision::GiveUp { .. }
         ));
+        // Exact single-space show grammar (proof147): the bound /
+        // dedup / invalid-drop intent is pinned with canonical
+        // separators; a double-space join mints no list at all.
         let many = format!(
-            "Requires={} ../../etc x.service x.service\nRequires=evil.service\n",
-            "a.service ".repeat(1000)
+            "Requires={}a.service ../../etc x.service x.service\nRequires=evil.service\n",
+            "a.service ".repeat(999)
         );
         let d = parse_systemd_dependencies(&many);
         assert!(d.requires.len() <= 256);
@@ -806,8 +1022,8 @@ mod tests {
         );
         assert_eq!(
             p.mode,
-            RestartMode::OnFailure,
-            "default kept, spoof ignored"
+            RestartMode::Never,
+            "systemd default (no restart) kept, spoof ignored"
         );
         assert_eq!(p.base_delay_secs, 1);
         // An overflowing span must not collapse to the 1s default
@@ -818,5 +1034,289 @@ mod tests {
         assert_eq!(parse_systemd_span_secs("+5s"), None);
         assert_eq!(parse_systemd_span_secs("05s"), None);
         assert_eq!(parse_systemd_span_secs("5s 5s"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_start_plan_dependency_skip_propagates() {
+        for dep_state in [
+            Some(ServiceState::Paused),
+            Some(ServiceState::Unknown),
+            Some(ServiceState::Starting),
+            Some(ServiceState::Stopping),
+            None,
+        ] {
+            let mut g = DependencyGraph::new();
+            g.add_dependency("app.service", "db.service").unwrap();
+            let mut states = HashMap::new();
+            states.insert("app.service".to_string(), ServiceState::Stopped);
+            if let Some(s) = dep_state {
+                states.insert("db.service".to_string(), s);
+            }
+            let plan = start_plan(&g, &["app.service"], &states).unwrap();
+            let app = plan.iter().find(|p| p.id == "app.service").unwrap();
+            assert!(
+                app.skip_reason.is_some(),
+                "dep state {dep_state:?} must block dependent start: {plan:?}"
+            );
+        }
+        // Running dependency does not block; stopped dependency is planned.
+        let mut g = DependencyGraph::new();
+        g.add_dependency("app.service", "db.service").unwrap();
+        for dep in [
+            ServiceState::Running,
+            ServiceState::Stopped,
+            ServiceState::Exited,
+        ] {
+            let states = HashMap::from([
+                ("app.service".to_string(), ServiceState::Stopped),
+                ("db.service".to_string(), dep),
+            ]);
+            let plan = start_plan(&g, &["app.service"], &states).unwrap();
+            let app = plan.iter().find(|p| p.id == "app.service").unwrap();
+            assert!(app.skip_reason.is_none(), "{dep:?}: {plan:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_show_exact_key_and_separator_grammar() {
+        // Padded keys are not systemctl-show spelling and do not
+        // claim the key ahead of the real line.
+        let d = parse_systemd_dependencies(
+            " Requires=evil.service\nRequires=db.service\nWants =evil.service\nWants=cache.service\n",
+        );
+        assert_eq!(d.requires, vec!["db.service"]);
+        assert_eq!(d.wants, vec!["cache.service"]);
+        // Only single ASCII spaces separate show list entries:
+        // NBSP/tab/double-space/edge-space joins mint nothing.
+        for bad in [
+            "Requires=db.service\u{a0}cache.service\n",
+            "Requires=db.service\tcache.service\n",
+            "Requires=db.service  cache.service\n",
+            "Requires= db.service\n",
+            "Requires=db.service \n",
+        ] {
+            assert!(
+                parse_systemd_dependencies(bad).requires.is_empty(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_systemd_dependencies("Requires=db.service cache.service\n").requires,
+            vec!["db.service", "cache.service"]
+        );
+        // Exact key, padded value: claims the key, mints no verdict,
+        // and the later spoof is ignored (first-wins).
+        let p =
+            parse_restart_policy("Restart= always\nRestart=no\nRestartSec= 30s\nRestartSec=5s\n");
+        assert_eq!(p.mode, RestartMode::Never);
+        assert_eq!(p.base_delay_secs, 1);
+        let p = parse_restart_policy(" Restart=no\nRestart=always\n");
+        assert_eq!(p.mode, RestartMode::Always);
+        assert_eq!(RestartMode::parse_systemd(" always"), None);
+        assert_eq!(RestartMode::parse_systemd("always "), None);
+        assert_eq!(
+            RestartMode::parse_systemd("always"),
+            Some(RestartMode::Always)
+        );
+    }
+
+    #[test]
+    fn proof147_span_ascii_space_only() {
+        assert_eq!(parse_systemd_span_secs("1min\u{a0}30s"), None);
+        assert_eq!(parse_systemd_span_secs("1min\t30s"), None);
+        assert_eq!(parse_systemd_span_secs("1min  30s"), None);
+        assert_eq!(parse_systemd_span_secs(" 1min 30s"), None);
+        assert_eq!(parse_systemd_span_secs("1min 30s "), None);
+        assert_eq!(parse_systemd_span_secs("1min 30s"), Some(90));
+    }
+}
+
+#[cfg(test)]
+mod resume1_guard_tests {
+    use super::*;
+    #[test]
+    fn stop_order_excludes_sibling_dependencies() {
+        let mut g = DependencyGraph::default();
+        g.add_dependency("app.service", "db.service").unwrap();
+        g.add_dependency("app.service", "cache.service").unwrap();
+        let order = g.stop_order(&["db.service"], &HashMap::new()).unwrap();
+        assert_eq!(order, vec!["app.service", "db.service"]);
+    }
+    #[test]
+    fn restart_policy_defaults_never_and_full_spans() {
+        assert_eq!(parse_restart_policy("").mode, RestartMode::Never);
+        assert_eq!(
+            parse_restart_policy("Restart=bogus\n").mode,
+            RestartMode::Never
+        );
+        let p = parse_restart_policy("Restart=on-failure\nRestartSec=1d\n");
+        assert_eq!(p.base_delay_secs, 86_400);
+        let p = parse_restart_policy("Restart=always\nRestartSec=0\n");
+        assert_eq!(p.base_delay_secs, 1);
+        let p = parse_restart_policy("Restart=always\nRestartSec=500ms\n");
+        assert_eq!(p.base_delay_secs, 1);
+    }
+}
+
+#[cfg(test)]
+mod services3_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn stop_order_deterministic_for_independent_services() {
+        let mut g = DependencyGraph::new();
+        for id in ["z.service", "m.service", "a.service", "q.service"] {
+            g.add_service(id).unwrap();
+        }
+        g.add_dependency("app.service", "db.service").unwrap();
+        let targets = [
+            "z.service",
+            "m.service",
+            "a.service",
+            "q.service",
+            "db.service",
+        ];
+        let first = g.stop_order(&targets, &HashMap::new()).unwrap();
+        for _ in 0..8 {
+            assert_eq!(g.stop_order(&targets, &HashMap::new()).unwrap(), first);
+        }
+        // Sorted start order reversed: independent ids descend,
+        // app still stops before the db it needs.
+        assert_eq!(
+            first,
+            vec![
+                "z.service",
+                "q.service",
+                "m.service",
+                "app.service",
+                "db.service",
+                "a.service"
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_policy_validation_and_hard_cap() {
+        let zero_base = RestartPolicy {
+            base_delay_secs: 0,
+            ..RestartPolicy::default()
+        };
+        assert!(zero_base.validate().is_err());
+        assert!(matches!(
+            zero_base.decide(false, 0, 0),
+            RestartDecision::GiveUp { .. }
+        ));
+        assert!(zero_base.delay_for_attempt(1) >= 1, "never zero-delay");
+        let cap_below_base = RestartPolicy {
+            base_delay_secs: 30,
+            max_delay_secs: 10,
+            ..RestartPolicy::default()
+        };
+        assert!(cap_below_base.validate().is_err());
+        // Cap is a hard ceiling, not raised to the base.
+        assert_eq!(cap_below_base.delay_for_attempt(1), 10);
+        assert_eq!(cap_below_base.delay_for_attempt(5), 10);
+        assert!(RestartPolicy::default().validate().is_ok());
+        assert!(parse_restart_policy("Restart=always\nRestartSec=0\n")
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn parse_truncation_is_signalled() {
+        let many: Vec<String> = (0..300).map(|i| format!("u{i}.service")).collect();
+        let d = parse_systemd_dependencies(&format!("Requires={}\n", many.join(" ")));
+        assert_eq!(d.requires.len(), 256);
+        assert!(d.truncated);
+        let d = parse_systemd_dependencies("Requires=db.service\n");
+        assert!(!d.truncated);
+        let filler = "X=y\n".repeat(5000);
+        let d = parse_systemd_dependencies(&format!("{filler}Requires=db.service\n"));
+        assert!(d.truncated);
+        let (p, truncated) = parse_restart_policy_checked(&format!("{filler}Restart=always\n"));
+        assert!(truncated);
+        assert_eq!(p.mode, RestartMode::Never, "past-cap line not read");
+        let (_, truncated) = parse_restart_policy_checked("Restart=always\n");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn start_plan_wide_graph_blocking_lookup() {
+        // Wide fan-in: every dependent blocked by the paused root,
+        // planned via the HashSet (behaviour pin for the refactor).
+        let mut g = DependencyGraph::new();
+        let mut states = HashMap::new();
+        states.insert("root.service".to_string(), ServiceState::Paused);
+        let mut targets: Vec<String> = Vec::new();
+        for i in 0..200 {
+            let id = format!("w{i}.service");
+            g.add_dependency(&id, "root.service").unwrap();
+            states.insert(id.clone(), ServiceState::Stopped);
+            targets.push(id);
+        }
+        let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let plan = start_plan(&g, &refs, &states).unwrap();
+        assert_eq!(plan.len(), 201);
+        assert!(plan.iter().all(|p| p.skip_reason.is_some()));
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn restart_sec_month_year_units_clamped() {
+        assert_eq!(parse_systemd_span_secs("1month"), Some(2_630_016));
+        assert_eq!(parse_systemd_span_secs("2months"), Some(5_260_032));
+        assert_eq!(parse_systemd_span_secs("1M"), Some(2_630_016));
+        assert_eq!(parse_systemd_span_secs("1y"), Some(31_557_600));
+        assert_eq!(parse_systemd_span_secs("1year"), Some(31_557_600));
+        assert_eq!(parse_systemd_span_secs("1years 1month"), None, "over cap");
+        // Clamped variant (RestartSec path): huge month/year spans
+        // clamp to the cap, never collapse to the 1s default.
+        let p = parse_restart_policy("Restart=always\nRestartSec=100y\n");
+        assert_eq!(p.base_delay_secs, 366 * 86_400);
+        let p = parse_restart_policy("Restart=always\nRestartSec=1month\n");
+        assert_eq!(p.base_delay_secs, 2_630_016);
+        // Duplicate canonical units are not summed.
+        assert_eq!(parse_systemd_span_secs("1month 2months"), None);
+        assert_eq!(parse_systemd_span_secs("1y 1year"), None);
+        assert_eq!(parse_systemd_span_secs("1M 1month"), None);
+    }
+
+    #[test]
+    fn dependency_parse_incomplete_flag() {
+        let d = parse_systemd_dependencies("Requires=db.service cache.service\n");
+        assert!(!d.truncated && !d.incomplete, "{d:?}");
+        // Duplicate token only: no information lost.
+        let d = parse_systemd_dependencies("Requires=db.service db.service\n");
+        assert!(!d.incomplete, "{d:?}");
+        for bad in [
+            "Requires=db.service ../../etc\n",
+            "Requires=backup\n",
+            "Requires=db.service\tcache.service\n",
+            "Requires=db.service  cache.service\n",
+            "Requires=db.service\nRequires=evil.service\n",
+            " Requires=evil.service\nRequires=db.service\n",
+            "Requires\n",
+        ] {
+            let d = parse_systemd_dependencies(bad);
+            assert!(d.incomplete, "{bad:?} -> {d:?}");
+        }
+        // Cap truncation is also incomplete.
+        let many: Vec<String> = (0..300).map(|i| format!("u{i}.service")).collect();
+        let d = parse_systemd_dependencies(&format!("Requires={}\n", many.join(" ")));
+        assert!(d.truncated && d.incomplete);
     }
 }

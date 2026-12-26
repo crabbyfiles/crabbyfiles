@@ -187,16 +187,28 @@ pub struct RolloutWave {
     /// cannot be evaluated without a device id; staging is
     /// never silently bypassed.
     pub fail_closed_no_device: bool,
+    /// True when `percent` was over 100: not a wave, refused
+    /// fail-closed instead of clamped to everyone.
+    pub invalid_percent: bool,
 }
 
 pub fn rollout_wave(app_id: &str, device_id: &str, percent: u8) -> RolloutWave {
-    let percent = percent.min(100);
-    if percent >= 100 {
+    if percent > 100 {
+        return RolloutWave {
+            bucket: None,
+            percent,
+            included: false,
+            fail_closed_no_device: false,
+            invalid_percent: true,
+        };
+    }
+    if percent == 100 {
         return RolloutWave {
             bucket: (!device_id.is_empty()).then(|| rollout_bucket(app_id, device_id)),
             percent,
             included: true,
             fail_closed_no_device: false,
+            invalid_percent: false,
         };
     }
     if device_id.is_empty() {
@@ -205,6 +217,7 @@ pub fn rollout_wave(app_id: &str, device_id: &str, percent: u8) -> RolloutWave {
             percent,
             included: false,
             fail_closed_no_device: true,
+            invalid_percent: false,
         };
     }
     let bucket = rollout_bucket(app_id, device_id);
@@ -213,6 +226,7 @@ pub fn rollout_wave(app_id: &str, device_id: &str, percent: u8) -> RolloutWave {
         percent,
         included: bucket < percent,
         fail_closed_no_device: false,
+        invalid_percent: false,
     }
 }
 
@@ -301,7 +315,15 @@ impl UpdatePlan {
 }
 
 fn fingerprint(lines: &[String]) -> String {
-    hex_encode(&foundation::crypto::sha256(lines.join("\n").as_bytes()))
+    // Length-prefix every line: a field containing a newline
+    // or separator must not be able to forge a line boundary
+    // and collide with a different plan's canonical form.
+    let mut canonical = Vec::new();
+    for line in lines {
+        canonical.extend_from_slice(&(line.len() as u64).to_le_bytes());
+        canonical.extend_from_slice(line.as_bytes());
+    }
+    hex_encode(&foundation::crypto::sha256(&canonical))
 }
 
 /// True when `presented` is the fingerprint of exactly this
@@ -346,6 +368,38 @@ pub fn build_update_plan(
         );
         return finish_plan(policy, Some(manifest), rows, guarded, steps, blockers, 0, 0);
     }
+    // Re-validate even a verified manifest, and refuse
+    // duplicate installed rows: a caller-built manifest no
+    // signed manifest could carry (bad hash/size/URL, rollout
+    // over 100, duplicate app ids) or a duplicated installed
+    // app must block the whole plan, never yield steps the
+    // download path would refuse or two steps for one app.
+    // App ids are directory names, so duplicates are
+    // case-insensitive, matching manifest validation.
+    if let Err(e) = manifest.validate() {
+        blockers.push(format!(
+            "manifest is invalid ({e}); refusing to plan updates"
+        ));
+    }
+    if policy.rollout_percent > 100 {
+        blockers.push(format!(
+            "invalid rollout percent {}; refusing to bypass staging",
+            policy.rollout_percent
+        ));
+    }
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for (app_id, _) in installed {
+            if !seen.insert(app_id.to_ascii_lowercase()) {
+                blockers.push(format!(
+                    "duplicate installed entry for {app_id}; refusing to plan updates"
+                ));
+            }
+        }
+    }
+    if !blockers.is_empty() {
+        return finish_plan(policy, Some(manifest), rows, guarded, steps, blockers, 0, 0);
+    }
 
     let manifest_channel = Channel::parse(&manifest.channel);
     let channel_ok = policy.channel.accepts(&manifest_channel);
@@ -362,11 +416,30 @@ pub fn build_update_plan(
     for (app_id, version) in installed {
         if let Some(entry) = manifest.entry(app_id) {
             let relation = compare_versions(version, &entry.version);
+            // Installed build is the manifest version and that
+            // version is revoked: there is no non-revoked
+            // replacement to offer, so this is a blocker naming
+            // the yanked installed build, not a benign
+            // same-version "no update".
+            if relation == VersionRelation::SameVersion {
+                if let Some(revocation) = entry.revocation(version) {
+                    blockers.push(format!(
+                        "{app_id} v{version} is revoked by the publisher ({}); \
+                         the manifest offers no non-revoked replacement",
+                        revocation.reason
+                    ));
+                }
+            }
             let label =
                 if entry.offered_revoked() && matches!(relation, VersionRelation::Upgrade { .. }) {
                     Some(format!(
                         "v{} was revoked by the publisher; not offered",
                         entry.version
+                    ))
+                } else if relation == VersionRelation::SameVersion && entry.is_revoked(version) {
+                    Some(format!(
+                        "installed v{version} was revoked by the publisher; \
+                         no non-revoked replacement offered"
                     ))
                 } else {
                     match relation {
@@ -406,12 +479,10 @@ pub fn build_update_plan(
         let wave = rollout_wave(&offer.app_id, &policy.device_id, effective_percent);
         // Security-floor / revoked-installed offers override the
         // wave inside evaluate_offer; every other offer at a
-        // partial wave with no device id fails closed here,
-        // because evaluate_offer cannot distinguish "bucketed
-        // with an empty id" from a real bucket.
-        // Offer and DeferredRollout are both wave outcomes
-        // computed from the empty id's bucket; neither is
-        // trustworthy without a real device id.
+        // partial wave with no device id fails closed in
+        // evaluate_offer itself (DeferredRolloutNoDevice).
+        // This belt-and-braces check keeps the row note honest
+        // if the decision ever disagrees with the wave.
         let fail_closed = wave.fail_closed_no_device
             && matches!(
                 decision,
@@ -483,7 +554,10 @@ pub fn build_update_plan(
                 reason: resolved.reason.clone(),
             });
         }
-        total_download_bytes = steps.iter().map(|s| s.download_bytes).sum();
+        total_download_bytes = steps
+            .iter()
+            .map(|s| s.download_bytes)
+            .fold(0u64, u64::saturating_add);
         total_peak_bytes = resolution.total_peak_bytes;
         if !blockers.is_empty() {
             // A blocked gate plans no partial install: steps are
@@ -515,35 +589,25 @@ fn finish_plan(
     total_download_bytes: u64,
     total_peak_bytes: u64,
 ) -> UpdatePlan {
+    // Bind the whole signed manifest (every entry's artifact
+    // size/SHA-256/URL/notes/deltas/floor/revocations/relations,
+    // expiry and rollout wave), the totals, and every row /
+    // guarded entry / step in full: changing the artifact
+    // behind the same app+version must not replay an approval
+    // given for a different plan.
     let mut lines = vec![
         format!("channel:{}", policy.channel.name()),
-        format!(
-            "manifest:{}@{}",
-            manifest.map(|m| m.channel.as_str()).unwrap_or("none"),
-            manifest.map(|m| m.generated_at.as_str()).unwrap_or("none")
-        ),
+        format!("manifest:{manifest:?}"),
+        format!("totals:{total_download_bytes}:{total_peak_bytes}"),
     ];
     for r in &rows {
-        lines.push(format!(
-            "row:{}:{}->{}:{}:{}",
-            r.offer.app_id,
-            r.offer.installed,
-            r.offer.available,
-            r.decision.label(),
-            r.proceeds
-        ));
+        lines.push(format!("row:{r:?}"));
     }
     for g in &guarded {
-        lines.push(format!(
-            "guarded:{}:{}:{}",
-            g.app_id, g.installed, g.manifest_version
-        ));
+        lines.push(format!("guarded:{g:?}"));
     }
     for s in &steps {
-        lines.push(format!(
-            "step:{}:{}:{}:{}",
-            s.app_id, s.to_version, s.action, s.download_bytes
-        ));
+        lines.push(format!("step:{s:?}"));
     }
     for b in &blockers {
         lines.push(format!("blocker:{b}"));
@@ -869,10 +933,9 @@ pub fn plan_rollback_detailed(
     manifest_verified: bool,
     policy_channel: &Channel,
 ) -> Result<DetailedRollbackPlan, DetailedRollbackRefusal> {
-    let migration = assess_migration(&request.migration);
-    if migration.blocks_rollback {
-        return Err(DetailedRollbackRefusal::IrreversibleMigrationWithoutBackup);
-    }
+    // Base gates first: a signature/channel/revocation refusal
+    // must be named as such, never masked by the schema block
+    // below. Both fail closed; precedence is about the reason.
     let base = plan_rollback(
         request.app_id,
         request.installed,
@@ -883,6 +946,10 @@ pub fn plan_rollback_detailed(
         request.user_confirmed,
         request.data_risk_acknowledged,
     )?;
+    let migration = assess_migration(&request.migration);
+    if migration.blocks_rollback {
+        return Err(DetailedRollbackRefusal::IrreversibleMigrationWithoutBackup);
+    }
     let retention = retention_plan(
         request.history,
         request.installed,
@@ -890,20 +957,25 @@ pub fn plan_rollback_detailed(
         request.now_unix,
     );
     let target_retained = retention.retains(request.target);
+    // Bind the base plan in full (artifact URL, steps and
+    // warnings included), the whole signed manifest, the
+    // migration assessment, and every retention decision with
+    // its reason.
     let mut lines = vec![
-        format!("rollback:{}:{}->{}", base.app_id, base.from, base.to),
-        format!("artifact:{}:{}", base.size_bytes, base.sha256_hex),
+        format!("rollback:{base:?}"),
+        format!("manifest:{manifest:?}"),
         format!("channel:{}", policy_channel.name()),
         format!(
-            "migration:{}:{}:{:?}",
+            "migration:{}:{}:{:?}:{migration:?}",
             request.migration.schema_migrated_forward,
             request.migration.backup_taken,
             request.migration.downgrade_migration_supported
         ),
         format!("target-retained:{target_retained}"),
+        format!("retention-current:{}", retention.current),
     ];
     for d in &retention.decisions {
-        lines.push(format!("retention:{}:{}", d.version, d.keep));
+        lines.push(format!("retention:{d:?}"));
     }
     Ok(DetailedRollbackPlan {
         base,
@@ -1157,9 +1229,13 @@ pub fn build_updates_report(evaluated: &[(UpdateOffer, OfferDecision)]) -> Updat
             _ => report.held_count += 1,
         }
         if row.decision.is_offer() {
-            report.total_download_bytes += row.download_bytes;
-            report.total_full_bytes += row.full_bytes;
-            report.total_delta_saving_bytes += row.delta_saving_bytes;
+            report.total_download_bytes = report
+                .total_download_bytes
+                .saturating_add(row.download_bytes);
+            report.total_full_bytes = report.total_full_bytes.saturating_add(row.full_bytes);
+            report.total_delta_saving_bytes = report
+                .total_delta_saving_bytes
+                .saturating_add(row.delta_saving_bytes);
         }
     }
     report
@@ -1501,8 +1577,8 @@ mod tests {
             &plan,
             &plan.confirmation_fingerprint
         ));
-        // Irreversible migration without backup blocks before
-        // any other gate result is presented as plannable.
+        // Irreversible migration without backup blocks a
+        // rollback whose base gates otherwise pass.
         let blocked = req(MigrationFlags {
             schema_migrated_forward: true,
             backup_taken: false,
@@ -1536,6 +1612,88 @@ mod tests {
         assert_eq!(
             caution_plan.migration.level,
             MigrationLevel::CautionUnknownSupport
+        );
+    }
+
+    #[test]
+    fn chief2141_update_plan_refuses_invalid_manifest_and_duplicate_installed() {
+        // A "verified" caller-built manifest no signed manifest
+        // could carry (bad hash, rollout over 100) must block
+        // the whole plan, not produce steps the download path
+        // would refuse or a wave that bypasses staging.
+        let installed = vec![("crabby-notes".to_string(), v("1.0.0"))];
+        let policy = UpdatePolicy {
+            device_id: "device-42".into(),
+            ..Default::default()
+        };
+        for mutate in [
+            (|m: &mut Manifest| m.entries[0].sha256_hex = "nope".into()) as fn(&mut Manifest),
+            |m: &mut Manifest| m.rollout_percent = Some(200),
+            |m: &mut Manifest| m.entries[0].size_bytes = 0,
+        ] {
+            let mut m = manifest("stable", vec![entry("crabby-notes", "1.2.0")]);
+            mutate(&mut m);
+            let plan = build_update_plan(&installed, Some(&m), true, &policy, &[], 100);
+            assert!(!plan.can_proceed(), "{plan:?}");
+            assert!(plan.steps.is_empty(), "{plan:?}");
+            assert!(
+                plan.blockers.iter().any(|b| b.contains("invalid")),
+                "{:?}",
+                plan.blockers
+            );
+        }
+        // Duplicate installed rows for one app are caller
+        // corruption: never two offers/steps for one app.
+        let dup = vec![
+            ("crabby-notes".to_string(), v("1.0.0")),
+            ("crabby-notes".to_string(), v("1.1.0")),
+        ];
+        let m = manifest("stable", vec![entry("crabby-notes", "1.2.0")]);
+        let plan = build_update_plan(&dup, Some(&m), true, &policy, &[], 100);
+        assert!(!plan.can_proceed(), "{plan:?}");
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("duplicate")),
+            "{:?}",
+            plan.blockers
+        );
+    }
+
+    #[test]
+    fn chief2141_detailed_rollback_signature_refusal_outranks_schema() {
+        // Downgrade-across-schema blocking must not mask the
+        // more fundamental refusal: an unverified manifest is
+        // refused as unverified even when migration would
+        // also block. Both fail closed; the named reason must
+        // be the signature gate.
+        let m = manifest("stable", vec![entry("crabby-notes", "1.1.0")]);
+        let h = VersionHistory::default();
+        let installed = v("1.2.0");
+        let target = v("1.1.0");
+        let req = RollbackRequest {
+            app_id: "crabby-notes",
+            installed: &installed,
+            target: &target,
+            history: &h,
+            retention: RetentionPolicy::default(),
+            migration: MigrationFlags {
+                schema_migrated_forward: true,
+                backup_taken: false,
+                downgrade_migration_supported: Some(false),
+            },
+            user_confirmed: true,
+            data_risk_acknowledged: true,
+            now_unix: 400,
+        };
+        let err = plan_rollback_detailed(&req, &m, false, &Channel::Stable).unwrap_err();
+        assert_eq!(
+            err,
+            DetailedRollbackRefusal::Base(Box::new(RollbackRefusal::ManifestNotVerified))
+        );
+        // Verified + irreversible schema still blocks by name.
+        let err = plan_rollback_detailed(&req, &m, true, &Channel::Stable).unwrap_err();
+        assert_eq!(
+            err,
+            DetailedRollbackRefusal::IrreversibleMigrationWithoutBackup
         );
     }
 
@@ -1615,5 +1773,133 @@ mod tests {
         assert_eq!(report.total_delta_saving_bytes, 750);
         assert!(report.report_text().contains("plan only"));
         assert!(build_updates_report(&[]).summary().contains("0 update(s)"));
+    }
+
+    #[test]
+    fn installed_same_version_revoked_is_a_blocker() {
+        let mut notes = entry("crabby-notes", "1.0.0");
+        notes.revoked = vec![crate::RevokedVersion {
+            version: v("1.0.0"),
+            reason: "compromised signing key".into(),
+        }];
+        let m = manifest("stable", vec![notes, entry("crabby-paint", "2.0.0")]);
+        let installed = vec![
+            ("crabby-notes".to_string(), v("1.0.0")),
+            ("crabby-paint".to_string(), v("1.0.0")),
+        ];
+        let policy = UpdatePolicy::default();
+        let plan = build_update_plan(&installed, Some(&m), true, &policy, &[], 0);
+        assert!(!plan.can_proceed(), "{plan:?}");
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("crabby-notes")
+                && b.contains("revoked")
+                && b.contains("compromised signing key")),
+            "{:?}",
+            plan.blockers
+        );
+        // The guarded row names the revocation too, not a
+        // benign same-version no-update.
+        let guarded = plan
+            .guarded
+            .iter()
+            .find(|g| g.app_id == "crabby-notes")
+            .unwrap();
+        assert!(guarded.label.contains("revoked"), "{}", guarded.label);
+        assert!(!guarded.label.contains("no update"), "{}", guarded.label);
+        // Same version without a revocation stays a plain
+        // guarded no-update with no blocker.
+        let m = manifest("stable", vec![entry("crabby-notes", "1.0.0")]);
+        let plan = build_update_plan(&installed[..1], Some(&m), true, &policy, &[], 0);
+        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+        assert!(plan.guarded[0].label.contains("no update"));
+    }
+
+    #[test]
+    fn updates_report_totals_saturate() {
+        let offer = |app: &str| UpdateOffer {
+            app_id: app.into(),
+            installed: v("1.0.0"),
+            available: v("1.1.0"),
+            size_bytes: u64::MAX,
+            release_notes: String::new(),
+            delta_size_bytes: Some(u64::MAX - 1),
+            security_floor: None,
+            installed_revocation: None,
+        };
+        let evaluated = vec![
+            (offer("a-app"), OfferDecision::Offer),
+            (offer("b-app"), OfferDecision::Offer),
+        ];
+        let report = build_updates_report(&evaluated);
+        assert_eq!(report.total_download_bytes, u64::MAX);
+        assert_eq!(report.total_full_bytes, u64::MAX);
+        assert_eq!(report.total_delta_saving_bytes, 2);
+    }
+
+    #[test]
+    fn proof56_fingerprint_binds_artifact_identity() {
+        let installed = vec![("crabby-notes".to_string(), v("1.0.0"))];
+        let policy = UpdatePolicy::default();
+        let base = manifest("stable", vec![entry("crabby-notes", "1.2.0")]);
+        let plan = build_update_plan(&installed, Some(&base), true, &policy, &[], 1_000);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        // Same app/version/size, different artifact identity or
+        // signed-manifest terms: an approval for the base plan
+        // must not verify against any of these.
+        let mut variants: Vec<Manifest> = Vec::new();
+        let mut m = base.clone();
+        m.entries[0].sha256_hex = "cd".repeat(32);
+        variants.push(m);
+        let mut m = base.clone();
+        m.entries[0].url = "https://other.invalid/crabby-notes.bin".into();
+        variants.push(m);
+        let mut m = base.clone();
+        m.entries[0].release_notes = "different notes".into();
+        variants.push(m);
+        let mut m = base.clone();
+        m.expires_at = Some("2027-01-18T00:00:00Z".into());
+        variants.push(m);
+        let mut m = base.clone();
+        m.rollout_percent = Some(100);
+        variants.push(m);
+        for variant in &variants {
+            let other = build_update_plan(&installed, Some(variant), true, &policy, &[], 1_000);
+            assert_ne!(
+                plan.confirmation_fingerprint, other.confirmation_fingerprint,
+                "variant {variant:?} replayed the base approval"
+            );
+            assert!(!verify_update_confirmation(
+                &other,
+                &plan.confirmation_fingerprint
+            ));
+        }
+        // Rollback approval likewise binds the artifact URL,
+        // not only size+hash.
+        let mut h = VersionHistory::default();
+        h.record(v("1.0.0"), 100, true);
+        h.record(v("1.1.0"), 200, true);
+        h.record(v("1.2.0"), 300, false);
+        let (installed_v, target_v) = (v("1.2.0"), v("1.1.0"));
+        let req = RollbackRequest {
+            app_id: "crabby-notes",
+            installed: &installed_v,
+            target: &target_v,
+            history: &h,
+            retention: RetentionPolicy::default(),
+            migration: MigrationFlags::default(),
+            user_confirmed: true,
+            data_risk_acknowledged: true,
+            now_unix: 400,
+        };
+        let rb = manifest("stable", vec![entry("crabby-notes", "1.1.0")]);
+        let rb_plan = plan_rollback_detailed(&req, &rb, true, &Channel::Stable).unwrap();
+        let mut rb_other = rb.clone();
+        rb_other.entries[0].url = "https://other.invalid/crabby-notes.bin".into();
+        let rb_other_plan =
+            plan_rollback_detailed(&req, &rb_other, true, &Channel::Stable).unwrap();
+        assert_ne!(
+            rb_plan.confirmation_fingerprint,
+            rb_other_plan.confirmation_fingerprint
+        );
     }
 }

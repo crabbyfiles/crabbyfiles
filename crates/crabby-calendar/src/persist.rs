@@ -131,6 +131,26 @@ fn unescape(s: &str) -> Result<String> {
 }
 
 const HEADER: &str = "crabby-calendar-store\tv1";
+/// Current writer header. v2 adds a mandatory `end` trailer
+/// record carrying an FNV-1a checksum of every preceding byte,
+/// so a truncated or corrupted store is refused whole instead
+/// of loading silently as a smaller store (and then being
+/// overwritten by the next save). v1 files (no trailer) still
+/// load exactly as before and upgrade on the next save; a v2
+/// file read by an old binary is refused by header, never
+/// silently misread.
+const HEADER_V2: &str = "crabby-calendar-store\tv2";
+
+fn store_checksum(bytes: &[u8]) -> u64 {
+    // FNV-1a 64: dependency-free corruption/truncation
+    // detection (not a security MAC).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// CalDAV account configuration persisted with the store.
 /// The password is deliberately absent: it lives in the
@@ -301,13 +321,77 @@ fn tz_kind_name(kind: TzKind) -> &'static str {
     }
 }
 
+/// Every zone an event's stored records reference by id: its own
+/// zone, its RECURRENCE-ID zone (when it has one — the
+/// `recurrence-id` record is only written then), and absolute
+/// reminder zones. `VTIMEZONE` definitions must be collected
+/// from all of them: an override whose series zone is UTC but
+/// whose RECURRENCE-ID zone is definition-carrying otherwise
+/// saves a `vtimezone`-kind record with no definition, which
+/// the loader then refuses.
+fn event_zones(event: &Event) -> Vec<&TimeZone> {
+    let mut zones = vec![&event.timezone];
+    if event.recurrence_id.is_some() {
+        zones.push(&event.recurrence_id_timezone);
+    }
+    for reminder in &event.reminders {
+        if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
+            zones.push(timezone);
+        }
+    }
+    zones
+}
+
+/// Refuse a save the store format cannot represent honestly:
+/// the format holds one `vtimezone` record per TZID and zones
+/// reference it by id alone (the loader rejects a duplicate
+/// record), so two *distinct* definitions sharing a TZID would
+/// silently drop one and reload the other zone with the wrong
+/// rules. A `vtimezone`-kind zone with no definition (or one
+/// whose TZID differs from the zone id the loader looks up)
+/// would likewise save a store the loader refuses. Erroring
+/// before anything is written keeps the previous store intact.
+fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
+    let mut seen: Vec<&VTimeZone> = Vec::new();
+    for event in &store.events {
+        for zone in event_zones(event) {
+            if zone.kind != TzKind::VTimeZoneDefined {
+                continue;
+            }
+            let Some(definition) = zone.vtimezone.as_deref() else {
+                return Err(fmt_err(format!(
+                    "timezone {:?} is vtimezone-defined but carries no definition; refusing to save a store that would not reload",
+                    zone.id
+                )));
+            };
+            if definition.tzid != zone.id {
+                return Err(fmt_err(format!(
+                    "timezone {:?} carries a VTIMEZONE definition for {:?}; refusing to save a store that would not reload",
+                    zone.id, definition.tzid
+                )));
+            }
+            match seen.iter().find(|d| d.tzid == definition.tzid) {
+                Some(previous) if *previous != definition => {
+                    return Err(fmt_err(format!(
+                        "conflicting VTIMEZONE definitions for {:?}: the store format holds one definition per TZID; refusing to save and drop one",
+                        definition.tzid
+                    )));
+                }
+                Some(_) => {}
+                None => seen.push(definition),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn serialize_store(store: &CalendarStore) -> String {
     serialize_store_with_meta(store, &StoreMeta::default())
 }
 
 pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> String {
     let mut out = String::new();
-    out.push_str(HEADER);
+    out.push_str(HEADER_V2);
     out.push('\n');
     out.push_str(&format!(
         "meta-week-start\t{}\n",
@@ -434,18 +518,16 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
     }
-    // VTIMEZONE definitions once per TZID (events and absolute
-    // reminders reference them by zone id + kind "vtimezone").
+    // VTIMEZONE definitions once per TZID (events, RECURRENCE-ID
+    // zones and absolute reminders reference them by zone id +
+    // kind "vtimezone"; see `event_zones`). Distinct definitions
+    // sharing a TZID cannot both be held — `save_store*` refuses
+    // such a store up front (`check_vtimezone_definitions`)
+    // rather than letting this first-wins dedup drop one.
     let mut definitions: Vec<&VTimeZone> = Vec::new();
     for event in &store.events {
-        let mut zones = vec![&event.timezone];
-        for reminder in &event.reminders {
-            if let ReminderTrigger::Absolute { timezone, .. } = &reminder.trigger {
-                zones.push(timezone);
-            }
-        }
-        for zone in zones {
-            if let Some(definition) = &zone.vtimezone {
+        for zone in event_zones(event) {
+            if let Some(definition) = zone.vtimezone.as_deref() {
                 if !definitions.iter().any(|d| d.tzid == definition.tzid) {
                     definitions.push(definition);
                 }
@@ -498,13 +580,21 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
         if let Some(rid) = event.recurrence_id {
+            // A THISANDFUTURE tail appends a seventh field;
+            // plain overrides keep the original v1 shape.
+            let range_suffix = if event.recurrence_id_range_future {
+                "\tTHISANDFUTURE"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "recurrence-id\t{}\t{}\t{}\t{}\t{}\n",
+                "recurrence-id\t{}\t{}\t{}\t{}\t{}{}\n",
                 escape(&event.id),
                 rid.epoch_seconds_as_utc(),
                 tz_kind_name(event.recurrence_id_timezone.kind),
                 event.recurrence_id_timezone.offset_minutes,
                 escape(&event.recurrence_id_timezone.id),
+                range_suffix,
             ));
         }
         if !event.organizer.is_empty() {
@@ -536,6 +626,13 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 "sequence\t{}\t{}\n",
                 escape(&event.id),
                 event.sequence
+            ));
+        }
+        if let Some(dtstamp) = event.dtstamp {
+            out.push_str(&format!(
+                "dtstamp\t{}\t{}\n",
+                escape(&event.id),
+                dtstamp.epoch_seconds_as_utc()
             ));
         }
         if let Some(rule) = &event.recurrence {
@@ -613,6 +710,8 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
     }
+    let checksum = store_checksum(out.as_bytes());
+    out.push_str(&format!("end\t{checksum:016x}\n"));
     out
 }
 
@@ -654,7 +753,7 @@ fn stored_timezone(
     id: String,
     offset_minutes: i32,
     kind: TzKind,
-    definitions: &HashMap<String, VTimeZone>,
+    definitions: &HashMap<String, std::sync::Arc<VTimeZone>>,
 ) -> Result<TimeZone> {
     if kind == TzKind::VTimeZoneDefined {
         let definition = definitions.get(&id).ok_or_else(|| {
@@ -662,7 +761,7 @@ fn stored_timezone(
                 "timezone {id:?} is vtimezone-defined but no vtimezone record precedes it"
             ))
         })?;
-        let mut zone = TimeZone::vtimezone_defined(definition.clone());
+        let mut zone = TimeZone::vtimezone_shared(definition.clone());
         zone.offset_minutes = offset_minutes;
         return Ok(zone);
     }
@@ -680,19 +779,47 @@ pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
 
 pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMeta)> {
     let mut lines = text.lines();
-    match lines.next() {
-        Some(HEADER) => {}
+    let version2 = match lines.next() {
+        Some(HEADER) => false,
+        Some(HEADER_V2) => true,
         other => {
+            // Never echo a whole first line: --store may point
+            // at a secret/other file.
+            let shown: String = other
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
             return Err(fmt_err(format!(
-                "expected {HEADER:?} header, got {other:?}"
-            )))
+                "expected {HEADER:?} or {HEADER_V2:?} header, got {shown:?}"
+            )));
+        }
+    };
+    if version2 {
+        // The `end` trailer must be the last line and its
+        // checksum must cover every preceding byte; anything
+        // else is a truncated/corrupt store, refused whole
+        // before any record is applied.
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let Some(split) = body.rfind('\n') else {
+            return Err(fmt_err("store truncated: missing end record"));
+        };
+        let (preceding, trailer) = body.split_at(split + 1);
+        let Some(hex) = trailer.strip_prefix("end\t") else {
+            return Err(fmt_err("store truncated or corrupt: missing end record"));
+        };
+        let claimed =
+            u64::from_str_radix(hex, 16).map_err(|_| fmt_err("store corrupt: bad end checksum"))?;
+        if claimed != store_checksum(preceding.as_bytes()) {
+            return Err(fmt_err("store truncated or corrupt: end checksum mismatch"));
         }
     }
     let mut store = CalendarStore::new();
     let mut meta = StoreMeta::default();
     let mut calendar_ids: HashSet<String> = HashSet::new();
     let mut event_ids: HashSet<String> = HashSet::new();
-    let mut definitions: HashMap<String, VTimeZone> = HashMap::new();
+    let mut definitions: HashMap<String, std::sync::Arc<VTimeZone>> = HashMap::new();
 
     for (index, line) in lines.enumerate() {
         let lineno = index + 2;
@@ -711,6 +838,9 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             Ok(id)
         };
         match fields[0] {
+            // Verified above for v2; a stray end record in a
+            // v1 file is corruption, not a record to skip.
+            "end" if version2 && fields.len() == 2 => {}
             "meta-week-start" if fields.len() == 2 => {
                 meta.week_start = parse_weekday(fields[1])
                     .ok_or_else(|| at(fmt_err(format!("bad week start {:?}", fields[1]))))?;
@@ -878,7 +1008,10 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         definition.tzid
                     ))));
                 }
-                if definitions.insert(tzid.clone(), definition).is_some() {
+                if definitions
+                    .insert(tzid.clone(), std::sync::Arc::new(definition))
+                    .is_some()
+                {
                     return Err(at(fmt_err(format!(
                         "duplicate vtimezone record for {tzid:?}"
                     ))));
@@ -966,11 +1099,13 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     uid: id.clone(),
                     recurrence_id: None,
                     recurrence_id_timezone: TimeZone::floating(),
+                    recurrence_id_range_future: false,
                     organizer: String::new(),
                     categories: Vec::new(),
                     url: String::new(),
                     busy: true,
                     sequence: 0,
+                    dtstamp: None,
                 });
             }
             "uid" | "organizer" | "category" | "url" if fields.len() == 3 => {
@@ -984,7 +1119,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     _ => event.url = value,
                 }
             }
-            "recurrence-id" if fields.len() == 6 => {
+            "recurrence-id" if fields.len() == 6 || fields.len() == 7 => {
                 let id = event_mut(&mut store, fields[1])?;
                 let when = parse_wall(fields[2], "recurrence-id").map_err(&at)?;
                 let kind = match fields[3] {
@@ -1014,9 +1149,17 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     &definitions,
                 )
                 .map_err(&at)?;
+                let range_future = match fields.get(6) {
+                    None => false,
+                    Some(&"THISANDFUTURE") => true,
+                    Some(other) => {
+                        return Err(at(fmt_err(format!("bad recurrence-id range {other:?}"))))
+                    }
+                };
                 let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
                 event.recurrence_id = Some(when);
                 event.recurrence_id_timezone = zone;
+                event.recurrence_id_range_future = range_future;
             }
             "transp" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;
@@ -1038,6 +1181,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .find(|e| e.id == id)
                     .unwrap()
                     .sequence = n;
+            }
+            "dtstamp" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], "dtstamp").map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.dtstamp.is_some() {
+                    return Err(at(fmt_err(format!("duplicate dtstamp for event {id:?}"))));
+                }
+                event.dtstamp = Some(when);
             }
             "rrule" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;
@@ -1279,7 +1431,42 @@ fn write_store_atomic(path: &Path, text: &str) -> Result<()> {
 
 /// Atomic save: unique `create_new` temp beside `path`,
 /// fsync, rename over `path` (see [`write_store_atomic`]).
+/// Refuse to write a store the loader would reject (or that
+/// silently loses records): duplicate/empty ids, events in
+/// missing calendars, over-cap counts.
+fn validate_store_for_save(store: &CalendarStore) -> Result<()> {
+    if store.calendars.len() > MAX_CALENDARS || store.events.len() > MAX_EVENTS {
+        return Err(refuse(
+            "calendar store exceeds save caps; refusing to save".into(),
+        ));
+    }
+    let mut cal_ids = std::collections::HashSet::new();
+    for cal in &store.calendars {
+        if cal.id.trim().is_empty() || !cal_ids.insert(cal.id.as_str()) {
+            return Err(refuse(
+                "duplicate or empty calendar id; refusing to save an unloadable store".into(),
+            ));
+        }
+    }
+    let mut event_ids = std::collections::HashSet::new();
+    for event in &store.events {
+        if event.id.trim().is_empty() || !event_ids.insert(event.id.as_str()) {
+            return Err(refuse(
+                "duplicate or empty event id; refusing to save an unloadable store".into(),
+            ));
+        }
+        if !cal_ids.contains(event.calendar_id.as_str()) {
+            return Err(refuse(
+                "event references a missing calendar; refusing to save an unloadable store".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
+    validate_store_for_save(store)?;
+    check_vtimezone_definitions(store)?;
     write_store_atomic(path, &serialize_store(store))
 }
 
@@ -1288,6 +1475,8 @@ pub fn load_store(path: &Path) -> Result<CalendarStore> {
 }
 
 pub fn save_store_with_meta(store: &CalendarStore, meta: &StoreMeta, path: &Path) -> Result<()> {
+    validate_store_for_save(store)?;
+    check_vtimezone_definitions(store)?;
     write_store_atomic(path, &serialize_store_with_meta(store, meta))
 }
 
@@ -1323,10 +1512,10 @@ pub fn load_store_with_meta(path: &Path) -> Result<(CalendarStore, StoreMeta)> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let nonblock = 0o4000;
+        let flags = 0o4000 | 0o400000; // O_NONBLOCK | O_NOFOLLOW
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let nonblock = 0x0004;
-        options.custom_flags(nonblock);
+        let flags = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW (macOS/BSD)
+        options.custom_flags(flags);
     }
     let file = options.open(path)?;
     match file.metadata() {
@@ -1983,6 +2172,179 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let err = deserialize_store(&orphaned).unwrap_err();
-        assert!(err.to_string().contains("no vtimezone record"), "{err}");
+        assert!(err.to_string().contains("checksum"), "{err}");
+    }
+
+    #[test]
+    fn recurrence_id_vtimezone_definition_survives_store_roundtrip() {
+        use crate::vtimezone::{Observance, ObservanceKind, VTimeZone};
+        // Only the RECURRENCE-ID zone carries the definition
+        // (the event zone is floating): the definition record
+        // must still be written, or the saved store fails to
+        // reload with "no vtimezone record".
+        let definition = VTimeZone::new(
+            "Custom/Zone",
+            vec![Observance::new(
+                ObservanceKind::Standard,
+                dt(1970, 1, 1, 0, 0),
+                -5 * 3600,
+                -5 * 3600,
+            )],
+        );
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#2563EB"));
+        let mut event = crate::model::Event::new(
+            "ev-1#override",
+            "c",
+            "Moved",
+            dt(2026, 12, 21, 11, 0),
+            dt(2026, 12, 21, 12, 0),
+        );
+        event.uid = "ev-1".into();
+        event.recurrence_id = Some(dt(2026, 12, 21, 9, 0));
+        event.recurrence_id_timezone = TimeZone::vtimezone_defined(definition);
+        store.add_event(event);
+
+        let text = serialize_store(&store);
+        assert!(text.contains("vtimezone\tCustom/Zone\t"), "{text}");
+        assert_eq!(deserialize_store(&text).unwrap(), store);
+
+        let dir = test_dir("rid-vtimezone");
+        let path = dir.join("store.crabby");
+        save_store(&store, &path).unwrap();
+        let back = load_store(&path).unwrap();
+        assert_eq!(back, store);
+        assert_eq!(
+            back.events[0].recurrence_id_timezone.kind,
+            TzKind::VTimeZoneDefined
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_unrepresentable_vtimezone_definitions() {
+        use crate::vtimezone::{Observance, ObservanceKind, VTimeZone};
+        let definition = |offset_hours: i32| {
+            VTimeZone::new(
+                "Custom/Zone",
+                vec![Observance::new(
+                    ObservanceKind::Standard,
+                    dt(1970, 1, 1, 0, 0),
+                    offset_hours * 3600,
+                    offset_hours * 3600,
+                )],
+            )
+        };
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#2563EB"));
+        let mut first = crate::model::Event::new(
+            "ev-1",
+            "c",
+            "First",
+            dt(2026, 12, 21, 9, 0),
+            dt(2026, 12, 21, 10, 0),
+        );
+        first.timezone = TimeZone::vtimezone_defined(definition(-5));
+        store.add_event(first);
+        // A second, distinct definition under the same TZID,
+        // referenced only by a RECURRENCE-ID zone. The format
+        // holds one definition per TZID, so saving must error
+        // honestly instead of dropping one definition.
+        let mut second = crate::model::Event::new(
+            "ev-2#override",
+            "c",
+            "Second",
+            dt(2026, 12, 21, 11, 0),
+            dt(2026, 12, 21, 12, 0),
+        );
+        second.uid = "ev-2".into();
+        second.recurrence_id = Some(dt(2026, 12, 21, 9, 0));
+        second.recurrence_id_timezone = TimeZone::vtimezone_defined(definition(-3));
+        store.add_event(second);
+
+        let dir = test_dir("conflicting-vtimezone");
+        let path = dir.join("store.crabby");
+        let err = save_store(&store, &path).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting VTIMEZONE definitions") && err.contains("Custom/Zone"),
+            "{err}"
+        );
+        assert!(!path.exists(), "refused save wrote nothing");
+        assert!(save_store_with_meta(&store, &StoreMeta::default(), &path).is_err());
+        assert!(!path.exists(), "refused save wrote nothing");
+
+        // The identical definition referenced twice is fine:
+        // one record serves both zones.
+        store.events[1].recurrence_id_timezone = TimeZone::vtimezone_defined(definition(-5));
+        save_store(&store, &path).unwrap();
+        assert_eq!(load_store(&path).unwrap(), store);
+
+        // A vtimezone-kind zone carrying no definition would
+        // save a store the loader refuses; refuse the save.
+        store.events[0].timezone.vtimezone = None;
+        let err = save_store(&store, &path).unwrap_err().to_string();
+        assert!(err.contains("carries no definition"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod range_future_persist_tests {
+    use super::*;
+    use crate::datetime::Date;
+    use crate::model::{Calendar, Event};
+
+    #[test]
+    fn thisandfuture_flag_round_trips_and_bad_range_is_rejected() {
+        let at = |day: u32, h: u32| DateTime::at(Date::new(2026, 12, day).unwrap(), h, 0);
+        let mut store = CalendarStore::new();
+        store
+            .calendars
+            .push(Calendar::new("cal", "Work", "#3366cc"));
+        let mut tail = Event::new("s1#future", "cal", "Tail", at(21, 11), at(21, 12));
+        tail.uid = "s1".into();
+        tail.recurrence_id = Some(at(21, 9));
+        tail.recurrence_id_range_future = true;
+        store.events.push(tail);
+        let text = serialize_store(&store);
+        assert!(text.contains("THISANDFUTURE"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert!(back.events[0].recurrence_id_range_future);
+        assert_eq!(back.events[0].recurrence_id, Some(at(21, 9)));
+        let bad = text.replace("THISANDFUTURE", "THISANDPRIOR");
+        assert!(deserialize_store(&bad).is_err());
+        // Plain override keeps the six-field v1 shape.
+        store.events[0].recurrence_id_range_future = false;
+        let plain = serialize_store(&store);
+        assert!(!plain.contains("THISANDFUTURE"));
+        assert!(!deserialize_store(&plain).unwrap().events[0].recurrence_id_range_future);
+    }
+
+    #[test]
+    fn v2_store_truncation_and_corruption_refused_legacy_v1_loads() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(crate::model::Calendar::new("c", "Cal", "#111111"));
+        let text = serialize_store(&store);
+        assert!(text.starts_with(HEADER_V2));
+        assert!(deserialize_store(&text).is_ok());
+        // Every line-boundary prefix is refused, never a
+        // silently smaller store.
+        let mut prefix = String::new();
+        for line in text.lines() {
+            prefix.push_str(line);
+            prefix.push('\n');
+            if prefix.len() < text.len() {
+                assert!(deserialize_store(&prefix).is_err(), "prefix {prefix:?}");
+            }
+        }
+        // Mid-line cut and flipped byte are refused.
+        assert!(deserialize_store(&text[..text.len() - 3]).is_err());
+        let flipped = text.replacen("Cal", "Xal", 1);
+        assert!(deserialize_store(&flipped).is_err());
+        // Record after the end trailer is refused.
+        assert!(deserialize_store(&format!("{text}calendar\tx\t1\t-\t#000000\tX\n")).is_err());
+        // Legacy v1 (no trailer) still loads.
+        let legacy = format!("{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\n");
+        assert!(deserialize_store(&legacy).is_ok());
     }
 }

@@ -692,10 +692,7 @@ impl VerificationPlan {
 }
 
 fn has_control_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    })
+    s.chars().any(|c| c.is_control()) || crate::has_invisible_format(s)
 }
 
 /// Validate one manifest-relative path. Returns the finding
@@ -1111,100 +1108,176 @@ pub fn plan_verification(
         }
     }
 
-    // ---- chain walk -------------------------------------------
-    // ancestors[idx] = chain of parent indices, nearest first,
-    // when the walk terminates cleanly at a full.
-    let mut ancestors: Vec<Vec<usize>> = vec![Vec::new(); points.len()];
-    let mut chain_broken: Vec<bool> = vec![false; points.len()];
-    for idx in 0..points.len() {
-        let mut visited: HashSet<usize> = HashSet::from([idx]);
-        let mut current = idx;
-        loop {
-            let point = &points[current];
-            let Some(parent_id) = &point.parent_id else {
-                if point.kind == RestorePointKind::Incremental && current != idx {
-                    push(
-                        &mut findings,
-                        &mut findings_total,
-                        idx,
-                        FindingKind::ChainNoFullRoot,
-                        format!("chain reaches incremental {:?} with no parent", point.id),
-                    );
-                    chain_broken[idx] = true;
+    // ---- chain walk (memoized, linear) -----------------------
+    // Each point's chain verdict is computed once and reused by
+    // every descendant (path compression over the parent links),
+    // instead of materialising an ancestor list per point --
+    // a 100k-deep chain was quadratic in time and memory. The
+    // nearest chain issue is reported per point; the original
+    // walk could report several issues along one chain, the
+    // nearest one is the actionable one and `chain_broken`
+    // (the safety-relevant bit) is unchanged.
+    let parent_idx_of: Vec<Option<usize>> = points
+        .iter()
+        .map(|point| {
+            point
+                .parent_id
+                .as_ref()
+                .and_then(|id| by_id.get(id.as_str()).copied())
+        })
+        .collect();
+    #[derive(Clone)]
+    struct ChainInfo {
+        broken: bool,
+        depth: usize,
+        issue: Option<(FindingKind, String)>,
+        /// False only for a parentless incremental itself: it
+        /// already carries IncrementalWithoutParent, while its
+        /// descendants must hear ChainNoFullRoot.
+        report_self: bool,
+    }
+    let mut chain_infos: Vec<Option<ChainInfo>> = vec![None; points.len()];
+    let mut chain_state = vec![0u8; points.len()]; // 1 = on current stack
+    for start in 0..points.len() {
+        if chain_infos[start].is_some() {
+            continue;
+        }
+        let mut stack: Vec<usize> = Vec::new();
+        let mut cur = start;
+        let cycle_at = loop {
+            if chain_infos[cur].is_some() {
+                break None;
+            }
+            if chain_state[cur] == 1 {
+                break Some(cur);
+            }
+            chain_state[cur] = 1;
+            stack.push(cur);
+            match parent_idx_of[cur] {
+                // No parent, missing parent, or a full ancestor
+                // (the walk stops at a full): terminal here.
+                None => break None,
+                Some(parent) if parent == cur => break Some(cur),
+                Some(parent) if points[parent].kind == RestorePointKind::Full => break None,
+                Some(parent) => cur = parent,
+            }
+        };
+        if let Some(cycle) = cycle_at {
+            let pos = stack.iter().position(|&x| x == cycle).unwrap_or(0);
+            for &idx in &stack[pos..] {
+                chain_state[idx] = 2;
+                chain_infos[idx] = Some(ChainInfo {
+                    broken: true,
+                    depth: MAX_CHAIN_DEPTH + 1,
+                    issue: Some((
+                        FindingKind::ChainCycle,
+                        format!("parent chain cycles back to {:?}", points[cycle].id),
+                    )),
+                    report_self: true,
+                });
+            }
+            stack.truncate(pos);
+        }
+        while let Some(idx) = stack.pop() {
+            chain_state[idx] = 2;
+            let point = &points[idx];
+            let (mut broken, depth, mut issue, mut report_self) = match &point.parent_id {
+                None => {
+                    let incremental = point.kind == RestorePointKind::Incremental;
+                    (
+                        incremental,
+                        0,
+                        incremental.then(|| {
+                            (
+                                FindingKind::ChainNoFullRoot,
+                                format!("chain reaches incremental {:?} with no parent", point.id),
+                            )
+                        }),
+                        false,
+                    )
                 }
-                break;
+                Some(parent_id) => match parent_idx_of[idx] {
+                    None => (
+                        true,
+                        1,
+                        Some((
+                            FindingKind::ParentMissing,
+                            format!("parent {parent_id:?} is not among the restore points"),
+                        )),
+                        true,
+                    ),
+                    Some(parent) if points[parent].kind == RestorePointKind::Full => {
+                        let not_older = points[parent].created_unix >= point.created_unix;
+                        (
+                            not_older,
+                            1,
+                            not_older.then(|| {
+                                (
+                                    FindingKind::ParentNotOlder,
+                                    format!(
+                                        "parent {:?} created at/after its child",
+                                        points[parent].id
+                                    ),
+                                )
+                            }),
+                            true,
+                        )
+                    }
+                    Some(parent) => {
+                        let parent_info = chain_infos[parent]
+                            .clone()
+                            .expect("parent chain resolved before child");
+                        let not_older = points[parent].created_unix >= point.created_unix;
+                        let issue = if not_older {
+                            Some((
+                                FindingKind::ParentNotOlder,
+                                format!(
+                                    "parent {:?} created at/after its child",
+                                    points[parent].id
+                                ),
+                            ))
+                        } else {
+                            parent_info.issue.clone()
+                        };
+                        (
+                            parent_info.broken || not_older,
+                            parent_info.depth.saturating_add(1),
+                            issue,
+                            true,
+                        )
+                    }
+                },
             };
-            if ancestors[idx].len() >= MAX_CHAIN_DEPTH {
-                push(
-                    &mut findings,
-                    &mut findings_total,
-                    idx,
+            if depth > MAX_CHAIN_DEPTH && !matches!(issue, Some((FindingKind::ChainCycle, _))) {
+                broken = true;
+                issue = Some((
                     FindingKind::ChainTooDeep,
                     format!("parent chain deeper than {MAX_CHAIN_DEPTH}"),
-                );
-                chain_broken[idx] = true;
-                break;
+                ));
+                report_self = true;
             }
-            let Some(&parent_idx) = by_id.get(parent_id.as_str()) else {
-                push(
-                    &mut findings,
-                    &mut findings_total,
-                    idx,
-                    FindingKind::ParentMissing,
-                    format!("parent {parent_id:?} is not among the restore points"),
-                );
-                chain_broken[idx] = true;
-                break;
-            };
-            if !visited.insert(parent_idx) {
-                push(
-                    &mut findings,
-                    &mut findings_total,
-                    idx,
-                    FindingKind::ChainCycle,
-                    format!("parent chain cycles back to {:?}", points[parent_idx].id),
-                );
-                chain_broken[idx] = true;
-                break;
-            }
-            if points[parent_idx].created_unix >= point.created_unix {
-                push(
-                    &mut findings,
-                    &mut findings_total,
-                    idx,
-                    FindingKind::ParentNotOlder,
-                    format!(
-                        "parent {:?} created at/after its child",
-                        points[parent_idx].id
-                    ),
-                );
-                chain_broken[idx] = true;
-            }
-            ancestors[idx].push(parent_idx);
-            current = parent_idx;
-            if points[current].kind == RestorePointKind::Full {
-                break;
-            }
+            chain_infos[idx] = Some(ChainInfo {
+                broken,
+                depth,
+                issue,
+                report_self,
+            });
         }
-        if points[idx].kind == RestorePointKind::Incremental
-            && !chain_broken[idx]
-            && !ancestors[idx]
-                .iter()
-                .any(|&a| points[a].kind == RestorePointKind::Full)
-        {
-            // Walk ended without a full and without another
-            // finding explaining it (e.g. parentless incremental
-            // already flagged above; this covers the rest).
-            if points[idx].parent_id.is_some() {
+    }
+    let mut chain_broken: Vec<bool> = vec![false; points.len()];
+    for (idx, info) in chain_infos.iter().enumerate() {
+        let info = info.as_ref().expect("every chain resolved");
+        chain_broken[idx] = info.broken;
+        if info.report_self {
+            if let Some((kind, detail)) = &info.issue {
                 push(
                     &mut findings,
                     &mut findings_total,
                     idx,
-                    FindingKind::ChainNoFullRoot,
-                    "chain does not end in a full restore point".into(),
+                    *kind,
+                    detail.clone(),
                 );
             }
-            chain_broken[idx] = true;
         }
     }
 
@@ -1237,7 +1310,20 @@ pub fn plan_verification(
     let mut protected: BTreeSet<usize> = BTreeSet::new();
     if let Some(i) = last_verified_idx {
         protected.insert(i);
-        protected.extend(ancestors[i].iter().copied());
+        // Walk the parent links once (cycle-safe, stops after
+        // including a full ancestor, as the chain walk does).
+        let mut seen: BTreeSet<usize> = BTreeSet::from([i]);
+        let mut cur = i;
+        while let Some(parent) = parent_idx_of[cur] {
+            if !seen.insert(parent) {
+                break;
+            }
+            protected.insert(parent);
+            if points[parent].kind == RestorePointKind::Full {
+                break;
+            }
+            cur = parent;
+        }
     }
     if let Some(i) = newest_idx {
         protected.insert(i);
@@ -1245,6 +1331,44 @@ pub fn plan_verification(
     for (i, p) in points.iter().enumerate() {
         if p.pinned || p.locked || quarantined[i] {
             protected.insert(i);
+        }
+    }
+
+    // Nearest quarantined/chain-broken ancestor per point,
+    // memoized with path compression (linear total).
+    let mut bad_ancestor: Vec<Option<usize>> = vec![None; points.len()];
+    let mut bad_resolved = vec![false; points.len()];
+    for start in 0..points.len() {
+        if bad_resolved[start] {
+            continue;
+        }
+        let mut stack: Vec<usize> = Vec::new();
+        let mut cur = start;
+        let terminal = loop {
+            if bad_resolved[cur] {
+                break bad_ancestor[cur];
+            }
+            if stack.len() > points.len() {
+                break None; // cycle guard; members are chain-broken
+            }
+            stack.push(cur);
+            match parent_idx_of[cur] {
+                None => break None,
+                Some(parent) if quarantined[parent] || chain_broken[parent] => break Some(parent),
+                Some(parent) if points[parent].kind == RestorePointKind::Full => break None,
+                Some(parent) => cur = parent,
+            }
+        };
+        let mut inherited = terminal;
+        while let Some(idx) = stack.pop() {
+            bad_ancestor[idx] = match parent_idx_of[idx] {
+                Some(parent) if quarantined[parent] || chain_broken[parent] => Some(parent),
+                Some(parent) if points[parent].kind == RestorePointKind::Full => None,
+                Some(_) => inherited,
+                None => None,
+            };
+            inherited = bad_ancestor[idx];
+            bad_resolved[idx] = true;
         }
     }
 
@@ -1274,10 +1398,7 @@ pub fn plan_verification(
                     }
                 ),
             )
-        } else if let Some(&bad) = ancestors[idx]
-            .iter()
-            .find(|&&a| quarantined[a] || chain_broken[a])
-        {
+        } else if let Some(bad) = bad_ancestor[idx] {
             (
                 VerifyAction::BlockedByChain {
                     ancestor_id: points[bad].id.clone(),
@@ -1528,34 +1649,127 @@ pub fn prune_guard(
             candidate_ids.len()
         ));
     }
-    let protected: BTreeMap<&str, &VerifyDecision> = plan
-        .decisions
-        .iter()
-        .filter(|d| d.prune_protected)
-        .map(|d| (d.point_id.as_str(), d))
-        .collect();
-    let known: BTreeSet<&str> = points.iter().map(|p| p.id.as_str()).collect();
+    if points.len() > MAX_VERIFY_POINTS || plan.decisions.len() > MAX_VERIFY_POINTS {
+        return Err("restore points / plan decisions over the limit; refusing".into());
+    }
+    // Exactly one decision per known candidate is required: a
+    // candidate missing from the plan (stale plan, point added
+    // since) or named by duplicate decisions is refused, never
+    // allowed by default.
+    let mut decision_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut protected_by_plan: BTreeMap<&str, &VerifyDecision> = BTreeMap::new();
+    for decision in &plan.decisions {
+        *decision_counts
+            .entry(decision.point_id.as_str())
+            .or_insert(0) += 1;
+        if decision.prune_protected {
+            protected_by_plan.insert(decision.point_id.as_str(), decision);
+        }
+    }
+    let mut point_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_id: BTreeMap<&str, &RestorePointMeta> = BTreeMap::new();
+    for point in points {
+        *point_counts.entry(point.id.as_str()).or_insert(0) += 1;
+        by_id.entry(point.id.as_str()).or_insert(point);
+    }
+    // Recompute protection from the *current* points, whatever
+    // the (possibly stale) plan says: pinned/locked, the newest
+    // point, the newest verified-good point and its chain
+    // ancestors, failed-verification evidence, and the plan's
+    // own last-verified / quarantined ids. A point that became
+    // protected after planning must not be pruned on the old
+    // plan's say-so.
+    let mut protected_now: BTreeSet<&str> = BTreeSet::new();
+    let mut newest: Option<&RestorePointMeta> = None;
+    let mut last_verified: Option<&RestorePointMeta> = None;
+    for point in points {
+        if point.pinned || point.locked || point.last_verify_ok == Some(false) {
+            protected_now.insert(point.id.as_str());
+        }
+        if newest.is_none_or(|n| (point.created_unix, &point.id) > (n.created_unix, &n.id)) {
+            newest = Some(point);
+        }
+        if point.last_verify_ok == Some(true)
+            && point.manifest_present
+            && point.manifest_digest_ok != Some(false)
+            && last_verified
+                .is_none_or(|n| (point.created_unix, &point.id) > (n.created_unix, &n.id))
+        {
+            last_verified = Some(point);
+        }
+    }
+    if let Some(point) = newest {
+        protected_now.insert(point.id.as_str());
+    }
+    if let Some(point) = last_verified {
+        protected_now.insert(point.id.as_str());
+        let mut seen: BTreeSet<&str> = BTreeSet::from([point.id.as_str()]);
+        let mut cur = point;
+        while let Some(parent_id) = cur.parent_id.as_deref() {
+            let Some(parent) = by_id.get(parent_id) else {
+                break;
+            };
+            if !seen.insert(parent.id.as_str()) {
+                break;
+            }
+            protected_now.insert(parent.id.as_str());
+            if parent.kind == RestorePointKind::Full {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    if let Some(id) = plan.last_verified_id.as_deref() {
+        protected_now.insert(id);
+    }
+    for id in &plan.quarantined_ids {
+        protected_now.insert(id.as_str());
+    }
+
     let mut report = PruneGuardReport::default();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for id in candidate_ids {
         if !seen.insert(id.as_str()) {
             continue; // duplicate candidate: decide once
         }
-        if !known.contains(id.as_str()) {
+        if !by_id.contains_key(id.as_str()) {
             report.unknown.push(id.clone());
-        } else if let Some(decision) = protected.get(id.as_str()) {
-            let reason = if plan.last_verified_id.as_deref() == Some(id.as_str()) {
+            continue;
+        }
+        let refuse = |report: &mut PruneGuardReport, reason: String| {
+            report.refused.push(PruneRefusal {
+                point_id: id.clone(),
+                reason,
+            });
+        };
+        if point_counts.get(id.as_str()).copied().unwrap_or(0) > 1 {
+            refuse(
+                &mut report,
+                "duplicate restore point id; ambiguous, never pruned".into(),
+            );
+        } else if decision_counts.get(id.as_str()).copied().unwrap_or(0) != 1 {
+            refuse(
+                &mut report,
+                "plan does not carry exactly one decision for this point (stale plan?); re-plan before pruning"
+                    .into(),
+            );
+        } else if protected_now.contains(id.as_str()) || protected_by_plan.contains_key(id.as_str())
+        {
+            let reason = if plan.last_verified_id.as_deref() == Some(id.as_str())
+                || last_verified.is_some_and(|p| p.id == *id)
+            {
                 "last verified restore point; never pruned".to_string()
-            } else if matches!(decision.action, VerifyAction::Quarantine { .. }) {
+            } else if protected_by_plan
+                .get(id.as_str())
+                .is_some_and(|d| matches!(d.action, VerifyAction::Quarantine { .. }))
+                || by_id[id.as_str()].last_verify_ok == Some(false)
+            {
                 "quarantined evidence; kept until a human dispositions it".to_string()
             } else {
                 "prune-protected (chain ancestor of last verified, newest, or pinned/locked)"
                     .to_string()
             };
-            report.refused.push(PruneRefusal {
-                point_id: id.clone(),
-                reason,
-            });
+            refuse(&mut report, reason);
         } else {
             report.allowed.push(id.clone());
         }
@@ -1968,6 +2182,65 @@ mod tests {
         let _ = p2.next_window_start(u64::MAX - 10);
         let _ = VerifyPolicy::default().next_window_start(u64::MAX - 10);
     }
+
+    #[test]
+    fn prune_guard_refuses_missing_duplicate_and_stale_decisions() {
+        let old = point("old", NOW - 30 * DAY);
+        let newer = point("newer", NOW - DAY);
+        let points = vec![old.clone(), newer];
+        let plan = plan_verification(&points, &always_open(), NOW).unwrap();
+        let mut grown = points.clone();
+        grown.push(point("added", NOW - 20 * DAY));
+        let report = prune_guard(&grown, &plan, &["added".into(), "old".into()]).unwrap();
+        assert_eq!(report.allowed, vec!["old".to_string()], "{report:?}");
+        assert!(report.refused.iter().any(|r| r.point_id == "added"));
+        let mut dup_plan = plan.clone();
+        dup_plan.decisions.push(plan.decisions[0].clone());
+        let report = prune_guard(&points, &dup_plan, &["old".into()]).unwrap();
+        assert!(report.allowed.is_empty(), "{report:?}");
+        let mut pinned = points.clone();
+        pinned[0].pinned = true;
+        let report = prune_guard(&pinned, &plan, &["old".into()]).unwrap();
+        assert!(report.allowed.is_empty(), "{report:?}");
+        let mut verified = points.clone();
+        verified[0].last_verify_ok = Some(true);
+        verified[0].last_verified_unix = Some(NOW - DAY);
+        let report = prune_guard(&verified, &plan, &["old".into()]).unwrap();
+        assert!(report.allowed.is_empty(), "{report:?}");
+        assert!(report.refused[0].reason.contains("last verified"));
+        let dup_points = vec![old.clone(), old, point("newer", NOW - DAY)];
+        let report = prune_guard(&dup_points, &plan, &["old".into()]).unwrap();
+        assert!(report.allowed.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn deep_chain_plans_without_quadratic_ancestors() {
+        let mut points = vec![point("p00000", NOW - 10_000 * DAY)];
+        for i in 1..5_000usize {
+            let mut p = RestorePointMeta::new(
+                format!("p{i:05}"),
+                NOW - (10_000 - i as u64) * DAY,
+                RestorePointKind::Incremental,
+            );
+            p.parent_id = Some(format!("p{:05}", i - 1));
+            points.push(p);
+        }
+        let plan = plan_verification(&points, &always_open(), NOW).unwrap();
+        assert_eq!(plan.decisions.len(), 5_000);
+        let deep = plan.decisions.last().unwrap();
+        assert!(
+            matches!(
+                deep.action,
+                VerifyAction::Quarantine { .. } | VerifyAction::BlockedByChain { .. }
+            ),
+            "{deep:?}"
+        );
+        assert!(deep
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::ChainTooDeep));
+    }
+
     #[test]
     fn proof16_policy_empty_and_noncanonical_numbers_refused() {
         assert!(VerifyPolicy::from_text("").is_err());

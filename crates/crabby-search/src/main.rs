@@ -6,7 +6,22 @@
 //!   crabby-search [--theme light|dark|glass] [--demo]
 //!                 [--query TEXT] [--select N] [--store PATH]
 //!                 [--scan-root PATH] [--clipboard-store PATH]
+//!                 [--saved-searches PATH]
+//!                 [--no-clipboard-store] [--no-saved-searches]
 //!                 [--index-maintain] [--index-state PATH]
+//!   Saved searches: --saved-list / --saved-add NAME QUERY /
+//!   --saved-remove NAME / --saved-run NAME run headlessly
+//!   against the resolved saved-searches store (canonical
+//!   default, --saved-searches PATH, or
+//!   CRABBY_SEARCH_SAVED_SEARCHES) and exit. Clipboard
+//!   likewise defaults to its canonical store
+//!   (CRABBY_CLIPBOARD_STORE honoured); --no-clipboard-store
+//!   / --no-saved-searches opt out. Demo/render never touch
+//!   the real stores. In the overlay,
+//!   Enter on a saved search applies its query (recording
+//!   the run), Ctrl+S saves the current query under a name
+//!   typed in the search field, Delete removes the selected
+//!   saved search after a confirm press.
 //!   --index-maintain runs one index-maintenance pass over
 //!   the scan roots (executor + planner), prints the plan,
 //!   per-root results and the armed next run, then exits.
@@ -17,7 +32,11 @@
 //!
 //! Keyboard-first: type to search, Up/Down select, Enter
 //! executes, Tab cycles category, Ctrl+1..9 quick-executes,
-//! Ctrl+Z undoes, Esc clears then closes. Honest labels:
+//! Ctrl+S saves the current query as a saved search,
+//! Ctrl+Z undoes, Esc clears then closes. Query-understanding
+//! chips (`overlay_chips`) show scope/terms/operators with
+//! facet counts, diagnostics with clickable fixes, and
+//! zero-result recovery rewrites (click or Alt+1..8). Honest labels:
 //! catalog/demo providers say so on every result; Enter acts:
 //! calculator/clipboard copy, theme, clear-recents in-overlay,
 //! and launch/open/settings/system actions via the validated
@@ -29,12 +48,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_search::index_executor::{manifest_path_for, HostTick, IndexHost, ManagedRoot};
+use crabby_search::index_executor::{manifest_path_for_root, HostTick, IndexHost, ManagedRoot};
 use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
+use crabby_search::overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+};
 use crabby_search::{
-    demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, AgentApi, AgentPermissions, HostPlan,
+    demo_history, demo_providers_with_saved, encode_png_argb,
+    live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard_and_saved,
+    resolve_clipboard_store_path, resolve_saved_searches_path, sanitize_query_text,
+    sanitize_terminal_text, AgentApi, AgentPermissions, HostPlan, SavedSearches,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -42,7 +66,7 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330;
-const CHIPS: [Option<Category>; 7] = [
+const CHIPS: [Option<Category>; 8] = [
     None,
     Some(Category::App),
     Some(Category::File),
@@ -50,6 +74,7 @@ const CHIPS: [Option<Category>; 7] = [
     Some(Category::Action),
     Some(Category::Calculator),
     Some(Category::Clipboard),
+    Some(Category::SavedSearch),
 ];
 
 struct App {
@@ -65,13 +90,41 @@ struct App {
     selected: usize,
     scroll: usize,
     pending_confirm: Option<String>,
+    /// Name-entry mode for Ctrl+S: `Some(name being typed)`
+    /// while the search field edits the saved-search name
+    /// instead of the query (the query is kept aside).
+    save_name: Option<String>,
+    /// Saved-search name awaiting a second Delete press.
+    pending_delete: Option<String>,
     pending_copy: Option<String>,
     can_undo: bool,
     store_path: Option<PathBuf>,
+    /// History as loaded (serialized): persist only writes
+    /// when it changed, and never when the on-disk file was
+    /// foreign/oversized/unreadable (`None` = do not write).
+    history_loaded: Option<String>,
     close_requested: bool,
     /// Index maintenance host (watcher + armed timer), live
     /// mode with a scan root / index only; demo never ticks.
     index_host: Option<IndexHost>,
+    /// Query-understanding chips + facet labels, cached per
+    /// (query, filter, visible result count) so a redraw does
+    /// not re-diagnose or re-harvest suggestion titles. A
+    /// provider change that keeps all three identical (rare:
+    /// clipboard refresh under an unchanged query) refreshes
+    /// on the next keystroke.
+    chip_cache: Option<ChipCache>,
+    /// Actionable chips from the last drawn frame, in
+    /// Alt+1.. order, for click/shortcut resolution.
+    chip_actions: Vec<ChipAction>,
+}
+
+struct ChipCache {
+    query: String,
+    filter: Option<Category>,
+    result_count: usize,
+    chips: OverlayChips,
+    facets: Vec<(Option<Category>, String, bool)>,
 }
 
 impl App {
@@ -82,6 +135,7 @@ impl App {
         index_cache: Option<Option<PathBuf>>,
         store_path: Option<PathBuf>,
         clipboard_store: Option<PathBuf>,
+        saved: SavedSearches,
         query: String,
         select: usize,
     ) -> Self {
@@ -91,31 +145,72 @@ impl App {
             crabby_search::now_unix()
         };
         let providers = if demo {
-            demo_providers(now)
+            demo_providers_with_saved(now, saved.clone())
         } else if let Some(cache) = index_cache {
-            match live_providers_indexed_with_clipboard(
+            match live_providers_indexed_with_clipboard_and_saved(
                 now,
                 scan_root.clone(),
                 cache,
                 clipboard_store.clone(),
+                saved.clone(),
             ) {
                 Ok(providers) => providers,
                 Err(e) => {
                     eprintln!(
                         "crabby-search: file index failed ({e}); falling back to bounded scan"
                     );
-                    live_providers_with_clipboard(now, scan_root, clipboard_store.clone())
+                    live_providers_with_clipboard_and_saved(
+                        now,
+                        scan_root,
+                        clipboard_store.clone(),
+                        saved.clone(),
+                    )
                 }
             }
         } else {
-            live_providers_with_clipboard(now, scan_root, clipboard_store.clone())
+            live_providers_with_clipboard_and_saved(
+                now,
+                scan_root,
+                clipboard_store.clone(),
+                saved.clone(),
+            )
         };
         let mut engine = Engine::new(providers);
         if demo {
             engine.history = demo_history(now);
-        } else if let Some(path) = &store_path {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                engine.history = History::deserialize(&text);
+        }
+        // History load with clobber protection: a foreign,
+        // oversized, invalid-UTF-8 or unreadable store file
+        // is never overwritten on exit; a missing file is a
+        // fresh store. (Demo never persists.)
+        let mut history_loaded: Option<String> = None;
+        if !demo {
+            if let Some(path) = &store_path {
+                use std::io::Read;
+                match crabby_search::store_paths::open_regular_file(path) {
+                    Ok(file) => {
+                        let mut bytes = Vec::new();
+                        if file
+                            .take(4 * 1024 * 1024 + 1)
+                            .read_to_end(&mut bytes)
+                            .is_ok()
+                            && bytes.len() <= 4 * 1024 * 1024
+                        {
+                            if let Ok(text) = std::str::from_utf8(&bytes) {
+                                if bytes.is_empty()
+                                    || text.split('\n').next() == Some("# crabby-search history v1")
+                                {
+                                    engine.history = History::deserialize(text);
+                                    history_loaded = Some(engine.history.serialize());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        history_loaded = Some(engine.history.serialize());
+                    }
+                    Err(_) => {}
+                }
             }
         }
         let perms = AgentPermissions {
@@ -126,11 +221,11 @@ impl App {
             require_confirmation: true,
         };
         let status = if demo {
-            "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
+            "Demo data: fixture files, clipboard and saved searches, seeded recents. Catalogs and calculator are real. Ctrl+S saves the current query (demo: memory only).".into()
         } else if clipboard_store.is_some() {
             "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard is off (opted out, or no per-user data directory); pass --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         };
         Self {
             kind,
@@ -139,17 +234,22 @@ impl App {
             status,
             demo,
             frozen_now: demo.then_some(DEMO_NOW_UNIX),
-            api: AgentApi::new(engine, perms),
-            query,
+            api: AgentApi::new(engine, perms).with_saved_searches(saved),
+            query: sanitize_query_text(&query),
             filter: None,
             selected: select,
             scroll: 0,
             pending_confirm: None,
+            save_name: None,
+            pending_delete: None,
             pending_copy: None,
             can_undo: false,
             store_path,
+            history_loaded,
             close_requested: false,
             index_host: None,
+            chip_cache: None,
+            chip_actions: Vec::new(),
         }
     }
 
@@ -159,16 +259,108 @@ impl App {
 
     fn results(&self) -> Vec<ScoredItem> {
         self.api
-            .engine
-            .search(&self.query, self.filter, 60, self.now())
+            .overlay_search(&self.query, self.filter, 60, self.now())
+    }
+
+    /// Query-understanding chips + facet labels for the
+    /// current query state (see `overlay_chips`). Facets are
+    /// counted over the unfiltered top-60 so a category
+    /// filter does not zero the other chips; counts are
+    /// lower bounds (`60+`) when that list is capped.
+    fn chips(
+        &mut self,
+        results: &[ScoredItem],
+    ) -> (OverlayChips, Vec<(Option<Category>, String, bool)>) {
+        if let Some(cache) = &self.chip_cache {
+            if cache.query == self.query
+                && cache.filter == self.filter
+                && cache.result_count == results.len()
+            {
+                return (cache.chips.clone(), cache.facets.clone());
+            }
+        }
+        let unfiltered;
+        let facet_base: &[ScoredItem] = if self.filter.is_none() {
+            results
+        } else {
+            unfiltered = self.api.overlay_search(&self.query, None, 60, self.now());
+            &unfiltered
+        };
+        let facets = facet_chip_labels(facet_base, facet_base.len() >= 60);
+        let titles: Vec<String> = if results.is_empty() && !self.query.trim().is_empty() {
+            // Non-clipboard, non-sensitive titles only: clipboard
+            // text must never leak into a suggestion chip.
+            let scope = crabby_search::parse_query(&self.query).scope;
+            self.api.suggestion_titles(scope)
+        } else {
+            Vec::new()
+        };
+        let title_refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let chips = build_overlay_chips(
+            &self.query,
+            results.len(),
+            facet_base.len(),
+            self.filter,
+            &title_refs,
+        );
+        self.chip_cache = Some(ChipCache {
+            query: self.query.clone(),
+            filter: self.filter,
+            result_count: results.len(),
+            chips: chips.clone(),
+            facets: facets.clone(),
+        });
+        (chips, facets)
+    }
+
+    /// Apply actionable chip `index` (Alt+index+1 / click).
+    /// Chips only rewrite the query or clear the filter;
+    /// they never execute a result.
+    fn disarm(&mut self) {
+        self.pending_confirm = None;
+        self.pending_delete = None;
+    }
+
+    fn apply_chip(&mut self, index: usize) {
+        let Some(action) = self.chip_actions.get(index).cloned() else {
+            return;
+        };
+        match action {
+            ChipAction::ApplyQuery(query) => {
+                self.status = format!("Query updated: {query}");
+                self.set_query(query);
+            }
+            ChipAction::ClearFilter => {
+                self.filter = None;
+                self.selected = 0;
+                self.scroll = 0;
+                self.disarm();
+                self.status = "Showing all categories.".into();
+            }
+        }
     }
 
     fn persist(&mut self) {
         if self.demo {
             return;
         }
+        // Only write a changed history over a store we
+        // actually loaded (or a missing fresh one), through
+        // the atomic writer that refuses symlink/non-regular
+        // destinations: closing the overlay must never
+        // clobber a foreign or truncated file.
+        let Some(loaded) = &self.history_loaded else {
+            return;
+        };
+        let current = self.api.history_serialized();
+        if current == *loaded {
+            return;
+        }
         if let Some(path) = &self.store_path {
-            let _ = std::fs::write(path, self.api.engine.history.serialize());
+            if crabby_search::store_paths::atomic_write(path, current.as_bytes(), "history").is_ok()
+            {
+                self.history_loaded = Some(current);
+            }
         }
     }
 
@@ -186,10 +378,26 @@ impl App {
             return;
         }
         self.pending_confirm = None;
+        self.pending_delete = None;
         match self.api.execute(&id, destructive, self.now()) {
             Ok(exec) => {
+                // Demo must never touch the real clipboard:
+                // fixture/calculator copy is a dry run, like
+                // host plans.
+                let demo_copy = self.demo && exec.copy_text.is_some();
                 if let Some(text) = exec.copy_text {
-                    self.pending_copy = Some(text);
+                    if !self.demo {
+                        self.pending_copy = Some(text);
+                    }
+                }
+                if let Some(query) = &exec.apply_query {
+                    // Applying a saved search replaces the
+                    // query (and clears a Saved-only filter,
+                    // which would scope the applied query to
+                    // saved searches themselves).
+                    let query = query.clone();
+                    self.filter = None;
+                    self.set_query(query);
                 }
                 if let Some(theme) = &exec.theme {
                     if let Some(k) = chrome::theme_from_str(theme) {
@@ -208,6 +416,10 @@ impl App {
                             self.close_requested = true;
                         }
                         status
+                    }
+                    None if demo_copy => {
+                        "Demo dry run: would copy the result; the real clipboard is unchanged."
+                            .into()
                     }
                     None => exec.message,
                 };
@@ -228,20 +440,121 @@ impl App {
         }
     }
 
+    /// Index-host tick status must not erase a pending
+    /// confirmation prompt (destructive action, saved-search
+    /// delete, save-name entry): the user is mid-decision
+    /// and the prompt is the only thing saying so. The tick
+    /// status is dropped; the next tick after the decision
+    /// reports normally.
+    fn note_index_tick(&mut self, status: String) {
+        if self.pending_confirm.is_none()
+            && self.pending_delete.is_none()
+            && self.save_name.is_none()
+        {
+            self.status = status;
+        }
+    }
+
+    /// Ctrl+S: enter name-entry mode for saving the current
+    /// query. The field edits the name; the query is kept
+    /// aside untouched until Enter saves or Esc cancels.
+    fn begin_save_search(&mut self) {
+        if self.save_name.is_some() {
+            return;
+        }
+        if self.query.trim().is_empty() {
+            self.status =
+                "Nothing to save: type a query first, then Ctrl+S names it as a saved search."
+                    .into();
+            return;
+        }
+        // Prefill with the query (capped at the store name
+        // limit) so Enter alone saves; edit to rename.
+        let suggested: String = self.query.trim().chars().take(80).collect();
+        self.save_name = Some(suggested);
+        self.pending_confirm = None;
+        self.pending_delete = None;
+        self.status = format!(
+            "Save search {:?} as: type a name, Enter saves, Esc cancels.",
+            self.query.trim()
+        );
+    }
+
+    fn confirm_save_search(&mut self) {
+        let Some(name) = self.save_name.clone() else {
+            return;
+        };
+        match self
+            .api
+            .save_saved_search(&name, &self.query.clone(), true, self.now())
+        {
+            Ok(msg) => {
+                self.save_name = None;
+                self.can_undo = true;
+                self.status = format!("{msg} Browse them with the Saved chip or saved: prefix.");
+            }
+            // Stay in name-entry mode so the name can be fixed.
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn cancel_save_search(&mut self) {
+        if self.save_name.take().is_some() {
+            self.status = "Save cancelled; query unchanged.".into();
+        }
+    }
+
+    /// Delete key on a saved-search row: first press arms,
+    /// second press deletes through the agent facade
+    /// (confirmation + audit + undo), Esc disarms.
+    fn delete_selected_saved(&mut self) {
+        let results = self.results();
+        let Some(scored) = results.get(self.selected) else {
+            return;
+        };
+        let crabby_search::model::ItemAction::ApplySavedSearch(name) = scored.item.action.clone()
+        else {
+            self.status = "Delete removes a selected saved search; this row is not one.".into();
+            return;
+        };
+        if self.pending_delete.as_deref() != Some(name.as_str()) {
+            self.pending_delete = Some(name.clone());
+            self.status = format!(
+                "Delete saved search {name:?}? Press Delete again to confirm, Esc to cancel."
+            );
+            return;
+        }
+        self.pending_delete = None;
+        match self.api.delete_saved_search(&name, true, self.now()) {
+            Ok(msg) => {
+                self.can_undo = true;
+                self.status = format!("{msg} Ctrl+Z restores it.");
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     fn move_selection(&mut self, delta: i32) {
         let len = self.results().len();
         if len == 0 {
             return;
         }
-        self.selected = (self.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.selected = (self.selected.min(len - 1) as i64 + i64::from(delta))
+            .clamp(0, len as i64 - 1) as usize;
         self.pending_confirm = None;
+        self.pending_delete = None;
     }
 
     fn set_query(&mut self, query: String) {
-        self.query = query;
+        // Every query entry path (typing, paste, chips,
+        // saved searches) goes through the same sanitiser:
+        // bidi/format/control characters stripped, length
+        // capped, so pasted text cannot spoof the field.
+        self.query = sanitize_query_text(&query);
         self.selected = 0;
         self.scroll = 0;
         self.pending_confirm = None;
+        self.pending_delete = None;
     }
 
     fn click(&mut self, pt: Point) {
@@ -253,6 +566,7 @@ impl App {
 
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
+            self.disarm();
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
                 self.status = format!("{} theme", chrome::theme_name(k));
@@ -260,10 +574,17 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("chip:") {
+            self.disarm();
             if let Ok(i) = n.parse::<usize>() {
                 self.filter = CHIPS.get(i).copied().flatten();
                 self.selected = 0;
                 self.scroll = 0;
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("qchip:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.apply_chip(i);
             }
             return;
         }
@@ -273,7 +594,7 @@ impl App {
                     self.execute_selected();
                 } else {
                     self.selected = i;
-                    self.pending_confirm = None;
+                    self.disarm();
                 }
             }
             return;
@@ -368,6 +689,19 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
                 Point::new(x - 4.0, y + 4.0),
                 Point::new(x + 2.0, y + 4.0),
                 1.8,
+                color,
+            );
+        }
+        Category::SavedSearch => {
+            // Bookmark ribbon.
+            p.polygon(
+                &[
+                    Point::new(x - 6.0, y - 10.0),
+                    Point::new(x + 6.0, y - 10.0),
+                    Point::new(x + 6.0, y + 10.0),
+                    Point::new(x, y + 4.0),
+                    Point::new(x - 6.0, y + 10.0),
+                ],
                 color,
             );
         }
@@ -471,9 +805,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     p.border(field, 14.0, 1.8, CRAB);
     search_icon(&mut p, Point::new(x + 34.0, y + 31.0), CRAB);
-    let placeholder = app.query.is_empty();
-    let shown = if placeholder {
-        "Search apps, files, settings, actions…  try  terminal,  file:report,  >theme,  128*46"
+    // Name-entry mode (Ctrl+S) edits the saved-search name
+    // in the same field; the query stays aside and the
+    // status line says what Enter/Esc do.
+    let save_label;
+    let placeholder = app.query.is_empty() && app.save_name.is_none();
+    let shown: &str = if let Some(name) = &app.save_name {
+        save_label = if name.is_empty() {
+            "Name this saved search…".to_string()
+        } else {
+            format!("Save as: {name}")
+        };
+        &save_label
+    } else if placeholder {
+        "Search apps, files, settings, actions…  try  terminal,  file:report,  saved:,  128*46"
     } else {
         &app.query
     };
@@ -492,8 +837,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if placeholder { pal.faint } else { pal.ink },
     );
     if !placeholder {
-        // Caret after the query.
-        let qw = text.width(&app.query, 21.0).min(width - 120.0 - badge_w);
+        // Caret after the query (or the name being typed).
+        let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
         p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), CRAB);
     }
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
@@ -513,7 +858,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Provider strip: honest source labels, always visible.
     let strip: Vec<String> = app
         .api
-        .engine
         .provider_notes()
         .iter()
         .map(|(label, status, _)| format!("{label}: {}", status.label().to_lowercase()))
@@ -528,11 +872,31 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 26.0;
 
-    // Category chips.
+    // Results first: category facet counts and the
+    // query-understanding chips describe this exact list.
+    let results = app.results();
+    if app.selected >= results.len() {
+        app.selected = results.len().saturating_sub(1);
+    }
+    let (chips, facets) = app.chips(&results);
+    app.chip_actions = chips.actions();
+
+    // Category chips, with facet counts for a non-empty query
+    // (zero-count categories render disabled but stay
+    // clickable for scope browsing). Empty query keeps plain
+    // labels: recents counts would misdescribe the catalog.
     let mut cx = x;
     for (i, chip) in CHIPS.iter().enumerate() {
-        let label = chip.map(|c| c.label()).unwrap_or("All");
-        let cw = text.width(label, 13.0) + 30.0;
+        let (label, enabled) = if app.query.trim().is_empty() {
+            (chip.map(|c| c.label()).unwrap_or("All").to_string(), true)
+        } else {
+            facets
+                .iter()
+                .find(|(cat, _, _)| cat == chip)
+                .map(|(_, label, enabled)| (label.clone(), *enabled))
+                .unwrap_or_else(|| (chip.map(|c| c.label()).unwrap_or("All").to_string(), true))
+        };
+        let cw = text.width(&label, 13.0) + 30.0;
         let r = Rect::new(cx, y, cw, 32.0);
         let active = app.filter == *chip;
         if active {
@@ -549,11 +913,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         text.draw_center(
             &mut p,
-            label,
+            &label,
             cx + cw / 2.0,
             y + 21.0,
             13.0,
-            if active { Color::WHITE } else { pal.muted },
+            if active {
+                Color::WHITE
+            } else if enabled {
+                pal.muted
+            } else {
+                pal.disabled_ink
+            },
             active,
         );
         app.hits.push(r, format!("chip:{i}"));
@@ -570,14 +940,60 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 46.0;
 
-    let results = app.results();
-    if app.selected >= results.len() {
-        app.selected = results.len().saturating_sub(1);
+    // Query-understanding row: how the query was parsed, plus
+    // diagnostics and clickable fixes. Recovery chips live in
+    // the empty-state panel (draw_list) and continue the
+    // Alt+numbering after any fix chips here.
+    let mut action_index = 0usize;
+    if !chips.explanation.is_empty() || !chips.diagnostics.is_empty() {
+        let row_chips: Vec<&OverlayChip> = chips
+            .explanation
+            .iter()
+            .chain(chips.diagnostics.iter())
+            .collect();
+        y += draw_query_chips(
+            app,
+            text,
+            &mut p,
+            &row_chips,
+            x,
+            y,
+            width,
+            &pal,
+            &mut action_index,
+        );
+        if let Some(headline) = &chips.headline {
+            // On zero results the empty-state panel carries
+            // the headline; do not repeat it here.
+            if !chips.diagnostics.is_empty() && !results.is_empty() {
+                text.draw(
+                    &mut p,
+                    &text.fit(headline, 12.5, width),
+                    x + 2.0,
+                    y + 14.0,
+                    12.5,
+                    pal.muted,
+                );
+                y += 24.0;
+            }
+        }
     }
+
     let list_w = (width * 0.545).min(660.0);
     let main_h = h - chrome::status_h() - y - 16.0;
     draw_list(
-        app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass,
+        app,
+        text,
+        &mut p,
+        &results,
+        &chips,
+        action_index,
+        x,
+        y,
+        list_w,
+        main_h,
+        &pal,
+        glass,
     );
     draw_preview(
         app,
@@ -598,10 +1014,96 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w,
         h,
         &app.status.clone(),
-        "Up/Down select  ·  Enter run  ·  Ctrl+1-9 quick  ·  Esc clear/close",
+        "Up/Down select  ·  Enter run  ·  Ctrl+S save search  ·  Ctrl+1-9 quick  ·  Alt+1-8 fix/try  ·  Esc clear/close",
         app.kind,
         &pal,
     );
+}
+
+/// Chip colours by tone: (fill, border, ink). Actionable
+/// chips (fix/relaxation/suggestion) get the accent outline
+/// so they read as buttons; errors/warnings carry their
+/// severity colour; the rest stay quiet chrome.
+fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
+    match tone {
+        ChipTone::Scope => (CRAB.with_alpha(36), CRAB.with_alpha(140), pal.accent_ink),
+        ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
+        ChipTone::Exclusion => (
+            pal.danger.with_alpha(28),
+            pal.danger.with_alpha(120),
+            pal.danger,
+        ),
+        ChipTone::Operator => (pal.warn.with_alpha(28), pal.warn.with_alpha(120), pal.warn),
+        ChipTone::Conversion => (pal.good.with_alpha(28), pal.good.with_alpha(120), pal.good),
+        ChipTone::Error => (pal.danger.with_alpha(36), pal.danger, pal.danger),
+        ChipTone::Warning => (pal.warn.with_alpha(36), pal.warn, pal.warn),
+        ChipTone::Info => (pal.info.with_alpha(28), pal.info.with_alpha(120), pal.info),
+        ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
+            (pal.accent_soft, pal.accent, pal.accent_ink)
+        }
+    }
+}
+
+/// Draw query-understanding chips left-to-right, wrapping to
+/// further rows inside `width`. Actionable chips are
+/// numbered in display order (`Alt+1` first, continuing
+/// across calls via `action_index`), labelled with that
+/// number, and registered as `qchip:{index}` hits. Returns
+/// the height consumed (0 for no chips).
+#[allow(clippy::too_many_arguments)]
+fn draw_query_chips(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    chips: &[&OverlayChip],
+    x: f32,
+    y: f32,
+    width: f32,
+    pal: &Pal,
+    action_index: &mut usize,
+) -> f32 {
+    if chips.is_empty() {
+        return 0.0;
+    }
+    let chip_h = 26.0;
+    let row_gap = 8.0;
+    let mut cx = x;
+    let mut cy = y;
+    for chip in chips {
+        let label = if chip.action.is_some() {
+            *action_index += 1;
+            format!("Alt+{}  {}", action_index, chip.label)
+        } else {
+            chip.label.clone()
+        };
+        let label = text.fit(&label, 12.5, width - 28.0);
+        let cw = text.width(&label, 12.5) + 24.0;
+        if cx > x && cx + cw > x + width {
+            cx = x;
+            cy += chip_h + row_gap;
+        }
+        let r = Rect::new(cx, cy, cw, chip_h);
+        let (fill, border, ink) = chip_colors(chip.tone, pal);
+        p.rounded_rect(r, chip_h / 2.0, fill);
+        p.border(r, chip_h / 2.0, 1.0, border);
+        if chip.action.is_some() && r.contains(app.hover) {
+            p.border(r, chip_h / 2.0, 1.8, pal.focus);
+        }
+        text.draw_center(
+            p,
+            &label,
+            cx + cw / 2.0,
+            cy + 17.5,
+            12.5,
+            ink,
+            chip.action.is_some(),
+        );
+        if chip.action.is_some() {
+            app.hits.push(r, format!("qchip:{}", *action_index - 1));
+        }
+        cx += cw + 8.0;
+    }
+    cy - y + chip_h + 10.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,6 +1112,8 @@ fn draw_list(
     text: &Text,
     p: &mut Painter,
     results: &[ScoredItem],
+    chips: &OverlayChips,
+    mut action_index: usize,
     x: f32,
     y: f32,
     w: f32,
@@ -641,21 +1145,43 @@ fn draw_list(
     if results.is_empty() {
         let panel = Rect::new(x, y + 28.0, w, h - 28.0);
         chrome::card(p, panel, pal, glass);
-        let lines = text.wrap(
-            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries need --clipboard-store PATH (or demo mode); sensitive entries are always hidden.",
-            14.0,
-            w - 44.0,
-            6,
-        );
-        for (i, line) in lines.iter().enumerate() {
-            text.draw(
+        // Why nothing matched (diagnostic/recovery headline),
+        // then clickable widening rewrites, then the generic
+        // hint. A clean zero-result query still gets recovery
+        // chips; only a query with neither keeps the old text.
+        let mut cy = y + 62.0;
+        if let Some(headline) = &chips.headline {
+            for line in text.wrap(headline, 14.5, w - 44.0, 3) {
+                text.draw_bold(p, &line, x + 22.0, cy, 14.5, pal.ink);
+                cy += 22.0;
+            }
+            cy += 6.0;
+        }
+        if !chips.recovery.is_empty() {
+            let recovery: Vec<&OverlayChip> = chips.recovery.iter().collect();
+            cy += draw_query_chips(
+                app,
+                text,
                 p,
-                line,
+                &recovery,
                 x + 22.0,
-                y + 62.0 + i as f32 * 21.0,
-                14.0,
-                pal.muted,
-            );
+                cy - 14.0,
+                w - 44.0,
+                pal,
+                &mut action_index,
+            ) + 8.0;
+        }
+        let hint = if chips.headline.is_some() || !chips.recovery.is_empty() {
+            "Click a suggestion or press its Alt+number to apply it. Prefixes scope results: file: clip: app: set: act: saved:, > for actions, = for calculator. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
+        } else {
+            "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
+        };
+        for line in text.wrap(hint, 14.0, w - 44.0, 6) {
+            if cy > y + h - 24.0 {
+                break;
+            }
+            text.draw(p, &line, x + 22.0, cy, 14.0, pal.muted);
+            cy += 21.0;
         }
         return;
     }
@@ -899,7 +1425,6 @@ fn draw_preview(
     // Provider note: where this result really came from.
     let note = app
         .api
-        .engine
         .provider_notes()
         .into_iter()
         .find(|(label, _, _)| label == &item.provider)
@@ -1009,27 +1534,111 @@ fn draw_preview(
 /// Resolve a bare program name next to this executable first
 /// (suite siblings), then PATH. Absolute/relative argv[0]
 /// passes through unchanged.
+fn is_executable_file(p: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_program(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
         let p = PathBuf::from(program);
-        return p.is_file().then_some(p);
+        return is_executable_file(&p).then_some(p);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(program);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            let sibling_exe = dir.join(format!("{program}.exe"));
-            if sibling_exe.is_file() {
-                return Some(sibling_exe);
+    // Sibling preference is for Crabby suite binaries only:
+    // a planted `systemctl`/`gio` beside this executable must
+    // not become the system-action program.
+    if program.starts_with("crabby-") {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join(program);
+                if is_executable_file(&sibling) {
+                    return Some(sibling);
+                }
+                let sibling_exe = dir.join(format!("{program}.exe"));
+                if is_executable_file(&sibling_exe) {
+                    return Some(sibling_exe);
+                }
             }
         }
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
+        // Empty/relative PATH entries mean cwd: never resolve
+        // a system program from wherever we were launched.
+        .filter(|d| d.is_absolute())
         .map(|d| d.join(program))
-        .find(|p| p.is_file())
+        .find(|p| is_executable_file(p))
+}
+
+/// A trash dir is only emptied when it really is
+/// `<home>/.local/share/Trash/{files,info}`: none of the
+/// last four components may be a symlink, so a planted
+/// `Trash/files -> ~/Documents` cannot turn Empty Trash
+/// into recursive deletion outside Trash. (A symlinked
+/// home itself stays fine; only the trash tail is checked.)
+fn trash_dir_ok(dir: &str) -> bool {
+    let path = std::path::Path::new(dir);
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if comps.len() < 5
+        || comps[comps.len() - 4] != ".local"
+        || comps[comps.len() - 3] != "share"
+        || comps[comps.len() - 2] != "Trash"
+        || !matches!(comps[comps.len() - 1].as_str(), "files" | "info")
+    {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for (i, comp) in path.components().enumerate() {
+        cur.push(comp.as_os_str());
+        if i + 4 >= comps.len() {
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Poll a just-spawned child for a brief bounded window.
+/// `Some(status)` if it already exited (and is reaped),
+/// `None` if it is still running when the window closes.
+enum ChildCheck {
+    Exited(std::process::ExitStatus),
+    Running,
+    Unknown,
+}
+
+fn wait_child_briefly(child: &mut std::process::Child) -> ChildCheck {
+    let deadline = std::time::Instant::now() + Duration::from_millis(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildCheck::Exited(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return ChildCheck::Running;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return ChildCheck::Unknown,
+        }
+    }
 }
 
 /// Execute a validated host plan and report what actually
@@ -1053,6 +1662,7 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
             argv_chain,
         } => {
             let mut tried: Vec<String> = Vec::new();
+            let mut failures: Vec<String> = Vec::new();
             for argv in argv_chain {
                 let Some(program) = argv.first() else {
                     continue;
@@ -1061,47 +1671,143 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                 let Some(resolved) = resolve_program(program) else {
                     continue;
                 };
-                match std::process::Command::new(&resolved)
+                let shown = sanitize_terminal_text(&resolved.display().to_string());
+                let mut command = std::process::Command::new(&resolved);
+                // Loader/interpreter injection vars must not
+                // ride into openers or launched apps.
+                for var in [
+                    "LD_PRELOAD",
+                    "LD_LIBRARY_PATH",
+                    "LD_AUDIT",
+                    "DYLD_INSERT_LIBRARIES",
+                    "DYLD_LIBRARY_PATH",
+                    "PYTHONPATH",
+                    "PYTHONSTARTUP",
+                    "RUBYOPT",
+                    "NODE_OPTIONS",
+                    "PERL5OPT",
+                ] {
+                    command.env_remove(var);
+                }
+                match command
                     .args(&argv[1..])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
                 {
-                    Ok(child) => {
-                        return (
-                            format!(
-                                "{description}: started {} (pid {}).",
-                                resolved.display(),
-                                child.id()
-                            ),
-                            true,
-                        );
+                    Ok(mut child) => {
+                        // A program that exits failing within
+                        // a brief bounded window did not start
+                        // anything: report it and try the next
+                        // chain entry instead of claiming
+                        // success and closing the overlay. A
+                        // quick clean exit (xdg-open, gio) is
+                        // a real action; still running after
+                        // the window is a started program.
+                        match wait_child_briefly(&mut child) {
+                            ChildCheck::Exited(status) if status.success() => {
+                                return (format!("{description}: {shown} ran successfully."), true);
+                            }
+                            ChildCheck::Exited(status)
+                                if matches!(status.code(), Some(126 | 127)) =>
+                            {
+                                // 126/127: not executable / not
+                                // found -- nothing ran, so the
+                                // next chain entry may try.
+                                failures.push(format!("{shown} exited with {status}"));
+                                continue;
+                            }
+                            ChildCheck::Exited(status) => {
+                                // Any other quick failure may
+                                // have performed the action
+                                // before failing: running the
+                                // next entry would do it twice.
+                                return (
+                                    format!(
+                                        "{description}: {shown} exited with {status}; not trying another opener."
+                                    ),
+                                    false,
+                                );
+                            }
+                            ChildCheck::Unknown => {
+                                // It spawned; do not spawn a
+                                // second chain entry on top of
+                                // a maybe-running program.
+                                return (
+                                    format!(
+                                        "{description}: started {shown} (pid {}); could not verify it stayed up.",
+                                        child.id()
+                                    ),
+                                    true,
+                                );
+                            }
+                            ChildCheck::Running => {
+                                return (
+                                    format!("{description}: started {shown} (pid {}).", child.id()),
+                                    true,
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
-                        return (
-                            format!("{description}: {} failed to start: {e}", resolved.display()),
-                            false,
-                        );
+                        // Spawn failure (bad interpreter,
+                        // exec format, permissions): the chain
+                        // exists for fallbacks, so try the next
+                        // entry rather than giving up.
+                        failures.push(format!("{shown} failed to start: {e}"));
+                        continue;
                     }
                 }
             }
-            (
-                format!(
-                    "{description}: not installed (tried {}); nothing started.",
-                    tried.join(", ")
-                ),
-                false,
-            )
+            if failures.is_empty() {
+                (
+                    format!(
+                        "{description}: not installed (tried {}); nothing started.",
+                        tried.join(", ")
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    format!(
+                        "{description}: could not start ({}); nothing started.",
+                        failures.join("; ")
+                    ),
+                    false,
+                )
+            }
         }
         HostPlan::EmptyTrash { dirs } => {
             let mut removed = 0usize;
             let mut errors = 0usize;
             for dir in dirs {
-                let Ok(entries) = std::fs::read_dir(dir) else {
+                if !trash_dir_ok(dir) {
+                    // Missing trash is normal; a symlinked or
+                    // mis-shaped one is refused, not followed.
+                    if std::fs::symlink_metadata(dir).is_ok() {
+                        errors += 1;
+                    }
                     continue;
+                }
+                // read_dir/entry failures are errors, not an
+                // empty trash: counting them is the difference
+                // between "emptied" and a false success.
+                let entries = match std::fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
                 };
-                for entry in entries.flatten() {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(_) => {
+                            errors += 1;
+                            continue;
+                        }
+                    };
                     let path = entry.path();
                     let result = if path.is_dir() && !path.is_symlink() {
                         std::fs::remove_dir_all(&path)
@@ -1124,7 +1830,8 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                     format!(
                         "Trash partially emptied: {removed} deleted, {errors} could not be removed."
                     ),
-                    removed > 0,
+                    // Partial: stay open so the failure is seen.
+                    false,
                 )
             }
         }
@@ -1150,6 +1857,17 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
     }
 }
 
+/// Display label for a scan root: its file name with
+/// terminal-hostile characters stripped (a folder named
+/// with ESC/bidi/newline must not inject into the
+/// --index-maintain output or the status line).
+fn scan_root_label(root: &std::path::Path) -> String {
+    root.file_name()
+        .map(|n| sanitize_terminal_text(&n.to_string_lossy()))
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "root".into())
+}
+
 /// Build the index host for the overlay / --index-maintain:
 /// scan root (or the home document roots), manifests under
 /// the state dir, privacy exclusions on by default.
@@ -1158,15 +1876,24 @@ fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost
         Some(root) => vec![root],
         None => crabby_search::providers::home_document_roots(),
     };
+    // Distinct roots can share a basename (`~/a/Documents`
+    // and `~/b/Documents`): identical labels would make the
+    // planner ignore the second root as a duplicate, and
+    // identical manifest paths would make them overwrite
+    // each other's index. Disambiguate the label and key
+    // the manifest filename to the full root path.
+    let mut seen_labels: std::collections::HashSet<String> = Default::default();
     let managed: Vec<ManagedRoot> = roots
         .into_iter()
         .map(|root| {
-            let label = root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "root".into());
-            let manifest = manifest_path_for(&state_dir, &label);
+            let base = scan_root_label(&root);
+            let mut label = base.clone();
+            let mut n = 2;
+            while !seen_labels.insert(label.to_ascii_lowercase()) {
+                label = format!("{base} ({n})");
+                n += 1;
+            }
+            let manifest = manifest_path_for_root(&state_dir, &label, &root);
             ManagedRoot::open(&label, RootKind::Documents, root, manifest)
         })
         .collect();
@@ -1183,19 +1910,65 @@ fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost
     IndexHost::new(managed, policy)
 }
 
-/// Default index state dir: $XDG_DATA_HOME/crabby-search or
-/// ~/.local/share/crabby-search (manifests only).
-fn default_index_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
-        return PathBuf::from(dir);
+/// Resolve the index state dir: explicit --index-state,
+/// else $CRABBY_SEARCH_INDEX_STATE, else
+/// $XDG_DATA_HOME/crabby-search or
+/// ~/.local/share/crabby-search (manifests only). An
+/// empty or relative env value is refused outright, not
+/// silently anchored under the cwd (or the filesystem
+/// root): the operator set it, so honouring a different
+/// directory would hide their mistake.
+fn resolve_index_state_dir(
+    explicit: Option<PathBuf>,
+    env_value: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        if !dir.is_absolute() {
+            return Err(format!(
+                "--index-state must be an absolute path, got {:?}",
+                sanitize_terminal_text(&dir.display().to_string())
+            ));
+        }
+        return Ok(dir);
     }
+    if let Some(value) = env_value {
+        let value = value
+            .into_string()
+            .map_err(|_| "CRABBY_SEARCH_INDEX_STATE is not valid UTF-8".to_string())?;
+        let path = PathBuf::from(&value);
+        if value.is_empty() || !path.is_absolute() {
+            return Err(format!(
+                "CRABBY_SEARCH_INDEX_STATE must be an absolute path, got {:?}",
+                sanitize_terminal_text(&value)
+            ));
+        }
+        return Ok(path);
+    }
+    // Relative env dirs are invalid (XDG spec): never anchor
+    // state under a cwd-planted relative path.
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("crabby-search");
+        let p = PathBuf::from(&xdg);
+        if p.is_absolute() {
+            return Ok(p.join("crabby-search"));
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/crabby-search")
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if home.is_absolute() {
+        return Ok(home.join(".local/share/crabby-search"));
+    }
+    // No predictable shared-temp fallback: a pre-planted
+    // symlink there would receive index state.
+    Err("no absolute per-user data directory (set XDG_DATA_HOME, HOME, or --index-state)".into())
+}
+
+fn index_state_dir_or_exit(explicit: Option<PathBuf>) -> PathBuf {
+    match resolve_index_state_dir(explicit, std::env::var_os("CRABBY_SEARCH_INDEX_STATE")) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// Battery discharging, from /sys where present. Unknown
@@ -1229,10 +2002,14 @@ struct Args {
     render: Option<String>,
     demo: bool,
     help: bool,
-    query: String,
+    query: Option<String>,
     select: usize,
     store: Option<PathBuf>,
     clipboard_store: Option<PathBuf>,
+    no_clipboard_store: bool,
+    saved_searches: Option<PathBuf>,
+    no_saved_searches: bool,
+    saved_op: Option<SavedOp>,
     scan_root: Option<PathBuf>,
     index: bool,
     index_cache: Option<PathBuf>,
@@ -1240,38 +2017,123 @@ struct Args {
     index_state: Option<PathBuf>,
 }
 
+/// Headless saved-search operation (runs against the
+/// resolved saved-searches store, prints, exits; no window).
+enum SavedOp {
+    List,
+    Add { name: String, query: String },
+    Remove { name: String },
+    Run { name: String },
+}
+
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args_os().skip(1))
+}
+
+/// Mode combination check shared by argv and env render:
+/// --index-maintain does real index work over real roots,
+/// so it must never ride along with demo/render (which
+/// promise fixture data and no real-store effects), and a
+/// render path must name a file.
+fn validate_mode(demo: bool, render: Option<&str>, index_maintain: bool) -> Result<(), String> {
+    if let Some(path) = render {
+        if path.is_empty() {
+            return Err("--render needs a non-empty path".into());
+        }
+    }
+    if index_maintain && (demo || render.is_some()) {
+        return Err("--index-maintain cannot combine with --demo or --render".into());
+    }
+    Ok(())
+}
+
+fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
+    raw_args: I,
+) -> Result<Args, String> {
+    // args_os, not args: a non-UTF-8 argument is a usage
+    // error, never the panic std::env::args raises.
+    let mut argv: Vec<String> = Vec::new();
+    for arg in raw_args {
+        argv.push(
+            arg.into_string()
+                .map_err(|_| "arguments must be valid UTF-8".to_string())?,
+        );
+    }
     let mut a = Args {
         theme: None,
         render: None,
         demo: false,
         help: false,
-        query: String::new(),
+        query: None,
         select: 0,
         store: None,
         clipboard_store: None,
+        no_clipboard_store: false,
+        saved_searches: None,
+        no_saved_searches: false,
+        saved_op: None,
         scan_root: None,
         index: false,
         index_cache: None,
         index_maintain: false,
         index_state: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut seen_singletons: std::collections::HashSet<String> = Default::default();
+    let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
-            };
+        // Boolean flags take no =value: `--demo=false`
+        // silently enabling demo (or `--index=false`
+        // enabling the index) is the opposite of what the
+        // operator wrote.
+        let no_value = |name: &str| -> Result<(), String> {
+            if inline.is_some() {
+                Err(format!("{name} takes no value"))
+            } else {
+                Ok(())
+            }
+        };
+        let value = |it: &mut std::vec::IntoIter<String>, name: &str| -> Result<String, String> {
+            if let Some(v) = &inline {
+                return Ok(v.clone());
+            }
+            match it.next() {
+                // `--store --demo` must not persist to a file
+                // named `--demo`; use --store=--demo if meant.
+                Some(v) if v.starts_with("--") => {
+                    Err(format!("{name} needs a value (got flag {v:?})"))
+                }
+                Some(v) => Ok(v),
+                None => Err(format!("{name} needs a value")),
+            }
+        };
+        if matches!(
+            key.as_str(),
+            "--theme"
+                | "--render"
+                | "--select"
+                | "--store"
+                | "--clipboard-store"
+                | "--scan-root"
+                | "--saved-searches"
+                | "--index-cache"
+                | "--index-state"
+        ) && !seen_singletons.insert(key.clone())
+        {
+            return Err(format!("duplicate {key}"));
+        }
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
+            "--help" | "-h" => {
+                no_value("--help")?;
+                a.help = true;
+            }
+            "--demo" => {
+                no_value("--demo")?;
+                a.demo = true;
+            }
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
@@ -1280,7 +2142,12 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--query" => a.query = value(&mut it, "--query")?,
+            "--query" => {
+                if a.query.is_some() {
+                    return Err("duplicate --query".into());
+                }
+                a.query = Some(sanitize_query_text(&value(&mut it, "--query")?))
+            }
             "--select" => {
                 a.select = value(&mut it, "--select")?
                     .parse()
@@ -1290,18 +2157,77 @@ fn parse_args() -> Result<Args, String> {
             "--clipboard-store" => {
                 a.clipboard_store = Some(PathBuf::from(value(&mut it, "--clipboard-store")?))
             }
+            "--no-clipboard-store" => {
+                no_value("--no-clipboard-store")?;
+                a.no_clipboard_store = true;
+            }
+            "--no-saved-searches" => {
+                no_value("--no-saved-searches")?;
+                a.no_saved_searches = true;
+            }
             "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
-            "--index" => a.index = true,
+            "--saved-searches" => {
+                a.saved_searches = Some(PathBuf::from(value(&mut it, "--saved-searches")?))
+            }
+            "--saved-list" => {
+                no_value("--saved-list")?;
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                a.saved_op = Some(SavedOp::List);
+            }
+            "--saved-add" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                let name = value(&mut it, "--saved-add")?;
+                let query = it
+                    .next()
+                    .filter(|q| !q.starts_with("--"))
+                    .ok_or_else(|| "--saved-add needs NAME and QUERY".to_string())?;
+                a.saved_op = Some(SavedOp::Add { name, query });
+            }
+            "--saved-remove" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                let name = value(&mut it, "--saved-remove")?;
+                a.saved_op = Some(SavedOp::Remove { name });
+            }
+            "--saved-run" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                let name = value(&mut it, "--saved-run")?;
+                a.saved_op = Some(SavedOp::Run { name });
+            }
+            "--index" => {
+                no_value("--index")?;
+                a.index = true;
+            }
             "--index-cache" => {
                 a.index_cache = Some(PathBuf::from(value(&mut it, "--index-cache")?))
             }
-            "--index-maintain" => a.index_maintain = true,
+            "--index-maintain" => {
+                no_value("--index-maintain")?;
+                a.index_maintain = true;
+            }
             "--index-state" => {
                 a.index_state = Some(PathBuf::from(value(&mut it, "--index-state")?))
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.no_clipboard_store && a.clipboard_store.is_some() {
+        return Err("--no-clipboard-store cannot combine with --clipboard-store".into());
+    }
+    if a.no_saved_searches && a.saved_searches.is_some() {
+        return Err("--no-saved-searches cannot combine with --saved-searches".into());
+    }
+    if a.no_saved_searches && a.saved_op.is_some() {
+        return Err("--no-saved-searches cannot combine with --saved-* operations".into());
+    }
+    validate_mode(a.demo, a.render.as_deref(), a.index_maintain)?;
     Ok(a)
 }
 
@@ -1311,7 +2237,10 @@ Crabby Search — Spotlight-like unified search overlay
 Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--query TEXT] [--select N]
                      [--store PATH] [--scan-root PATH]
-                     [--clipboard-store PATH]
+                     [--clipboard-store PATH | --no-clipboard-store]
+                     [--saved-searches PATH | --no-saved-searches]
+                     [--saved-list | --saved-add NAME QUERY |
+                      --saved-remove NAME | --saved-run NAME]
                      [--index | --index-cache PATH]
                      [--index-maintain] [--index-state PATH]
                      [--render out.png]
@@ -1325,10 +2254,38 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --store <path>   Persist recents/frequents history here
   --clipboard-store <path>
                    Read Crabby Clipboard history from this store
-                   file (loaded once at startup, read-only;
-                   sensitive entries are hidden). Without it,
-                   clipboard shows no entries: Crabby Clipboard
-                   has no default store path
+                   file (read-only, refreshes when the store
+                   changes; sensitive entries are hidden).
+                   Default: the canonical clipboard store
+                   ($XDG_DATA_HOME/crabby/clipboard-history.crabby
+                   on Linux, ~/Library/Application Support/
+                   Crabby/ on macOS, %APPDATA%\\Crabby\\ on
+                   Windows), or $CRABBY_CLIPBOARD_STORE.
+  --no-clipboard-store
+                   Show no clipboard entries
+  --saved-searches <path>
+                   Store saved searches in this file (created
+                   on first save, refreshes when it changes;
+                   a foreign file is never overwritten).
+                   Default: the canonical saved-searches store
+                   (saved-searches.crabby beside the clipboard
+                   store above), or
+                   $CRABBY_SEARCH_SAVED_SEARCHES.
+                   In the overlay: Enter on a saved search
+                   applies its query and records the run,
+                   Ctrl+S saves the current query under a
+                   typed name, Delete removes the selected
+                   saved search after a confirm press
+  --no-saved-searches
+                   Show/store no saved searches
+  --saved-list     Print saved searches and exit
+  --saved-add <name> <query>
+                   Save or replace a named search and exit
+  --saved-remove <name>
+                   Delete a saved search and exit
+  --saved-run <name>
+                   Print the saved query, record the run,
+                   and exit
   --scan-root <p>  Live-scan this folder instead of home folders
   --index          Use the CrabbyFiles file index (operator +
                    content search: ext: size: modified: path:
@@ -1345,9 +2302,17 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --help           This text
 
 Type to search. Prefixes scope results: app: file: set: act:
-clip:, > for actions, = for calculator (bare math works too).
-Up/Down select, Enter runs, Tab cycles category, Ctrl+1-9
-quick-runs, Ctrl+Z undoes, Esc clears then closes.
+clip: saved:, > for actions, = for calculator (bare math
+works too). Up/Down select, Enter runs, Tab cycles
+category, Ctrl+1-9 quick-runs, Ctrl+S saves the current
+query as a saved search, Delete removes a selected saved
+search (confirm press), Ctrl+Z undoes, Esc clears then
+closes. The row
+under the category chips shows how the query was understood
+(scope, terms, phrases, exclusions, operators) with facet
+counts on the category chips; a broken operator or an empty
+result list offers fix/widening chips - click one or press
+its Alt+1..8 number to apply the rewritten query.
 
 Honest limits: apps/settings/system actions are catalogs
 whose Enter runs a validated host plan (spawn/open; a missing
@@ -1358,9 +2323,137 @@ default, or the persistent index with --index/--index-cache
 the overlay loop with a native watcher (polling fallback) and an armed
 next-run timer (--index-maintain for a one-shot pass);
 clipboard
-entries come from --clipboard-store, loaded once at startup
-(restart to refresh), with sensitive entries always hidden.
+entries come from the resolved clipboard store (canonical
+default unless opted out) and refresh when the store
+changes, with sensitive entries always hidden; saved
+searches come from the resolved saved-searches store and
+refresh the same way (demo fixture labelled, foreign files
+never overwritten, applying one only rewrites the query;
+with no usable per-user data directory both stay off and
+say so).
 ";
+
+/// Run one headless saved-search operation. Exit codes:
+/// 0 done, 1 refused/not found, 2 usage (handled by caller).
+fn run_saved_op(op: &SavedOp, path: &PathBuf) -> i32 {
+    let saved = SavedSearches::from_path(path.clone(), crabby_search::now_unix());
+    match op {
+        SavedOp::List => {
+            let entries = saved.list();
+            if entries.is_empty() {
+                println!("no saved searches ({})", saved.note());
+            }
+            for entry in entries {
+                println!(
+                    "{}\t{}\truns={}\tlast_run={}",
+                    entry.name, entry.query, entry.run_count, entry.last_run_unix
+                );
+            }
+            0
+        }
+        SavedOp::Add { name, query } => match saved.save(name, query, crabby_search::now_unix()) {
+            Ok((entry, replaced)) => {
+                println!(
+                    "saved search {:?} {} ({} total)",
+                    entry.name,
+                    if replaced { "updated" } else { "stored" },
+                    saved.len()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-search: {e}");
+                1
+            }
+        },
+        SavedOp::Remove { name } => match saved.delete(name) {
+            Ok(true) => {
+                println!("saved search {name:?} deleted ({} remain)", saved.len());
+                0
+            }
+            Ok(false) => {
+                eprintln!("crabby-search: no saved search named {name:?}");
+                1
+            }
+            Err(e) => {
+                eprintln!("crabby-search: {e}");
+                1
+            }
+        },
+        SavedOp::Run { name } => match saved.apply(name, crabby_search::now_unix()) {
+            Ok(applied) => {
+                if let Some(warning) = &applied.warning {
+                    eprintln!("crabby-search: {warning}");
+                }
+                println!("{}", applied.query);
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-search: {e}");
+                1
+            }
+        },
+    }
+}
+
+/// Initial query from --query, else CRABBY_SEARCH_QUERY,
+/// sanitised either way (bidi/format stripped, capped).
+fn initial_query(arg_query: Option<&str>, env_query: Option<String>) -> String {
+    // Explicit --query "" wins over the env query.
+    match arg_query {
+        Some(q) => sanitize_query_text(q),
+        None => sanitize_query_text(&env_query.unwrap_or_default()),
+    }
+}
+
+/// Present-but-invalid env is a usage error, never a
+/// silent fall-through to live/default behaviour.
+fn env_string(name: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(v) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| format!("{name} is not valid UTF-8")),
+    }
+}
+
+/// Append typed/pasted text to the query through the
+/// sanitiser (paste is untrusted: no bidi/format/control,
+/// capped at the engine bound).
+fn append_query_input(current: &str, input: &str) -> String {
+    sanitize_query_text(&format!("{current}{input}"))
+}
+
+/// Append typed/pasted text to a saved-search name being
+/// entered: same stripping, name-length cap.
+fn append_name_input(current: &str, input: &str) -> String {
+    sanitize_query_text(&format!("{current}{input}"))
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// Write the rendered PNG. Errors are reported (with the
+/// path sanitised for the terminal), never panicked on;
+/// an empty path is refused before touching the disk.
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("--render needs a non-empty path".into());
+    }
+    let shown = sanitize_terminal_text(path);
+    let dest = PathBuf::from(path);
+    if !dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        return Err(format!("--render path must end in .png: {shown}"));
+    }
+    // Atomic writer refuses symlink/non-regular destinations:
+    // render must never write through a planted link.
+    crabby_search::store_paths::atomic_write(&dest, png, "render")
+        .map_err(|e| format!("could not write {shown}: {e}"))
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -1375,29 +2468,57 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    let env_theme = match env_string("CRABBY_SEARCH_THEME") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(v) = &env_theme {
+        if chrome::theme_from_str(v).is_none() {
+            eprintln!(
+                "crabby-search: unknown CRABBY_SEARCH_THEME {:?} (light|dark|glass)",
+                sanitize_terminal_text(v)
+            );
+            std::process::exit(2);
+        }
+    }
     let kind = args
         .theme
-        .or_else(|| {
-            std::env::var("CRABBY_SEARCH_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
+        .or_else(|| env_theme.as_deref().and_then(chrome::theme_from_str))
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_SEARCH_RENDER").ok());
-    let demo = args.demo || render.is_some();
-    let query = if args.query.is_empty() {
-        std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default()
-    } else {
-        args.query.clone()
+    let env_render = match env_string("CRABBY_SEARCH_RENDER") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
     };
+    let render = args.render.clone().or(env_render);
+    // Env render counts for the mode rules too: empty
+    // CRABBY_SEARCH_RENDER and render+index-maintain are
+    // usage errors, not a demo screenshot over real roots.
+    if let Err(e) = validate_mode(args.demo, render.as_deref(), args.index_maintain) {
+        eprintln!("crabby-search: {e}");
+        std::process::exit(2);
+    }
+    let demo = args.demo || render.is_some();
+    let env_query = match env_string("CRABBY_SEARCH_QUERY") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    let query = initial_query(args.query.as_deref(), env_query);
     let store = if demo { None } else { args.store.clone() };
+    // Demo/render never touch the real stores; a live launch
+    // resolves the canonical defaults unless opted out.
     let clipboard_store = if demo {
         None
     } else {
-        args.clipboard_store.clone()
+        resolve_clipboard_store_path(args.clipboard_store.clone(), args.no_clipboard_store)
     };
     let index_cache = if demo {
         None
@@ -1408,11 +2529,28 @@ fn main() {
     } else {
         None
     };
+    if let Some(op) = &args.saved_op {
+        // Headless saved-search ops never open a window and
+        // never mix with demo/render/index maintenance.
+        if args.demo || render.is_some() || args.index_maintain {
+            eprintln!(
+                "crabby-search: --saved-* operations cannot combine with --demo, --render or --index-maintain"
+            );
+            std::process::exit(2);
+        }
+        let Some(path) =
+            resolve_saved_searches_path(args.saved_searches.clone(), args.no_saved_searches)
+        else {
+            eprintln!(
+                "crabby-search: no saved-searches store (no per-user data directory; \
+                 pass --saved-searches PATH or set CRABBY_SEARCH_SAVED_SEARCHES)"
+            );
+            std::process::exit(2);
+        };
+        std::process::exit(run_saved_op(op, &path));
+    }
     if args.index_maintain {
-        let state_dir = args
-            .index_state
-            .clone()
-            .unwrap_or_else(default_index_state_dir);
+        let state_dir = index_state_dir_or_exit(args.index_state.clone());
         let mut host = build_index_host(args.scan_root.clone(), state_dir);
         let now = crabby_search::now_unix();
         // First tick is due immediately and runs the pass.
@@ -1421,11 +2559,11 @@ fn main() {
                 summary,
                 next_run_at,
             } => {
-                println!("{summary}");
+                println!("{}", sanitize_terminal_text(&summary));
                 for root in &host.roots {
                     println!(
                         "  {}: {} entries indexed",
-                        root.label,
+                        sanitize_terminal_text(&root.label),
                         root.manifest.entries.len()
                     );
                 }
@@ -1433,12 +2571,21 @@ fn main() {
                     Some(at) => println!("next run armed at {at} (in {}s)", (at - now).max(0)),
                     None => println!("no next run armed"),
                 }
-                println!("{}", host.status_line(now));
+                println!("{}", sanitize_terminal_text(&host.status_line(now)));
             }
             other => println!("index maintenance: {other:?}"),
         }
         return;
     }
+    let saved = if demo {
+        SavedSearches::demo(DEMO_NOW_UNIX)
+    } else if let Some(path) =
+        resolve_saved_searches_path(args.saved_searches.clone(), args.no_saved_searches)
+    {
+        SavedSearches::from_path(path, crabby_search::now_unix())
+    } else {
+        SavedSearches::not_wired(crabby_search::now_unix())
+    };
     let mut app = App::new(
         kind,
         demo,
@@ -1446,14 +2593,12 @@ fn main() {
         index_cache,
         store,
         clipboard_store,
+        saved,
         query,
         args.select,
     );
     if !demo && (args.scan_root.is_some() || args.index || args.index_cache.is_some()) {
-        let state_dir = args
-            .index_state
-            .clone()
-            .unwrap_or_else(default_index_state_dir);
+        let state_dir = index_state_dir_or_exit(args.index_state.clone());
         app.index_host = Some(build_index_host(args.scan_root.clone(), state_dir));
     }
     let text = Text::load();
@@ -1463,13 +2608,11 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(1);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", sanitize_terminal_text(&path));
         return;
     }
 
@@ -1513,24 +2656,22 @@ fn main() {
                 dirty = true;
             }
             Some(Event::PasteText(s)) => {
-                let mut q = app.query.clone();
-                for c in s.chars() {
-                    if !c.is_control() && q.len() < 120 {
-                        q.push(c);
-                    }
+                if let Some(name) = &mut app.save_name {
+                    *name = append_name_input(name, &s);
+                } else {
+                    let q = append_query_input(&app.query, &s);
+                    app.set_query(q);
                 }
-                app.set_query(q);
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                let mut q = app.query.clone();
-                for c in s.chars() {
-                    if !c.is_control() && q.len() < 120 {
-                        q.push(c);
+                if let Some(name) = &mut app.save_name {
+                    *name = append_name_input(name, &s);
+                } else {
+                    let q = append_query_input(&app.query, &s);
+                    if q != app.query {
+                        app.set_query(q);
                     }
-                }
-                if q != app.query {
-                    app.set_query(q);
                 }
                 dirty = true;
             }
@@ -1540,14 +2681,42 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
+                // Name-entry mode owns the field: Enter saves,
+                // Esc cancels, Backspace edits the name; other
+                // keys do not move selection or execute.
+                let key = if app.save_name.is_some() {
+                    match key {
+                        PKey::Enter => app.confirm_save_search(),
+                        PKey::Escape => app.cancel_save_search(),
+                        PKey::Backspace => {
+                            if let Some(name) = &mut app.save_name {
+                                name.pop();
+                            }
+                        }
+                        _ => {}
+                    }
+                    PKey::Unknown(0)
+                } else {
+                    key
+                };
                 match key {
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
+                        app.begin_save_search()
+                    }
+                    PKey::Delete => app.delete_selected_saved(),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => app.undo(),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'k') => {
                         app.set_query(String::new())
                     }
                     PKey::Char(c) if primary && ('1'..='9').contains(&c) => {
+                        app.disarm();
                         app.selected = c as usize - '1' as usize;
                         app.execute_selected();
+                    }
+                    // Alt+1..8 applies a fix/recovery chip
+                    // (query rewrite or clear filter only).
+                    PKey::Char(c) if modifiers.alt && ('1'..='8').contains(&c) => {
+                        app.apply_chip(c as usize - '1' as usize);
                     }
                     PKey::Backspace => {
                         let mut q = app.query.clone();
@@ -1556,8 +2725,9 @@ fn main() {
                     }
                     PKey::Enter => app.execute_selected(),
                     PKey::Escape => {
-                        if app.pending_confirm.is_some() {
+                        if app.pending_confirm.is_some() || app.pending_delete.is_some() {
                             app.pending_confirm = None;
+                            app.pending_delete = None;
                             app.status = "Cancelled.".into();
                         } else if !app.query.is_empty() || app.filter.is_some() {
                             app.filter = None;
@@ -1567,6 +2737,7 @@ fn main() {
                         }
                     }
                     PKey::Tab => {
+                        app.disarm();
                         let cur = CHIPS.iter().position(|c| *c == app.filter).unwrap_or(0);
                         let next = if modifiers.shift {
                             (cur + CHIPS.len() - 1) % CHIPS.len()
@@ -1593,18 +2764,28 @@ fn main() {
         // Index host tick on the existing 100ms loop timeout:
         // drains the watcher, runs maintenance when the armed
         // time passes or a change settles, re-arms itself.
-        if let Some(host) = &mut app.index_host {
+        let tick_status = if let Some(host) = &mut app.index_host {
             let now = crabby_search::now_unix();
             match host.tick(now, index_conditions(now)) {
                 HostTick::Ran { .. } | HostTick::ChangeDetected { .. } => {
-                    app.status = host.status_line(now);
-                    dirty = true;
+                    Some(host.status_line(now))
                 }
-                HostTick::Armed { .. } => {}
+                HostTick::Armed { .. } => None,
             }
+        } else {
+            None
+        };
+        if let Some(status) = tick_status {
+            app.note_index_tick(status);
+            dirty = true;
         }
         if let Some(copy) = app.pending_copy.take() {
-            window.set_clipboard_text(copy);
+            // Demo never writes the real clipboard (the
+            // execute path already withholds copy text;
+            // this guards any other producer).
+            if !app.demo {
+                window.set_clipboard_text(copy);
+            }
         }
         if dirty {
             let scale = window.scale_factor();
@@ -1616,4 +2797,312 @@ fn main() {
         }
     }
     app.persist();
+}
+
+#[cfg(all(test, unix))]
+mod resume1_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn symlinked_trash_dir_refused() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-trash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sentinel = base.join("sentinel");
+        let trash = base.join("home/.local/share/Trash");
+        std::fs::create_dir_all(&sentinel).unwrap();
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(sentinel.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&sentinel, trash.join("files")).unwrap();
+        let dir = trash.join("files");
+        assert!(!trash_dir_ok(dir.to_str().unwrap()));
+        let plan = HostPlan::EmptyTrash {
+            dirs: vec![dir.to_string_lossy().into_owned()],
+        };
+        let (_msg, acted) = run_host_plan(&plan, false);
+        assert!(!acted);
+        assert!(sentinel.join("keep.txt").exists());
+        // A real trash dir is accepted.
+        std::fs::remove_file(trash.join("files")).unwrap();
+        std::fs::create_dir_all(trash.join("files")).unwrap();
+        assert!(trash_dir_ok(trash.join("files").to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod resume2_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args_from(argv.iter().map(std::ffi::OsString::from))
+    }
+
+    fn demo_app(query: &str) -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            None,
+            None,
+            None,
+            None,
+            SavedSearches::demo(DEMO_NOW_UNIX),
+            query.to_string(),
+            0,
+        )
+    }
+
+    #[test]
+    fn index_maintain_rejected_with_demo_and_render() {
+        assert!(parse(&["--demo", "--index-maintain"]).is_err());
+        assert!(parse(&["--render", "out.png", "--index-maintain"]).is_err());
+        assert!(parse(&["--index-maintain"]).is_ok());
+        // Env-render path goes through the same check.
+        assert!(validate_mode(false, Some("out.png"), true).is_err());
+        assert!(validate_mode(true, None, true).is_err());
+        assert!(validate_mode(false, None, true).is_ok());
+    }
+
+    #[test]
+    fn boolean_flags_reject_inline_values() {
+        for argv in [
+            &["--demo=false"][..],
+            &["--index=false"][..],
+            &["--index-maintain=true"][..],
+            &["--no-clipboard-store=x"][..],
+            &["--no-saved-searches=x"][..],
+            &["--saved-list=x"][..],
+            &["--help=x"][..],
+        ] {
+            assert!(parse(argv).is_err(), "{argv:?}");
+        }
+        assert!(parse(&["--demo"]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argument_is_usage_error_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'-', b'-', 0xff, 0xfe]);
+        assert!(parse_args_from([bad]).is_err());
+        let bad_value = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(parse_args_from([std::ffi::OsString::from("--query"), bad_value]).is_err());
+    }
+
+    #[test]
+    fn empty_render_path_refused_and_write_errors_reported() {
+        assert!(parse(&["--render", ""]).is_err());
+        assert!(parse(&["--render="]).is_err());
+        assert!(validate_mode(false, Some(""), false).is_err());
+        assert!(write_render_png("", b"png").is_err());
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-render-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Writing over a directory is an error, not a panic,
+        // and the hostile path is sanitised in the message.
+        let dir_path = base.join("dir.png");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let err = write_render_png(dir_path.to_str().unwrap(), b"png").unwrap_err();
+        assert!(err.contains("could not write"), "{err}");
+        assert!(write_render_png(base.join("notes.txt").to_str().unwrap(), b"png").is_err());
+        let ok_path = base.join("sub/out.png");
+        write_render_png(ok_path.to_str().unwrap(), b"png").unwrap();
+        assert_eq!(std::fs::read(&ok_path).unwrap(), b"png");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn index_state_env_empty_or_relative_refused() {
+        for bad in ["", "relative/state", "./state"] {
+            assert!(
+                resolve_index_state_dir(None, Some(bad.into())).is_err(),
+                "{bad:?}"
+            );
+        }
+        let abs = if cfg!(windows) {
+            "C:\\state"
+        } else {
+            "/tmp/state"
+        };
+        assert_eq!(
+            resolve_index_state_dir(None, Some(abs.into())).unwrap(),
+            PathBuf::from(abs)
+        );
+        // Explicit relative --index-state is refused too.
+        assert!(resolve_index_state_dir(Some(PathBuf::from("rel")), Some("".into())).is_err());
+    }
+
+    #[test]
+    fn demo_copy_is_dry_run() {
+        let mut app = demo_app("128*46");
+        app.execute_selected();
+        assert!(app.pending_copy.is_none());
+        assert!(
+            app.status.contains("real clipboard is unchanged"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn index_tick_preserves_pending_confirmation() {
+        let mut app = demo_app("report");
+        app.pending_confirm = Some("actions:empty-trash".into());
+        app.status = "Destructive action: press Enter again to confirm, Esc to cancel.".into();
+        app.note_index_tick("Index: 3 roots, next run armed.".into());
+        assert!(app.status.contains("press Enter again"), "{}", app.status);
+        app.pending_confirm = None;
+        app.pending_delete = Some("mine".into());
+        app.note_index_tick("Index tick.".into());
+        assert!(app.status.contains("press Enter again"), "{}", app.status);
+        app.pending_delete = None;
+        app.note_index_tick("Index tick.".into());
+        assert_eq!(app.status, "Index tick.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_chain_tries_next_and_never_fakes_started() {
+        // A quick non-126/127 failure may have performed
+        // the action: no fall-through (would do it twice).
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![vec!["/bin/false".into()], vec!["/bin/true".into()]],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(!acted, "{msg}");
+        assert!(msg.contains("not trying another opener"), "{msg}");
+        // 127 (not found) ran nothing: fall through.
+        let base127 =
+            std::env::temp_dir().join(format!("crabby-search-spawn127-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base127);
+        std::fs::create_dir_all(&base127).unwrap();
+        let missing = base127.join("missing");
+        std::fs::write(&missing, "#!/bin/sh\nexit 127\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![
+                vec![missing.to_string_lossy().into_owned()],
+                vec!["/bin/true".into()],
+            ],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(acted, "{msg}");
+        assert!(msg.contains("/bin/true"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base127);
+        // All failing: not acted, never "started".
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![vec!["/bin/false".into()]],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(!acted, "{msg}");
+        assert!(!msg.contains("started /"), "{msg}");
+        // Spawn failure (bad interpreter) also falls through.
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-spawn-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bad = base.join("bad-interp");
+        std::fs::write(&bad, "#!/nonexistent/crabby-interp\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let plan = HostPlan::SpawnChain {
+            description: "test".into(),
+            argv_chain: vec![
+                vec![bad.to_string_lossy().into_owned()],
+                vec!["/bin/true".into()],
+            ],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        assert!(acted, "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_trash_read_errors_are_not_false_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-search-trash-err-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let files = base.join("home/.local/share/Trash/files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("keep.txt"), b"keep").unwrap();
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&files).is_ok() {
+            // Running as root: permissions do not block reads.
+            std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let plan = HostPlan::EmptyTrash {
+            dirs: vec![files.to_string_lossy().into_owned()],
+        };
+        let (msg, acted) = run_host_plan(&plan, false);
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!acted, "{msg}");
+        assert!(msg.contains("could not be removed"), "{msg}");
+        assert!(files.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_root_label_and_query_inputs_sanitised() {
+        let label = scan_root_label(std::path::Path::new("/tmp/evil\u{1b}[31m\nroot\u{202e}"));
+        assert!(!label.chars().any(|c| c.is_control()), "{label:?}");
+        assert!(!label.contains('\u{202e}'), "{label:?}");
+        // --query, env query, and paste all strip bidi/format
+        // and cap.
+        let args = parse(&["--query", "rep\u{202e}ort\u{2066}"]).unwrap();
+        assert_eq!(args.query.as_deref(), Some("report"));
+        assert_eq!(initial_query(None, Some("a\u{202e}b\nc".into())), "abc");
+        assert_eq!(append_query_input("rep", "\u{202e}ort\u{7}"), "report");
+        let capped = append_query_input("", &"x".repeat(5_000));
+        assert_eq!(capped.chars().count(), 1_024);
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args_from(argv.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn cli_flag_values_and_duplicates_refused() {
+        assert!(parse(&["--store", "--demo"]).is_err());
+        assert!(parse(&["--saved-add", "--demo", "q"]).is_err());
+        assert!(parse(&["--render", "a.png", "--render", "b.png"]).is_err());
+        assert!(parse(&["--store=a", "--store=b"]).is_err());
+        assert!(parse(&["--query", "a", "--query", "b"]).is_err());
+        // Explicit empty query wins over env.
+        assert_eq!(initial_query(Some(""), Some("env".into())), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_symlink_refused_victim_unchanged() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-search6-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("out.png")).unwrap();
+        assert!(write_render_png(base.join("out.png").to_str().unwrap(), b"png").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

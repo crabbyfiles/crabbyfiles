@@ -5,9 +5,12 @@ unless the exception is written next to it.
 
 ## v0.2.0 status snapshot (refreshed 2026-12-18, Leap 5 factual upkeep)
 
-Prepared, not published: no tag, no GitHub release, no spending.
-Latest published release is still v0.1.3; everything below stays
-unsigned/pre-release until the publish steps are done for real.
+This snapshot predates publication. The unsigned v0.2.0 pre-release
+shipped Windows x64 and Linux x86_64 portable zips on 2026-12-19.
+The unsigned macOS beta (Apple Silicon and Intel) was added on
+2026-12-24. Use the [current download links](../README.md#download)
+for the published files; the checklist below records preparation
+and does not imply that every planned asset shipped.
 
 - [x] Version 0.2.0 consistent across all 51 crate manifests
       (50 workspace + quarantined tls-rustls), root `Cargo.lock`,
@@ -15,12 +18,12 @@ unsigned/pre-release until the publish steps are done for real.
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (3,117 PNGs on `main` at refresh; recount at publish),
+      (3,141 PNGs on `main` at refresh; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
 - [x] Release facts drift-checked: README agent catalog count
-      matches source (1292 typed actions), suite catalog 40 rows,
+      matches source (1295 typed actions), suite catalog 40 rows,
       draft notes describe current distro state honestly;
       `packaging/check-release-facts.py` guards the counts.
 - [x] Draft release notes current and honest

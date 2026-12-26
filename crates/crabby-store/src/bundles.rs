@@ -38,7 +38,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "bundle {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("bundle {what} holds control characters"));
     }
     Ok(())
@@ -119,9 +122,8 @@ impl Bundle {
         if parts.len() != 5 {
             return Err("bundle spec is id|title|USD|bundle_cents|app:cents,app:cents".into());
         }
-        let bundle_price_cents: u64 = parts[3]
-            .parse()
-            .map_err(|_| format!("bundle price {:?} is not cents", parts[3]))?;
+        let bundle_price_cents: u64 = crate::parse_canonical_u64(parts[3])
+            .ok_or_else(|| format!("bundle price {:?} is not canonical cents", parts[3]))?;
         let mut items = Vec::new();
         for item in parts[4].split(',').filter(|i| !i.is_empty()) {
             let (app_id, cents) = item
@@ -129,9 +131,8 @@ impl Bundle {
                 .ok_or_else(|| format!("bundle item {item:?} is not app:cents"))?;
             items.push(BundleItem {
                 app_id: app_id.to_string(),
-                price_cents: cents
-                    .parse()
-                    .map_err(|_| format!("bundle item {item:?} price is not cents"))?,
+                price_cents: crate::parse_canonical_u64(cents)
+                    .ok_or_else(|| format!("bundle item {item:?} price is not canonical cents"))?,
             });
         }
         Bundle::new(parts[0], parts[1], parts[2], bundle_price_cents, items)
@@ -153,7 +154,9 @@ impl Bundle {
     }
 
     pub fn parts_sum_cents(&self) -> u64 {
-        self.items.iter().map(|i| i.price_cents).sum()
+        self.items
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.price_cents))
     }
 
     /// Complete-my-bundle quote: owned items credit their
@@ -173,8 +176,12 @@ impl Bundle {
                 missing.push(item.clone());
             }
         }
-        let owned_credit: u64 = owned_items.iter().map(|i| i.price_cents).sum();
-        let missing_sum: u64 = missing.iter().map(|i| i.price_cents).sum();
+        let owned_credit: u64 = owned_items
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.price_cents));
+        let missing_sum: u64 = missing
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.price_cents));
         let complete_price = self.bundle_price_cents.saturating_sub(owned_credit);
         Ok(BundleQuote {
             bundle_id: self.id.clone(),
@@ -189,7 +196,9 @@ impl Bundle {
             // negative when completing costs more (possible
             // when the owned credit is small) — reported,
             // never hidden.
-            saving_cents: missing_sum as i64 - complete_price as i64,
+            saving_cents: i64::try_from(missing_sum)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(complete_price).unwrap_or(i64::MAX)),
         })
     }
 
@@ -450,13 +459,11 @@ impl Bundles {
                 bundles.plans.push(BundlePlan {
                     bundle_id,
                     missing,
-                    complete_price_cents: parts[2]
-                        .parse()
-                        .map_err(|_| format!("bundle plan record {line:?} has a bad price"))?,
+                    complete_price_cents: crate::parse_canonical_u64(parts[2])
+                        .ok_or_else(|| format!("bundle plan record {line:?} has a bad price"))?,
                     currency: unesc(parts[3])?,
-                    created_unix: parts[4]
-                        .parse()
-                        .map_err(|_| format!("bundle plan record {line:?} has a bad time"))?,
+                    created_unix: crate::parse_canonical_u64(parts[4])
+                        .ok_or_else(|| format!("bundle plan record {line:?} has a bad time"))?,
                 });
             } else {
                 return Err(format!("bundles file has an unknown record {line:?}"));
@@ -475,27 +482,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of bundles file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in bundles file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in bundles file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "bundles file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 
 pub fn bundles_path(home: &Path) -> PathBuf {
@@ -515,7 +502,8 @@ pub fn load_bundles(home: &Path) -> Result<Option<Bundles>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_nofollow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BUNDLES_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -529,6 +517,9 @@ pub fn load_bundles(home: &Path) -> Result<Option<Bundles>, String> {
 }
 
 pub fn save_bundles(home: &Path, bundles: &Bundles) -> Result<PathBuf, String> {
+    // Round-trip first: public fields must never persist a
+    // book the strict decoder (and next load) would refuse.
+    Bundles::decode(&bundles.encode())?;
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = bundles_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {

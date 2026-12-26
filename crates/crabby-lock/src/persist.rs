@@ -16,6 +16,7 @@
 //! and every inhibitor carries an expiry so a stuck holder
 //! cannot disable auto-lock forever.
 
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -73,92 +74,25 @@ pub fn default_path_from(
     Some(dir.join("lock-prefs.txt"))
 }
 
-fn read_bounded(path: &Path) -> Option<String> {
-    // No-follow, non-blocking open: a symlinked prefs file is
-    // not read through (save replaces it by rename, so load
-    // must not trust a target save would never write), and a
-    // fifo at the prefs path refuses instead of blocking on
-    // open. Defaults cover every refusal.
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK raw values (no libc dep):
-        // Linux/Android vs macOS/BSD, as in crabby-calendar.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o400000 | 0o4000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0100 | 0x0004;
-        options.custom_flags(flags);
-    }
-    let file = options.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // A group/world-writable or foreign-owned prefs file
-        // can preselect the user/session or weaken lock policy
-        // (idle never + privacy show-all); treat it as absent
-        // and load safe defaults. Save writes 0600 owner-only,
-        // so anything looser was not written by us.
-        extern "C" {
-            fn getuid() -> u32;
-        }
-        // SAFETY: getuid takes no arguments and cannot fail.
-        let euid = unsafe { getuid() };
-        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
-            return None;
-        }
-    }
-    // Read cap+1 bytes so oversize is proven, not truncated
-    // into a parseable prefix: anything larger than the cap
-    // is corrupt or forged and loads as defaults whole.
-    let mut buf = Vec::new();
-    file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_PREFS_BYTES {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+/// Outcome of reading the prefs file, distinguishing a
+/// genuinely absent file (first run, ordinary defaults)
+/// from an existing-but-refused one (secure fallback).
+/// Deciding this from a separate existence check raced:
+/// a file created between the check and the open could be
+/// refused by the open yet still load permissive defaults.
+enum PrefsRead {
+    Text(String),
+    Missing,
+    Refused,
 }
 
-/// Every existing component of `parent` must be a plain
-/// directory: `create_dir_all` plus temp+rename below a
-/// symlinked component would land the prefs inside the link
-/// target, not where the spelled path says. macOS's own
-/// /tmp, /var and /etc links to their canonical /private
-/// targets are exempt so state under a runner temp dir keeps
-/// working.
-fn check_parent_components(parent: &Path) -> std::io::Result<()> {
-    let mut cur = std::path::PathBuf::new();
-    for comp in parent.components() {
-        cur.push(comp.as_os_str());
-        let Ok(md) = std::fs::symlink_metadata(&cur) else {
-            continue; // not created yet; create_dir_all makes it
-        };
-        if md.file_type().is_symlink() {
-            if is_macos_canonical_link(&cur) {
-                continue;
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("prefs directory component is a symlink: {}", cur.display()),
-            ));
-        }
-        if !md.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "prefs directory component is not a directory: {}",
-                    cur.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
+fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let file = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Some((parent, file))
 }
 
 fn is_macos_canonical_link(path: &Path) -> bool {
@@ -173,25 +107,826 @@ fn is_macos_canonical_link(path: &Path) -> bool {
     )
 }
 
-/// Write via a fresh, exclusively-created temp file with an
-/// unpredictable name in the same directory, then rename and
-/// fsync the directory. A pre-planted symlink at any
-/// predictable temp path is never followed, truncated, or
-/// removed; the temp is 0600 on Unix.
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        check_parent_components(parent)?;
-        std::fs::create_dir_all(parent)?;
-        // Re-check after creation: a component swapped for a
-        // symlink between the preflight and mkdir must not
-        // redirect the temp+rename either.
-        check_parent_components(parent)?;
+/// macOS spells its temp/state dirs through /tmp, /var and
+/// /etc links to /private/*. Rewrite exactly those canonical
+/// prefixes to their target spelling so the no-follow walk
+/// below does not refuse every prefs file under a runner
+/// temp dir; any other symlinked component still refuses.
+fn canonical_macos_parent(parent: &Path) -> PathBuf {
+    for link in ["/tmp", "/var", "/etc"] {
+        let link_path = Path::new(link);
+        if is_macos_canonical_link(link_path) {
+            if let Ok(rest) = parent.strip_prefix(link_path) {
+                return Path::new("/private").join(&link[1..]).join(rest);
+            }
+        }
     }
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "prefs".into());
+    parent.to_path_buf()
+}
+
+// Fd-relative prefs IO (Linux/Android/macOS): every parent
+// component is opened relative to a pinned parent fd with
+// O_NOFOLLOW|O_DIRECTORY, the temp file is created and
+// renamed with openat/renameat inside that pinned directory,
+// and the prefs file itself is opened with openat. There is
+// no check-then-use by path, so a component swapped for a
+// symlink between validation and use cannot redirect the
+// read or the rename into the link target. openat/mkdirat/
+// renameat/unlinkat are libc (OS API) declarations, the same
+// pattern core's contained extraction uses; no new dep.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+mod fdio {
+    use super::{canonical_macos_parent, PrefsRead, MAX_PREFS_BYTES};
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Component, Path};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0o100;
+        pub const O_EXCL: i32 = 0o200;
+        pub const O_NONBLOCK: i32 = 0o4000;
+        pub const O_DIRECTORY: i32 = 0o200_000;
+        pub const O_NOFOLLOW: i32 = 0o400_000;
+        pub const O_CLOEXEC: i32 = 0o2_000_000;
+    }
+    #[cfg(target_os = "macos")]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0x200;
+        pub const O_EXCL: i32 = 0x800;
+        pub const O_NONBLOCK: i32 = 0x4;
+        pub const O_DIRECTORY: i32 = 0x10_0000;
+        pub const O_NOFOLLOW: i32 = 0x100;
+        pub const O_CLOEXEC: i32 = 0x100_0000;
+    }
+    use flags::*;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        fn renameat(
+            olddirfd: i32,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: i32,
+            newpath: *const std::ffi::c_char,
+        ) -> i32;
+        fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+        fn fchmod(fd: i32, mode: u32) -> i32;
+        fn fstatat(dirfd: i32, pathname: *const std::ffi::c_char, buf: *mut u8, flags: i32) -> i32;
+        fn geteuid() -> u32;
+    }
+
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+
+    fn effective_uid() -> u32 {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        // The effective uid is who the process acts as (and
+        // who newly created files belong to); the real uid
+        // would misjudge ownership under setuid helpers.
+        unsafe { geteuid() }
+    }
+
+    /// Authenticate a pinned directory fd. The final prefs
+    /// directory must belong to the effective user and not be
+    /// group/world-writable, or another local user could
+    /// plant/replace the prefs file inside it. A pre-existing
+    /// group-writable final directory owned by us (a
+    /// group-private umask such as 0007 creates 0770 dirs) is
+    /// repaired to 0700 on the save walk (`repair`); on the
+    /// read walk it is refused, so load fails closed to the
+    /// secure fallback until a save repairs it. Ancestors
+    /// may belong to anyone (root-owned `/`, `/home`, ...)
+    /// and may be group-writable (group-private homes are
+    /// legitimate; group members renaming the final
+    /// directory away remains a documented residual), but a
+    /// world-writable non-sticky ancestor lets any local
+    /// user rename components under us; sticky ancestors
+    /// (`/tmp`) are fine because only owners can rename
+    /// their entries.
+    fn check_dir_auth(dir: &File, is_final: bool, repair: bool) -> io::Result<()> {
+        let meta = dir.metadata()?;
+        let mode = meta.mode();
+        if is_final
+            && repair
+            && meta.is_dir()
+            && meta.uid() == effective_uid()
+            && mode & 0o002 == 0
+            && mode & 0o020 != 0
+        {
+            // SAFETY: dir is a live directory fd we own.
+            if unsafe { fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        let refused = if is_final {
+            !meta.is_dir() || meta.uid() != effective_uid() || mode & 0o7022 != 0
+        } else {
+            !meta.is_dir() || (mode & 0o002 != 0 && mode & 0o1000 == 0)
+        };
+        if refused {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                if is_final {
+                    "prefs directory is not owned by the effective user or is group/world-writable"
+                } else {
+                    "prefs directory ancestor is world-writable and not sticky"
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` in the pinned directory:
+    /// `(mode, uid, dev, ino)` of the entry itself, `None`
+    /// when absent. The stat buffer is opaque; only the
+    /// fields above are read, at their libc offsets for the
+    /// supported layouts. Other architectures fall back to a
+    /// no-follow non-blocking open, which reports the same
+    /// fields (a symlink surfaces as ELOOP).
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    fn stat_at(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32, u64, u64)>> {
+        let cname = c_name(name)?;
+        let mut buf = [0u8; 256];
+        // SAFETY: cname is a valid NUL-terminated string, dir
+        // is a live directory fd, and buf is larger than any
+        // supported platform's struct stat.
+        let rc = unsafe {
+            fstatat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                buf.as_mut_ptr(),
+                AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let read_u32 = |off: usize| u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+        let read_u64 = |off: usize| u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap());
+        #[cfg(target_os = "macos")]
+        let fields = (
+            u32::from(u16::from_ne_bytes(buf[4..6].try_into().unwrap())),
+            read_u32(16),
+            i32::from_ne_bytes(buf[0..4].try_into().unwrap()) as u64,
+            read_u64(8),
+        );
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            target_arch = "x86_64"
+        ))]
+        let fields = (read_u32(24), read_u32(28), read_u64(0), read_u64(8));
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "riscv64")
+        ))]
+        let fields = (read_u32(16), read_u32(24), read_u64(0), read_u64(8));
+        Ok(Some(fields))
+    }
+
+    #[cfg(not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    fn stat_at(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32, u64, u64)>> {
+        match open_at(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0) {
+            Ok(handle) => {
+                let meta = handle.metadata()?;
+                Ok(Some((meta.mode(), meta.uid(), meta.dev(), meta.ino())))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            // ELOOP (40 on Linux/Android, 62 on macOS): the
+            // entry is a symlink; report it as one.
+            Err(e) if matches!(e.raw_os_error(), Some(40) | Some(62)) => {
+                Ok(Some((0o120_000, effective_uid(), 0, 0)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Before renaming over the prefs name, refuse an
+    /// existing destination that is neither an owned regular
+    /// file nor a symlink: renaming over a fifo/device/
+    /// directory or another user's file would destroy an
+    /// entry we do not own. Missing, owned-regular and
+    /// symlink (the link itself is replaced, never followed)
+    /// destinations are fine.
+    fn check_destination(dir: &File, file: &OsStr) -> io::Result<()> {
+        match stat_at(dir, file)? {
+            None => Ok(()),
+            Some((mode, _, _, _)) if mode & 0o170_000 == 0o120_000 => Ok(()),
+            Some((mode, uid, _, _)) if mode & 0o170_000 == 0o100_000 && uid == effective_uid() => {
+                Ok(())
+            }
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "existing prefs destination is not an owned regular file or symlink",
+            )),
+        }
+    }
+
+    /// Unlink our temp entry only when the name still points
+    /// at the inode we created: if it was swapped, the entry
+    /// now there is someone else's and must be left alone.
+    fn cleanup_temp(dir: &File, tmp: &OsStr, tmp_id: Option<(u64, u64)>) {
+        let Some((dev, ino)) = tmp_id else {
+            return;
+        };
+        if let Ok(Some((mode, _, entry_dev, entry_ino))) = stat_at(dir, tmp) {
+            if mode & 0o170_000 == 0o100_000 && entry_dev == dev && entry_ino == ino {
+                if let Ok(c_tmp) = c_name(tmp) {
+                    // SAFETY: c_tmp is valid; unlinkat in the
+                    // pinned directory names the verified entry.
+                    unsafe { unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                }
+            }
+        }
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "prefs path contains NUL"))
+    }
+
+    fn open_at(dir: &File, name: &OsStr, flags: i32, mode: u32) -> io::Result<File> {
+        let cname = c_name(name)?;
+        // SAFETY: cname is a valid NUL-terminated string for
+        // the call; dir is a live directory fd. The mode
+        // argument is consumed only with O_CREAT.
+        let fd = unsafe { openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just returned by openat and is owned
+        // by nobody else.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Pin `parent` by walking each component from `/` (or
+    /// `.` for a relative parent) with O_NOFOLLOW, creating
+    /// missing components first when `create` is set.
+    /// A symlinked or non-directory component fails the walk
+    /// at the moment of use, not at an earlier check. Every
+    /// directory on the walk is authenticated (see
+    /// `check_dir_auth`): the final directory must be owned
+    /// by the effective user and not group/world-writable,
+    /// and no ancestor may be group/world-writable unless
+    /// sticky. Newly created directories are fchmodded 0700
+    /// so a restrictive umask cannot make them unloadable
+    /// (or a permissive one group/world-writable), and the
+    /// containing directory is fsynced after each creation.
+    fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
+        let parent = canonical_macos_parent(parent);
+        let components: Vec<Component<'_>> = parent.components().collect();
+        // The last Normal/ParentDir component names the final
+        // directory; with none (`/`, `.`) the starting fd is
+        // itself the final directory.
+        let final_idx = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(_) | Component::ParentDir));
+        let mut cur = if parent.is_absolute() {
+            File::open("/")?
+        } else {
+            File::open(".")?
+        };
+        check_dir_auth(&cur, final_idx.is_none(), create)?;
+        for (idx, comp) in components.into_iter().enumerate() {
+            let name = match comp {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(name) => name,
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "prefs path has a platform prefix",
+                    ))
+                }
+            };
+            let mut created = false;
+            if create && name != ".." {
+                let cname = c_name(name)?;
+                // SAFETY: as open_at. EEXIST is fine: the
+                // no-follow open below verifies what is there
+                // is a real directory, not a planted link.
+                let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
+                if rc == 0 {
+                    created = true;
+                    // Make the new entry durable in its parent.
+                    cur.sync_all()?;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(17) {
+                        return Err(err);
+                    }
+                }
+            }
+            let next = open_at(
+                &cur,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0,
+            )?;
+            if created {
+                // mkdirat's mode is masked by umask; pin the
+                // directory we just created to exactly 0700.
+                // SAFETY: next is a live directory fd.
+                let rc = unsafe { fchmod(next.as_raw_fd(), 0o700) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                next.sync_all()?;
+            }
+            check_dir_auth(&next, Some(idx) == final_idx, create)?;
+            cur = next;
+        }
+        Ok(cur)
+    }
+
+    pub fn read_prefs(path: &Path) -> PrefsRead {
+        let Some((parent, file)) = super::split_parent_file(path) else {
+            return PrefsRead::Refused;
+        };
+        let dir = match open_parent(&parent, false) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return PrefsRead::Missing,
+            Err(_) => return PrefsRead::Refused,
+        };
+        // No-follow, non-blocking: a symlinked prefs file is
+        // not read through (save replaces it by rename, so
+        // load must not trust a target save would never
+        // write), and a fifo refuses instead of blocking.
+        let file_handle = match open_at(
+            &dir,
+            &file,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return PrefsRead::Missing,
+            Err(_) => return PrefsRead::Refused,
+        };
+        let Ok(meta) = file_handle.metadata() else {
+            return PrefsRead::Refused;
+        };
+        // Anything but an exactly-0600, effective-user-owned,
+        // single-link regular file can preselect the
+        // user/session or weaken lock policy; save writes
+        // exactly that, so anything else (even a merely
+        // group/world-readable 0644) was not written by us.
+        if !meta.is_file()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != effective_uid()
+            || meta.nlink() != 1
+        {
+            return PrefsRead::Refused;
+        }
+        // Read cap+1 bytes so oversize is proven, not
+        // truncated into a parseable prefix.
+        let mut buf = Vec::new();
+        if (&file_handle)
+            .take(MAX_PREFS_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_PREFS_BYTES
+        {
+            return PrefsRead::Refused;
+        }
+        // The file must not have changed under the read
+        // (in-place rewrite racing the metadata check could
+        // otherwise pair an owner-only verdict with weakened
+        // contents, or vice versa).
+        let Ok(after) = file_handle.metadata() else {
+            return PrefsRead::Refused;
+        };
+        if after.dev() != meta.dev()
+            || after.ino() != meta.ino()
+            || after.mode() != meta.mode()
+            || after.uid() != meta.uid()
+            || after.nlink() != meta.nlink()
+            || after.len() != meta.len()
+            || after.mtime() != meta.mtime()
+            || after.mtime_nsec() != meta.mtime_nsec()
+            || buf.len() as u64 != meta.len()
+        {
+            return PrefsRead::Refused;
+        }
+        match String::from_utf8(buf) {
+            Ok(text) => PrefsRead::Text(text),
+            Err(_) => PrefsRead::Refused,
+        }
+    }
+
+    /// Write via a fresh, exclusively-created temp file with
+    /// an unpredictable short name inside the pinned parent
+    /// directory, then renameat over the prefs name and
+    /// fsync the directory. A pre-planted symlink at any
+    /// predictable temp path is never followed, truncated,
+    /// or removed. The temp is fchmodded exactly 0600 so
+    /// umask cannot make the saved prefs unloadable, the
+    /// existing destination is authenticated before the
+    /// rename (see `check_destination`), and a failed save
+    /// unlinks the temp name only while it still names the
+    /// inode we created — never after a successful rename,
+    /// when that name could be someone else's new entry.
+    /// Renaming over a symlinked prefs name replaces the
+    /// link itself.
+    pub fn save_atomic(path: &Path, text: &str) -> io::Result<()> {
+        let (parent, file) = super::split_parent_file(path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "prefs path has no file name")
+        })?;
+        let dir = open_parent(&parent, true)?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut last_err = None;
+        for attempt in 0..16u32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            // Short fixed prefix: embedding the prefs file
+            // name would push long (but legal) names past
+            // NAME_MAX and make them unsaveable.
+            let tmp_name = format!(
+                ".crabby-lock.tmp-{}-{nonce}-{seq}-{attempt}",
+                std::process::id()
+            );
+            let tmp = OsStr::new(&tmp_name);
+            match open_at(
+                &dir,
+                tmp,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600,
+            ) {
+                Ok(mut handle) => {
+                    let tmp_id = handle.metadata().ok().map(|m| (m.dev(), m.ino()));
+                    let mut renamed = false;
+                    let result = (|| -> io::Result<()> {
+                        // SAFETY: handle is a live file fd.
+                        // Pin exactly 0600 regardless of umask.
+                        let rc = unsafe { fchmod(handle.as_raw_fd(), 0o600) };
+                        if rc != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        handle.write_all(text.as_bytes())?;
+                        handle.sync_all()?;
+                        check_destination(&dir, &file)?;
+                        let c_tmp = c_name(tmp)?;
+                        let c_file = c_name(&file)?;
+                        // SAFETY: both names are valid
+                        // NUL-terminated strings; dir is the
+                        // pinned parent fd for both.
+                        let rc = unsafe {
+                            renameat(
+                                dir.as_raw_fd(),
+                                c_tmp.as_ptr(),
+                                dir.as_raw_fd(),
+                                c_file.as_ptr(),
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        renamed = true;
+                        // A sync failure here is reported, but
+                        // the rename already landed: the temp
+                        // name must not be unlinked below.
+                        dir.sync_all()
+                    })();
+                    drop(handle);
+                    if let Err(e) = result {
+                        if !renamed {
+                            cleanup_temp(&dir, tmp, tmp_id);
+                        }
+                        return Err(e);
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::AlreadyExists, "temp prefs file exists")
+        }))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn read_prefs(path: &Path) -> PrefsRead {
+    fdio::read_prefs(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    fdio::save_atomic(path, text)
+}
+
+// Path-based fallback for platforms without the fd-relative
+// walk above (Windows and other Unix). The existence race is
+// still closed by deciding Missing vs Refused from the open
+// itself; component-swap TOCTOU on these platforms remains
+// an honest limit (no dirfd-relative rename in std).
+#[cfg(all(
+    not(any(target_os = "linux", target_os = "android", target_os = "macos")),
+    unix
+))]
+fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    // The effective uid is who the process acts as (and who
+    // newly created files belong to).
+    unsafe { geteuid() }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn read_prefs(path: &Path) -> PrefsRead {
+    let Some((parent, _)) = split_parent_file(path) else {
+        return PrefsRead::Refused;
+    };
+    if check_parent_components(&parent).is_err() {
+        return PrefsRead::Refused;
+    }
+    // Refuse a symlinked final file before opening it: on
+    // Windows a reparse point would otherwise be followed
+    // (std has no no-follow open there), and save replaces
+    // the link itself, so load must not trust its target.
+    // A missing file falls through to the open, which still
+    // decides Missing vs Refused without a racy pre-check.
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            return PrefsRead::Refused;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Per-OS O_NOFOLLOW|O_NONBLOCK values (lock4):
+        // the BSD numbers are O_CREAT|O_NDELAY on illumos,
+        // which created the prefs file on a missing load.
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004);
+        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+        options.custom_flags(0x20000 | 0x0004);
+        // Other fallback Unix: no guessed numeric flags;
+        // the symlink pre-check above is the guard.
+    }
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PrefsRead::Missing,
+        Err(_) => return PrefsRead::Refused,
+    };
+    let Ok(meta) = file.metadata() else {
+        return PrefsRead::Refused;
+    };
+    if !meta.is_file() {
+        return PrefsRead::Refused;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Exactly 0600, effective-user-owned, single link:
+        // anything else was not written by save.
+        if meta.mode() & 0o7777 != 0o600 || meta.uid() != effective_uid() || meta.nlink() != 1 {
+            return PrefsRead::Refused;
+        }
+    }
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_PREFS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_PREFS_BYTES
+    {
+        return PrefsRead::Refused;
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => PrefsRead::Text(text),
+        Err(_) => PrefsRead::Refused,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn check_parent_components(parent: &Path) -> std::io::Result<()> {
+    let parent = canonical_macos_parent(parent);
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("prefs directory component is a symlink: {}", cur.display()),
+            ));
+        }
+        if !md.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "prefs directory component is not a directory: {}",
+                    cur.display()
+                ),
+            ));
+        }
+        // Ancestor authentication (lock4): a world-writable
+        // non-sticky ancestor lets anyone rename the final
+        // directory away (deletion-to-defaults / swap).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.mode() & 0o002 != 0 && md.mode() & 0o1000 == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "prefs directory ancestor is world-writable and not sticky",
+                ));
+            }
+        }
+    }
+    // Authenticate the final directory where the platform
+    // exposes ownership/mode: it must belong to the
+    // effective user and not be group/world-writable, or
+    // another local user could plant the prefs file. A
+    // missing final directory is not refused here — the
+    // caller's open (read) or creation (save) decides.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(&parent) {
+            Ok(md) => {
+                if md.uid() != effective_uid() || md.mode() & 0o7022 != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "prefs directory is not owned by the effective user or is group/world-writable",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Fallback destination authentication before rename:
+/// refuse an existing entry that is neither an owned
+/// regular file nor a symlink (fifo, device, directory, or
+/// another user's file). Missing is fine; a symlink is
+/// replaced itself, never followed.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn check_destination(path: &Path) -> std::io::Result<()> {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if md.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "existing prefs destination is not an owned regular file or symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.uid() != effective_uid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "existing prefs destination is not an owned regular file or symlink",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Unlink our temp file only while the name still points
+/// at the inode we created (Unix); never called after a
+/// successful rename.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn remove_temp_if_same(tmp: &Path, tmp_id: Option<(u64, u64)>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dev, ino)) = tmp_id else {
+            return;
+        };
+        if let Ok(md) = std::fs::symlink_metadata(tmp) {
+            if md.dev() == dev && md.ino() == ino {
+                let _ = std::fs::remove_file(tmp);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tmp_id;
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let (parent, _file) = split_parent_file(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prefs path has no file name",
+        )
+    })?;
+    check_parent_components(&parent)?;
+    // Remember which directories creation will add so they
+    // can be pinned 0700 afterwards: create_dir_all's modes
+    // are masked by umask, which must not make the prefs
+    // directory unloadable or group/world-writable.
+    #[cfg(unix)]
+    let missing_dirs: Vec<PathBuf> = {
+        let mut missing = Vec::new();
+        let mut cur = PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp.as_os_str());
+            if matches!(
+                std::fs::symlink_metadata(&cur),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                missing.push(cur.clone());
+            }
+        }
+        missing
+    };
+    std::fs::create_dir_all(&parent)?;
+    #[cfg(unix)]
+    for dir in &missing_dirs {
+        // Never chmod through a planted symlink (lock4):
+        // recheck immediately before, refuse links and
+        // non-owned dirs; the authentication below then
+        // refuses the save outright.
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(dir) {
+            Ok(md)
+                if md.is_dir() && !md.file_type().is_symlink() && md.uid() == effective_uid() =>
+            {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            _ => {}
+        }
+    }
+    check_parent_components(&parent)?;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
@@ -201,13 +936,13 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let mut last_err = None;
     for attempt in 0..16u32 {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Short fixed prefix: embedding the prefs file name
+        // would push long (but legal) names past NAME_MAX.
         let tmp_name = format!(
-            ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+            ".crabby-lock.tmp-{}-{nonce}-{seq}-{attempt}",
             std::process::id()
         );
-        let tmp = parent
-            .map(|p| p.join(&tmp_name))
-            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        let tmp = parent.join(&tmp_name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -216,24 +951,40 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             options.mode(0o600);
         }
         match options.open(&tmp) {
-            Ok(mut file) => {
-                let write_result = file
-                    .write_all(text.as_bytes())
-                    .and_then(|()| file.sync_all());
-                drop(file);
-                if let Err(e) = write_result {
-                    let _ = std::fs::remove_file(&tmp);
+            Ok(mut handle) => {
+                let tmp_id: Option<(u64, u64)> = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        handle.metadata().ok().map(|m| (m.dev(), m.ino()))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        None
+                    }
+                };
+                let result = (|| -> std::io::Result<()> {
+                    // Pin exactly 0600 regardless of umask so
+                    // the saved prefs stay loadable.
+                    #[cfg(unix)]
+                    handle.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    handle.write_all(text.as_bytes())?;
+                    handle.sync_all()?;
+                    check_destination(path)
+                })();
+                drop(handle);
+                if let Err(e) = result {
+                    remove_temp_if_same(&tmp, tmp_id);
                     return Err(e);
                 }
                 if let Err(e) = std::fs::rename(&tmp, path) {
-                    let _ = std::fs::remove_file(&tmp);
+                    remove_temp_if_same(&tmp, tmp_id);
                     return Err(e);
                 }
+                // Renamed: never unlink the temp name now.
                 #[cfg(unix)]
-                if let Some(dir) = parent {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                if let Ok(d) = std::fs::File::open(&parent) {
+                    let _ = d.sync_all();
                 }
                 return Ok(());
             }
@@ -252,6 +1003,20 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Strict flag parse: only `0`/`1` count. Garbage keeps the
 /// current (safe default) value instead of silently turning a
 /// lock protection off.
+/// Canonical unsigned decimal as `serialize` emits: digits
+/// only, no sign, no leading zeros except `0` itself.
+/// `+1`/`01`/`-5` keep the safe default instead of being
+/// reinterpreted (or clamped) into a different policy.
+fn parse_canonical_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_flag(raw: &str) -> Option<bool> {
     match raw {
         "1" => Some(true),
@@ -331,212 +1096,92 @@ impl LockPrefs {
         )
     }
 
-    /// Tolerant parse, fail-safe: a hand-edited or corrupt file
-    /// cannot weaken locking. A 0-minute idle clamps up, a huge
-    /// grace clamps down, and — critically — an unparseable
-    /// idle/flag value keeps the safe default instead of
-    /// becoming "never auto-lock" / "do not lock on suspend".
-    /// Unknown privacy keeps HideBody. First value wins per key.
-    pub fn deserialize(text: &str) -> LockPrefs {
+    /// Fallback when an existing prefs file is refused or
+    /// corrupt: stricter than first-run defaults, so
+    /// corrupting the file cannot re-enable user switching
+    /// or media controls the user had turned off.
+    pub fn secure_fallback() -> LockPrefs {
         let mut prefs = LockPrefs::default();
-        if text.len() as u64 > MAX_PREFS_BYTES {
-            return prefs;
-        }
-        let mut lines = text.lines();
-        match lines.next() {
-            Some("crabby-lock\t1") => {}
-            _ => return prefs,
-        }
-        // First *valid* value wins per key, scanning the
-        // whole byte-bounded file: a malformed first key or
-        // a junk-line prefix must not block a later stricter
-        // valid value (shorter idle, hide-all privacy).
-        let mut seen: Vec<&str> = Vec::new();
-        // Conflicting duplicates fall back to safe defaults
-        // for that key (proof14: weaker-first won). Track the
-        // first valid raw value per key.
-        let mut first_raw: Vec<(&str, String)> = Vec::new();
-        let mut conflicted: Vec<&str> = Vec::new();
-        // Canonical decimal only (what serialize writes):
-        // signed/leading-zero spellings must not weaken policy.
-        let canonical_u32 = |v: &str| -> Option<u32> {
-            if v.is_empty()
-                || !v.bytes().all(|b| b.is_ascii_digit())
-                || (v.len() > 1 && v.starts_with('0'))
-            {
-                return None;
-            }
-            v.parse().ok()
-        };
-        let canonical_i64 = |v: &str| -> Option<i64> {
-            let digits = v.strip_prefix('-').unwrap_or(v);
-            if digits.is_empty()
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-                || (digits.len() > 1 && digits.starts_with('0'))
-                || v == "-0"
-            {
-                return None;
-            }
-            v.parse().ok()
-        };
-        for line in lines {
-            let parts: Vec<&str> = line.split('\t').collect();
-            let Some(key) = parts.first().copied() else {
-                continue;
-            };
-            if seen.contains(&key) {
-                let raw = parts[1..].join("\t");
-                // Only a *valid* differing duplicate is
-                // conflicting evidence (proof15): a malformed
-                // duplicate is garbage, not a second value,
-                // and must not reset a strict first value to
-                // the weaker default.
-                let valid_duplicate = match key {
-                    "idle" => {
-                        parts.len() == 2
-                            && (parts[1] == "never" || canonical_u32(parts[1]).is_some())
-                    }
-                    "suspend" | "lid" | "media" | "switching" => {
-                        parts.len() == 2 && parse_flag(parts[1]).is_some()
-                    }
-                    "grace" => parts.len() == 2 && canonical_i64(parts[1]).is_some(),
-                    "privacy" => parts.len() == 2 && parse_privacy(parts[1]).is_some(),
-                    "a11y" => {
-                        parts.len() == 6 && parts[1..].iter().all(|v| parse_flag(v).is_some())
-                    }
-                    _ => false,
-                };
-                if valid_duplicate && first_raw.iter().any(|(k, v)| *k == key && *v != raw) {
-                    conflicted.push(key);
-                    // Conflicting evidence resolves to the
-                    // stricter value (proof24), never to a
-                    // default weaker than the strictest row:
-                    // an appended duplicate must not re-enable
-                    // media/switching, downgrade privacy, or
-                    // lengthen idle/grace.
-                    match key {
-                        "idle" => {
-                            let dup = if parts[1] == "never" {
-                                None
-                            } else {
-                                canonical_u32(parts[1]).map(|m| m.clamp(1, 480))
-                            };
-                            let rank = |v: Option<u32>| v.map(u64::from).unwrap_or(u64::MAX);
-                            if rank(dup) < rank(prefs.policy.idle_minutes) {
-                                prefs.policy.idle_minutes = dup;
-                            }
-                        }
-                        "suspend" => {
-                            prefs.policy.lock_on_suspend |= parse_flag(parts[1]).unwrap_or(true)
-                        }
-                        "lid" => {
-                            prefs.policy.lock_on_lid_close |= parse_flag(parts[1]).unwrap_or(true)
-                        }
-                        "grace" => {
-                            if let Some(g) = canonical_i64(parts[1]) {
-                                prefs.policy.grace_secs =
-                                    prefs.policy.grace_secs.min(g.clamp(0, 300));
-                            }
-                        }
-                        "privacy" => {
-                            let rank = |p: NotificationPrivacy| match p {
-                                NotificationPrivacy::ShowAll => 0,
-                                NotificationPrivacy::HideBody => 1,
-                                NotificationPrivacy::HideAll => 2,
-                            };
-                            if let Some(dup) = parse_privacy(parts[1]) {
-                                if rank(dup) > rank(prefs.policy.privacy) {
-                                    prefs.policy.privacy = dup;
-                                }
-                            }
-                        }
-                        "media" => {
-                            prefs.policy.show_media_controls &=
-                                parse_flag(parts[1]).unwrap_or(false)
-                        }
-                        "switching" => {
-                            prefs.policy.allow_user_switching &=
-                                parse_flag(parts[1]).unwrap_or(false)
-                        }
-                        "a11y" => prefs.accessibility = LockPrefs::default().accessibility,
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            match key {
-                "idle" if parts.len() == 2 => {
-                    if parts[1] == "never" {
-                        prefs.policy.idle_minutes = None;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    } else if let Some(m) = canonical_u32(parts[1]) {
-                        prefs.policy.idle_minutes = Some(m.clamp(1, 480));
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                    // Unparseable: keep the default timeout.
-                }
-                "suspend" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.lock_on_suspend = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "lid" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.lock_on_lid_close = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "grace" if parts.len() == 2 => {
-                    if let Some(g) = canonical_i64(parts[1]) {
-                        prefs.policy.grace_secs = g.clamp(0, 300);
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "privacy" if parts.len() == 2 => {
-                    if let Some(p) = parse_privacy(parts[1]) {
-                        prefs.policy.privacy = p;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "media" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.show_media_controls = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "switching" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.allow_user_switching = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "a11y" if parts.len() == 6 => {
-                    if parts[1..].iter().all(|p| parse_flag(p).is_some()) {
-                        let b = |i: usize| parts[i] == "1";
-                        prefs.accessibility = AccessibilitySettings {
-                            large_text: b(1),
-                            high_contrast: b(2),
-                            reduce_motion: b(3),
-                            announcements: b(4),
-                            focus_credential_first: b(5),
-                        };
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                _ => continue,
-            }
-        }
+        prefs.policy.show_media_controls = false;
+        prefs.policy.allow_user_switching = false;
+        prefs.policy.privacy = NotificationPrivacy::HideAll;
         prefs
+    }
+
+    /// Exact writer grammar, fail-closed: the text must be
+    /// exactly the nine LF-terminated rows `serialize` emits,
+    /// in order, with writer-range values. Anything else —
+    /// partial, CRLF, duplicated, reordered, padded or
+    /// junk-tailed — loads [`LockPrefs::secure_fallback`]
+    /// whole, never permissive first-run defaults, so
+    /// weakening values (idle never, suspend/lid off,
+    /// show-all) in a hand-edited or forged file never apply
+    /// piecemeal and corrupting the file cannot re-enable
+    /// media controls or user switching.
+    pub fn deserialize(text: &str) -> LockPrefs {
+        Self::deserialize_strict(text).unwrap_or_else(LockPrefs::secure_fallback)
+    }
+
+    fn deserialize_strict(text: &str) -> Option<LockPrefs> {
+        if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
+            return None;
+        }
+        let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+        if lines.len() != 9 || lines[0] != "crabby-lock\t1" {
+            return None;
+        }
+        let row = |i: usize, key: &str| -> Option<&str> {
+            lines[i].strip_prefix(key)?.strip_prefix('\t')
+        };
+        let flag_row = |i: usize, key: &str| row(i, key).and_then(parse_flag);
+        let idle = match row(1, "idle") {
+            Some("never") => None,
+            Some(raw) => match parse_canonical_u32(raw) {
+                Some(m @ 1..=480) => Some(m),
+                _ => return None,
+            },
+            None => return None,
+        };
+        let (Some(suspend), Some(lid)) = (flag_row(2, "suspend"), flag_row(3, "lid")) else {
+            return None;
+        };
+        let Some(grace) = row(4, "grace")
+            .and_then(parse_canonical_u32)
+            .filter(|g| *g <= 300)
+        else {
+            return None;
+        };
+        let Some(privacy) = row(5, "privacy").and_then(parse_privacy) else {
+            return None;
+        };
+        let (Some(media), Some(switching)) = (flag_row(6, "media"), flag_row(7, "switching"))
+        else {
+            return None;
+        };
+        let a11y: Vec<&str> = lines[8].split('\t').collect();
+        if a11y.len() != 6 || a11y[0] != "a11y" || a11y[1..].iter().any(|f| parse_flag(f).is_none())
+        {
+            return None;
+        }
+        let b = |i: usize| a11y[i] == "1";
+        Some(LockPrefs {
+            policy: crate::model::AutoLockPolicy {
+                idle_minutes: idle,
+                lock_on_suspend: suspend,
+                lock_on_lid_close: lid,
+                grace_secs: i64::from(grace),
+                privacy,
+                show_media_controls: media,
+                allow_user_switching: switching,
+            },
+            accessibility: AccessibilitySettings {
+                large_text: b(1),
+                high_contrast: b(2),
+                reduce_motion: b(3),
+                announcements: b(4),
+                focus_credential_first: b(5),
+            },
+        })
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -544,17 +1189,20 @@ impl LockPrefs {
     }
 
     pub fn load_from(path: &Path) -> LockPrefs {
-        // Same parent discipline as save: a symlinked parent
-        // component means the file read is not where the
-        // spelled path says, so defaults win.
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if check_parent_components(parent).is_err() {
-                return LockPrefs::default();
+        // Missing file = first run, ordinary defaults. An
+        // existing but refused/corrupt file gets the stricter
+        // secure fallback, never permissive defaults. Which
+        // of the two applies is decided by the open itself
+        // (see PrefsRead), not a racy existence pre-check,
+        // and the read is fd-relative so a parent component
+        // swapped for a symlink cannot redirect it.
+        match read_prefs(path) {
+            PrefsRead::Text(text) => {
+                LockPrefs::deserialize_strict(&text).unwrap_or_else(LockPrefs::secure_fallback)
             }
+            PrefsRead::Missing => LockPrefs::default(),
+            PrefsRead::Refused => LockPrefs::secure_fallback(),
         }
-        read_bounded(path)
-            .map(|t| LockPrefs::deserialize(&t))
-            .unwrap_or_default()
     }
 }
 
@@ -567,6 +1215,10 @@ pub struct LockInhibitor {
     pub holder: String,
     pub reason: String,
     pub expires_at: i64,
+    /// When the grant was taken (lock4): an expiry alone
+    /// cannot distinguish a legit long grant from one
+    /// taken under a forward-jumped clock.
+    pub granted_at: i64,
 }
 
 pub const MAX_INHIBITOR_SECS: i64 = 4 * 3600;
@@ -653,10 +1305,16 @@ impl IdleTracker {
         };
         let reason = crate::shell::sanitize_display_text(reason, 128);
         let expires_at = now.saturating_add(secs.min(MAX_INHIBITOR_SECS));
+        if expires_at <= now {
+            // Saturated clock (now == i64::MAX): no future
+            // expiry exists to grant.
+            return false;
+        }
         if let Some(existing) = self.inhibitors.iter_mut().find(|i| i.holder == holder) {
             let old_expiry = existing.expires_at;
             existing.reason = reason;
             existing.expires_at = expires_at;
+            existing.granted_at = now;
             if expires_at < old_expiry && self.inhibited_until == old_expiry {
                 // Shortened renewal: idle credit must not extend
                 // to the old, longer expiry.
@@ -678,6 +1336,7 @@ impl IdleTracker {
                 holder,
                 reason,
                 expires_at,
+                granted_at: now,
             });
         }
         self.inhibited_until = self.inhibited_until.max(expires_at);
@@ -732,7 +1391,24 @@ impl IdleTracker {
 
     /// Live inhibitors at `now` (expired ones pruned).
     pub fn active_inhibitors(&mut self, now: i64) -> &[LockInhibitor] {
-        self.inhibitors.retain(|i| i.expires_at > now);
+        // Same future-poison pruning as decide(): an expiry
+        // implausibly far ahead is not a live inhibitor.
+        let before = self.inhibitors.len();
+        self.inhibitors.retain(|i| {
+            i.expires_at > now
+                && i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + 300
+                && i.granted_at.saturating_sub(now) <= 300
+        });
+        if self.inhibitors.len() != before && self.inhibited_until > now {
+            // Future-granted credit dies with its inhibitor.
+            self.inhibited_until = self
+                .inhibitors
+                .iter()
+                .map(|i| i.expires_at)
+                .max()
+                .unwrap_or(self.last_input_at)
+                .max(self.last_input_at);
+        }
         &self.inhibitors
     }
 
@@ -760,7 +1436,11 @@ impl IdleTracker {
         // forged; it cannot legitimately still be live.
         self.inhibitors.retain(|i| {
             i.expires_at.saturating_sub(now) <= MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS
+                && i.granted_at.saturating_sub(now) <= MAX_CLOCK_SKEW_SECS
         });
+        if self.inhibitors.is_empty() && self.inhibited_until > now {
+            self.inhibited_until = self.last_input_at;
+        }
         if self.inhibited_until.saturating_sub(now) > MAX_INHIBITOR_SECS + MAX_CLOCK_SKEW_SECS {
             self.inhibited_until = self.last_input_at;
         }
@@ -802,17 +1482,22 @@ mod tests {
 
     #[test]
     fn proof8_prefs_first_valid_wins_and_junk_prefix() {
+        // Union with main's exact writer grammar (chief-call:
+        // refuse-never-repair wins over proof8 first-valid):
+        // a malformed-first / junk-prefixed file is not the
+        // writer grammar, so the secure fallback loads whole
+        // and neither the malformed nor the later value
+        // applies piecemeal.
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tgarbage\nidle\t1\nprivacy\tgarbage\nprivacy\thide-all\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(1));
-        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        assert_eq!(prefs, LockPrefs::secure_fallback());
         let mut text = String::from("crabby-lock\t1\n");
         for i in 0..200 {
             text.push_str(&format!("junk{i}\tx\n"));
         }
         text.push_str("idle\t2\n");
-        assert_eq!(LockPrefs::deserialize(&text).policy.idle_minutes, Some(2));
+        assert_eq!(LockPrefs::deserialize(&text), LockPrefs::secure_fallback());
     }
 
     #[test]
@@ -842,12 +1527,14 @@ mod tests {
         prefs.policy.privacy = NotificationPrivacy::HideAll;
         prefs.accessibility.large_text = true;
         assert_eq!(LockPrefs::deserialize(&prefs.serialize()), prefs);
+        // Out-of-writer-range values in a partial file are not
+        // clamped into a policy: secure fallback whole
+        // (proof154), never permissive first-run defaults.
         let forged =
             LockPrefs::deserialize("crabby-lock\t1\nidle\t0\ngrace\t99999\nprivacy\tbogus\n");
-        assert_eq!(forged.policy.idle_minutes, Some(1));
-        assert_eq!(forged.policy.grace_secs, 300);
-        assert_eq!(forged.policy.privacy, NotificationPrivacy::HideBody);
-        assert_eq!(LockPrefs::deserialize("junk"), LockPrefs::default());
+        assert_eq!(forged, LockPrefs::secure_fallback());
+        assert_eq!(LockPrefs::deserialize("junk"), LockPrefs::secure_fallback());
+        assert_ne!(LockPrefs::deserialize("junk"), LockPrefs::default());
     }
 
     #[test]
@@ -906,22 +1593,24 @@ mod hostile_tests {
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tgarbage\nsuspend\tgarbage\nlid\tyes\ngrace\tgarbage\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(5), "default kept");
+        assert_eq!(prefs.policy.idle_minutes, Some(5), "fallback kept");
         assert!(prefs.policy.lock_on_suspend);
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
-        // Explicit values still apply; conflicting duplicates
-        // resolve to the stricter value (proof24).
+        // Duplicated keys in a partial file apply nothing:
+        // exact writer grammar or secure fallback whole
+        // (proof154).
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(1));
-        assert!(prefs.policy.lock_on_suspend);
-        // Garbage a11y keeps defaults whole.
+        assert_eq!(prefs, LockPrefs::secure_fallback());
+        // Garbage a11y keeps the fallback whole (its a11y is
+        // the default a11y).
         let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
+        assert_eq!(prefs, LockPrefs::secure_fallback());
         assert_eq!(prefs.accessibility, AccessibilitySettings::default());
         let huge = format!("crabby-lock\t1\nidle\tnever\n{}", "x".repeat(70_000));
-        assert_eq!(LockPrefs::deserialize(&huge), LockPrefs::default());
+        assert_eq!(LockPrefs::deserialize(&huge), LockPrefs::secure_fallback());
     }
 
     #[test]
@@ -1011,7 +1700,8 @@ mod hostile_tests {
             "untouched"
         );
         // A symlinked prefs file is not read through on load:
-        // valid prefs at the target still load as defaults.
+        // valid prefs at the target still load as the secure
+        // fallback.
         let target = victim.join("real-prefs.txt");
         let mut marked = LockPrefs::default();
         marked.policy.idle_minutes = None;
@@ -1019,7 +1709,7 @@ mod hostile_tests {
         assert_eq!(LockPrefs::load_from(&target), marked);
         let link = base.join("prefs.txt");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(LockPrefs::load_from(&link), LockPrefs::default());
+        assert_eq!(LockPrefs::load_from(&link), LockPrefs::secure_fallback());
         // A fifo at the prefs path refuses instead of blocking.
         let fifo = base.join("fifo-prefs.txt");
         let made = std::process::Command::new("mkfifo")
@@ -1028,23 +1718,25 @@ mod hostile_tests {
             .map(|s| s.success())
             .unwrap_or(false);
         if made {
-            assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::default());
+            assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::secure_fallback());
         }
-        // An oversized prefs file loads as defaults whole,
-        // never truncated into a parseable prefix; exactly at
-        // the cap still loads.
+        // An oversized prefs file loads as the secure
+        // fallback whole,
+        // never truncated into a parseable prefix; padding to
+        // exactly the cap is not writer grammar either.
         let big = base.join("big-prefs.txt");
         let mut text = marked.serialize();
         text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
         std::fs::write(&big, &text).unwrap();
         // Owner-only like save writes: a group-writable file
-        // would load as defaults for that reason alone.
+        // would load as the secure fallback for that reason
+        // alone.
         std::fs::set_permissions(&big, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .unwrap();
-        assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
+        assert_eq!(LockPrefs::load_from(&big), LockPrefs::secure_fallback());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
-        assert_eq!(LockPrefs::load_from(&big), marked);
+        assert_eq!(LockPrefs::load_from(&big), LockPrefs::secure_fallback());
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
         prefs.save_to(&plain).unwrap();
@@ -1145,7 +1837,7 @@ mod hostile_tests {
         prefs.save_to(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         let loaded = LockPrefs::load_from(&path);
-        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideAll);
         assert_eq!(loaded.policy.idle_minutes, Some(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1174,7 +1866,7 @@ mod proof2_tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
             assert_eq!(
                 LockPrefs::load_from(&path),
-                LockPrefs::default(),
+                LockPrefs::secure_fallback(),
                 "group-writable prefs must not weaken lock policy"
             );
         }
@@ -1273,14 +1965,22 @@ mod proof10_tests {
     #[test]
     fn proof10_lock_prefs_canonical_numbers_only() {
         // Signed / leading-zero spellings are not what serialize
-        // writes; they must not weaken idle/grace.
-        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t+480\ngrace\t+300\n");
+        // writes; they must not weaken idle/grace. (Exact writer
+        // grammar: only a complete writer-shaped file applies.)
+        let full = |idle: &str, grace: &str| {
+            format!(
+                "crabby-lock\t1\nidle\t{idle}\nsuspend\t1\nlid\t1\ngrace\t{grace}\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n"
+            )
+        };
+        let p = LockPrefs::deserialize(&full("+480", "+300"));
+        assert_eq!(p, LockPrefs::secure_fallback());
         assert_eq!(p.policy.idle_minutes, Some(5));
         assert_eq!(p.policy.grace_secs, 0);
-        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t0480\ngrace\t0300\n");
+        let p = LockPrefs::deserialize(&full("0480", "0300"));
+        assert_eq!(p, LockPrefs::secure_fallback());
         assert_eq!(p.policy.idle_minutes, Some(5));
         assert_eq!(p.policy.grace_secs, 0);
-        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t30\ngrace\t10\n");
+        let p = LockPrefs::deserialize(&full("30", "10"));
         assert_eq!(p.policy.idle_minutes, Some(30));
         assert_eq!(p.policy.grace_secs, 10);
     }
@@ -1292,15 +1992,16 @@ mod proof14_tests {
     #[test]
     fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
         let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
-        let d = LockPrefs::default();
-        // Proof24: stricter of the conflicting rows wins,
-        // which is stricter than the old safe default.
-        assert_eq!(prefs.policy.idle_minutes, Some(1), "weaker idle won");
+        let d = LockPrefs::secure_fallback();
+        // Main's exact writer grammar (proof154) supersedes
+        // proof24's stricter-duplicate rule: conflicting
+        // duplicates are not writer shape, the secure
+        // fallback stands whole.
         assert_eq!(
-            prefs.policy.privacy,
-            NotificationPrivacy::HideAll,
-            "weaker privacy won"
+            prefs.policy.idle_minutes, d.policy.idle_minutes,
+            "weaker idle won"
         );
+        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
         assert_eq!(
             prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
             "weaker suspend won"
@@ -1309,24 +2010,91 @@ mod proof14_tests {
 }
 
 #[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_noncanonical_numerics_keep_defaults() {
+        for bad in ["+1", "01", "-5", " 5"] {
+            let prefs =
+                LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
+            assert_eq!(prefs, LockPrefs::secure_fallback(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod proof15_tests {
     use super::*;
     #[test]
     fn proof15_malformed_duplicate_keeps_strict_first_value() {
-        // A garbage duplicate is not conflicting evidence
-        // (cf. proof14 valid conflicts): it must not reset a
-        // strict first value to the weaker default.
-        let prefs = LockPrefs::deserialize(
-            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n",
-        );
-        assert_eq!(prefs.policy.idle_minutes, Some(1), "idle weakened");
-        assert_eq!(
-            prefs.policy.privacy,
-            NotificationPrivacy::HideAll,
-            "privacy weakened"
-        );
-        assert!(!prefs.policy.show_media_controls, "media weakened");
-        assert!(!prefs.policy.allow_user_switching, "switching weakened");
+        // Adapted to main's exact writer grammar (proof154),
+        // which supersedes proof14/15 per-key fallback: a
+        // garbage duplicate makes the file non-canonical, so
+        // the secure fallback loads whole. The proof15 invariant
+        // retained is that a malformed duplicate never lets a
+        // weaker-than-default value apply.
+        let strict = "crabby-lock\t1\nidle\t1\nsuspend\t1\nlid\t1\ngrace\t0\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n";
+        let prefs = LockPrefs::deserialize(strict);
+        assert_eq!(prefs.policy.idle_minutes, Some(1));
+        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        for bad in [
+            format!("{strict}idle\tgarbage\n"),
+            strict.replace("privacy\thide-all\n", "privacy\thide-all\nprivacy\tgarbage\n"),
+            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n".to_string(),
+        ] {
+            assert_eq!(
+                LockPrefs::deserialize(&bad),
+                LockPrefs::secure_fallback(),
+                "{bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    fn weakened() -> String {
+        // A complete writer-shaped file whose values weaken
+        // locking: never idle, no suspend/lid lock, show-all.
+        "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t300\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n".into()
+    }
+
+    #[test]
+    fn proof154_lock_prefs_exact_writer_grammar() {
+        // The canonical file itself still applies.
+        let prefs = LockPrefs::deserialize(&weakened());
+        assert_eq!(prefs.policy.idle_minutes, None);
+        assert!(!prefs.policy.lock_on_suspend);
+        // Any deviation from the writer grammar loads the
+        // secure fallback whole: weakening values in a partial,
+        // CRLF, duplicated, reordered, padded or junk-tailed
+        // file must not apply.
+        let good = weakened();
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end_matches('\n').to_string(),
+            format!("{good}\n"),
+            format!("{good}idle\t1\n"),
+            format!("{good}junk\n"),
+            good.replace("idle\tnever\n", "idle\tnever\nidle\t1\n"),
+            good.replace("suspend\t0\nlid\t0\n", "lid\t0\nsuspend\t0\n"),
+            good.replace("media\t1\n", ""),
+            good.replace("idle\tnever", "idle\t never"),
+            good.replace("idle\tnever", "idle\tnever\t"),
+            good.replace("grace\t300", "grace\t301"),
+            good.replace("idle\tnever", "idle\t0"),
+            good.replace("idle\tnever", "idle\t481"),
+            good.replace("privacy\tshow-all", "privacy\tSHOW-ALL"),
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\n".into(),
+        ] {
+            assert_eq!(
+                LockPrefs::deserialize(&bad),
+                LockPrefs::secure_fallback(),
+                "{bad:?}"
+            );
+        }
     }
 }
 
@@ -1335,36 +2103,289 @@ mod proof24_tests {
     use super::*;
     #[test]
     fn proof24_conflicting_duplicate_never_weakens_strict_first() {
-        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\n\
-                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\n\
+        // Main's exact-writer-grammar contract (proof154) is
+        // stricter than proof24's stricter-duplicate rule and
+        // supersedes it: a file with conflicting duplicates is
+        // not writer shape, so nothing in it applies and the
+        // secure fallback stands whole -- a duplicate can never weaken
+        // (or strengthen) any field piecemeal.
+        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\
+                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\
                     suspend\t1\nsuspend\t0\ngrace\t0\ngrace\t60\n";
-        let prefs = LockPrefs::deserialize(text);
-        assert!(
-            !prefs.policy.show_media_controls,
-            "media re-enabled by duplicate"
-        );
-        assert!(
-            !prefs.policy.allow_user_switching,
-            "switching re-enabled by duplicate"
-        );
-        assert_eq!(
-            prefs.policy.privacy,
-            crate::model::NotificationPrivacy::HideAll
-        );
-        assert_eq!(
-            prefs.policy.idle_minutes,
-            Some(1),
-            "idle weakened by duplicate"
-        );
-        assert!(
-            prefs.policy.lock_on_suspend,
-            "suspend lock weakened by duplicate"
-        );
-        assert_eq!(prefs.policy.grace_secs, 0, "grace widened by duplicate");
-        // Stricter duplicate also wins over a weaker first value.
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::secure_fallback());
         let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
-        let prefs = LockPrefs::deserialize(text);
-        assert!(!prefs.policy.show_media_controls);
-        assert_eq!(prefs.policy.idle_minutes, Some(2));
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::secure_fallback());
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_existing_prefs_load_secure_fallback_missing_loads_default() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-resume1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate the owner-only directory save creates
+        // (a group-private umask would leave it 0770, from
+        // which load fails closed instead).
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let path = dir.join("prefs");
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::default());
+        std::fs::write(&path, "garbage\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let loaded = LockPrefs::load_from(&path);
+        assert_eq!(loaded, LockPrefs::secure_fallback());
+        assert!(!loaded.policy.allow_user_switching);
+        assert!(!loaded.policy.show_media_controls);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefs_fd_io_missing_refused_hardlink_and_final_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-lock-resume2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Missing parent chain = first run, ordinary defaults
+        // (decided by the open, not an existence pre-check).
+        let nested = base.join("a").join("b").join("prefs.txt");
+        assert_eq!(LockPrefs::load_from(&nested), LockPrefs::default());
+        // Save creates the chain owner-only and round-trips.
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(9);
+        prefs.save_to(&nested).unwrap();
+        assert_eq!(LockPrefs::load_from(&nested), prefs);
+        let mode = std::fs::metadata(nested.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "created prefs dir is owner-only");
+        let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A hardlinked prefs file (second name in another
+        // directory) is refused: save never creates one.
+        let alias = base.join("alias.txt");
+        std::fs::hard_link(&nested, &alias).unwrap();
+        assert_eq!(LockPrefs::load_from(&nested), LockPrefs::secure_fallback());
+        std::fs::remove_file(&alias).unwrap();
+        assert_eq!(LockPrefs::load_from(&nested), prefs);
+        // Save over a symlinked prefs name replaces the link
+        // itself, never writes through to its target.
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let link = base.join("link-prefs.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert_eq!(LockPrefs::load_from(&link), LockPrefs::secure_fallback());
+        prefs.save_to(&link).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(!link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(LockPrefs::load_from(&link), prefs);
+        // A parent component that is a regular file refuses
+        // both ways instead of falling back to defaults.
+        let under_file = victim.join("prefs.txt");
+        assert_eq!(
+            LockPrefs::load_from(&under_file),
+            LockPrefs::secure_fallback()
+        );
+        assert!(prefs.save_to(&under_file).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_corrupt_is_secure_fallback_not_default() {
+        for bad in [
+            "",
+            "junk",
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\n",
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t0\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n\n",
+        ] {
+            let prefs = LockPrefs::deserialize(bad);
+            assert_eq!(prefs, LockPrefs::secure_fallback(), "{bad:?}");
+            assert_ne!(prefs, LockPrefs::default(), "{bad:?}");
+            assert!(!prefs.policy.show_media_controls);
+            assert!(!prefs.policy.allow_user_switching);
+            assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        }
+        // A writer-shaped file still parses strict, weakening
+        // values and all: only strict failures fall back.
+        let good = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t0\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n",
+        );
+        assert_eq!(good.policy.idle_minutes, None);
+        assert!(good.policy.allow_user_switching);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_0644_prefs_refused_exact_0600_required() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = None;
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        // Merely group/world-readable is still not what save
+        // writes: refuse, do not load the weakening values.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_prefs_filename_saves_and_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Near NAME_MAX: a temp name embedding the file name
+        // would overflow it and fail with ENAMETOOLONG.
+        let path = dir.join(format!("{}.txt", "p".repeat(240)));
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(9);
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_final_dir_load_refused_save_repairs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-lock-audit-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("crabby");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(9);
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        // Another group member could replace the prefs file
+        // in a group-writable final directory: load refuses
+        // (secure fallback). Save repairs an owned
+        // group-writable directory to 0700 (group-private
+        // umasks create 0770 dirs) and then succeeds; a
+        // world-writable directory is refused outright.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        prefs.save_to(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        assert!(prefs.save_to(&path).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn world_writable_nonsticky_ancestor_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-lock-audit-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("shared").join("crabby");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let prefs = LockPrefs::default();
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        // The final directory stays owner-only, but a
+        // world-writable non-sticky ancestor lets any local
+        // user rename it away: refuse both ways. (Sticky
+        // /tmp above the base is fine and exercised by
+        // every test here; group-writable ancestors are
+        // allowed for group-private homes.)
+        std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        assert_eq!(LockPrefs::load_from(&path), LockPrefs::secure_fallback());
+        assert!(prefs.save_to(&path).is_err());
+        std::fs::set_permissions(base.join("shared"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_fifo_destination_and_cleans_temp() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = LockPrefs::default();
+        // A fifo at the destination is not an owned regular
+        // file or symlink: save must refuse, leave the fifo
+        // in place, and clean up its temp file.
+        let fifo = dir.join("prefs.txt");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            assert!(prefs.save_to(&fifo).is_err());
+            assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+            let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+            assert_eq!(entries.len(), 1, "temp file cleaned up");
+        }
+        // An owned regular destination is replaced even when
+        // unreadable (mode 000): authentication is by stat,
+        // not by opening it.
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "old").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        prefs.save_to(&locked).unwrap();
+        assert_eq!(LockPrefs::load_from(&locked), prefs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    use super::*;
+
+    #[test]
+    fn future_granted_inhibitor_does_not_block() {
+        let mut t = IdleTracker::new(0);
+        // Granted under a forward-jumped clock.
+        assert!(t.inhibit("video", "film", 4600, 60));
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(5),
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(t.decide(&policy, 1000), IdleDecision::LockNow);
+        // Legit long grant still works.
+        let mut t2 = IdleTracker::new(1000);
+        assert!(t2.inhibit("video", "film", 1000, MAX_INHIBITOR_SECS));
+        assert_eq!(t2.decide(&policy, 2000), IdleDecision::KeepUnlocked);
     }
 }

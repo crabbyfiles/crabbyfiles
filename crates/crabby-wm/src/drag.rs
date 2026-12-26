@@ -23,6 +23,23 @@
 
 use crate::model::{snap_zone_at, Geo, SnapZone};
 
+/// Most work areas any drag/clamp/rescue pass will scan.
+/// Real desktops have a handful of monitors; the cap keeps
+/// a forged area list from making every pointer move (or
+/// every rescued window) scan unboundedly. Areas past the
+/// cap are ignored consistently by every entry point.
+pub const MAX_WORK_AREAS: usize = 128;
+
+fn capped_work_areas(work_areas: &[Geo]) -> &[Geo] {
+    &work_areas[..work_areas.len().min(MAX_WORK_AREAS)]
+}
+
+/// Largest size any constraint resolution will produce,
+/// including when `max_w`/`max_h` are 0 (unbounded): an
+/// unbounded max must not let aspect/increment arithmetic
+/// hand back an `i32::MAX`-sized window.
+pub const MAX_SIZE_PX: i32 = 65536;
+
 // ---------- size constraints ----------
 
 /// Constraints a window places on its own size, mirroring
@@ -69,15 +86,19 @@ impl SizeConstraints {
             min_h,
             // A max below the min is contradictory; min wins
             // (the window must be usable) and max is raised.
-            max_w: if self.max_w == 0 {
+            // max <= 0 is unbounded (0 documented; a
+            // negative max is the same sentinel, not a
+            // fixed size at the minimum). Unbounded still
+            // resolves through MAX_SIZE_PX in `apply`.
+            max_w: if self.max_w <= 0 {
                 0
             } else {
-                self.max_w.clamp(min_w, 65536)
+                self.max_w.clamp(min_w, MAX_SIZE_PX)
             },
-            max_h: if self.max_h == 0 {
+            max_h: if self.max_h <= 0 {
                 0
             } else {
-                self.max_h.clamp(min_h, 65536)
+                self.max_h.clamp(min_h, MAX_SIZE_PX)
             },
             aspect_milli: if self.aspect_milli == 0 {
                 0
@@ -103,8 +124,8 @@ impl SizeConstraints {
         h = clamp_size(h, c.min_h, c.max_h);
         if c.aspect_milli > 0 {
             // Saturate, never wrap through i32 (proof22).
-            let want_h = ((w as i64 * 1000) / c.aspect_milli as i64)
-                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let want_h =
+                ((w as i64 * 1000) / c.aspect_milli as i64).clamp(1, MAX_SIZE_PX as i64) as i32;
             let clamped_h = clamp_size(want_h, c.min_h, c.max_h);
             if clamped_h == want_h.max(1) || want_h >= c.min_h {
                 h = clamped_h.max(1);
@@ -112,14 +133,13 @@ impl SizeConstraints {
                 // Height floor forces a wider window.
                 h = c.min_h;
                 w = clamp_size(
-                    ((h as i64 * c.aspect_milli as i64) / 1000)
-                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    ((h as i64 * c.aspect_milli as i64) / 1000).clamp(1, MAX_SIZE_PX as i64) as i32,
                     c.min_w,
                     c.max_w,
                 );
             }
         }
-        (w.max(1), h.max(1))
+        (w.clamp(1, MAX_SIZE_PX), h.clamp(1, MAX_SIZE_PX))
     }
 
     pub fn is_fixed_size(&self) -> bool {
@@ -129,12 +149,13 @@ impl SizeConstraints {
 }
 
 fn clamp_size(v: i32, min: i32, max: i32) -> i32 {
-    let v = v.max(min);
-    if max > 0 {
-        v.min(max)
+    // max <= 0 (unbounded) still caps at MAX_SIZE_PX.
+    let effective_max = if max > 0 {
+        max.min(MAX_SIZE_PX)
     } else {
-        v
-    }
+        MAX_SIZE_PX
+    };
+    v.clamp(min.max(1), effective_max.max(min.max(1)))
 }
 
 fn snap_increment(v: i32, base: i32, inc: i32) -> i32 {
@@ -144,7 +165,7 @@ fn snap_increment(v: i32, base: i32, inc: i32) -> i32 {
     // Nearest base + k*inc, k >= 0.
     let rel = (v as i64 - base as i64).max(0);
     let k = (rel + (inc as i64) / 2) / inc as i64;
-    (base as i64 + k * inc as i64).clamp(1, i32::MAX as i64) as i32
+    (base as i64 + k * inc as i64).clamp(1, MAX_SIZE_PX as i64) as i32
 }
 
 // ---------- resize handles ----------
@@ -327,9 +348,11 @@ pub struct MoveDrag {
     press: (i32, i32),
     active: bool,
     /// Edge the window is currently stuck to by resistance,
-    /// as (is_x_axis, stuck_coordinate).
-    stuck_x: Option<i32>,
-    stuck_y: Option<i32>,
+    /// as (stuck origin, guide coordinate): the guide is
+    /// the alignment line (edge/centre), which is not the
+    /// window origin except for near-edge alignment.
+    stuck_x: Option<(i32, i32)>,
+    stuck_y: Option<(i32, i32)>,
     pub config: DragConfig,
 }
 
@@ -363,6 +386,12 @@ impl MoveDrag {
     /// work areas (the one under the pointer drives snap
     /// preview); `neighbours` are other windows' rects.
     pub fn update(&mut self, px: i32, py: i32, work_areas: &[Geo], neighbours: &[Geo]) -> DragStep {
+        // `config` is pub and may have been mutated past
+        // `begin`'s sanitisation; re-clamp threshold/snap/
+        // resistance/titlebar on every step so a forged
+        // config cannot wedge or over-snap the drag.
+        self.config = self.config.sanitized();
+        let work_areas = capped_work_areas(work_areas);
         if !self.active {
             let dx = (px as i64 - self.press.0 as i64).abs();
             let dy = (py as i64 - self.press.1 as i64).abs();
@@ -414,20 +443,27 @@ impl MoveDrag {
         if cfg.snap_distance == 0 {
             return pos;
         }
-        // Candidate stop positions for the window's origin:
-        // flush with work-area edges, centred in work area,
-        // flush/aligned with neighbours.
-        let mut stops: Vec<i32> = Vec::new();
+        let work_areas = capped_work_areas(work_areas);
+        // Candidate stops as (window origin, guide
+        // coordinate). The guide is the alignment line the
+        // shell should draw — the work-area/neighbour edge
+        // or centre — not the window origin, which differs
+        // for far-edge, abutting and centre alignment.
+        let mut stops: Vec<(i32, i32)> = Vec::new();
         for a in work_areas {
             let (lo, hi) = if x_axis {
                 (a.x, a.right())
             } else {
                 (a.y, a.bottom())
             };
-            stops.push(lo);
-            stops.push(hi.saturating_sub(size));
+            stops.push((lo, lo));
+            stops.push((hi.saturating_sub(size), hi));
             if cfg.snap_to_centers {
-                stops.push(lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2));
+                let centre = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                stops.push((
+                    lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2),
+                    centre,
+                ));
             }
         }
         if cfg.snap_to_windows {
@@ -437,24 +473,28 @@ impl MoveDrag {
                 } else {
                     (n.y, n.bottom())
                 };
-                stops.push(lo); // align near edges
-                stops.push(hi.saturating_sub(size)); // align far edges
-                stops.push(hi.saturating_add(1)); // abut neighbour
-                stops.push(lo.saturating_sub(size).saturating_sub(1)); // abut on other side
+                stops.push((lo, lo)); // align near edges
+                stops.push((hi.saturating_sub(size), hi)); // align far edges
+                stops.push((hi.saturating_add(1), hi)); // abut neighbour
+                stops.push((lo.saturating_sub(size).saturating_sub(1), lo)); // abut other side
                 if cfg.snap_to_centers {
-                    stops.push(lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2));
+                    let centre = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                    stops.push((
+                        lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2),
+                        centre,
+                    ));
                 }
             }
         }
         let stuck = if x_axis { self.stuck_x } else { self.stuck_y };
         // Edge resistance: while stuck, the pointer must push
         // `resistance_px` past the stuck position to break free.
-        if let Some(stuck_pos) = stuck {
+        if let Some((stuck_pos, guide)) = stuck {
             if (pos as i64 - stuck_pos as i64).abs() <= cfg.resistance_px as i64 {
                 guides.push(if x_axis {
-                    Guide::Vertical(stuck_pos)
+                    Guide::Vertical(guide)
                 } else {
-                    Guide::Horizontal(stuck_pos)
+                    Guide::Horizontal(guide)
                 });
                 return stuck_pos;
             }
@@ -465,21 +505,21 @@ impl MoveDrag {
             }
         }
         // Nearest stop within capture distance wins.
-        let mut best: Option<(i64, i32)> = None;
-        for stop in stops {
+        let mut best: Option<(i64, i32, i32)> = None;
+        for (stop, guide) in stops {
             let d = (pos as i64 - stop as i64).abs();
-            if d <= cfg.snap_distance as i64 && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, stop));
+            if d <= cfg.snap_distance as i64 && best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, stop, guide));
             }
         }
         match best {
-            Some((_, stop)) => {
+            Some((_, stop, guide)) => {
                 if x_axis {
-                    self.stuck_x = Some(stop);
-                    guides.push(Guide::Vertical(stop));
+                    self.stuck_x = Some((stop, guide));
+                    guides.push(Guide::Vertical(guide));
                 } else {
-                    self.stuck_y = Some(stop);
-                    guides.push(Guide::Horizontal(stop));
+                    self.stuck_y = Some((stop, guide));
+                    guides.push(Guide::Horizontal(guide));
                 }
                 stop
             }
@@ -532,6 +572,12 @@ impl ResizeDrag {
     }
 
     pub fn update(&mut self, px: i32, py: i32, work_areas: &[Geo]) -> DragStep {
+        // As in MoveDrag: pub config/constraints mutated
+        // after `begin` are re-sanitised before use (and
+        // written back, so the stored values are sane too).
+        self.config = self.config.sanitized();
+        self.constraints = self.constraints.sanitized();
+        let work_areas = capped_work_areas(work_areas);
         if !self.handle.is_resize() {
             return DragStep {
                 rect: self.start_rect,
@@ -589,7 +635,10 @@ impl ResizeDrag {
         // one from the starting rect for this drag only.
         let mut constraints = self.constraints;
         if self.lock_aspect && constraints.aspect_milli == 0 && s.h > 0 {
-            constraints.aspect_milli = ((s.w as i64 * 1000) / s.h as i64) as u32;
+            // Clamp into the sanitised aspect range: a very
+            // tall start rect derived 0 (silently unlocking
+            // the aspect), a very wide one overflowed u32.
+            constraints.aspect_milli = ((s.w as i64 * 1000) / s.h as i64).clamp(100, 10000) as u32;
         }
         let (w2, h2) = constraints.apply(w, h);
         // Anchor the edge opposite the handle (or the centre).
@@ -613,31 +662,39 @@ impl ResizeDrag {
                     && (rect.right() as i64 - a.right() as i64).abs()
                         <= self.config.snap_distance as i64
                 {
-                    rect.w = (a.right() - rect.x).max(1);
-                    guides.push(Guide::Vertical(a.right()));
+                    rect.w = a.right().saturating_sub(rect.x).max(1);
+                    if !guides.contains(&Guide::Vertical(a.right())) {
+                        guides.push(Guide::Vertical(a.right()));
+                    }
                 }
                 if self.handle.affects_bottom()
                     && (rect.bottom() as i64 - a.bottom() as i64).abs()
                         <= self.config.snap_distance as i64
                 {
-                    rect.h = (a.bottom() - rect.y).max(1);
-                    guides.push(Guide::Horizontal(a.bottom()));
+                    rect.h = a.bottom().saturating_sub(rect.y).max(1);
+                    if !guides.contains(&Guide::Horizontal(a.bottom())) {
+                        guides.push(Guide::Horizontal(a.bottom()));
+                    }
                 }
                 if self.handle.affects_left()
                     && (rect.x as i64 - a.x as i64).abs() <= self.config.snap_distance as i64
                 {
                     let right = rect.right();
                     rect.x = a.x;
-                    rect.w = (right - a.x).max(1);
-                    guides.push(Guide::Vertical(a.x));
+                    rect.w = right.saturating_sub(a.x).max(1);
+                    if !guides.contains(&Guide::Vertical(a.x)) {
+                        guides.push(Guide::Vertical(a.x));
+                    }
                 }
                 if self.handle.affects_top()
                     && (rect.y as i64 - a.y as i64).abs() <= self.config.snap_distance as i64
                 {
                     let bottom = rect.bottom();
                     rect.y = a.y;
-                    rect.h = (bottom - a.y).max(1);
-                    guides.push(Guide::Horizontal(a.y));
+                    rect.h = bottom.saturating_sub(a.y).max(1);
+                    if !guides.contains(&Guide::Horizontal(a.y)) {
+                        guides.push(Guide::Horizontal(a.y));
+                    }
                 }
             }
             // Re-apply constraints after magnetic adjustment so
@@ -645,10 +702,10 @@ impl ResizeDrag {
             // anchored edge fixed.
             let (cw, ch) = self.constraints.apply(rect.w, rect.h);
             if self.handle.affects_left() && !self.from_center {
-                rect.x = rect.right() - cw;
+                rect.x = rect.right().saturating_sub(cw);
             }
             if self.handle.affects_top() && !self.from_center {
-                rect.y = rect.bottom() - ch;
+                rect.y = rect.bottom().saturating_sub(ch);
             }
             rect.w = cw;
             rect.h = ch;
@@ -667,6 +724,7 @@ impl ResizeDrag {
 /// may hang off one monitor, but its titlebar must remain
 /// grabbable somewhere). Moves the rect the minimum amount.
 pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> Geo {
+    let work_areas = capped_work_areas(work_areas);
     if work_areas.is_empty() {
         return rect;
     }
@@ -719,6 +777,7 @@ pub fn is_offscreen(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> bool {
     // Titlebar grabbability is the criterion: a window hung
     // above the screen with its body visible but titlebar
     // hidden is still lost to the user.
+    let work_areas = capped_work_areas(work_areas);
     !work_areas.is_empty() && clamp_titlebar_visible(rect, work_areas, titlebar_h) != rect
 }
 
@@ -733,6 +792,7 @@ pub fn rescue_offscreen(
     primary: Geo,
     titlebar_h: i32,
 ) -> Vec<(u64, Geo)> {
+    let work_areas = capped_work_areas(work_areas);
     let mut out = Vec::new();
     let mut n = 0usize;
     for (id, rect) in windows {
@@ -742,8 +802,14 @@ pub fn rescue_offscreen(
             let step = 28i32;
             let off = (n as i32 % 8) * step;
             let rescued = Geo::new(
-                primary.x + (primary.w - w) / 2 + off,
-                primary.y + (primary.h - h) / 2 + off,
+                primary
+                    .x
+                    .saturating_add(primary.w.saturating_sub(w) / 2)
+                    .saturating_add(off),
+                primary
+                    .y
+                    .saturating_add(primary.h.saturating_sub(h) / 2)
+                    .saturating_add(off),
                 w,
                 h,
             )
@@ -1111,13 +1177,182 @@ mod proof22_tests {
     use super::*;
     #[test]
     fn proof22_aspect_height_saturates_not_wraps() {
+        // WM3: max=0 (unbounded) resolves through
+        // MAX_SIZE_PX, never i32::MAX.
         let c = SizeConstraints {
             aspect_milli: 100,
             ..Default::default()
         };
-        let (_, h) = c.apply(2_000_000_000, 10);
-        assert!(h > 1_000_000, "aspect height wrapped to {h}");
+        let (w, h) = c.apply(2_000_000_000, 10);
+        assert_eq!((w, h), (MAX_SIZE_PX, MAX_SIZE_PX));
         let (_, h2) = c.apply(500_000_000, 10);
-        assert_eq!(h2, i32::MAX);
+        assert_eq!(h2, MAX_SIZE_PX);
+    }
+}
+
+#[cfg(test)]
+mod resume1_tests {
+    use super::*;
+    #[test]
+    fn magnetic_snap_and_rescue_do_not_overflow() {
+        let mut d = ResizeDrag::begin(
+            Geo::new(0, 0, 100, 100),
+            ResizeHandle::East,
+            100,
+            50,
+            SizeConstraints::default(),
+            DragConfig::default(),
+        );
+        d.from_center = true;
+        let _ = d.update(i32::MAX, 50, &[Geo::new(0, 0, i32::MAX, 1080)]);
+        let out = rescue_offscreen(
+            &[(1, Geo::new(10000, 10000, 100, 100))],
+            &[Geo::new(0, 0, 1920, 1080)],
+            Geo::new(i32::MAX, 0, i32::MAX, 1080),
+            32,
+        );
+        assert_eq!(out.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod wm3_tests {
+    use super::*;
+
+    #[test]
+    fn wm3_guide_is_alignment_line_not_origin() {
+        let cfg = DragConfig {
+            resistance_px: 0,
+            ..Default::default()
+        };
+        // Far-edge alignment: origin snaps to 1320, the
+        // guide line is the work-area right edge, 1920.
+        let mut drag = MoveDrag::begin(Geo::new(1200, 100, 600, 400), 1200, 100, cfg);
+        let step = drag.update(1315, 100, &[Geo::new(0, 0, 1920, 1080)], &[]);
+        assert_eq!(step.rect.x, 1320);
+        assert!(
+            step.guides.contains(&Guide::Vertical(1920)),
+            "{:?}",
+            step.guides
+        );
+        assert!(!step.guides.contains(&Guide::Vertical(1320)));
+        // Centre alignment: origin 660, guide at centre 960.
+        let mut drag2 = MoveDrag::begin(Geo::new(100, 100, 600, 400), 100, 100, cfg);
+        let step2 = drag2.update(655, 100, &[Geo::new(0, 0, 1920, 1080)], &[]);
+        assert_eq!(step2.rect.x, 660);
+        assert!(
+            step2.guides.contains(&Guide::Vertical(960)),
+            "{:?}",
+            step2.guides
+        );
+    }
+
+    #[test]
+    fn wm3_work_areas_capped_consistently() {
+        // The 129th area is ignored by clamp/rescue alike.
+        let mut areas = vec![Geo::new(10_000, 0, 1920, 1080); MAX_WORK_AREAS];
+        areas.push(Geo::new(0, 0, 1920, 1080));
+        let rect = Geo::new(100, 100, 800, 600);
+        assert!(is_offscreen(rect, &areas, 32));
+        assert_ne!(clamp_titlebar_visible(rect, &areas, 32), rect);
+        let plan = rescue_offscreen(&[(1, rect)], &areas, Geo::new(0, 0, 1920, 1080), 32);
+        assert_eq!(plan.len(), 1);
+        // Within the cap the same rect is visible.
+        assert!(!is_offscreen(rect, &[Geo::new(0, 0, 1920, 1080)], 32));
+    }
+
+    #[test]
+    fn wm3_size_constraints_sane_bounds() {
+        // Negative max is unbounded, still capped.
+        let c = SizeConstraints {
+            max_w: -5,
+            max_h: 0,
+            ..Default::default()
+        };
+        assert_eq!(c.apply(i32::MAX, i32::MAX), (MAX_SIZE_PX, MAX_SIZE_PX));
+        // Hostile increments/base/aspect stay bounded.
+        let c = SizeConstraints {
+            min_w: i32::MAX,
+            inc_w: i32::MAX,
+            inc_h: i32::MAX,
+            base_w: i32::MAX,
+            base_h: i32::MAX,
+            aspect_milli: u32::MAX,
+            ..Default::default()
+        };
+        let (w, h) = c.apply(i32::MAX, i32::MAX);
+        assert!(
+            w >= 1 && w <= MAX_SIZE_PX && h >= 1 && h <= MAX_SIZE_PX,
+            "{w}x{h}"
+        );
+        let (w, h) = c.apply(1, 1);
+        assert!(
+            w >= 1 && w <= MAX_SIZE_PX && h >= 1 && h <= MAX_SIZE_PX,
+            "{w}x{h}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wm4_tests {
+    use super::*;
+
+    #[test]
+    fn wm4_move_drag_resanitises_forged_config_on_update() {
+        let mut drag = MoveDrag::begin(
+            Geo::new(100, 100, 800, 600),
+            200,
+            120,
+            DragConfig::default(),
+        );
+        // Forged after begin: an i32::MAX threshold would
+        // wedge the drag inactive forever, a huge snap
+        // distance would capture from across the screen.
+        drag.config.threshold_px = i32::MAX;
+        drag.config.snap_distance = i32::MAX;
+        drag.config.resistance_px = i32::MAX;
+        drag.config.titlebar_h = i32::MAX;
+        let step = drag.update(400, 300, &[Geo::new(0, 0, 1920, 1080)], &[]);
+        assert!(step.active, "forged threshold wedged the drag");
+        assert_eq!(drag.config.threshold_px, 64);
+        assert_eq!(drag.config.snap_distance, 128);
+        assert_eq!(drag.config.resistance_px, 256);
+        assert_eq!(drag.config.titlebar_h, 128);
+        // Negative values clamp to the floor, not wrap.
+        drag.config.threshold_px = -50;
+        drag.config.snap_distance = -50;
+        drag.config.resistance_px = -50;
+        let _ = drag.update(401, 300, &[Geo::new(0, 0, 1920, 1080)], &[]);
+        assert_eq!(drag.config.threshold_px, 0);
+        assert_eq!(drag.config.snap_distance, 0);
+        assert_eq!(drag.config.resistance_px, 0);
+    }
+
+    #[test]
+    fn wm4_resize_drag_resanitises_forged_config_and_constraints() {
+        let mut drag = ResizeDrag::begin(
+            Geo::new(100, 100, 800, 600),
+            ResizeHandle::SouthEast,
+            900,
+            700,
+            SizeConstraints::default(),
+            DragConfig::default(),
+        );
+        drag.config.threshold_px = i32::MAX;
+        drag.config.snap_distance = i32::MAX;
+        drag.constraints.min_w = i32::MAX;
+        drag.constraints.min_h = i32::MAX;
+        drag.constraints.inc_w = i32::MAX;
+        drag.constraints.aspect_milli = u32::MAX;
+        let step = drag.update(1000, 800, &[Geo::new(0, 0, 1920, 1080)]);
+        assert!(step.active);
+        assert_eq!(drag.config.threshold_px, 64);
+        assert_eq!(drag.config.snap_distance, 128);
+        assert_eq!(drag.constraints.min_w, 16384);
+        assert_eq!(drag.constraints.min_h, 16384);
+        assert_eq!(drag.constraints.inc_w, 512);
+        assert_eq!(drag.constraints.aspect_milli, 10000);
+        assert!(step.rect.w >= 1 && step.rect.w <= MAX_SIZE_PX);
+        assert!(step.rect.h >= 1 && step.rect.h <= MAX_SIZE_PX);
     }
 }

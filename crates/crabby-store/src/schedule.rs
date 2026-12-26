@@ -125,7 +125,7 @@ impl MaintenanceWindow {
 /// Local (weekday Monday=0, minute of day) for an epoch second
 /// at a fixed UTC offset.
 fn local_parts(epoch_secs: i64, utc_offset_minutes: i32) -> (usize, u16) {
-    let local = epoch_secs + utc_offset_minutes as i64 * 60;
+    let local = epoch_secs.saturating_add(i64::from(utc_offset_minutes).saturating_mul(60));
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     // 1970-01-01 was a Thursday (Monday=0 -> 3).
@@ -274,6 +274,10 @@ pub struct QueuePlan {
     pub planned_download_bytes: u64,
     /// Seconds at the caller's throughput estimate, when given.
     pub estimated_seconds: Option<u64>,
+    /// Distinct apps dropped by the pending cap (security
+    /// updates are considered first, so these are never
+    /// security updates while non-security ones were kept).
+    pub truncated_count: usize,
 }
 
 /// Deterministic retry delay after `attempts` failures:
@@ -320,12 +324,14 @@ impl AutoUpdatePolicy {
             return None;
         }
         // Step to the next whole minute, then minute by minute.
-        let mut t = epoch_secs - epoch_secs.rem_euclid(60) + 60;
+        let mut t = epoch_secs
+            .saturating_sub(epoch_secs.rem_euclid(60))
+            .saturating_add(60);
         for _ in 0..(8 * 24 * 60) {
             if self.in_window(t, utc_offset_minutes) {
                 return Some(t);
             }
-            t += 60;
+            t = t.saturating_add(60);
         }
         None
     }
@@ -343,18 +349,55 @@ impl AutoUpdatePolicy {
         utc_offset_minutes: i32,
         throughput_bytes_per_sec: Option<u64>,
     ) -> QueuePlan {
-        // Dedupe by app, newest target wins.
-        let mut by_app: std::collections::BTreeMap<&str, &PendingUpdate> =
+        // Dedupe by app (case-insensitive), newest target
+        // wins; a duplicate marked security upgrades the kept
+        // entry. Security entries are considered before the
+        // cap so truncation never silently drops one behind
+        // a thousand non-security entries; dropped distinct
+        // apps are counted, not hidden.
+        let mut by_app: std::collections::BTreeMap<String, PendingUpdate> =
             std::collections::BTreeMap::new();
-        for u in pending.iter().take(MAX_PENDING_UPDATES) {
-            match by_app.get(u.app_id.as_str()) {
-                Some(existing) if existing.to_version >= u.to_version => {}
-                _ => {
-                    by_app.insert(u.app_id.as_str(), u);
+        let mut truncated_count = 0usize;
+        let mut truncated_apps: BTreeSet<String> = BTreeSet::new();
+        for u in pending
+            .iter()
+            .filter(|u| u.security)
+            .chain(pending.iter().filter(|u| !u.security))
+        {
+            let key = u.app_id.to_ascii_lowercase();
+            match by_app.get_mut(&key) {
+                Some(existing) => {
+                    if u.to_version > existing.to_version {
+                        let security = existing.security || u.security;
+                        *existing = u.clone();
+                        existing.security = security;
+                    } else if u.to_version == existing.to_version {
+                        // Merge most-restrictively: a duplicate
+                        // must not erase backoff state.
+                        existing.security = existing.security || u.security;
+                        existing.attempts = existing.attempts.max(u.attempts);
+                        existing.last_attempt_unix =
+                            match (existing.last_attempt_unix, u.last_attempt_unix) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                        existing.released_unix = existing.released_unix.min(u.released_unix);
+                        existing.download_bytes = existing.download_bytes.max(u.download_bytes);
+                    }
+                }
+                None => {
+                    if by_app.len() >= MAX_PENDING_UPDATES {
+                        if truncated_apps.insert(key) {
+                            truncated_count += 1;
+                        }
+                    } else {
+                        by_app.insert(key, u.clone());
+                    }
                 }
             }
         }
-        let mut queue: Vec<&PendingUpdate> = by_app.into_values().collect();
+        let queue_owned: Vec<PendingUpdate> = by_app.into_values().collect();
+        let mut queue: Vec<&PendingUpdate> = queue_owned.iter().collect();
         queue.sort_by(|a, b| {
             b.security
                 .cmp(&a.security)
@@ -369,6 +412,7 @@ impl AutoUpdatePolicy {
             deferred_count: 0,
             planned_download_bytes: 0,
             estimated_seconds: None,
+            truncated_count,
         };
         let mut session_bytes: u64 = 0;
         let mut security_taken = false;
@@ -423,8 +467,11 @@ impl AutoUpdatePolicy {
         // Disk space gates everything, deadline or not: an
         // install that cannot fit must not start.
         if let Some(free) = c.free_disk_bytes {
-            // Download + unpack headroom, saturating.
-            let needed = u.download_bytes.saturating_mul(2);
+            // Download + unpack headroom for this update plus
+            // everything already planned this session.
+            let needed = session_bytes
+                .saturating_add(u.download_bytes)
+                .saturating_mul(2);
             if free < needed {
                 return (UpdateAction::Defer(DeferReason::InsufficientDisk), None);
             }
@@ -432,7 +479,7 @@ impl AutoUpdatePolicy {
         // Failure backoff gates even manual retries through the
         // automatic path; the user can still act in the GUI.
         if let Some(last) = u.last_attempt_unix {
-            let until = last + backoff_secs(&u.app_id, u.attempts);
+            let until = last.saturating_add(backoff_secs(&u.app_id, u.attempts));
             if now < until {
                 return (UpdateAction::Defer(DeferReason::Backoff), Some(until));
             }
@@ -444,7 +491,8 @@ impl AutoUpdatePolicy {
         }
         let past_deadline = u.security
             && self.security_defer_deadline_days > 0
-            && now - u.released_unix > self.security_defer_deadline_days as i64 * 86_400;
+            && now.saturating_sub(u.released_unix)
+                > i64::from(self.security_defer_deadline_days).saturating_mul(86_400);
         if !past_deadline {
             if let Some(until) = self.snoozed_until_unix {
                 if now < until {
@@ -529,6 +577,11 @@ impl AutoUpdatePolicy {
         if text.len() > 64 * 1024 {
             return Err("schedule policy text too large".into());
         }
+        // to_text always ends with a newline; a missing one is
+        // a torn write, not a policy to repair with defaults.
+        if !text.ends_with('\n') {
+            return Err("schedule policy text is truncated".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-schedule 1") {
             return Err("bad schedule policy header".into());
@@ -545,9 +598,14 @@ impl AutoUpdatePolicy {
             if key != "window" && !seen.insert(key) {
                 return Err(format!("duplicate schedule key {key:?}"));
             }
-            let parse_u64 = |v: &str| {
-                v.parse::<u64>()
-                    .map_err(|_| format!("bad number for {key}: {v:?}"))
+            let parse_u64 = |v: &str| -> Result<u64, String> {
+                let value: u64 = v
+                    .parse()
+                    .map_err(|_| format!("bad number for {key}: {v:?}"))?;
+                if value.to_string() != v {
+                    return Err(format!("bad number for {key}: {v:?}"));
+                }
+                Ok(value)
             };
             match key {
                 "mode" => {
@@ -569,8 +627,10 @@ impl AutoUpdatePolicy {
                     for (i, b) in parts[0].bytes().enumerate() {
                         days[i] = b == b'1';
                     }
-                    let start = parse_u64(parts[1])? as u16;
-                    let end = parse_u64(parts[2])? as u16;
+                    let start = u16::try_from(parse_u64(parts[1])?)
+                        .map_err(|_| format!("bad window {value:?}"))?;
+                    let end = u16::try_from(parse_u64(parts[2])?)
+                        .map_err(|_| format!("bad window {value:?}"))?;
                     policy.windows.push(
                         MaintenanceWindow::new(days, start, end)
                             .ok_or_else(|| format!("bad window {value:?}"))?,
@@ -594,13 +654,32 @@ impl AutoUpdatePolicy {
                     policy.security_defer_deadline_days = v as u32;
                 }
                 "snoozed-until" => {
-                    policy.snoozed_until_unix = Some(
-                        value
-                            .parse::<i64>()
-                            .map_err(|_| format!("bad snoozed-until {value:?}"))?,
-                    );
+                    let until: i64 = value
+                        .parse()
+                        .map_err(|_| format!("bad snoozed-until {value:?}"))?;
+                    if until.to_string() != value {
+                        return Err(format!("bad snoozed-until {value:?}"));
+                    }
+                    policy.snoozed_until_unix = Some(until);
                 }
                 _ => return Err(format!("unknown schedule key {key:?}")),
+            }
+        }
+        // Every field to_text emits (windows/snooze aside) must
+        // be present: a truncated file must not default the
+        // missing tail to permissive values.
+        for required in [
+            "mode",
+            "allow-metered",
+            "min-battery",
+            "defer-while-active",
+            "max-bytes-per-session",
+            "security-deadline-days",
+        ] {
+            if !seen.contains(required) {
+                return Err(format!(
+                    "schedule policy is missing {required}; refusing a truncated policy"
+                ));
             }
         }
         Ok(policy)
@@ -665,13 +744,16 @@ impl HostProbe {
 /// online with no battery reads as not-on-battery.
 pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     fn read_small(path: &Path) -> Option<String> {
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > 4096 {
+        // No-follow/nonblocking bounded read: a swapped FIFO
+        // or growing file cannot hang or exceed the cap.
+        use std::io::Read as _;
+        let file = crate::open_regular_nofollow(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(4097).read_to_end(&mut buf).ok()?;
+        if buf.len() > 4096 {
             return None;
         }
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|t| t.trim().to_string())
+        String::from_utf8(buf).ok().map(|t| t.trim().to_string())
     }
     let mut conditions = DeviceConditions::default();
     let mut observed = Vec::new();
@@ -679,7 +761,7 @@ pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     let mut saw_ac_online = false;
     let mut saw_ac = false;
     if let Ok(entries) = std::fs::read_dir(sys_root.join("class/power_supply")) {
-        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let mut dirs: Vec<_> = entries.flatten().take(1024).map(|e| e.path()).collect();
         dirs.sort();
         for dir in dirs.into_iter().take(64) {
             let name = dir
@@ -736,7 +818,7 @@ pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
     }
     let mut links_up = 0usize;
     if let Ok(entries) = std::fs::read_dir(sys_root.join("class/net")) {
-        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let mut dirs: Vec<_> = entries.flatten().take(1024).map(|e| e.path()).collect();
         dirs.sort();
         for dir in dirs.into_iter().take(64) {
             let name = dir
@@ -1460,6 +1542,21 @@ mod tests {
             UpdateAction::Defer(DeferReason::Backoff)
         );
         assert!(plan.decisions[0].retry_after_unix.unwrap() > now);
+    }
+
+    #[test]
+    fn proof51_truncated_policy_does_not_default_to_permissive() {
+        assert!(AutoUpdatePolicy::from_text("crabby-store-schedule 1\nmode: auto\n").is_err());
+        assert!(AutoUpdatePolicy::from_text("crabby-store-schedule 1\n").is_err());
+        let full = AutoUpdatePolicy::default().to_text();
+        assert!(AutoUpdatePolicy::from_text(&full[..full.len() - 1]).is_err());
+        let wrapped = full.replace(
+            "allow-metered:",
+            "window: 1111111 65596 65656\nallow-metered:",
+        );
+        assert!(AutoUpdatePolicy::from_text(&wrapped).is_err());
+        let plus = full.replace("min-battery: 30", "min-battery: +30");
+        assert!(AutoUpdatePolicy::from_text(&plus).is_err(), "{plus}");
     }
 
     #[test]

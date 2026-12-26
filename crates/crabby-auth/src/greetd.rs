@@ -47,6 +47,12 @@ const MAX_ENV: usize = 64;
 /// prompting is looping or hostile; cap prompts (and secret
 /// prompts) so the user is not milked for credentials forever.
 const MAX_PROMPTS: usize = 32;
+/// Secret prompts per attempt: password + OTP + PIN is a
+/// generous PAM stack. A stack that re-prompts secret
+/// within one create_session is milking guesses inside a
+/// single faillock attempt; cap it separately from the
+/// total prompt cap.
+const MAX_SECRET_PROMPTS: usize = 4;
 const MAX_MESSAGE_LEN: usize = 4096;
 const MAX_FIELDS: usize = 16;
 
@@ -62,7 +68,9 @@ pub struct SecretAnswer {
 
 impl SecretAnswer {
     pub fn new() -> Self {
-        SecretAnswer { bytes: Vec::new() }
+        SecretAnswer {
+            bytes: Vec::with_capacity(MAX_ANSWER),
+        }
     }
     /// Append one typed character. Returns false past the answer
     /// cap (the character is not stored).
@@ -74,8 +82,12 @@ impl SecretAnswer {
             return false;
         }
         let mut buf = [0u8; 4];
-        self.bytes
-            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        let len = c.len_utf8();
+        c.encode_utf8(&mut buf);
+        // Extend from the stack buffer directly: an owned
+        // copy per character left unwiped heap fragments.
+        self.bytes.extend_from_slice(&buf[..len]);
+        wipe(&mut buf);
         true
     }
     pub fn backspace(&mut self) -> bool {
@@ -121,7 +133,8 @@ impl Default for SecretAnswer {
 
 impl fmt::Debug for SecretAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecretAnswer(<redacted, {} chars>)", self.char_len())
+        // No length: masked-dot count is UI state, not log data.
+        write!(f, "SecretAnswer(<redacted>)")
     }
 }
 
@@ -298,6 +311,7 @@ fn validate_username(username: &str) -> Result<()> {
     if username.is_empty()
         || username.len() > MAX_USERNAME
         || username.starts_with('-')
+        || username.bytes().all(|b| b == b'.')
         || username.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
@@ -342,10 +356,9 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     // Individually-legal entries can still overflow the frame
     // cap in total (with JSON escaping); refuse up front so
     // encode cannot fail after the state machine advanced.
-    let escaped_len = cmd
-        .iter()
-        .chain(env.iter())
-        .fold(0usize, |acc, s| acc.saturating_add(2 * s.len() + 3));
+    let escaped_len = cmd.iter().chain(env.iter()).fold(64usize, |acc, s| {
+        acc.saturating_add(s.len().saturating_mul(6).saturating_add(3))
+    });
     if escaped_len > MAX_PAYLOAD {
         return Err(GreetdError::Invalid(
             "start_session frame exceeds payload cap".into(),
@@ -355,7 +368,7 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     for entry in env {
         // Env values can carry tokens: never echo an entry into
         // an error that may be logged or displayed.
-        let (key, _) = entry
+        let (key, value) = entry
             .split_once('=')
             .ok_or_else(|| GreetdError::Invalid("env entry is not KEY=VALUE".into()))?;
         let mut chars = key.chars();
@@ -370,9 +383,72 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
         // the greeter: setting PATH/HOME/USER/SHELL or the
         // session-bus/display addresses would let the greeter
         // redirect the authenticated session it starts.
+        // Interpreter/loader search paths and option vars are
+        // code execution by another name (PYTHONPATH,
+        // NODE_OPTIONS, JAVA_TOOL_OPTIONS, askpass helpers,
+        // git config injection); XDG base dirs redirect where
+        // the session loads config/autostart from, like HOME.
         let loader_var = key.starts_with("LD_")
             || key.starts_with("DYLD_")
             || key.starts_with("PAM_")
+            || key.starts_with("GIT_")
+            || key.starts_with("MALLOC_")
+            || key.starts_with("XDG_")
+            || key.starts_with("SYSTEMD_")
+            || key.starts_with("DBUS_")
+            || key.starts_with("QT_")
+            || key.starts_with("GTK_")
+            || key.starts_with("GIO_")
+            || key.starts_with("VK_")
+            || key.starts_with("OPENSSL_")
+            || key.starts_with("KRB5")
+            || key.starts_with("SUDO_")
+            || key.starts_with("LUA_")
+            || key.starts_with("MAGICK_")
+            || key.starts_with("ANSIBLE_")
+            || key.starts_with("FZF_")
+            || key.starts_with("SDL_")
+            || key.starts_with("PYTHON")
+            || key.starts_with("NODE_")
+            || key.starts_with("PERL")
+            || key.starts_with("RUBY")
+            || key.starts_with("JAVA")
+            || key.starts_with("DOTNET_")
+            || key.starts_with("CORECLR_")
+            || key.starts_with("AWS_")
+            || key.starts_with("PROMPT_")
+            || key.starts_with("ERL_")
+            || key.starts_with("ASAN_")
+            || key.starts_with("UBSAN_")
+            || key.starts_with("MSAN_")
+            || key.starts_with("TSAN_")
+            || key.starts_with("LSAN_")
+            || key.starts_with("NPM_CONFIG_")
+            || key.starts_with("npm_config_")
+            || key.starts_with("CARGO_")
+            || key.starts_with("GBM_")
+            || key.starts_with("__EGL")
+            || key.starts_with("VDPAU_")
+            || key.starts_with("GCOV_")
+            || key.starts_with("RUST")
+            || key.starts_with("GOOGLE_")
+            || key.starts_with("EGL_")
+            || key.starts_with("MESA_")
+            || key.starts_with("LIBGL_")
+            || key.starts_with("PIPEWIRE_")
+            || key.starts_with("ALSA_")
+            || key.starts_with("FONTCONFIG_")
+            || key.starts_with("XCURSOR_")
+            || key.starts_with("XKB_")
+            || key.starts_with("PKG_CONFIG_")
+            || key.starts_with("PIP_")
+            || key.starts_with("LISTEN_")
+            || key.starts_with("GST_")
+            || key.starts_with("GDK_")
+            || key.starts_with("WEBKIT_")
+            || key.starts_with("MOZ_")
+            || key.starts_with("CHROME_")
+            || key.starts_with("ELECTRON_")
             || matches!(
                 key,
                 "IFS"
@@ -387,13 +463,184 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "GREETD_SOCK"
                     | "DISPLAY"
                     | "WAYLAND_DISPLAY"
+                    | "WAYLAND_SOCKET"
                     | "DBUS_SESSION_BUS_ADDRESS"
+                    | "DBUS_SYSTEM_BUS_ADDRESS"
+                    | "AT_SPI_BUS_ADDRESS"
                     | "XDG_RUNTIME_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CONFIG_DIRS"
+                    | "XDG_DATA_DIRS"
                     | "SSH_AUTH_SOCK"
                     | "SESSION_MANAGER"
+                    | "PYTHONPATH"
+                    | "PYTHONSTARTUP"
+                    | "PYTHONHOME"
+                    | "NODE_OPTIONS"
+                    | "NODE_PATH"
+                    | "RUBYLIB"
+                    | "RUBYOPT"
+                    | "PERL5LIB"
+                    | "PERL5OPT"
+                    | "LUA_PATH"
+                    | "LUA_CPATH"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "_JAVA_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
+                    | "GIT_SSH"
+                    | "GIT_SSH_COMMAND"
+                    | "GIT_ASKPASS"
+                    | "SSH_ASKPASS"
+                    | "SUDO_ASKPASS"
+                    | "GLIBC_TUNABLES"
+                    | "GCONV_PATH"
+                    | "LOCPATH"
+                    | "NLSPATH"
+                    | "GTK_MODULES"
+                    | "GTK_PATH"
+                    | "QT_PLUGIN_PATH"
+                    | "QT_QPA_PLATFORM_PLUGIN_PATH"
+                    | "GST_PLUGIN_PATH"
+                    | "GST_PLUGIN_SYSTEM_PATH"
+                    | "OPENSSL_CONF"
+                    | "OPENSSL_MODULES"
+                    | "LESSOPEN"
+                    | "LESSCLOSE"
+                    | "ELECTRON_RUN_AS_NODE"
+                    | "SSLKEYLOGFILE"
+                    | "BROWSER"
+                    | "EDITOR"
+                    | "VISUAL"
+                    | "PAGER"
+                    | "GIT_EXTERNAL_DIFF"
+                    | "GIT_PAGER"
+                    | "MANPAGER"
+                    | "TERMINFO"
+                    | "TERMINFO_DIRS"
+                    | "HOSTALIASES"
+                    | "RESOLV_HOST_CONF"
+                    | "TZDIR"
+                    | "TMPDIR"
+                    | "XAUTHORITY"
+                    | "ICEAUTHORITY"
+                    | "GNUPGHOME"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+                    | "CLASSPATH"
+                    | "MAVEN_OPTS"
+                    | "GRADLE_OPTS"
+                    | "GEM_HOME"
+                    | "GEM_PATH"
+                    | "DOCKER_HOST"
+                    | "KUBECONFIG"
+                    | "CARGO_HOME"
+                    | "RUSTUP_HOME"
+                    | "HISTFILE"
+                    | "INPUTRC"
+                    | "FPATH"
+                    | "NOTIFY_SOCKET"
+                    | "LISTEN_FDS"
+                    | "LISTEN_PID"
+                    | "DESKTOP_SESSION"
+                    | "PULSE_SERVER"
+                    | "PIPEWIRE_REMOTE"
+                    | "FONTCONFIG_FILE"
+                    | "PHPRC"
+                    | "PHP_INI_SCAN_DIR"
+                    | "R_PROFILE_USER"
+                    | "ERL_FLAGS"
+                    | "GOFLAGS"
+                    | "RUSTC_WRAPPER"
+                    | "MAKEFLAGS"
+                    | "FCEDIT"
+                    | "TERMCAP"
+                    | "LOCALE_ARCHIVE"
+                    | "RANDFILE"
+                    | "QML2_IMPORT_PATH"
+                    | "GST_PLUGIN_SCANNER"
+                    | "GDK_PIXBUF_MODULE_FILE"
+                    | "LIBVA_DRIVERS_PATH"
+                    | "PROMPT_COMMAND"
+                    | "TCLLIBPATH"
+                    | "R_PROFILE"
+                    | "R_ENVIRON"
+                    | "LLVM_PROFILE_FILE"
+                    | "MFLAGS"
+                    | "RUSTFLAGS"
+                    | "RUSTDOCFLAGS"
+                    | "VIRTUAL_ENV"
+                    | "GOPATH"
+                    | "GOENV"
+                    | "GOROOT"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "FTP_PROXY"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "all_proxy"
+                    | "ftp_proxy"
+                    | "NO_PROXY"
+                    | "no_proxy"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "CURL_CA_BUNDLE"
+                    | "NODE_EXTRA_CA_CERTS"
+                    | "GIT_SSL_CAINFO"
+                    | "CONDA_PREFIX"
+                    | "PYENV_ROOT"
+                    | "NVM_DIR"
+                    | "VOLTA_HOME"
+                    | "ASDF_DIR"
+                    | "MISE_DATA_DIR"
+                    | "SDKMAN_DIR"
+                    | "ANDROID_HOME"
+                    | "ANDROID_SDK_ROOT"
+                    | "JAVA_HOME"
+                    | "OPENSSL_DIR"
+                    | "PKG_CONFIG_PATH"
+                    | "ACLOCAL_PATH"
+                    | "CMAKE_PREFIX_PATH"
+                    | "MESON_PACKAGE_CACHE_DIR"
+                    | "VCPKG_ROOT"
+                    | "CONAN_HOME"
+                    | "OCL_ICD_VENDORS"
+                    | "CPATH"
+                    | "C_INCLUDE_PATH"
+                    | "CPLUS_INCLUDE_PATH"
+                    | "LIBRARY_PATH"
+                    | "CC"
+                    | "CXX"
+                    | "RIPGREP_CONFIG_PATH"
+                    | "CURL_HOME"
+                    | "WGETRC"
+                    | "DOCKER_CONFIG"
+                    | "GOPROXY"
+                    | "GOTOOLCHAIN"
+                    | "GNUTLS_SYSTEM_PRIORITY_FILE"
+                    | "PULSE_CLIENTCONFIG"
+                    | "LESS"
+                    | "TZ"
+                    | "PWD"
+                    | "OLDPWD"
+                    | "USERNAME"
+                    | "HOSTNAME"
+                    | "CREDENTIALS_DIRECTORY"
+                    | "INVOCATION_ID"
+                    | "JOURNAL_STREAM"
+                    | "MANPATH"
+                    | "INFOPATH"
+                    | "GPG_TTY"
+                    | "SSH_TTY"
+                    | "WINDOWID"
+                    | "COLORTERM"
             );
         if !key_ok
-            || loader_var
+            || (loader_var && key != "XDG_SESSION_TYPE")
+            || (key == "XDG_SESSION_TYPE"
+                && !matches!(value, "wayland" | "x11" | "tty" | "mir" | "unspecified"))
             || entry.len() > 8192
             || entry
                 .chars()
@@ -410,7 +657,23 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
 }
 
 fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>> {
-    let mut json = String::new();
+    // Size the buffer to the request (escaped worst case)
+    // instead of preallocating the 256 KiB payload cap for
+    // every cancel: pre-login memory churn, and a realloc
+    // would copy a secret frame.
+    let capacity = match req {
+        GreetdRequest::CreateSession { username } => username.len() * 6 + 64,
+        GreetdRequest::PostAnswer(AuthAnswer::Visible(v)) => v.len() * 6 + 64,
+        GreetdRequest::PostAnswer(AuthAnswer::Secret(v)) => v.bytes.len() * 6 + 64,
+        GreetdRequest::PostAnswer(AuthAnswer::None) => 64,
+        GreetdRequest::StartSession { cmd, env } => cmd
+            .iter()
+            .chain(env.iter())
+            .fold(64usize, |a, s| a.saturating_add(s.len() * 6 + 3)),
+        GreetdRequest::CancelSession => 64,
+    }
+    .min(MAX_PAYLOAD);
+    let mut json = String::with_capacity(capacity);
     match req {
         GreetdRequest::CreateSession { username } => {
             validate_username(username)?;
@@ -688,6 +951,7 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
         let value =
             get(name).ok_or_else(|| GreetdError::Protocol(format!("response missing {name}")))?;
         if value.len() > MAX_MESSAGE_LEN
+            || value.chars().all(|c| matches!(c, ' ' | '\n' | '\t'))
             || value
                 .chars()
                 .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || crate::is_format_spoof(c))
@@ -705,10 +969,13 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
                 Some("auth_error") => GreetdErrorKind::Auth,
                 Some("error") => GreetdErrorKind::General,
                 Some(other) => {
+                    // greetd error kinds are snake_case tokens;
+                    // an empty/uppercase/digit-led spelling is a
+                    // second spelling, not a future kind.
+                    let mut bytes = other.bytes();
                     if other.len() > 64
-                        || !other
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || !bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+                        || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
                     {
                         return Err(GreetdError::Protocol(
                             "error_type is not a plain identifier".into(),
@@ -792,7 +1059,23 @@ pub enum ConversationEvent {
 pub struct GreetdConversation {
     state: ConversationState,
     prompts: usize,
+    secret_prompts: usize,
+    /// Username this conversation authenticated (bound at
+    /// `begin`, cleared on cancel/failure): the UI can
+    /// verify the session it starts is for the user PAM
+    /// actually checked, not a mid-conversation switch.
+    username: Option<String>,
+    /// Cumulative PAM auth failures on this connection.
+    /// PAM faillock owns real lockout, but the client must
+    /// not offer unbounded guessing cycles if faillock is
+    /// absent/misconfigured: `begin` refuses past the cap
+    /// and the greeter must reconnect (and ideally delay).
+    failed_attempts: usize,
 }
+
+/// Auth failures allowed per connection before `begin`
+/// refuses further attempts.
+pub const MAX_FAILED_ATTEMPTS: usize = 10;
 
 impl Default for GreetdConversation {
     fn default() -> Self {
@@ -805,14 +1088,29 @@ impl GreetdConversation {
         GreetdConversation {
             state: ConversationState::Idle,
             prompts: 0,
+            secret_prompts: 0,
+            username: None,
+            failed_attempts: 0,
         }
     }
     pub fn state(&self) -> ConversationState {
         self.state
     }
+    pub fn failed_attempts(&self) -> usize {
+        self.failed_attempts
+    }
+    /// Username bound to the current/last conversation.
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
 
     pub fn begin(&mut self, username: &str) -> Result<()> {
         validate_username(username)?;
+        if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
+            return Err(GreetdError::Invalid(
+                "too many failed attempts on this connection; reconnect after a delay".into(),
+            ));
+        }
         match self.state {
             // Not Failed: a protocol/transport failure desyncs
             // the stream, and a stale queued response (e.g. a
@@ -825,6 +1123,8 @@ impl GreetdConversation {
             | ConversationState::Cancelled => {
                 self.state = ConversationState::Authenticating { pending: None };
                 self.prompts = 0;
+                self.secret_prompts = 0;
+                self.username = Some(username.to_string());
                 Ok(())
             }
             other => Err(GreetdError::Invalid(format!(
@@ -845,6 +1145,17 @@ impl GreetdConversation {
         // Validate content here, not only in encode: an answer
         // refused after mark_answer_sent would consume the
         // prompt with nothing sent, wedging the conversation.
+        // An empty secret/visible answer consumes a PAM
+        // (faillock) attempt on a stray Enter; refuse locally.
+        match answer {
+            AuthAnswer::Secret(s) if s.is_empty() => {
+                return Err(GreetdError::Invalid("empty secret answer".into()));
+            }
+            AuthAnswer::Visible(s) if s.is_empty() => {
+                return Err(GreetdError::Invalid("empty visible answer".into()));
+            }
+            _ => {}
+        }
         if let AuthAnswer::Visible(s) = answer {
             if s.len() > MAX_ANSWER
                 || s.chars()
@@ -903,6 +1214,7 @@ impl GreetdConversation {
     }
 
     pub fn cancel(&mut self) -> Result<()> {
+        self.username = None;
         match self.state {
             ConversationState::Authenticating { .. } | ConversationState::Authenticated => {
                 self.state = ConversationState::Cancelled;
@@ -917,6 +1229,7 @@ impl GreetdConversation {
 
     /// Transport died mid-conversation: fail closed.
     pub fn mark_transport_failed(&mut self) {
+        self.username = None;
         if !matches!(
             self.state,
             ConversationState::Started | ConversationState::Cancelled
@@ -932,8 +1245,12 @@ impl GreetdConversation {
                 GreetdResponse::AuthMessage { kind, message },
             ) => {
                 self.prompts += 1;
-                if self.prompts > MAX_PROMPTS {
+                if kind == AuthMessageKind::Secret {
+                    self.secret_prompts += 1;
+                }
+                if self.prompts > MAX_PROMPTS || self.secret_prompts > MAX_SECRET_PROMPTS {
                     self.state = ConversationState::Failed;
+                    self.username = None;
                     return Err(GreetdError::Protocol(
                         "PAM conversation exceeded the prompt cap".into(),
                     ));
@@ -963,6 +1280,7 @@ impl GreetdConversation {
                     && matches!(self.state, ConversationState::Authenticating { .. })
                 {
                     self.state = ConversationState::AuthFailed;
+                    self.failed_attempts = self.failed_attempts.saturating_add(1);
                     Ok(ConversationEvent::AuthFailed { description })
                 } else {
                     self.state = ConversationState::Failed;
@@ -988,17 +1306,124 @@ impl GreetdConversation {
 pub struct GreetdClient<S: Read + Write> {
     stream: S,
     conversation: GreetdConversation,
+    /// Overall per-request deadline. Per-syscall socket
+    /// timeouts alone let a trickling peer (1 byte per
+    /// timeout window) hold a frame indefinitely.
+    deadline: std::time::Duration,
 }
 
 impl<S: Read + Write> GreetdClient<S> {
     pub fn new(stream: S) -> Self {
+        Self::with_deadline(stream, std::time::Duration::from_secs(120))
+    }
+    pub fn with_deadline(stream: S, deadline: std::time::Duration) -> Self {
         GreetdClient {
             stream,
             conversation: GreetdConversation::new(),
+            deadline: deadline.clamp(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(600),
+            ),
         }
+    }
+    fn write_all_deadline(&mut self, mut buf: &[u8], end: std::time::Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.stream.write(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "greetd stream closed on write",
+                    ));
+                }
+                Ok(n) if n > buf.len() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "greetd stream wrote more than offered",
+                    ));
+                }
+                Ok(n) => buf = &buf[n..],
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if std::time::Instant::now() >= end {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "greetd request deadline exceeded",
+                        ));
+                    }
+                    // WouldBlock retry without waiting is a
+                    // busy-spin for the whole deadline.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+            if std::time::Instant::now() >= end && !buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "greetd request deadline exceeded",
+                ));
+            }
+        }
+        // Flush inside the same deadline: a flush that
+        // blocks past it is a deadline failure, and flush
+        // errors are not success.
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "greetd request deadline exceeded",
+            ));
+        }
+        self.stream.flush()
+    }
+    fn read_exact_deadline(&mut self, buf: &mut [u8], end: std::time::Instant) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "greetd stream closed mid-frame",
+                    ));
+                }
+                Ok(n) if n > buf.len() - filled => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "greetd stream read more than offered",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if std::time::Instant::now() >= end {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "greetd response deadline exceeded",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+            if std::time::Instant::now() >= end && filled < buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "greetd response deadline exceeded",
+                ));
+            }
+        }
+        Ok(())
     }
     pub fn state(&self) -> ConversationState {
         self.conversation.state()
+    }
+    /// Username bound to the current conversation.
+    pub fn username(&self) -> Option<&str> {
+        self.conversation.username()
     }
 
     fn roundtrip(&mut self, req: GreetdRequest) -> Result<ConversationEvent> {
@@ -1019,16 +1444,17 @@ impl<S: Read + Write> GreetdClient<S> {
             _ => {}
         }
         drop(req);
-        let write_result = self
-            .stream
-            .write_all(&frame)
-            .and_then(|_| self.stream.flush());
+        // One deadline for write+flush+read: separate write
+        // and read deadlines doubled the documented bound.
+        let end = std::time::Instant::now() + self.deadline;
+        let write_result = self.write_all_deadline(&frame, end);
         wipe(&mut frame);
+        wipe_spare(&mut frame);
         if let Err(e) = write_result {
             self.conversation.mark_transport_failed();
             return Err(GreetdError::Io(e));
         }
-        let resp = match self.read_response() {
+        let resp = match self.read_response(end) {
             Ok(r) => r,
             Err(e) => {
                 self.conversation.mark_transport_failed();
@@ -1038,9 +1464,12 @@ impl<S: Read + Write> GreetdClient<S> {
         self.conversation.on_response(resp)
     }
 
-    fn read_response(&mut self) -> Result<GreetdResponse> {
+    fn read_response(&mut self, end: std::time::Instant) -> Result<GreetdResponse> {
+        // Caller-supplied deadline covers prefix+payload and
+        // the preceding write: a trickling peer cannot reset
+        // the clock per byte or per phase.
         let mut prefix = [0u8; 4];
-        self.stream.read_exact(&mut prefix)?;
+        self.read_exact_deadline(&mut prefix, end)?;
         let len = u32::from_ne_bytes(prefix) as usize;
         if len == 0 || len > MAX_PAYLOAD {
             return Err(GreetdError::Protocol(format!(
@@ -1048,11 +1477,12 @@ impl<S: Read + Write> GreetdClient<S> {
             )));
         }
         let mut payload = vec![0u8; len];
-        let read = self.stream.read_exact(&mut payload);
+        let read = self.read_exact_deadline(&mut payload, end);
         let decoded = read
             .map_err(GreetdError::from)
             .and_then(|()| decode_response(&payload));
         wipe(&mut payload);
+        wipe_spare(&mut payload);
         decoded
     }
 
@@ -1106,11 +1536,10 @@ impl<S: Read + Write> GreetdClient<S> {
         // Bypass on_response: state is already Cancelled, and the
         // only legal reply is success.
         let mut frame = encode_request(&GreetdRequest::CancelSession)?;
-        let result = self
-            .stream
-            .write_all(&frame)
-            .and_then(|_| self.stream.flush());
+        let end = std::time::Instant::now() + self.deadline;
+        let result = self.write_all_deadline(&frame, end);
         wipe(&mut frame);
+        wipe_spare(&mut frame);
         // Any failure here leaves the cancel reply unconsumed:
         // the stream is desynced, so mark Failed (begin()
         // refuses reuse) rather than cleanly Cancelled.
@@ -1118,7 +1547,7 @@ impl<S: Read + Write> GreetdClient<S> {
             self.conversation.state = ConversationState::Failed;
             return Err(GreetdError::from(e));
         }
-        match self.read_response() {
+        match self.read_response(end) {
             Ok(GreetdResponse::Success) => Ok(ConversationEvent::Cancelled),
             Ok(_other) => {
                 self.conversation.state = ConversationState::Failed;
@@ -1132,6 +1561,37 @@ impl<S: Read + Write> GreetdClient<S> {
             }
         }
     }
+}
+
+/// Effective uid from `/proc/self/status` text: exactly one
+/// `Uid:` line, tab-separated canonical decimal
+/// real/effective/saved/fs fields. Anything else is not kernel
+/// output and proves nothing about ownership.
+#[cfg(unix)]
+fn parse_euid(status: &str) -> Option<u32> {
+    let mut lines = status.lines().filter(|l| l.starts_with("Uid:"));
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let fields: Vec<&str> = line.strip_prefix("Uid:")?.split('\t').collect();
+    // Kernel spelling: "Uid:\t<real>\t<effective>\t<saved>\t<fs>".
+    if fields.len() != 5 || !fields[0].is_empty() {
+        return None;
+    }
+    let canonical = |s: &str| -> Option<u32> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        s.parse().ok()
+    };
+    for field in &fields[1..] {
+        canonical(field)?;
+    }
+    canonical(fields[2])
 }
 
 #[cfg(unix)]
@@ -1148,11 +1608,38 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
     }
 
     pub fn connect_path(path: &std::path::Path) -> Result<Self> {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-        {
+        // Exact spelling greetd sets (`/run/greetd-<pid>.sock`):
+        // `components()` normalises `//` and `/./` away, so judge
+        // the raw spelling, not the normalised one. A dirty
+        // spelling is a planted/foreign value, not greetd's.
+        let clean_spelling = path.to_str().is_some_and(|s| {
+            s.len() > 1
+                && s.starts_with('/')
+                && !s.ends_with('/')
+                && !s.contains("//")
+                && !s.split('/').any(|part| part == "." || part == "..")
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || crate::is_format_spoof(c))
+        });
+        // Basename must be greetd's own spelling
+        // (`greetd-<pid>.sock`): any other root/euid socket
+        // (another service, a planted $HOME socket) is not
+        // greetd, however clean its path.
+        let basename_ok = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.strip_prefix("greetd-")
+                    .and_then(|rest| rest.strip_suffix(".sock"))
+                    .is_some_and(|pid| {
+                        !pid.is_empty()
+                            && pid.len() <= 10
+                            && pid.bytes().all(|b| b.is_ascii_digit())
+                            && !pid.starts_with('0')
+                    })
+            });
+        if !clean_spelling || !basename_ok {
             return Err(GreetdError::Invalid(
                 "GREETD_SOCK path is not a clean absolute path".into(),
             ));
@@ -1165,20 +1652,59 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
         {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let md = std::fs::symlink_metadata(path).map_err(GreetdError::from)?;
-            if !md.file_type().is_socket() || md.mode() & 0o002 != 0 {
+            if !md.file_type().is_socket() || md.mode() & 0o022 != 0 {
                 return Err(GreetdError::Invalid(
-                    "GREETD_SOCK is not a non-world-writable socket".into(),
+                    "GREETD_SOCK is not a socket free of group/world write".into(),
                 ));
             }
-            let euid = std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find_map(|l| l.strip_prefix("Uid:"))
-                        .and_then(|r| r.split_whitespace().nth(1))
-                        .and_then(|v| v.parse::<u32>().ok())
-                });
-            if let Some(euid) = euid {
+            // On Linux the ownership check must not fail open:
+            // an unreadable/unparseable /proc/self/status means
+            // we cannot prove the socket is ours or root's, so
+            // refuse rather than connect a password to it.
+            // greetd is Linux-only and the ownership proof
+            // below is Linux-shaped (/proc/self/status): on
+            // other Unixes refuse rather than fail open to any
+            // clean absolute socket path.
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(GreetdError::Invalid(
+                    "GREETD_SOCK connect is only supported on Linux".into(),
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let euid = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|s| parse_euid(&s))
+                    .ok_or_else(|| {
+                        GreetdError::Invalid(
+                            "cannot determine effective uid for GREETD_SOCK ownership".into(),
+                        )
+                    })?;
+                // Every ancestor dir must be a real directory
+                // (symlink_metadata: a symlinked ancestor fails
+                // is_dir), not group/world-writable (socket swap
+                // between check and connect through a writable
+                // grandparent), nor owned by another user.
+                let mut ancestor = path.parent();
+                while let Some(dir) = ancestor {
+                    if dir.as_os_str().is_empty() {
+                        break;
+                    }
+                    let pmd = std::fs::symlink_metadata(dir).map_err(GreetdError::from)?;
+                    if !pmd.is_dir()
+                        || pmd.mode() & 0o022 != 0
+                        || (pmd.uid() != 0 && pmd.uid() != euid)
+                    {
+                        return Err(GreetdError::Invalid(
+                            "GREETD_SOCK ancestor directory is writable by others".into(),
+                        ));
+                    }
+                    if dir == std::path::Path::new("/") {
+                        break;
+                    }
+                    ancestor = dir.parent();
+                }
                 if md.uid() != 0 && md.uid() != euid {
                     return Err(GreetdError::Invalid(
                         "GREETD_SOCK socket is owned by another user".into(),
@@ -1186,11 +1712,29 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
                 }
             }
         }
-        let stream = std::os::unix::net::UnixStream::connect(path)?;
-        // PAM can legitimately take a while (faillock delay,
-        // smartcard, network auth); bound it generously rather
-        // than hanging the greeter forever.
-        let timeout = Some(std::time::Duration::from_secs(120));
+        // Blocking connect has no std timeout: run it on a
+        // helper thread so a stuck/full-backlog socket cannot
+        // hang the greeter indefinitely. On timeout the
+        // thread is detached; if it later connects, the
+        // stream drops and closes.
+        let connect_path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::os::unix::net::UnixStream::connect(&connect_path));
+        });
+        let stream = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                GreetdError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "greetd connect deadline exceeded",
+                ))
+            })??;
+        // Short per-syscall timeouts; the client's overall
+        // 120s request deadline (retrying WouldBlock) is the
+        // real bound, so PAM faillock/smartcard delays still
+        // fit while a trickling peer cannot reset the clock.
+        let timeout = Some(std::time::Duration::from_secs(5));
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         Ok(Self::new(stream))
@@ -1281,7 +1825,7 @@ mod tests {
         for ch in "hunter2\"\\".chars() {
             assert!(secret.push(ch));
         }
-        assert_eq!(format!("{secret:?}"), "SecretAnswer(<redacted, 9 chars>)");
+        assert_eq!(format!("{secret:?}"), "SecretAnswer(<redacted>)");
         assert_eq!(
             c.post_answer(AuthAnswer::Secret(secret)).unwrap(),
             ConversationEvent::Authenticated
@@ -1614,5 +2158,349 @@ mod tests {
                 &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()]
             )
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof119_tests {
+    use super::*;
+
+    #[test]
+    fn proof119_session_env_loader_and_redirect_vars_refused() {
+        let cmd = vec!["/usr/bin/crabby-shell".to_string()];
+        for env in [
+            "PYTHONPATH=/tmp/evil",
+            "PYTHONSTARTUP=/tmp/evil.py",
+            "PYTHONHOME=/tmp/evil",
+            "NODE_OPTIONS=--require=/tmp/evil.js",
+            "NODE_PATH=/tmp/evil",
+            "RUBYLIB=/tmp/evil",
+            "RUBYOPT=-r/tmp/evil",
+            "PERL5LIB=/tmp/evil",
+            "PERL5OPT=-Mevil",
+            "LUA_PATH=/tmp/?.lua",
+            "LUA_CPATH=/tmp/?.so",
+            "JAVA_TOOL_OPTIONS=-javaagent:/tmp/evil.jar",
+            "_JAVA_OPTIONS=-javaagent:/tmp/evil.jar",
+            "JDK_JAVA_OPTIONS=-javaagent:/tmp/evil.jar",
+            "GIT_SSH_COMMAND=/tmp/evil",
+            "GIT_ASKPASS=/tmp/evil",
+            "SSH_ASKPASS=/tmp/evil",
+            "SUDO_ASKPASS=/tmp/evil",
+            "GIT_CONFIG_COUNT=1",
+            "GIT_CONFIG_KEY_0=core.sshCommand",
+            "XDG_CONFIG_HOME=/tmp/evil",
+            "XDG_DATA_HOME=/tmp/evil",
+            "XDG_CACHE_HOME=/tmp/evil",
+            "XDG_STATE_HOME=/tmp/evil",
+            "XDG_CONFIG_DIRS=/tmp/evil",
+            "XDG_DATA_DIRS=/tmp/evil",
+            "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/evil",
+            "AT_SPI_BUS_ADDRESS=unix:path=/tmp/evil",
+            "WAYLAND_SOCKET=3",
+            "GLIBC_TUNABLES=glibc.malloc.check=1",
+            "GCONV_PATH=/tmp/evil",
+            "LOCPATH=/tmp/evil",
+            "NLSPATH=/tmp/evil/%N",
+            "MALLOC_TRACE=/tmp/evil",
+        ] {
+            assert!(
+                validate_start(&cmd, &[env.to_string()]).is_err(),
+                "env {env} refused"
+            );
+        }
+        // Benign session env stays allowed (pins).
+        for env in [
+            "LANG=en_US.UTF-8",
+            "XDG_SESSION_TYPE=wayland",
+            "TERM=xterm-256color",
+        ] {
+            assert!(
+                validate_start(&cmd, &[env.to_string()]).is_ok(),
+                "env {env} allowed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof157_tests {
+    use super::*;
+
+    #[test]
+    fn proof157_peer_text_and_error_type_are_writer_shaped() {
+        // U+1680 OGHAM SPACE MARK is in the canonical format/
+        // space-spoof set other crates refuse; a PAM prompt
+        // padded with it paints a blank-looking prompt.
+        for payload in [
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"Password:\\u1680\"}",
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"\"}",
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"info\",\"auth_message\":\"  \\n\\t\"}",
+            "{\"type\":\"error\",\"error_type\":\"\",\"description\":\"nope\"}",
+            "{\"type\":\"error\",\"error_type\":\"Auth_Error\",\"description\":\"nope\"}",
+            "{\"type\":\"error\",\"error_type\":\"9lives\",\"description\":\"nope\"}",
+            "{\"type\":\"error\",\"error_type\":\"auth_error\",\"description\":\"\"}",
+        ] {
+            assert!(
+                decode_response(payload.as_bytes()).is_err(),
+                "{payload:?} must refuse"
+            );
+        }
+        // Pins: ordinary prompt and snake_case unknown kind pass.
+        assert!(decode_response(
+            b"{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"Password: \"}"
+        )
+        .is_ok());
+        assert!(decode_response(
+            b"{\"type\":\"error\",\"error_type\":\"future_kind2\",\"description\":\"nope\"}"
+        )
+        .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof157_greetd_socket_path_spelling_is_clean() {
+        for dirty in [
+            "//run/greetd.sock",
+            "/run//greetd.sock",
+            "/run/./greetd.sock",
+            "/run/greetd.sock/",
+            "/run/.",
+            "/.",
+        ] {
+            match GreetdClient::connect_path(std::path::Path::new(dirty)) {
+                Err(GreetdError::Invalid(_)) => {}
+                Err(e) => panic!("{dirty:?} must be Invalid, got {e}"),
+                Ok(_) => panic!("{dirty:?} must refuse"),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof157_euid_tests {
+    use super::parse_euid;
+
+    #[test]
+    fn proof157_euid_is_exact_kernel_spelling() {
+        assert_eq!(
+            parse_euid("Name:\tx\nUid:\t1000\t1001\t1001\t1001\n"),
+            Some(1001)
+        );
+        for bad in [
+            "Uid: 1000 1001 1001 1001\n",
+            "Uid:\t01000\t1001\t1001\t1001\n",
+            "Uid:\t1000\t1001\n",
+            "Uid:\t1000\t1001\t1001\t1001\t1001\n",
+            "Uid:\t1000\t1001\t1001\t1001\nUid:\t0\t0\t0\t0\n",
+            "Uid:\t1000\t+1001\t1001\t1001\n",
+            "NoUid:\t1000\t1001\t1001\t1001\n",
+        ] {
+            assert_eq!(parse_euid(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::validate_username;
+    #[test]
+    fn proof173_dot_only_usernames_refused() {
+        for bad in [".", "..", "..."] {
+            assert!(validate_username(bad).is_err(), "{bad:?} is not a user");
+        }
+        for good in ["roshan", "first.last", "user@domain"] {
+            assert!(validate_username(good).is_ok(), "{good:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth_resume1_tests {
+    use super::*;
+    #[test]
+    fn secret_and_frame_buffers_preallocated_no_realloc_residue() {
+        let mut s = SecretAnswer::new();
+        let cap = s.bytes.capacity();
+        for _ in 0..100 {
+            assert!(s.push('x'));
+        }
+        assert_eq!(s.bytes.capacity(), cap);
+        // Loader/code-exec env vars refused.
+        for k in [
+            "GTK_MODULES=/tmp/x.so",
+            "QT_PLUGIN_PATH=/tmp",
+            "OPENSSL_CONF=/tmp/x",
+            "SSLKEYLOGFILE=/tmp/k",
+            "LESSOPEN=|id",
+        ] {
+            assert!(
+                validate_start(&["/bin/true".into()], &[k.into()]).is_err(),
+                "{k}"
+            );
+        }
+        // Escaped-length accounting includes overhead/6x escape.
+        let arg = "\"".repeat(50_000);
+        assert!(validate_start(&["/bin/true".into(), arg], &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod auth3_tests {
+    use super::*;
+
+    #[test]
+    fn auth3_env_denylist_bypass_class_refused() {
+        for entry in [
+            "NODE_TLS_REJECT_UNAUTHORIZED=0",
+            "GIT_EXEC_PATH=/tmp/evil",
+            "TMPDIR=/tmp/evil",
+            "XAUTHORITY=/tmp/evil",
+            "KRB5CCNAME=/tmp/evil",
+            "SSL_CERT_FILE=/tmp/evil",
+            "PYTHONBREAKPOINT=evil",
+            "DOCKER_HOST=tcp://evil",
+            "XDG_SESSION_ID=1",
+            "SUDO_USER=root",
+            "LUA_INIT=@/tmp/evil",
+        ] {
+            assert!(
+                validate_start(&["/usr/bin/crabby-shell".into()], &[entry.into()]).is_err(),
+                "{entry} must be refused"
+            );
+        }
+        // Benign session env still passes.
+        assert!(validate_start(
+            &["/usr/bin/crabby-shell".into()],
+            &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()],
+        )
+        .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod auth4_tests {
+    use super::*;
+    #[test]
+    fn auth4_env_and_empty_answer_and_failure_cap() {
+        let cmd = vec!["/usr/bin/crabby-shell".to_string()];
+        for env in [
+            "PROMPT_COMMAND=id",
+            "ERL_AFLAGS=-eval x",
+            "ASAN_OPTIONS=log_path=/tmp/x",
+            "npm_config_prefix=/tmp",
+            "XDG_SESSION_TYPE=evil",
+            "CARGO_BUILD_RUSTC_WRAPPER=/tmp/x",
+        ] {
+            assert!(validate_start(&cmd, &[env.into()]).is_err(), "{env}");
+        }
+        assert!(validate_start(&cmd, &["XDG_SESSION_TYPE=tty".into()]).is_ok());
+        // Empty answers refused locally.
+        let mut conv = GreetdConversation::new();
+        conv.begin("user").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Secret,
+            message: "Password:".into(),
+        })
+        .unwrap();
+        assert!(conv
+            .check_answer(&AuthAnswer::Secret(SecretAnswer::new()))
+            .is_err());
+        // Cumulative failure cap.
+        let mut conv = GreetdConversation::new();
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            conv.begin("user").unwrap();
+            conv.on_response(GreetdResponse::Error {
+                kind: GreetdErrorKind::Auth,
+                description: "no".into(),
+            })
+            .unwrap();
+        }
+        assert_eq!(conv.failed_attempts(), MAX_FAILED_ATTEMPTS);
+        assert!(conv.begin("user").is_err());
+    }
+}
+
+#[cfg(test)]
+mod auth6_tests {
+    use super::*;
+
+    #[test]
+    fn auth6_env_loader_and_identity_vars_refused() {
+        let cmd = vec!["/usr/bin/true".to_string()];
+        for entry in [
+            "LUA_PATH_5_4=/tmp/x",
+            "LUA_CPATH_5_4=/tmp/x",
+            "OCL_ICD_VENDORS=/tmp/x",
+            "SDL_DYNAMIC_API=/tmp/x.so",
+            "MAGICK_CODER_MODULE_PATH=/tmp",
+            "CPATH=/tmp",
+            "LIBRARY_PATH=/tmp",
+            "CC=/tmp/cc",
+            "RIPGREP_CONFIG_PATH=/tmp/rg",
+            "FZF_DEFAULT_OPTS=--preview=/tmp/x",
+            "CURL_HOME=/tmp",
+            "WGETRC=/tmp/wgetrc",
+            "DOCKER_CONFIG=/tmp",
+            "GOTOOLCHAIN=local",
+            "ANSIBLE_CONFIG=/tmp/a.cfg",
+            "LESS=--open",
+            "TZ=UTC",
+            "PWD=/tmp",
+            "USERNAME=root",
+            "HOSTNAME=evil",
+            "CREDENTIALS_DIRECTORY=/tmp",
+            "INVOCATION_ID=abc",
+        ] {
+            assert!(
+                validate_start(&cmd, &[entry.to_string()]).is_err(),
+                "{entry} must be refused"
+            );
+        }
+        assert!(validate_start(&cmd, &["LANG=en_US.UTF-8".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn auth6_secret_prompt_cap_and_username_binding() {
+        let mut conv = GreetdConversation::new();
+        conv.begin("alice").unwrap();
+        assert_eq!(conv.username(), Some("alice"));
+        for _ in 0..MAX_SECRET_PROMPTS {
+            conv.on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Secret,
+                message: "Password:".into(),
+            })
+            .unwrap();
+            conv.mark_answer_sent();
+        }
+        // Fifth secret prompt in one attempt: milking guesses
+        // inside a single faillock attempt.
+        assert!(conv
+            .on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Secret,
+                message: "Password:".into(),
+            })
+            .is_err());
+        assert_eq!(conv.state(), ConversationState::Failed);
+        assert_eq!(conv.username(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth6_connect_path_requires_greetd_socket_name() {
+        for path in [
+            "/run/other.sock",
+            "/run/greetd.sock",
+            "/run/greetd-0.sock",
+            "/run/greetd-01.sock",
+            "/home/alice/greetd-123.sock.bak",
+            "/run/greetd-12345678901.sock",
+        ] {
+            let err = match GreetdClient::connect_path(std::path::Path::new(path)) {
+                Ok(_) => panic!("{path} must be refused"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("clean absolute"), "{path}: {err}");
+        }
     }
 }

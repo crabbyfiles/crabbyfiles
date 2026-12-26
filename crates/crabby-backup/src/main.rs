@@ -55,6 +55,18 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+
+/// Canonical GUI action index (chief0025): action ids are
+/// generated as `job:<n>` with plain decimal, so `job:+1` /
+/// `job:01` are second spellings of one action and refuse,
+/// matching the canonical numerics everywhere else.
+fn parse_action_index(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
 const GREEN: Color = Color::rgb(0x1e, 0x9e, 0x63);
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -201,6 +213,62 @@ struct JobView {
     /// computed once per load/refresh from the recorded
     /// drill history — never IO per frame.
     drill: String,
+}
+
+/// Absolute, normalized form of `path` for containment
+/// checks: the longest existing ancestor is canonicalized
+/// (resolving symlinks in it), the non-existing remainder is
+/// folded lexically (`..`/`.`), so `dest/../dest/seed`,
+/// a symlinked parent into the destination, and a relative
+/// spelling cannot slip past a prefix check.
+fn normalized_absolute(path: &std::path::Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    // Walk component by component, canonicalizing the
+    // existing prefix as we go: a symlinked component
+    // resolves before a following `..` pops it (kernel
+    // semantics), while a non-existing component folds
+    // lexically. (Path::file_name is None for a trailing
+    // `..`, so an ancestor-strip loop cannot do this.)
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        use std::path::Component;
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when a signing seed at `path` would live inside the
+/// job's backup destination or any source tree — where it
+/// would be backed up with the data it signs. Lexical
+/// `starts_with` alone misses `..`, relative spellings and
+/// symlinked parents; both sides are normalized first.
+fn seed_inside_job_trees(job: &BackupJob, path: &std::path::Path) -> bool {
+    let seed = normalized_absolute(path);
+    std::iter::once(&job.destination)
+        .chain(job.sources.iter())
+        .any(|tree| {
+            let tree = normalized_absolute(tree);
+            seed == tree || seed.starts_with(&tree)
+        })
 }
 
 fn demo_views(locale: &BackupLocale) -> Vec<JobView> {
@@ -441,6 +509,16 @@ struct BackupTask {
 
 /// Status suffix naming the auto-sign key (Leap-25), empty
 /// when the job does not auto-sign.
+fn resumed_suffix(report: &RunReport) -> String {
+    match &report.resumed_from_snapshot_id {
+        Some(id) => format!(
+            "; resumed interrupted backup {id}: {} file(s) ({} bytes) reused from checkpoint",
+            report.resumed_files, report.resumed_bytes
+        ),
+        None => String::new(),
+    }
+}
+
 fn signed_suffix(report: &RunReport) -> String {
     match &report.signed_key_id {
         Some(id) => format!("; manifest signed (key {id})"),
@@ -562,9 +640,11 @@ struct App {
     bundle_path: String,
     bundle_note: String,
     /// Import plan awaiting the confirming second press:
-    /// (bundle path, plan). Cleared when the path text or the
-    /// selected job changes; execution re-inspects fresh.
-    bundle_pending_import: Option<(String, BundleImportPlan)>,
+    /// (bundle path, job id, destination, plan). Cleared when
+    /// the path text or the selected job changes, and the
+    /// confirm refuses if the selection/destination moved
+    /// anyway; execution re-inspects fresh.
+    bundle_pending_import: Option<(String, String, PathBuf, BundleImportPlan)>,
     /// Manage dialog (Leap-26): key rotation ceremony,
     /// shared-store migration/GC, orchestration plan/run.
     manage_dialog: bool,
@@ -930,6 +1010,12 @@ impl App {
         let next = (self.selected as isize + pages * JOBS_PER_PAGE as isize)
             .clamp(0, self.jobs.len() as isize - 1) as usize;
         self.selected = next;
+        // Same rule as select_job: pending plans are bound to
+        // the previously selected job; paging must not leave a
+        // confirm armed for a job no longer selected.
+        self.pending_repair = None;
+        self.bundle_pending_import = None;
+        self.manage_pending = None;
         self.job_scroll = (next / JOBS_PER_PAGE) * JOBS_PER_PAGE;
         self.clamp_job_scroll();
         self.ensure_selected_visible();
@@ -2595,7 +2681,7 @@ impl App {
                 self.pending_focus = Some("timeline-open".into());
             }
             _ if id.starts_with("timeline-pick:") => {
-                if let Ok(i) = id["timeline-pick:".len()..].parse::<usize>() {
+                if let Some(i) = parse_action_index(&id["timeline-pick:".len()..]) {
                     let (candidates, _) = self.timeline_candidates();
                     if let Some(path) = candidates.get(i) {
                         self.timeline_file = path.clone();
@@ -2699,7 +2785,7 @@ impl App {
                     };
                     self.pal = palette_from(self.a11y.palette(kind), kind);
                 } else if let Some(n) = id.strip_prefix("job:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.select_job(i);
                     }
                 } else if let Some(tab) = id.strip_prefix("manage-tab:") {
@@ -2715,11 +2801,11 @@ impl App {
                         self.pending_focus = Some("manage-path".into());
                     }
                 } else if let Some(n) = id.strip_prefix("manage-action:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.manage_action(i);
                     }
                 } else if let Some(n) = id.strip_prefix("policy:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         if let Some(policy) = POLICIES.get(i) {
                             self.policy = *policy;
                         }
@@ -2747,7 +2833,7 @@ impl App {
         self.a11y
             .focused_id()
             .and_then(|id| id.strip_prefix("job:"))
-            .and_then(|n| n.parse().ok())
+            .and_then(parse_action_index)
     }
 
     /// Keyboard routing. Returns true when consumed; Escape with
@@ -3461,8 +3547,166 @@ impl App {
         }
     }
 
+    /// Private per-session demo root: a fresh directory
+    /// (0700 on Unix) under the system temp folder, named
+    /// with pid + a nanosecond stamp + a sequence so it is
+    /// neither the old predictable shared `crabby-backup-demo`
+    /// path nor guessable in advance. A planted symlink/file
+    /// at a candidate name just moves to the next candidate;
+    /// nothing pre-existing is ever reused or written
+    /// through. One root per process, so demo snapshots
+    /// accumulate within a session exactly as before.
     fn demo_root() -> PathBuf {
-        std::env::temp_dir().join("crabby-backup-demo")
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir();
+            for _ in 0..100 {
+                let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let candidate = base.join(format!(
+                    "crabby-backup-demo-{}-{nanos}-{seq}",
+                    std::process::id()
+                ));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => return candidate,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return candidate,
+                }
+            }
+            base.join(format!("crabby-backup-demo-{}", std::process::id()))
+        })
+        .clone()
+    }
+
+    /// Create `root/<rel>` component by component, refusing
+    /// any existing component that is not a real directory:
+    /// a symlink planted inside the demo tree must never
+    /// redirect demo writes outside it.
+    fn ensure_demo_dir(root: &std::path::Path, rel: &str) -> std::io::Result<PathBuf> {
+        match std::fs::symlink_metadata(root) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("demo root {} is not a real directory", root.display()),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+        let mut cur = root.to_path_buf();
+        for component in rel.split('/').filter(|c| !c.is_empty()) {
+            cur.push(component);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "demo path {} exists but is not a real directory; refusing",
+                            cur.display()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&cur)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Write a demo file without following a planted symlink:
+    /// an existing entry must be a regular non-symlink file,
+    /// opened no-follow on Unix; a new file is create_new.
+    fn write_demo_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        match std::fs::symlink_metadata(path) {
+            Ok(md) if md.is_file() && !md.file_type().is_symlink() => {
+                opts.truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    #[cfg(target_os = "linux")]
+                    opts.custom_flags(0o400000);
+                    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+                    opts.custom_flags(0x0100);
+                }
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "demo file {} exists but is not a regular file; refusing",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                opts.create_new(true);
+            }
+            Err(e) => return Err(e),
+        }
+        let mut file = opts.open(path)?;
+        file.write_all(contents.as_bytes())
+    }
+
+    /// Read a demo file no-follow and bounded (the notes file
+    /// the demo edits): a planted symlink/FIFO/huge file is
+    /// refused rather than followed, blocked on, or read whole.
+    fn read_demo_file(path: &std::path::Path) -> std::io::Result<String> {
+        use std::io::Read;
+        match std::fs::symlink_metadata(path) {
+            Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "demo file {} is not a regular file; refusing",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "linux")]
+            opts.custom_flags(0o400000 | 0o4000);
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+            opts.custom_flags(0x0100 | 0x0004);
+        }
+        let mut bytes = Vec::new();
+        opts.open(path)?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "demo file {} is unexpectedly large; refusing",
+                    path.display()
+                ),
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
 
     /// Real incremental backup of sample files in the temp folder.
@@ -3482,10 +3726,10 @@ impl App {
         let root = Self::demo_root();
         let src = root.join("documents");
         let setup = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(src.join("reports"))?;
+            Self::ensure_demo_dir(&root, "documents/reports")?;
             // A nested empty directory, so the demo backup records
             // and restores empty-dir structure for real.
-            std::fs::create_dir_all(src.join("empty/nested"))?;
+            Self::ensure_demo_dir(&root, "documents/empty/nested")?;
             // A relative symlink, so the demo backup preserves
             // and restores a link for real. Best-effort: Windows
             // without symlink privilege simply demos without it
@@ -3498,14 +3742,14 @@ impl App {
                     &link,
                 );
             }
-            if !src.join("notes.txt").exists() {
-                std::fs::write(src.join("notes.txt"), "Crabby Backup demo notes\n")?;
-                std::fs::write(src.join("reports/q1.txt"), "quarter one\n")?;
-                std::fs::write(src.join("reports/q2.txt"), "quarter two\n")?;
+            if std::fs::symlink_metadata(src.join("notes.txt")).is_err() {
+                Self::write_demo_file(&src.join("notes.txt"), "Crabby Backup demo notes\n")?;
+                Self::write_demo_file(&src.join("reports/q1.txt"), "quarter one\n")?;
+                Self::write_demo_file(&src.join("reports/q2.txt"), "quarter two\n")?;
             } else {
-                let mut notes = std::fs::read_to_string(src.join("notes.txt"))?;
+                let mut notes = Self::read_demo_file(&src.join("notes.txt"))?;
                 notes.push_str(&format!("edited at {}\n", format_unix(now)));
-                std::fs::write(src.join("notes.txt"), notes)?;
+                Self::write_demo_file(&src.join("notes.txt"), &notes)?;
             }
             Ok(())
         })();
@@ -3524,6 +3768,14 @@ impl App {
         let root = Self::demo_root();
         let src = root.join("documents");
         if !self.run_demo_setup_at(now) {
+            return;
+        }
+        if let Err(e) = Self::ensure_demo_dir(&root, "backups") {
+            self.status = tr(
+                &self.locale,
+                "status.demo_setup_failed",
+                &[("error", &e.to_string())],
+            );
             return;
         }
         let job = BackupJob::new("Documents", vec![src], root.join("backups"));
@@ -3781,9 +4033,10 @@ impl App {
             return;
         }
         let job = self.bundle_job();
-        if std::path::Path::new(&path).starts_with(&job.destination) {
+        if seed_inside_job_trees(&job, std::path::Path::new(&path)) {
             self.rotate_set_note(
-                "rotation refused: the seed must live outside the backup destination".into(),
+                "rotation refused: the seed must live outside the backup destination and sources"
+                    .into(),
             );
             return;
         }
@@ -3803,6 +4056,14 @@ impl App {
         let path = self.rotate_path.trim().to_string();
         if path.is_empty() {
             self.rotate_set_note("rotation refused: the new seed file path is empty".into());
+            return;
+        }
+        if seed_inside_job_trees(&self.bundle_job(), std::path::Path::new(&path)) {
+            self.rotate_pending = None;
+            self.rotate_set_note(
+                "rotation refused: the seed must live outside the backup destination and sources"
+                    .into(),
+            );
             return;
         }
         let seed = match load_signing_seed(std::path::Path::new(&path)) {
@@ -3915,17 +4176,28 @@ impl App {
     /// backup itself.
     fn ensure_demo_shared_jobs(&self) -> std::result::Result<(), String> {
         let shared_text = "shared quarterly report body. ".repeat(3000);
+        let root = Self::demo_root();
         for (index, job) in Self::demo_shared_jobs().iter().enumerate() {
             let source = &job.sources[0];
-            std::fs::create_dir_all(source).map_err(|e| e.to_string())?;
+            let rel = source
+                .strip_prefix(&root)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Self::ensure_demo_dir(&root, &rel).map_err(|e| e.to_string())?;
+            let dest_rel = job
+                .destination
+                .strip_prefix(&root)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Self::ensure_demo_dir(&root, &dest_rel).map_err(|e| e.to_string())?;
             let report = source.join("report.txt");
-            if !report.exists() {
-                std::fs::write(&report, &shared_text).map_err(|e| e.to_string())?;
+            if std::fs::symlink_metadata(&report).is_err() {
+                Self::write_demo_file(&report, &shared_text).map_err(|e| e.to_string())?;
             }
             if index == 1 {
                 let own = source.join("own.txt");
-                if !own.exists() {
-                    std::fs::write(&own, "only in Beta\n").map_err(|e| e.to_string())?;
+                if std::fs::symlink_metadata(&own).is_err() {
+                    Self::write_demo_file(&own, "only in Beta\n").map_err(|e| e.to_string())?;
                 }
             }
             if list_snapshots(job).is_empty() {
@@ -4835,7 +5107,12 @@ impl App {
                 return;
             }
         };
-        let destination = job.destination.display().to_string();
+        // Canonical forward-slash form: a Windows destination
+        // recorded verbatim would never prefix-match its own
+        // recorded sources in the plan.
+        let destination =
+            restore_remap_normalise_path(&job.destination.display().to_string(), "destination")
+                .unwrap_or_else(|_| job.destination.display().to_string());
         let plan = RestoreRemapPlan {
             name: format!("{} alternate", job.name),
             snapshot: "latest recorded".into(),
@@ -4848,7 +5125,8 @@ impl App {
                 .sources
                 .iter()
                 .map(|s| RestoreFile {
-                    path: s.display().to_string(),
+                    path: restore_remap_normalise_path(&s.display().to_string(), "source")
+                        .unwrap_or_else(|_| s.display().to_string()),
                     bytes: 0,
                 })
                 .collect(),
@@ -4985,7 +5263,7 @@ impl App {
             match load_hooks(&job.job_dir()) {
                 Ok(Some(book)) => lines.push(book.summary()),
                 Ok(None) => lines.push(format!(
-                    "No job hooks recorded for job {} yet; recording stores a plan only and executes nothing.",
+                    "No job hooks recorded for job {} yet; recording stores the hook and executes nothing (run a phase explicitly with --hook-run).",
                     job.id
                 )),
                 Err(e) => lines.push(format!("Job-hooks file refused ({e}); not overwriting it.")),
@@ -5028,7 +5306,7 @@ impl App {
         if !self.hooks_pending {
             self.hooks_pending = true;
             self.hooks_note = format!(
-                "Review: record pre-job hook {:?} ({}) for job {:?} (plan only, executes nothing). Then confirm.",
+                "Review: record pre-job hook {:?} ({}) for job {:?} (recording executes nothing; --hook-run runs a phase). Then confirm.",
                 hook.id, hook.program, job.name
             );
             self.status = self.hooks_note.clone();
@@ -5040,7 +5318,8 @@ impl App {
             .and_then(|line| save_hooks(&job.job_dir(), &book).map(|_| line))
         {
             Ok(line) => {
-                self.hooks_note = format!("Recorded {line} (plan only; nothing executes)");
+                self.hooks_note =
+                    format!("Recorded {line} (nothing executed; --hook-run runs a phase)");
                 self.status = self.hooks_note.clone();
             }
             Err(e) => {
@@ -5984,8 +6263,10 @@ impl App {
         }
         let job = self.bundle_job();
         let (policy, warning) = self.bundle_policy();
-        if let Some((pending_path, _plan)) = self.bundle_pending_import.take() {
-            if pending_path == path {
+        if let Some((pending_path, pending_job, pending_dest, _plan)) =
+            self.bundle_pending_import.take()
+        {
+            if pending_path == path && pending_job == job.id && pending_dest == job.destination {
                 match execute_bundle_import_with_trust(
                     std::path::Path::new(&path),
                     &job.destination,
@@ -6026,7 +6307,8 @@ impl App {
                     note.push_str(&format!("; {w}"));
                 }
                 if !plan.snapshot_exists {
-                    self.bundle_pending_import = Some((path, plan));
+                    self.bundle_pending_import =
+                        Some((path, job.id.clone(), job.destination.clone(), plan));
                 }
                 self.bundle_set_note(note);
             }
@@ -6238,6 +6520,14 @@ impl App {
             return;
         }
         let job = self.selected_job();
+        if seed_inside_job_trees(&job, std::path::Path::new(&path)) {
+            self.manage_pending = None;
+            self.manage_set_note(
+                "key ceremony refused: the seed must live outside the backup destination and sources"
+                    .into(),
+            );
+            return;
+        }
         let confirmed = matches!(
             &self.manage_pending,
             Some(ManagePending::Rotate { job_id, new_path })
@@ -6795,6 +7085,19 @@ impl App {
             return;
         };
         let target = self.restore_target();
+        if !self.real {
+            // Demo restore lands only in a real directory
+            // inside the private demo root, never through a
+            // planted symlink at restore/.
+            if let Err(e) = Self::ensure_demo_dir(&Self::demo_root(), "restore") {
+                self.status = tr(
+                    &self.locale,
+                    "status.restore_refused",
+                    &[("error", &e.to_string())],
+                );
+                return;
+            }
+        }
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = tr(
@@ -9890,7 +10193,22 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-fn print_once(jobs_path: Option<PathBuf>) {
+fn print_once(jobs_path: Option<PathBuf>) -> i32 {
+    // A jobs file that exists but does not load is an error,
+    // never a demo listing: a script running `--once` against
+    // a corrupt config must see a nonzero exit, not plausible
+    // demo rows. No jobs file at all keeps the labeled demo.
+    if let Some(path) = &jobs_path {
+        if std::fs::symlink_metadata(path).is_ok() {
+            if let Err(e) = load_jobs_file(path) {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    path.display()
+                );
+                return 2;
+            }
+        }
+    }
     let app = App::with_jobs_path(ThemeKind::Light, jobs_path);
     if app.real {
         println!(
@@ -9914,6 +10232,7 @@ fn print_once(jobs_path: Option<PathBuf>) {
             demo.status
         );
     }
+    0
 }
 
 /// Headless-render state for screenshot QA (issue #11):
@@ -10365,7 +10684,20 @@ fn orch_policy(args: &Args, now: u64) -> OrchestrationPolicy {
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    // args_os: non-UTF-8 argv must refuse cleanly, not panic
+    // inside env::args().
+    let raw_args: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(a) => a,
+        Err(_) => {
+            eprintln!("crabby-backup: arguments must be valid UTF-8");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(raw_args.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-backup: {e}");
@@ -10415,6 +10747,24 @@ fn main() {
                 let public_key = public_key_for_seed(&seed);
                 println!("public key: {}", hex(&public_key));
                 println!("key id: {}", signing_key_id(&public_key));
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if envelope_command_requested(&args) {
+        // Leap-49 encrypted exports: credentials come from
+        // the named environment variables or files only,
+        // never argv; report lines may carry a generated
+        // recovery key exactly once.
+        match run_envelope_cli(&args, &|name| std::env::var(name).ok()) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
             }
             Err(e) => {
                 eprintln!("crabby-backup: {e}");
@@ -10526,12 +10876,13 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}{}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
                 report.diff.summary(),
+                resumed_suffix(&report),
                 signed_suffix(&report),
                 compression_suffix_en(&report)
             ),
@@ -11363,8 +11714,7 @@ fn main() {
         }
     }
     if args.once {
-        print_once(jobs_path);
-        return;
+        std::process::exit(print_once(jobs_path));
     }
     if args.shared_store_plan.is_some()
         || args.shared_store_execute.is_some()
@@ -11777,6 +12127,37 @@ fn main() {
                 }
             }
         }
+        if let Some(spec) = &args.template_instantiate_apply {
+            // Leap-37 execution: materialize into a real
+            // (disabled) job in --jobs; refusals write
+            // nothing.
+            let (template, new_job) = spec.split_once('=').unwrap_or((spec, ""));
+            let Some(jobs) = &args.jobs else {
+                eprintln!("crabby-backup: --template-instantiate-apply needs --jobs <path>");
+                std::process::exit(2);
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match instantiate_template_to_jobs_file(
+                &book,
+                template,
+                new_job,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
         for line in book.lines(50) {
             println!("{line}");
         }
@@ -11894,7 +12275,7 @@ fn main() {
 
     if let Some(dir) = &args.job_hooks {
         // Leap-40: recorded job hooks list / add / run-order
-        // plan / enable flip (executes nothing).
+        // plan / enable flip / explicit phase execution.
         let dir = std::path::Path::new(dir);
         let mut book = match load_hooks(dir) {
             Ok(book) => book.unwrap_or_default(),
@@ -11941,6 +12322,25 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        if let Some(phase) = &args.hook_run {
+            // Leap-40 execution: run this phase's enabled
+            // hooks for real (no shell; see hooks.rs).
+            match book.execute_phase(phase, Some(dir), &|name| std::env::var(name).ok()) {
+                Ok(report) => {
+                    for line in report.lines() {
+                        println!("{line}");
+                    }
+                    if !report.success() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
         }
         if let Some(phase) = &args.hook_plan {
             match book.run_plan(phase) {
@@ -12078,8 +12478,28 @@ fn main() {
 
     if let Some(dir) = &args.restore_tags {
         // Leap-42: recorded restore points list / add /
-        // as-of findings + retention plan (records only).
+        // as-of findings + retention plan; --tags-pin /
+        // --tags-unpin pin/unpin a real snapshot of the
+        // job in <dir> against retention pruning.
         let dir = std::path::Path::new(dir);
+        if let Some(id) = &args.tags_pin {
+            match pin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention will never prune snapshot {id:?})"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(id) = &args.tags_unpin {
+            match unpin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention may prune snapshot {id:?} again)"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         let mut book = match load_restore_tags(dir) {
             Ok(book) => book.unwrap_or_default(),
             Err(e) => {
@@ -12276,6 +12696,94 @@ fn main() {
         return;
     }
 
+    if let Some(pattern) = &args.catalog_search_all {
+        let Some(jobs_path) = args
+            .jobs
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(default_jobs_path)
+        else {
+            eprintln!("crabby-backup: no jobs file known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(&jobs_path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let limit = usize::try_from(args.catalog_limit.unwrap_or(100)).unwrap_or(usize::MAX);
+        match search_across_jobs(&jobs, pattern, limit) {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    if args.partials.is_some() || args.catalog_check.is_some() || args.discard_partials.is_some() {
+        // Leap-48 surfaces: partial listing, whole-catalog
+        // consistency, explicit lock-held discard. The job
+        // directory is validated as a real directory with a
+        // real snapshots/ tree before anything is read or
+        // removed; symlinks are refused, never followed.
+        let dir = args
+            .partials
+            .as_deref()
+            .or(args.catalog_check.as_deref())
+            .or(args.discard_partials.as_deref())
+            .expect("one partial/catalog mode is set");
+        let job = match job_shell_from_dir(std::path::Path::new(dir)) {
+            Ok(job) => job,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if args.partials.is_some() {
+            let partials = list_partial_snapshots(&job);
+            for line in partial_report_lines(&job) {
+                println!("{line}");
+            }
+            if !partials.is_empty() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        if args.catalog_check.is_some() {
+            let report = catalog_consistency(&job);
+            for line in catalog_report_lines(&job) {
+                println!("{line}");
+            }
+            if !report.is_sound() || report.has_partials() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        match discard_partial_snapshots(&job, now_unix(), args.min_age_secs.unwrap_or(0)) {
+            Ok(report) => {
+                for line in discard_report_lines(&report) {
+                    println!("{line}");
+                }
+                if !report.refused.is_empty() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if let Some(dir) = &args.catalog_search {
         let dir = std::path::Path::new(dir);
         let mut book = match load_catalog_search(dir) {
@@ -12285,6 +12793,26 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        if args.catalog_refresh {
+            match book.refresh_from_job_dir(dir) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("refreshed catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(spec) = &args.catalog_add {
             match book.apply_record(spec) {
                 Ok(lines) => {
@@ -12339,6 +12867,37 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        if let Some(name) = &args.set_apply {
+            // Leap-38 execution: materialize a recorded set
+            // into real (disabled) jobs in --jobs,
+            // all-or-nothing under --set-strategy.
+            let Some(set) = book.get(name).cloned() else {
+                fail(format!("no backup set {name:?} recorded"));
+            };
+            let strategy =
+                ConflictStrategy::parse(args.set_strategy.as_deref().unwrap_or("refuse"))
+                    .unwrap_or_else(|e| fail(e));
+            let Some(jobs) = &args.jobs else {
+                fail("--set-apply needs --jobs <path>".to_string());
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match apply_set_to_jobs_file(
+                &set,
+                strategy,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
         }
         if let Some(name) = &args.set_export {
             let Some(set) = book.get(name) else {
@@ -12764,7 +13323,7 @@ fn main() {
         // three, e.g. CRABBY_BACKUP_RENDER_JOB=4 with 7 jobs.
         if let Some(index) = std::env::var("CRABBY_BACKUP_RENDER_JOB")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| parse_action_index(&v))
         {
             if !app.jobs.is_empty() {
                 app.selected = index.min(app.jobs.len() - 1);
@@ -12819,7 +13378,46 @@ fn main() {
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        std::fs::write(&path, png).expect("write screenshot png");
+        // No-follow, singly-linked regular file only: a
+        // planted symlink/hardlink/FIFO at the render path
+        // must not truncate a victim or hang. Errors exit
+        // cleanly instead of panicking.
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(target_os = "linux")]
+                opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW|O_NONBLOCK
+                #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+                opts.custom_flags(0x0100 | 0x0004);
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&path)?;
+            let md = f.metadata()?;
+            #[cfg(unix)]
+            let singly_linked = {
+                use std::os::unix::fs::MetadataExt;
+                md.nlink() <= 1
+            };
+            #[cfg(not(unix))]
+            let singly_linked = true;
+            if !md.is_file() || !singly_linked {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "render path is not a singly-linked regular file",
+                ));
+            }
+            f.set_len(0)?;
+            f.write_all(&png)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_result {
+            eprintln!("crabby-backup: could not write screenshot png: {e}");
+            std::process::exit(1);
+        }
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -14471,5 +15069,157 @@ mod gui_wiring_tests {
             parse_render_state("recovery-kit"),
             Some(RenderState::RecoveryKit)
         );
+    }
+    #[test]
+    fn chief0025_action_id_numerics_canonical_only() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        assert!(app.jobs.len() > 1, "demo jobs {}", app.jobs.len());
+        for bad in ["job:+1", "job:01", "job: 1", "job:1 ", "job:1_0"] {
+            app.selected = 0;
+            app.activate(bad);
+            assert_eq!(app.selected, 0, "{bad}");
+        }
+        app.activate("job:1");
+        assert_eq!(app.selected, 1);
+        let before = app.policy;
+        app.activate("policy:+1");
+        assert_eq!(app.policy, before);
+        app.activate("policy:01");
+        assert_eq!(app.policy, before);
+    }
+}
+
+#[cfg(test)]
+mod backup3_gui_tests {
+    use super::*;
+
+    #[test]
+    fn demo_root_is_private_per_session_not_the_shared_predictable_path() {
+        let root = App::demo_root();
+        assert_ne!(
+            root,
+            std::env::temp_dir().join("crabby-backup-demo"),
+            "demo root must not be the old shared predictable path"
+        );
+        let md = std::fs::symlink_metadata(&root).unwrap();
+        assert!(md.is_dir() && !md.file_type().is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(md.permissions().mode() & 0o777, 0o700);
+        }
+        // Stable within the session.
+        assert_eq!(App::demo_root(), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn demo_writes_refuse_planted_symlinks() {
+        let root = App::demo_root();
+        let victim = root.join("backup3-victim.txt");
+        std::fs::write(&victim, "victim").unwrap();
+        // Symlinked component inside the demo tree.
+        let link_dir = root.join("backup3-link-dir");
+        let _ = std::fs::remove_file(&link_dir);
+        std::os::unix::fs::symlink(&root, &link_dir).unwrap();
+        assert!(App::ensure_demo_dir(&root, "backup3-link-dir/sub").is_err());
+        // Symlinked demo file: write and read both refuse,
+        // victim untouched.
+        let link_file = root.join("backup3-link-file.txt");
+        let _ = std::fs::remove_file(&link_file);
+        std::os::unix::fs::symlink(&victim, &link_file).unwrap();
+        assert!(App::write_demo_file(&link_file, "pwned").is_err());
+        assert!(App::read_demo_file(&link_file).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        let _ = std::fs::remove_file(&link_dir);
+        let _ = std::fs::remove_file(&link_file);
+        let _ = std::fs::remove_file(&victim);
+    }
+
+    #[test]
+    fn page_selection_clears_pending_plans_like_select_job() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        assert!(app.jobs.len() > 1);
+        app.bundle_pending_import = Some((
+            "b.crabbundle".into(),
+            app.jobs[0].job.id.clone(),
+            app.jobs[0].job.destination.clone(),
+            BundleImportPlan {
+                info: BundleInfo {
+                    job_id: "docs".into(),
+                    job_name: "Docs".into(),
+                    snapshot_id: "20260101-000000".into(),
+                    created_unix: 0,
+                    files: 0,
+                    chunks: 0,
+                    legacy_files: 0,
+                    content_bytes: 0,
+                    stored_bytes: 0,
+                    signature: SignatureVerdict::Unsigned,
+                    manifest_sha256: "0".repeat(64),
+                },
+                job_dir: PathBuf::from("/tmp/x/docs"),
+                snapshot_dir: PathBuf::from("/tmp/x/docs/snapshots/20260101-000000"),
+                snapshot_exists: false,
+            },
+        ));
+        app.manage_pending = Some(ManagePending::Rotate {
+            job_id: app.jobs[0].job.id.clone(),
+            new_path: "/tmp/seed.txt".into(),
+        });
+        app.page_selection(1);
+        assert!(app.bundle_pending_import.is_none());
+        assert!(app.manage_pending.is_none());
+        assert!(app.pending_repair.is_none());
+    }
+
+    #[test]
+    fn seed_containment_sees_through_dotdot_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-backup3-seed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dest = base.join("dest");
+        let src = base.join("src");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let job = BackupJob::new("Docs", vec![src.clone()], dest.clone());
+        assert!(seed_inside_job_trees(&job, &dest.join("seed.txt")));
+        assert!(seed_inside_job_trees(
+            &job,
+            &base.join("elsewhere/../dest/seed.txt")
+        ));
+        assert!(seed_inside_job_trees(&job, &src.join("seed.txt")));
+        assert!(!seed_inside_job_trees(&job, &base.join("seed.txt")));
+        #[cfg(unix)]
+        {
+            let link = base.join("link-to-dest");
+            std::os::unix::fs::symlink(&dest, &link).unwrap();
+            assert!(seed_inside_job_trees(&job, &link.join("seed.txt")));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn print_once_corrupt_jobs_file_is_nonzero_not_demo() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup3-once-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jobs = dir.join("jobs.txt");
+        std::fs::write(&jobs, "job broken\nfrobnicate yes\n").unwrap();
+        assert_ne!(print_once(Some(jobs)), 0);
+        // Missing file keeps the labeled demo, exit 0.
+        assert_eq!(print_once(Some(dir.join("missing.txt"))), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
