@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    hover_fill, radius_token, shadow_alpha, space_token, type_token, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -846,23 +846,28 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let m = crabby_suite_ui::density_metrics();
     let content_w = w.min(1680.0);
     let ox = (w - content_w) / 2.0;
-    let pad = (content_w * 0.02).clamp(16.0, 32.0);
-    let gap = m.card_gap.max(12.0);
+    let pad = (content_w * 0.02).clamp(space_token(16.0), space_token(32.0));
+    let gap = m.card_gap.max(space_token(12.0));
     // Command pill (right of header): locale | accent dot | theme | refresh.
     let pill_h = 40.0;
-    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, 14.0, 96.0, 32.0);
-    let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
+    let refresh_btn = Rect::new(
+        ox + content_w - pad - space_token(8.0) - 96.0,
+        14.0,
+        96.0,
+        32.0,
+    );
+    let tx = refresh_btn.x() - space_token(8.0) - 62.0 * 3.0;
     let theme_btns = [
         Rect::new(tx, 14.0, 62.0, 32.0),
         Rect::new(tx + 62.0, 14.0, 62.0, 32.0),
         Rect::new(tx + 124.0, 14.0, 62.0, 32.0),
     ];
-    let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
-    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
+    let accent_btn = Rect::new(tx - space_token(8.0) - 32.0, 14.0, 32.0, 32.0);
+    let locale_btn = Rect::new(accent_btn.x() - space_token(8.0) - 52.0, 14.0, 52.0, 32.0);
     let header_pill = Rect::new(
-        locale_btn.x() - 8.0,
+        locale_btn.x() - space_token(8.0),
         10.0,
-        refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
+        refresh_btn.right() + space_token(8.0) - (locale_btn.x() - space_token(8.0)),
         pill_h,
     );
     let card_y = 76.0;
@@ -886,27 +891,27 @@ fn layout_content(w: f32, h: f32) -> Layout {
         main_h,
     );
     let map_bar = Rect::new(
-        detail.x() + 20.0,
+        detail.x() + space_token(20.0),
         detail.y() + 104.0,
-        detail.width() - 40.0,
+        detail.width() - space_token(40.0),
         48.0,
     );
     let volumes_h = (main_h * 0.30).clamp(104.0, 380.0);
     let volumes = Rect::new(
-        detail.x() + 20.0,
-        detail.bottom() - volumes_h - 16.0,
-        detail.width() - 40.0,
+        detail.x() + space_token(20.0),
+        detail.bottom() - volumes_h - space_token(16.0),
+        detail.width() - space_token(40.0),
         volumes_h,
     );
     let part_rows = Rect::new(
-        detail.x() + 20.0,
-        map_bar.bottom() + 30.0,
-        detail.width() - 40.0,
-        (volumes.y() - 12.0) - (map_bar.bottom() + 30.0),
+        detail.x() + space_token(20.0),
+        map_bar.bottom() + space_token(30.0),
+        detail.width() - space_token(40.0),
+        (volumes.y() - space_token(12.0)) - (map_bar.bottom() + space_token(30.0)),
     );
     let status_bar = Rect::new(
         ox + pad,
-        h - status_bar_h - 8.0,
+        h - status_bar_h - space_token(8.0),
         content_w - pad * 2.0,
         status_bar_h,
     );
@@ -917,25 +922,25 @@ fn layout_content(w: f32, h: f32) -> Layout {
         40.0,
     );
     let format_btn = Rect::new(
-        delete_btn.x() - 10.0 - 128.0,
+        delete_btn.x() - space_token(10.0) - 128.0,
         status_bar.bottom() - 46.0,
         128.0,
         40.0,
     );
     let mount_btn = Rect::new(
-        format_btn.x() - 10.0 - 132.0,
+        format_btn.x() - space_token(10.0) - 132.0,
         status_bar.bottom() - 46.0,
         132.0,
         40.0,
     );
     let label_btn = Rect::new(
-        mount_btn.x() - 10.0 - 112.0,
+        mount_btn.x() - space_token(10.0) - 112.0,
         status_bar.bottom() - 46.0,
         112.0,
         40.0,
     );
     let check_btn = Rect::new(
-        label_btn.x() - 10.0 - 112.0,
+        label_btn.x() - space_token(10.0) - 112.0,
         status_bar.bottom() - 46.0,
         112.0,
         40.0,
@@ -969,12 +974,17 @@ fn dialog_rect(w: f32, h: f32) -> Rect {
 fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
     let d = dialog_rect(w, h);
     let confirm = Rect::new(
-        d.right() - 24.0 - 190.0,
-        d.bottom() - 24.0 - 40.0,
+        d.right() - space_token(24.0) - 190.0,
+        d.bottom() - space_token(24.0) - 40.0,
         190.0,
         40.0,
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 40.0);
+    let cancel = Rect::new(
+        confirm.x() - space_token(12.0) - 110.0,
+        confirm.y(),
+        110.0,
+        40.0,
+    );
     (cancel, confirm)
 }
 
@@ -1029,10 +1039,10 @@ fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, tk: &Tokens) {
 }
 
 fn badge(text: &Text, p: &mut Painter, x: f32, cy: f32, label: &str, fg: Color, bg: Color) -> f32 {
-    let w = text.width(label, 11.0) + 14.0;
+    let w = text.width(label, type_token(11.0)) + space_token(14.0);
     let r = Rect::new(x, cy - 10.0, w, 20.0);
     p.rounded_rect(r, radius_token(10.0), bg);
-    text.draw_center(p, label, r.center().x, cy + 4.0, 11.0, fg);
+    text.draw_center(p, label, r.center().x, cy + 4.0, type_token(11.0), fg);
     x + w + 6.0
 }
 
@@ -1058,13 +1068,32 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
     let hx = l.cards[0].x();
     suite::crab_mark(&mut p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
-    text.draw(&mut p, app.l("window_title"), hx + 28.0, 30.0, 19.0, tk.ink);
     text.draw(
         &mut p,
-        &text.fit(&sub, 12.5, (l.header_pill.x() - hx - 44.0).max(40.0)),
+        app.l("window_title"),
+        hx + space_token(28.0),
+        30.0,
+        19.0,
+        tk.ink,
+    );
+    text.draw(
+        &mut p,
+        app.l("window_title"),
         hx + 28.0,
+        30.0,
+        type_token(19.0),
+        tk.ink,
+    );
+    text.draw(
+        &mut p,
+        &text.fit(
+            &sub,
+            type_token(12.5),
+            (l.header_pill.x() - hx - space_token(44.0)).max(40.0),
+        ),
+        hx + space_token(28.0),
         50.0,
-        12.5,
+        type_token(12.5),
         tk.muted,
     );
     // Command pill
@@ -1094,7 +1123,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             label,
             r.center().x,
             r.center().y + 4.5,
-            12.5,
+            type_token(12.5),
             Color::WHITE,
         );
     };
@@ -1174,13 +1203,20 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             tk.panel,
         );
     }
-    text.draw_center(p, title, r.center().x, r.center().y + 2.0, 18.0, tk.ink);
     text.draw_center(
         p,
-        &text.fit(body, 13.0, r.width() - 80.0),
+        title,
+        r.center().x,
+        r.center().y + 2.0,
+        type_token(18.0),
+        tk.ink,
+    );
+    text.draw_center(
+        p,
+        &text.fit(body, type_token(13.0), r.width() - space_token(80.0)),
         r.center().x,
         r.center().y + 26.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     let btn = Rect::new(r.center().x - 64.0, r.center().y + 44.0, 128.0, 38.0);
@@ -1190,7 +1226,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         app.l("refresh"),
         btn.center().x,
         btn.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         Color::WHITE,
     );
 }
@@ -1202,36 +1238,36 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let r = l.cards[0];
     panel(app, p, r, radius_token(16.0));
     p.rounded_rect(
-        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        Rect::new(r.x() + space_token(16.0), r.y() - 1.5, 22.0, 3.0),
         1.5,
         tk.accent,
     );
     text.draw(
         p,
         app.l("total_capacity"),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 26.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     text.draw(
         p,
         &human_bytes(snap.total_capacity_bytes()),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 62.0,
-        30.0,
+        type_token(30.0),
         tk.ink,
     );
     text.draw(
         p,
         &text.fit(
             &app.lf("across_disks", &[("n", &snap.disks.len().to_string())]),
-            12.0,
-            r.width() - 32.0,
+            type_token(12.0),
+            r.width() - space_token(32.0),
         ),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 86.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
 
@@ -1239,24 +1275,24 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let r = l.cards[1];
     panel(app, p, r, radius_token(16.0));
     p.rounded_rect(
-        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        Rect::new(r.x() + space_token(16.0), r.y() - 1.5, 22.0, 3.0),
         1.5,
         tk.accent,
     );
     text.draw(
         p,
         app.l("mounted_volumes"),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 26.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     text.draw(
         p,
         &snap.mounted_volume_count().to_string(),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 62.0,
-        30.0,
+        type_token(30.0),
         tk.ink,
     );
     let root_line = match snap.usage_at("/") {
@@ -1270,7 +1306,14 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         None => app.l("root_unavailable").into(),
     };
-    text.draw(p, &root_line, r.x() + 16.0, r.y() + 86.0, 12.0, tk.muted);
+    text.draw(
+        p,
+        &root_line,
+        r.x() + space_token(16.0),
+        r.y() + 86.0,
+        type_token(12.0),
+        tk.muted,
+    );
     if let Some(u) = snap.usage_at("/") {
         usage_bar(
             p,
@@ -1289,24 +1332,24 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let r = l.cards[2];
     panel(app, p, r, radius_token(16.0));
     p.rounded_rect(
-        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        Rect::new(r.x() + space_token(16.0), r.y() - 1.5, 22.0, 3.0),
         1.5,
         tk.accent,
     );
     text.draw(
         p,
         app.l("partitions"),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 26.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     text.draw(
         p,
         &snap.partition_count().to_string(),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 62.0,
-        30.0,
+        type_token(30.0),
         tk.ink,
     );
     let unalloc: u64 = snap
@@ -1318,12 +1361,12 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &text.fit(
             &app.lf("unallocated", &[("size", &human_bytes(unalloc))]),
-            12.0,
-            r.width() - 32.0,
+            type_token(12.0),
+            r.width() - space_token(32.0),
         ),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 86.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
 
@@ -1334,16 +1377,16 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let r = l.cards[3];
     panel(app, p, r, radius_token(16.0));
     p.rounded_rect(
-        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        Rect::new(r.x() + space_token(16.0), r.y() - 1.5, 22.0, 3.0),
         1.5,
         tk.accent,
     );
     text.draw(
         p,
         app.l("disk_io_health"),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 26.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     let disks = &app.mgr.snapshot.disks;
@@ -1359,9 +1402,9 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             human_rate(app.io.total_read_bps()),
             human_rate(app.io.total_write_bps())
         ),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 58.0,
-        21.0,
+        type_token(21.0),
         tk.ink,
     );
     let health_line = if let Some(d) = attention {
@@ -1376,10 +1419,14 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw(
         p,
-        &text.fit(&health_line, 12.0, r.width() - 32.0),
-        r.x() + 16.0,
+        &text.fit(
+            &health_line,
+            type_token(12.0),
+            r.width() - space_token(32.0),
+        ),
+        r.x() + space_token(16.0),
         r.y() + 80.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     // Warning triangle only when something actually needs
@@ -1396,7 +1443,12 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     // Dual sparkline (read orange, write blue), peak-scaled.
-    let g = Rect::new(r.x() + 16.0, r.bottom() - 14.0, r.width() - 32.0, 6.0);
+    let g = Rect::new(
+        r.x() + space_token(16.0),
+        r.bottom() - space_token(14.0),
+        r.width() - space_token(32.0),
+        6.0,
+    );
     p.line(
         Point::new(g.x(), g.bottom()),
         Point::new(g.right(), g.bottom()),
@@ -1429,9 +1481,9 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &app.l("disks").to_uppercase(),
-        l.disk_list.x() + 16.0,
+        l.disk_list.x() + space_token(16.0),
         l.disk_list.y() + 26.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     let disks = &app.mgr.snapshot.disks;
@@ -1442,16 +1494,21 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             &app.mgr.snapshot.note
         };
         for (i, line) in text
-            .wrap(msg, 13.0, l.disk_list.width() - 32.0, 6)
+            .wrap(
+                msg,
+                type_token(13.0),
+                l.disk_list.width() - space_token(32.0),
+                6,
+            )
             .iter()
             .enumerate()
         {
             text.draw(
                 p,
                 line,
-                l.disk_list.x() + 16.0,
+                l.disk_list.x() + space_token(16.0),
                 l.disk_list.y() + 54.0 + i as f32 * 19.0,
-                13.0,
+                type_token(13.0),
                 tk.muted,
             );
         }
@@ -1466,9 +1523,9 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     ));
     for (i, disk) in disks.iter().take(max_rows).enumerate() {
         let r = Rect::new(
-            l.disk_list.x() + 8.0,
+            l.disk_list.x() + space_token(8.0),
             l.disk_list.y() + 38.0 + i as f32 * disk_row_h(),
-            l.disk_list.width() - 16.0,
+            l.disk_list.width() - space_token(16.0),
             disk_row_h() - 4.0,
         );
         let selected = app.selected_disk.as_deref() == Some(disk.name.as_str());
@@ -1481,7 +1538,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if selected {
                 tk.panel2
             } else {
-                tk.panel2.with_alpha(wash_alpha::SURFACE)
+                tk.panel2.with_alpha(120)
             },
         );
         if !selected && fade > 0.001 {
@@ -1499,15 +1556,19 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         let icon_color = if selected { app.tk().accent } else { tk.muted };
         draw_disk_icon(p, r.x() + 26.0, r.center().y, 15.0, icon_color, tk.panel);
-        let tx = r.x() + 52.0;
-        let title = text.fit(&disk.display_name(), 14.0, r.right() - tx - 70.0);
-        text.draw(p, &title, tx, r.y() + 22.0, 14.0, tk.ink);
+        let tx = r.x() + space_token(52.0);
+        let title = text.fit(
+            &disk.display_name(),
+            type_token(14.0),
+            r.right() - tx - space_token(70.0),
+        );
+        text.draw(p, &title, tx, r.y() + 22.0, type_token(14.0), tk.ink);
         text.draw_right(
             p,
             &human_bytes(disk.size_bytes),
-            r.right() - 12.0,
+            r.right() - space_token(12.0),
             r.y() + 22.0,
-            14.0,
+            type_token(14.0),
             tk.ink,
         );
         let mut meta = format!(
@@ -1528,10 +1589,10 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         text.draw(
             p,
-            &text.fit(&meta, 12.0, r.right() - tx - 30.0),
+            &text.fit(&meta, type_token(12.0), r.right() - tx - space_token(30.0)),
             tx,
             r.y() + 42.0,
-            12.0,
+            type_token(12.0),
             tk.muted,
         );
         // Badges at the right of the meta line would collide with
@@ -1558,7 +1619,12 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 }
             })
             .clamp(0.0, 1.0);
-        let bar = Rect::new(tx, r.bottom() - 7.0, (r.right() - tx - 14.0).max(10.0), 3.0);
+        let bar = Rect::new(
+            tx,
+            r.bottom() - 7.0,
+            (r.right() - tx - space_token(14.0)).max(10.0),
+            3.0,
+        );
         p.rounded_rect(bar, 1.5, tk.track);
         if share > 0.0 {
             p.rounded_rect(
@@ -1576,9 +1642,9 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 "more_disks",
                 &[("n", &(disks.len() - max_rows).to_string())],
             ),
-            l.disk_list.x() + 16.0,
+            l.disk_list.x() + space_token(16.0),
             l.disk_list.bottom() - 12.0,
-            12.0,
+            type_token(12.0),
             tk.faint,
         );
     }
@@ -1601,26 +1667,30 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             app.l("select_disk"),
             l.detail.center().x,
             l.detail.center().y,
-            14.0,
+            type_token(14.0),
             tk.muted,
         );
         return;
     };
-    let x = l.detail.x() + 18.0;
+    let x = l.detail.x() + space_token(18.0);
     text.draw(
         p,
-        &text.fit(&disk.display_name(), 19.0, l.detail.width() - 220.0),
+        &text.fit(
+            &disk.display_name(),
+            type_token(19.0),
+            l.detail.width() - 220.0,
+        ),
         x,
         l.detail.y() + 32.0,
-        19.0,
+        type_token(19.0),
         tk.ink,
     );
     text.draw_right(
         p,
         &human_bytes(disk.size_bytes),
-        l.detail.right() - 18.0,
+        l.detail.right() - space_token(18.0),
         l.detail.y() + 32.0,
-        19.0,
+        type_token(19.0),
         tk.ink,
     );
     let mut meta = format!(
@@ -1636,10 +1706,14 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
     text.draw(
         p,
-        &text.fit(&meta, 13.0, l.detail.width() - 36.0),
+        &text.fit(
+            &meta,
+            type_token(13.0),
+            l.detail.width() - space_token(36.0),
+        ),
         x,
         l.detail.y() + 54.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     // Badges: removable / read-only / system / health.
@@ -1705,7 +1779,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             seg_col.lerp(Color::BLACK, 0.16),
         );
         p.fill_rect(
-            Rect::new(r.x() + 8.0, r.y() + 1.0, (r.width() - 16.0).max(0.0), 1.0),
+            Rect::new(
+                r.x() + space_token(8.0),
+                r.y() + 1.0,
+                (r.width() - space_token(16.0)).max(0.0),
+                1.0,
+            ),
             Color::WHITE.with_alpha(90),
         );
         if selected {
@@ -1721,10 +1800,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             let fg = if is_unalloc { tk.muted } else { Color::WHITE };
             text.draw(
                 p,
-                &text.fit(&seg.label, 13.0, sw - 140.0),
-                r.x() + 16.0,
+                &text.fit(&seg.label, type_token(13.0), sw - 140.0),
+                r.x() + space_token(16.0),
                 r.center().y - 2.0,
-                13.0,
+                type_token(13.0),
                 fg,
             );
             text.draw(
@@ -1734,27 +1813,27 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 } else {
                     "partition"
                 },
-                r.x() + 16.0,
+                r.x() + space_token(16.0),
                 r.center().y + 16.0,
-                11.0,
+                type_token(11.0),
                 fg.with_alpha(190),
             );
             text.draw_right(
                 p,
                 &human_bytes(seg.size_bytes),
-                r.right() - 16.0,
+                r.right() - space_token(16.0),
                 r.center().y + 5.0,
-                14.0,
+                type_token(14.0),
                 fg,
             );
         } else if sw > 34.0 {
             let fg = if is_unalloc { tk.muted } else { Color::WHITE };
             text.draw_center(
                 p,
-                &text.fit(&seg.label, 11.0, sw - 6.0),
+                &text.fit(&seg.label, type_token(11.0), sw - 6.0),
                 r.center().x,
                 r.center().y + 4.0,
-                11.0,
+                type_token(11.0),
                 fg,
             );
         }
@@ -1770,7 +1849,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Disk) {
     let tk = app.tk();
     // Fill tall detail panes with honest summary tiles instead of dead space.
-    let rows_used = 26.0 + (disk.partitions.len().max(1) as f32) * part_row_h() + 14.0;
+    let rows_used = 26.0 + (disk.partitions.len().max(1) as f32) * part_row_h() + space_token(14.0);
     let y = l.part_rows.y() + rows_used;
     let avail = l.part_rows.bottom() - y;
     if avail < 58.0 {
@@ -1818,7 +1897,7 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Dis
             tk.warn,
         ),
     ];
-    let gap = 12.0;
+    let gap = space_token(12.0);
     let tw = (l.part_rows.width() - gap * 3.0) / 4.0;
     let th = avail.min(84.0);
     for (i, (label, value, color)) in tiles.iter().enumerate() {
@@ -1826,13 +1905,28 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Dis
         p.rounded_rect(r, radius_token(14.0), tk.panel2);
         p.border(r, radius_token(14.0), 1.0, tk.border);
         p.circle(Point::new(r.x() + 18.0, r.y() + 20.0), 4.0, *color);
-        text.draw(p, label, r.x() + 30.0, r.y() + 24.0, 11.0, tk.muted);
         text.draw(
             p,
-            &text.fit(value, 20.0, tw - 32.0),
-            r.x() + 16.0,
+            label,
+            r.x() + space_token(30.0),
+            r.y() + 24.0,
+            11.0,
+            tk.muted,
+        );
+        text.draw(
+            p,
+            label,
+            r.x() + 30.0,
+            r.y() + 24.0,
+            type_token(11.0),
+            tk.muted,
+        );
+        text.draw(
+            p,
+            &text.fit(value, type_token(20.0), tw - space_token(32.0)),
+            r.x() + space_token(16.0),
             r.y() + 58.0,
-            20.0,
+            type_token(20.0),
             tk.ink,
         );
     }
@@ -1878,13 +1972,28 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Dis
             p.rounded_rect(r, radius_token(14.0), tk.panel2);
             p.border(r, radius_token(14.0), 1.0, tk.border);
             p.circle(Point::new(r.x() + 18.0, r.y() + 20.0), 4.0, *color);
-            text.draw(p, label, r.x() + 30.0, r.y() + 24.0, 11.0, tk.muted);
             text.draw(
                 p,
-                &text.fit(value, 17.0, tw - 32.0),
-                r.x() + 16.0,
+                label,
+                r.x() + space_token(30.0),
+                r.y() + 24.0,
+                11.0,
+                tk.muted,
+            );
+            text.draw(
+                p,
+                label,
+                r.x() + 30.0,
+                r.y() + 24.0,
+                type_token(11.0),
+                tk.muted,
+            );
+            text.draw(
+                p,
+                &text.fit(value, type_token(17.0), tw - space_token(32.0)),
+                r.x() + space_token(16.0),
                 r.y() + 58.0,
-                17.0,
+                type_token(17.0),
                 tk.ink,
             );
         }
@@ -1894,7 +2003,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
     let tk = app.tk();
     let area = l.part_rows;
     // Column layout inside the rows area.
-    let name_x = area.x() + 14.0;
+    let name_x = area.x() + space_token(14.0);
     let fs_x = area.x() + area.width() * 0.30;
     let size_r = area.x() + area.width() * 0.46;
     let bar_x = area.x() + area.width() * 0.49;
@@ -1904,12 +2013,17 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
 
     let hy = area.y() + 14.0;
     for (label, x, right, max_w) in [
-        (app.l("col_partition"), name_x, false, fs_x - name_x - 8.0),
+        (
+            app.l("col_partition"),
+            name_x,
+            false,
+            fs_x - name_x - space_token(8.0),
+        ),
         (
             app.l("col_filesystem"),
             fs_x,
             false,
-            size_r - fs_x - text.width("150 GiB", 13.0) - 8.0,
+            size_r - fs_x - text.width("150 GiB", type_token(13.0)) - space_token(8.0),
         ),
         (app.l("col_size"), size_r, true, area.width() * 0.16),
         (app.l("col_used"), bar_x, false, bar_w),
@@ -1918,14 +2032,14 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             app.l("col_mount"),
             mount_x,
             false,
-            area.right() - mount_x - 8.0,
+            area.right() - mount_x - space_token(8.0),
         ),
     ] {
-        let label = text.fit(label, 12.0, max_w.max(24.0));
+        let label = text.fit(label, type_token(12.0), max_w.max(24.0));
         if right {
-            text.draw_right(p, &label, x, hy, 12.0, tk.muted);
+            text.draw_right(p, &label, x, hy, type_token(12.0), tk.muted);
         } else {
-            text.draw(p, &label, x, hy, 12.0, tk.muted);
+            text.draw(p, &label, x, hy, type_token(12.0), tk.muted);
         }
     }
     p.line(
@@ -2004,7 +2118,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             } else if r.contains(app.hover) {
                 tk.panel2
             } else {
-                tk.panel2.with_alpha(wash_alpha::PANEL_RESTING)
+                tk.panel2.with_alpha(90)
             },
         );
         if selected {
@@ -2018,23 +2132,34 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
         );
         text.draw(
             p,
-            &text.fit(&row.name, 14.0, fs_x - name_x - 26.0),
-            name_x + 20.0,
+            &text.fit(
+                &row.name,
+                type_token(14.0),
+                fs_x - name_x - space_token(26.0),
+            ),
+            name_x + space_token(20.0),
             base,
-            14.0,
+            type_token(14.0),
             tk.ink,
         );
-        text.draw(p, &row.fs, fs_x, base, 13.0, tk.muted);
-        text.draw_right(p, &human_bytes(row.size), size_r, base, 13.0, tk.ink);
+        text.draw(p, &row.fs, fs_x, base, type_token(13.0), tk.muted);
+        text.draw_right(
+            p,
+            &human_bytes(row.size),
+            size_r,
+            base,
+            type_token(13.0),
+            tk.ink,
+        );
         match &row.usage {
             Some(u) => {
                 usage_bar(p, Rect::new(bar_x, r.center().y - 5.0, bar_w, 10.0), u, &tk);
                 text.draw(
                     p,
                     &format!("{:.0}%", u.used_pct()),
-                    bar_x + bar_w + 8.0,
+                    bar_x + bar_w + space_token(8.0),
                     base,
-                    12.0,
+                    type_token(12.0),
                     tk.muted,
                 );
                 text.draw_right(
@@ -2042,21 +2167,25 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
                     &human_bytes(u.available_bytes),
                     free_r,
                     base,
-                    13.0,
+                    type_token(13.0),
                     tk.ink,
                 );
             }
             None => {
-                text.draw(p, "-", bar_x, base, 13.0, tk.faint);
-                text.draw_right(p, "-", free_r, base, 13.0, tk.faint);
+                text.draw(p, "-", bar_x, base, type_token(13.0), tk.faint);
+                text.draw_right(p, "-", free_r, base, type_token(13.0), tk.faint);
             }
         }
         text.draw(
             p,
-            &text.fit(&row.mount, 13.0, area.right() - mount_x - 10.0),
+            &text.fit(
+                &row.mount,
+                type_token(13.0),
+                area.right() - mount_x - space_token(10.0),
+            ),
             mount_x,
             base,
-            13.0,
+            type_token(13.0),
             if row.mount == app.l("not_mounted") {
                 tk.faint
             } else {
@@ -2073,7 +2202,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             ),
             name_x,
             area.bottom() - 4.0,
-            12.0,
+            type_token(12.0),
             tk.faint,
         );
     }
@@ -2093,7 +2222,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         app.l("mounted_volumes"),
         area.x(),
         area.y() + 20.0,
-        12.0,
+        type_token(12.0),
         tk.muted,
     );
     let cap = match app.cap_cache.get() {
@@ -2117,7 +2246,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         area.right(),
         area.y() + 20.0,
-        12.0,
+        type_token(12.0),
         tk.faint,
     );
     // Root first, then largest first: the volumes a user is
@@ -2166,10 +2295,10 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            &text.fit(&label, 13.0, area.width() * 0.55),
+            &text.fit(&label, type_token(13.0), area.width() * 0.55),
             area.x(),
             y,
-            13.0,
+            type_token(13.0),
             tk.ink,
         );
         if let Some(u) = &v.usage {
@@ -2196,7 +2325,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 ),
                 area.right(),
                 y,
-                12.0,
+                type_token(12.0),
                 tk.muted,
             );
         } else {
@@ -2205,7 +2334,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 app.l("usage_unavailable"),
                 area.right(),
                 y,
-                12.0,
+                type_token(12.0),
                 tk.faint,
             );
         }
@@ -2227,7 +2356,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
             area.x(),
             area.y() + 42.0 + max_rows as f32 * 20.0,
-            12.0,
+            type_token(12.0),
             tk.faint,
         );
     }
@@ -2237,7 +2366,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             app.l("no_volumes"),
             area.x(),
             area.y() + 42.0,
-            13.0,
+            type_token(13.0),
             tk.muted,
         );
     }
@@ -2247,9 +2376,9 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     let f = l.status_bar;
     let pill = Rect::new(
-        l.check_btn.x() - 10.0,
+        l.check_btn.x() - space_token(10.0),
         f.bottom() - 52.0,
-        l.delete_btn.right() + 10.0 - (l.check_btn.x() - 10.0),
+        l.delete_btn.right() + space_token(10.0) - (l.check_btn.x() - space_token(10.0)),
         52.0,
     );
     p.shadow(
@@ -2307,18 +2436,22 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw(
         p,
-        &text.fit(&detail, 13.0, f.width()),
+        &text.fit(&detail, type_token(13.0), f.width()),
         f.x(),
         f.y() + 18.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     text.draw(
         p,
-        &text.fit(&app.status, 13.0, l.check_btn.x() - f.x() - 16.0),
+        &text.fit(
+            &app.status,
+            type_token(13.0),
+            l.check_btn.x() - f.x() - space_token(16.0),
+        ),
         f.x(),
         f.bottom() - 18.0,
-        13.0,
+        type_token(13.0),
         tk.faint,
     );
 
@@ -2351,12 +2484,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 app.l("mount_btn")
             },
-            14.0,
-            mb.width() - 16.0,
+            type_token(14.0),
+            mb.width() - space_token(16.0),
         ),
         mb.center().x,
         mb.center().y + 5.0,
-        14.0,
+        type_token(14.0),
         tk.ink,
     );
     for (btn, label) in [
@@ -2375,10 +2508,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.border(btn, radius_token(10.0), 1.0, tk.border);
         text.draw_center(
             p,
-            &text.fit(label, 14.0, btn.width() - 16.0),
+            &text.fit(label, type_token(14.0), btn.width() - space_token(16.0)),
             btn.center().x,
             btn.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             tk.ink,
         );
     }
@@ -2390,7 +2523,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             btn,
             radius_token(10.0),
             if btn.contains(app.hover) {
-                tk.danger.with_alpha(wash_alpha::HOVER_TINT)
+                tk.danger.with_alpha(30)
             } else {
                 tk.panel2
             },
@@ -2404,10 +2537,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw_center(
             p,
-            &text.fit(label, 14.0, btn.width() - 44.0),
-            btn.center().x + 10.0,
+            &text.fit(label, type_token(14.0), btn.width() - space_token(44.0)),
+            btn.center().x + space_token(10.0),
             btn.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             tk.danger,
         );
     }
@@ -2418,11 +2551,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let tk = app.tk();
     let Some(d) = &app.dialog else { return };
-    p.rounded_rect(
-        Rect::new(0.0, 0.0, w, h),
-        0.0,
-        Color::BLACK.with_alpha(scrim_alpha::STRONG),
-    );
+    p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(150));
     let r = dialog_rect(w, h);
     let destructive = d.kind.is_destructive();
     // Opaque content surface from the shared palette.
@@ -2444,7 +2573,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if destructive { tk.danger } else { tk.border },
     );
 
-    let x = r.x() + 28.0;
+    let x = r.x() + space_token(28.0);
     if destructive {
         draw_warning_icon(p, x + 16.0, r.y() + 44.0, 17.0, tk.danger, Color::WHITE);
     } else {
@@ -2467,7 +2596,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         format!("{} {}?", action_label(&app.locale, d.kind), d.target_id)
     };
-    text.draw(p, &title, x + 48.0, r.y() + 52.0, 20.0, ink);
+    text.draw(
+        p,
+        &title,
+        x + space_token(48.0),
+        r.y() + 52.0,
+        type_token(20.0),
+        ink,
+    );
 
     let explanation = {
         let target = if d.target_id.starts_with('/') {
@@ -2494,8 +2630,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
     };
     let mut y = r.y() + 86.0;
-    for line in text.wrap(&explanation, 14.0, r.width() - 56.0, 4) {
-        text.draw(p, &line, x, y, 14.0, muted);
+    for line in text.wrap(
+        &explanation,
+        type_token(14.0),
+        r.width() - space_token(56.0),
+        4,
+    ) {
+        text.draw(p, &line, x, y, type_token(14.0), muted);
         y += 20.0;
     }
     y += 6.0;
@@ -2506,20 +2647,25 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.l("permission"),
         permission_label(&app.locale, &d.descriptor.permission)
     );
-    for line in text.wrap(&risk_line, 13.0, r.width() - 56.0, 3) {
+    for line in text.wrap(
+        &risk_line,
+        type_token(13.0),
+        r.width() - space_token(56.0),
+        3,
+    ) {
         text.draw(
             p,
             &line,
             x,
             y,
-            13.0,
+            type_token(13.0),
             if destructive { tk.danger } else { muted },
         );
         y += 19.0;
     }
 
     if d.descriptor.requires_typed_confirmation || d.kind == ActionKind::ChangeLabel {
-        y += 10.0;
+        y += space_token(10.0);
         text.draw(
             p,
             &if d.kind == ActionKind::ChangeLabel {
@@ -2529,10 +2675,15 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             },
             x,
             y,
-            14.0,
+            type_token(14.0),
             ink,
         );
-        let input = Rect::new(x, y + 12.0, r.width() - 56.0, 42.0);
+        let input = Rect::new(
+            x,
+            y + space_token(12.0),
+            r.width() - space_token(56.0),
+            42.0,
+        );
         p.rounded_rect(input, radius_token(10.0), surface);
         p.border(
             input,
@@ -2550,21 +2701,22 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 &d.target_id,
-                input.x() + 14.0,
+                input.x() + space_token(14.0),
                 input.center().y + 5.0,
-                15.0,
+                type_token(15.0),
                 muted.with_alpha(140),
             );
         } else {
             text.draw(
                 p,
                 &d.typed,
-                input.x() + 14.0,
+                input.x() + space_token(14.0),
                 input.center().y + 5.0,
-                15.0,
+                type_token(15.0),
                 ink,
             );
-            let caret_x = input.x() + 14.0 + text.width(&d.typed, 15.0) + 2.0;
+            let caret_x =
+                input.x() + space_token(14.0) + text.width(&d.typed, type_token(15.0)) + 2.0;
             p.line(
                 Point::new(caret_x, input.center().y - 9.0),
                 Point::new(caret_x, input.center().y + 9.0),
@@ -2579,8 +2731,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 } else {
                     app.l("disabled_note")
                 },
-                12.5,
-                r.width() - 56.0,
+                type_token(12.5),
+                r.width() - space_token(56.0),
                 2,
             )
             .iter()
@@ -2591,7 +2743,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 line,
                 x,
                 input.bottom() + 24.0 + i as f32 * 17.0,
-                12.5,
+                type_token(12.5),
                 muted,
             );
         }
@@ -2605,17 +2757,16 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.l("cancel"),
         cancel.center().x,
         cancel.center().y + 5.0,
-        14.0,
+        type_token(14.0),
         ink,
     );
     let ready = app.dialog_ready();
     let confirm_bg = if destructive {
-        tk.danger
-            .with_alpha(if ready { 255 } else { wash_alpha::DISABLED })
+        tk.danger.with_alpha(if ready { 255 } else { 90 })
     } else if ready {
         app.tk().accent
     } else {
-        app.tk().accent.with_alpha(wash_alpha::DISABLED)
+        app.tk().accent.with_alpha(90)
     };
     p.rounded_rect(confirm, radius_token(10.0), confirm_bg);
     let confirm_label = if destructive {
@@ -2632,7 +2783,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         &confirm_label,
         confirm.center().x,
         confirm.center().y + 5.0,
-        14.0,
+        type_token(14.0),
         Color::WHITE,
     );
 }
@@ -3525,14 +3676,40 @@ mod audit_disk3_gui_tests {
     }
 
     #[test]
-    fn scrim_wash_alpha_levels_pinned() {
-        assert_eq!(wash_alpha::SURFACE, 120);
-        assert_eq!(wash_alpha::PANEL_RESTING, 90);
-        assert_eq!(wash_alpha::HOVER_TINT, 30);
-        assert_eq!(scrim_alpha::STRONG, 150);
-        assert_eq!(wash_alpha::DISABLED, 90);
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Call sites resolve through the current density.
+        assert_eq!(
+            super::space_token(16.0),
+            crabby_suite_ui::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // Padding slider clamps to 60..=160, so build the
+        // 200%/50% equivalents by scaling the space fields
+        // of the default (100%) metrics directly.
+        let at = |scale: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= scale;
+            m.space_sm *= scale;
+            m.space_md *= scale;
+            m.space_lg *= scale;
+            m.space_xl *= scale;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::space_token_with(at(2.0), nominal),
+                nominal * 2.0
+            );
+            assert_eq!(
+                crabby_suite_ui::space_token_with(at(0.5), nominal),
+                nominal / 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
     }
-
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Disk call sites resolve to the shared suite-ui helper.
@@ -3559,5 +3736,28 @@ mod audit_disk3_gui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_offset_preserves_nominal() {
+        use crabby_suite_ui::type_scale as ts;
+        // Pixel-identical to the nominal literals at every
+        // density (scaling happens downstream in Text).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes collapse to zero, never NaN/negative.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
     }
 }
