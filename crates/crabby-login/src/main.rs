@@ -103,6 +103,17 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 /// screen or stderr: control/bidi/format-spoof characters
 /// from passwd/desktop files or a PAM message must not spoof
 /// the greeter, and no string is echoed unbounded.
+/// Prefix retained PAM info/error notices to the status
+/// that follows them (login7): acknowledging a notice to
+/// greetd must not erase it before a frame is drawn.
+fn with_notices(notices: &[String], status: String) -> String {
+    if notices.is_empty() {
+        status
+    } else {
+        format!("{} {status}", notices.join(" "))
+    }
+}
+
 fn clean(text: &str, max_chars: usize) -> String {
     sanitize_display_text(text, max_chars)
 }
@@ -1175,6 +1186,7 @@ impl App {
 
     fn handle_greetd_step(&mut self, step: GreetdStep) {
         let mut step = step;
+        let mut notices: Vec<String> = Vec::new();
         // Info/error prompts are shown, then acknowledged; loop
         // (bounded by the conversation prompt cap) to the next
         // real prompt or outcome.
@@ -1194,7 +1206,14 @@ impl App {
                     self.controller.announcement = message.clone();
                     match kind {
                         AuthMessageKind::Info | AuthMessageKind::Error => {
-                            self.status = format!("greetd/PAM: {message}");
+                            // Retain, don't just set status:
+                            // the loop continues synchronously
+                            // and the next step would overwrite
+                            // it before any frame (login7).
+                            if notices.len() < 4 && !message.is_empty() {
+                                notices.push(format!("greetd/PAM: {message}"));
+                            }
+                            self.status = notices.join(" ");
                             let Some(session) = &mut self.greetd_session else {
                                 return;
                             };
@@ -1218,13 +1237,23 @@ impl App {
                                     .unwrap_or_else(Instant::now),
                             );
                             self.controller.entry_clear();
-                            self.status = if kind == AuthMessageKind::Secret {
-                                "greetd/PAM secret prompt: type your answer and press Sign in."
-                                    .into()
-                            } else {
-                                "greetd/PAM visible prompt: type your answer and press Sign in."
-                                    .into()
-                            };
+                            if !notices.is_empty() {
+                                self.controller.announcement =
+                                    format!("{} {message}", notices.join(" "));
+                            }
+                            self.status = with_notices(
+                                &notices,
+                                if kind == AuthMessageKind::Secret {
+                                    "greetd/PAM secret prompt: type your answer and press Sign in."
+                                        .into()
+                                } else {
+                                    // Plain exposure warning
+                                    // (login7): visible means
+                                    // shown on screen.
+                                    "greetd/PAM visible prompt: your answer will be shown on screen as you type. Press Sign in when done."
+                                        .into()
+                                },
+                            );
                             return;
                         }
                     }
@@ -1241,7 +1270,7 @@ impl App {
                         self.cancel_greetd("family limits at session start");
                         self.controller.entry_clear();
                         self.prompt = None;
-                        self.status = format!("Family limits: {reason}");
+                        self.status = with_notices(&notices, format!("Family limits: {reason}"));
                         self.controller.announcement = reason.into();
                         return;
                     }
@@ -1266,9 +1295,11 @@ impl App {
                     };
                     if !binding_ok {
                         self.cancel_greetd("selection changed during authentication");
-                        self.status =
+                        self.status = with_notices(
+                            &notices,
                             "Selection changed during authentication; conversation cancelled."
-                                .into();
+                                .into(),
+                        );
                         return;
                     }
                     let auth_uid = self.pending_auth.as_ref().map(|p| p.uid);
@@ -1282,8 +1313,10 @@ impl App {
                         Ok(cmd) => cmd,
                         Err(e) => {
                             self.cancel_greetd("session Exec refused after authentication");
-                            self.status =
-                                format!("Authenticated, but session refused: {}", clean(&e, 200));
+                            self.status = with_notices(
+                                &notices,
+                                format!("Authenticated, but session refused: {}", clean(&e, 200)),
+                            );
                             return;
                         }
                     };
@@ -1334,19 +1367,22 @@ impl App {
                     self.prompt = None;
                     self.prompt_deadline = None;
                     self.controller.entry_clear();
-                    self.status = if lockout_secs > 0 {
-                        format!(
-                            "Authentication failed ({failures} failures). Try again in {}.",
-                            format_countdown(lockout_secs)
-                        )
-                    } else if description.is_empty() {
-                        format!("Authentication failed ({failures} failures). Try again.")
-                    } else {
-                        format!(
-                            "{} ({failures} failures). Try again.",
-                            clean(&description, 200)
-                        )
-                    };
+                    self.status = with_notices(
+                        &notices,
+                        if lockout_secs > 0 {
+                            format!(
+                                "Authentication failed ({failures} failures). Try again in {}.",
+                                format_countdown(lockout_secs)
+                            )
+                        } else if description.is_empty() {
+                            format!("Authentication failed ({failures} failures). Try again.")
+                        } else {
+                            format!(
+                                "{} ({failures} failures). Try again.",
+                                clean(&description, 200)
+                            )
+                        },
+                    );
                     self.controller.announcement = "Authentication failed.".into();
                     return;
                 }
@@ -4737,5 +4773,21 @@ mod login6_tests {
         desired.accessibility.large_text = true;
         let merged = merge_prefs(&baseline, &on_disk, &desired);
         assert!(merged.accessibility.large_text && merged.accessibility.magnifier);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    #[test]
+    fn login7_notices_retained_in_status() {
+        assert_eq!(
+            with_notices(
+                &["greetd/PAM: password expired".to_string()],
+                "prompt".into()
+            ),
+            "greetd/PAM: password expired prompt"
+        );
+        assert_eq!(with_notices(&[], "prompt".into()), "prompt");
     }
 }

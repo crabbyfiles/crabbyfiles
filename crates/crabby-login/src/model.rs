@@ -340,7 +340,11 @@ impl PowerMenu {
     /// confirmation may be replaced, so a dead dialog cannot
     /// trap the menu.
     pub fn request_at(&mut self, action: PowerAction, now_unix: i64) {
-        if matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix) {
+        // Only a live, still-accurately-presented dialog is
+        // protected from replacement (login7): expired,
+        // deadline-less and other-sessions-invalidated
+        // confirmations are dead and must not trap the menu.
+        if self.confirmation_pending(now_unix) {
             return;
         }
         // A confirmed-but-unconsumed plan must not be
@@ -452,7 +456,7 @@ impl PowerMenu {
             PowerPhase::Confirming(a)
                 if a.destructive()
                     && self.other_sessions > 0
-                    && !self.confirmation_expired(now_unix) =>
+                    && self.confirmation_pending(now_unix) =>
             {
                 Some(format!(
                     "{} other user session(s) are signed in. A real greeter would warn \
@@ -469,7 +473,11 @@ impl PowerMenu {
     /// — this path cannot tell — so callers with a clock
     /// must prefer `warning_at`.
     pub fn warning(&self) -> Option<String> {
-        if self.confirm_deadline_unix.is_none() {
+        if self.confirm_deadline_unix.is_none()
+            || self
+                .other_sessions_at_request
+                .is_none_or(|seen| self.other_sessions > seen)
+        {
             return None;
         }
         match self.phase {
@@ -639,8 +647,13 @@ impl LocalePicker {
         let base_ok = match base.split_once('_') {
             Some((language, territory)) => {
                 language_ok(language)
-                    && territory.len() == 2
-                    && territory.bytes().all(|b| b.is_ascii_uppercase())
+                    && ((territory.len() == 2
+                        && territory.bytes().all(|b| b.is_ascii_uppercase()))
+                        // UN M.49 numeric territories (login7):
+                        // es_419 is Latin-American Spanish, not
+                        // a junk suffix to fall back to US.
+                        || (territory.len() == 3
+                            && territory.bytes().all(|b| b.is_ascii_digit())))
             }
             None => language_ok(base),
         };
@@ -1158,6 +1171,13 @@ impl GreeterController {
         self.phase = GreeterPhase::Greeter;
         self.secure_entry = Some(SecureEntry::new());
     }
+    /// True when a credential is resident in either the
+    /// length mirror or the secure buffer (login7): a
+    /// desynced pair must never announce "empty" while a
+    /// secret sits in the secure buffer.
+    pub fn entry_present(&self) -> bool {
+        !self.entry.is_empty() || self.secure_entry.as_ref().is_some_and(|s| !s.is_empty())
+    }
     pub fn secure_entry_enabled(&self) -> bool {
         self.secure_entry.is_some()
     }
@@ -1592,7 +1612,12 @@ impl GreeterController {
         // entry; wipe it rather than leave a secret waiting
         // (login5). Reinstalling the identical gate on the
         // periodic refresh must not wipe typing.
-        if self.family_gate != gate || self.family_gate_error.is_some() {
+        // Offset-only change can flip the verdict too
+        // (login7): same gate, new civil day/hour.
+        if self.family_gate != gate
+            || self.family_gate_error.is_some()
+            || valid_family_offset(offset_min) != self.family_offset_min
+        {
             self.entry_clear();
         }
         self.family_gate = gate;
@@ -1607,7 +1632,10 @@ impl GreeterController {
     /// so the block is not scoped to one account. The offset
     /// is validated exactly as in `set_family_gate`.
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
-        if self.family_gate_error != error || self.family_gate.is_some() {
+        if self.family_gate_error != error
+            || self.family_gate.is_some()
+            || valid_family_offset(offset_min) != self.family_offset_min
+        {
             self.entry_clear();
         }
         self.family_gate = None;
@@ -3730,5 +3758,43 @@ mod login6_tests {
         }
         let _ = c.lockout_mut("roshan");
         assert!(c.lockout_state("gone0").consecutive_failures() > 0);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    #[test]
+    fn login7_numeric_territory_locale() {
+        let p = LocalePicker::from_lang("es_419.UTF-8");
+        assert_eq!(p.locale().code, "es_ES.UTF-8");
+        assert_eq!(p.keyboard().code, "es");
+    }
+    #[test]
+    fn login7_power_warning_and_replace_after_sessions_rise() {
+        let mut p = PowerMenu::default();
+        p.other_sessions = 1;
+        p.request_at(PowerAction::ShutDown, 100);
+        assert!(p.warning_at(101).is_some());
+        p.other_sessions = 2;
+        assert!(!p.confirmation_pending(101));
+        assert_eq!(p.warning_at(101), None);
+        assert_eq!(p.warning(), None);
+        // Dead dialog is replaceable, not a trap.
+        p.request_at(PowerAction::Restart, 102);
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::Restart));
+        assert!(p.confirmation_pending(103));
+    }
+    #[test]
+    fn login7_family_offset_only_change_wipes_entry() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.set_family_gate(None, 0);
+        assert!(c.entry_push('x'));
+        c.set_family_gate(None, 60);
+        assert!(c.entry.is_empty(), "offset-only change left entry sitting");
+        assert!(c.entry_push('y'));
+        c.set_family_gate_load_error(None, 120);
+        assert!(c.entry.is_empty());
     }
 }
