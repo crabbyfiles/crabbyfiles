@@ -185,13 +185,19 @@ impl ReminderEngine {
     /// re-supplied when their snooze expires. `None` = just poll
     /// from `now`.
     pub fn poll_window_start(&self, now: DateTime) -> DateTime {
+        // Bounded lookback: an ancient snoozed trigger
+        // (forged/legacy state) must not make every poll
+        // expand reminders from years ago. Snoozes older
+        // than the bound are treated as missed by the
+        // caller's late-fire grace.
+        let floor = now.add_days(-366);
         let mut start = now.add_minutes(-LATE_FIRE_GRACE_MINUTES);
         for (key, state) in &self.states {
             if matches!(state, ReminderState::Snoozed { .. }) && key.trigger < start {
-                start = key.trigger;
+                start = key.trigger.max(floor);
             }
         }
-        start
+        start.max(floor)
     }
 
     /// Snooze a fired (or not-yet-fired) reminder. Returns the
@@ -300,6 +306,9 @@ impl ReminderEngine {
         };
         let mut engine = ReminderEngine::new();
         for (i, line) in lines.enumerate() {
+            if engine.states.len() >= 100_000 {
+                return Err("reminders state exceeds the entry cap".into());
+            }
             if line.is_empty() {
                 continue;
             }
@@ -360,7 +369,9 @@ impl ReminderEngine {
                 "missed" => ReminderState::Missed,
                 other => return Err(format!("reminders line {}: bad state {other:?}", i + 2)),
             };
-            engine.states.insert(key, state);
+            if engine.states.insert(key, state).is_some() {
+                return Err(format!("reminders line {}: duplicate reminder key", i + 2));
+            }
         }
         Ok(engine)
     }

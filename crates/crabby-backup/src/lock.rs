@@ -101,25 +101,46 @@ impl LockOwner {
     }
 
     fn from_text(text: &str) -> Option<Self> {
+        // Exact writer shape (proof79): header first, each key
+        // once, no unknown keys, no padding, canonical numbers,
+        // no format-spoofed identities. A spliced second record
+        // must not overwrite the recorded owner.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return None;
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-backup job lock v1") {
+            return None;
+        }
         let mut operation = None;
         let mut pid = None;
         let mut host = None;
         let mut started_unix = None;
         let mut token = None;
-        for line in text.lines() {
+        for line in lines {
             let (key, value) = line.split_once(' ')?;
-            let value = value.trim();
-            if value.is_empty() || value.len() > 128 || value.chars().any(|c| c.is_control()) {
+            if value.is_empty()
+                || value.len() > 128
+                || value.starts_with(' ')
+                || value.ends_with(' ')
+                || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                || crate::has_invisible_format(value)
+            {
                 return None;
             }
             match key {
-                "operation" => operation = Some(value.to_string()),
-                "pid" => pid = value.parse().ok(),
-                "host" => host = Some(value.to_string()),
-                "started" => started_unix = value.parse().ok(),
-                "token" => token = Some(value.to_string()),
-                // Header line and any future keys are ignored.
-                _ => {}
+                "operation" if operation.is_none() => operation = Some(value.to_string()),
+                "pid" if pid.is_none() => {
+                    pid = crate::parse_canonical_u64(value)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0)
+                }
+                "host" if host.is_none() => host = Some(value.to_string()),
+                "started" if started_unix.is_none() => {
+                    started_unix = crate::parse_canonical_u64(value)
+                }
+                "token" if token.is_none() => token = Some(value.to_string()),
+                _ => return None,
             }
         }
         Some(Self {
@@ -137,7 +158,7 @@ fn sanitize_field(raw: &str) -> String {
         .trim()
         .chars()
         .map(|c| {
-            if c.is_control() || c.is_whitespace() {
+            if c.is_control() || c.is_whitespace() || crate::is_invisible_format_char(c) {
                 '-'
             } else {
                 c
@@ -183,12 +204,41 @@ fn new_owner(operation: &str) -> LockOwner {
     }
 }
 
-/// Read a lock file's raw contents (capped; a lock record is a
-/// few short lines, anything huge is not ours to interpret).
+/// Largest lock file that is a Crabby lock record (a few
+/// short lines). Anything larger is refused, never truncated
+/// into a plausible-looking record: plan/execute must not
+/// confirm a break against only the first bytes of a file
+/// whose full contents were never shown.
+pub const MAX_LOCK_FILE_BYTES: u64 = 4096;
+
+/// Read a lock file's raw contents. Oversized files are an
+/// error (owner reads report them unreadable; the break
+/// plan/execute propagate the refusal).
 fn read_lock_raw(path: &Path) -> std::io::Result<String> {
     let mut buf = Vec::new();
-    fs::File::open(path)?.take(4096).read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    crate::open_regular_no_follow(path)?
+        .take(MAX_LOCK_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_LOCK_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "lock file {} is larger than {MAX_LOCK_FILE_BYTES} bytes; refusing to interpret or break it",
+                path.display()
+            ),
+        ));
+    }
+    // Byte-identical comparison must be bytewise: lossy
+    // decoding would equate distinct invalid-UTF8 contents.
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "lock file {} is not UTF-8; refusing to interpret or break it",
+                path.display()
+            ),
+        )
+    })
 }
 
 /// Owner record of an existing lock file, retrying briefly: a
@@ -332,9 +382,29 @@ fn create_lock_file(path: &Path, raw: &str) -> std::io::Result<()> {
 /// never delete a lock someone else re-acquired after ours was
 /// broken manually.
 fn remove_if_ours(path: &Path, raw: &str) {
-    if read_lock_raw(path).map(|cur| cur == raw).unwrap_or(false) {
-        let _ = fs::remove_file(path);
+    // Rename first, then verify: a lock released and
+    // re-acquired between compare and unlink must survive.
+    // Renaming is atomic, so the file we verify in trash is
+    // the file we removed from the lock path; on mismatch we
+    // restore it (hard-link back, never clobbering).
+    if !read_lock_raw(path).map(|cur| cur == raw).unwrap_or(false) {
+        return;
     }
+    let trash = path.with_extension(format!(
+        "break-{}-{}",
+        std::process::id(),
+        TOKEN_SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    if fs::rename(path, &trash).is_err() {
+        return;
+    }
+    if read_lock_raw(&trash).map(|cur| cur == raw).unwrap_or(false) {
+        let _ = fs::remove_file(&trash);
+    } else if fs::hard_link(&trash, path).is_ok() {
+        let _ = fs::remove_file(&trash);
+    }
+    // If restore failed, the renamed lock stays beside the
+    // job dir rather than being deleted unverified.
 }
 
 impl Drop for JobLock {
@@ -432,6 +502,26 @@ pub fn plan_lock_break(job_dir: &Path) -> Result<LockBreakPlan> {
 /// is dead; this function cannot know that, which is why it is
 /// only reachable through the explicit plan/confirm flow.
 pub fn execute_lock_break(plan: &LockBreakPlan) -> Result<usize> {
+    // A fabricated plan must not delete arbitrary files
+    // (backup5): entries are exactly the two lock names in
+    // the plan's job directory, non-empty and unique.
+    if plan.entries.is_empty() || plan.entries.len() > 2 {
+        return invalid("lock break refused: plan must hold one or two lock entries");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &plan.entries {
+        let name = entry.path.file_name().and_then(|n| n.to_str());
+        if entry.path.parent() != Some(plan.job_dir.as_path())
+            || !matches!(name, Some(JOB_LOCK_NAME) | Some(LEGACY_DAEMON_LOCK_NAME))
+            || !seen.insert(entry.path.clone())
+        {
+            return invalid(format!(
+                "lock break refused: {} is not a job lock in {}; refusing fabricated plan",
+                entry.path.display(),
+                plan.job_dir.display()
+            ));
+        }
+    }
     for entry in &plan.entries {
         match read_lock_raw(&entry.path) {
             Ok(raw) if raw == entry.raw => {}
@@ -452,8 +542,29 @@ pub fn execute_lock_break(plan: &LockBreakPlan) -> Result<usize> {
     }
     let mut removed = 0;
     for entry in &plan.entries {
-        fs::remove_file(&entry.path)?;
-        removed += 1;
+        // Same rename-verify discipline as drop: never unlink
+        // a lock re-acquired after the comparison above.
+        let trash = entry.path.with_extension(format!(
+            "break-{}-{}",
+            std::process::id(),
+            TOKEN_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::rename(&entry.path, &trash)?;
+        if read_lock_raw(&trash)
+            .map(|cur| cur == entry.raw)
+            .unwrap_or(false)
+        {
+            fs::remove_file(&trash)?;
+            removed += 1;
+        } else {
+            if fs::hard_link(&trash, &entry.path).is_ok() {
+                let _ = fs::remove_file(&trash);
+            }
+            return invalid(format!(
+                "lock break refused: {} changed during removal and was restored; re-plan",
+                entry.path.display()
+            ));
+        }
     }
     Ok(removed)
 }
@@ -487,6 +598,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proof79_lock_record_strict_shape() {
+        let good = "crabby-backup job lock v1\noperation backup\npid 42\nhost box\nstarted 10\ntoken abc-123\n";
+        assert!(LockOwner::from_text(good).is_some());
+        for bad in [
+            good.replace("pid 42", "pid 042"),
+            good.replace("pid 42", "pid +42"),
+            good.replace("pid 42", "pid 0"),
+            good.replace("started 10", "started 010"),
+            format!("{good}pid 7\n"),
+            format!("{good}future x\n"),
+            good.replace("crabby-backup job lock v1\n", ""),
+            good.replace("host box", "host  box"),
+            good.replace("host box", "host box "),
+            good.replace("operation backup", "operation back\u{061c}up"),
+            good.replace("token abc-123", "token abc 123"),
+        ] {
+            assert!(LockOwner::from_text(&bad).is_none(), "{bad:?}");
+        }
+    }
     #[test]
     fn acquire_contention_and_release_on_drop() {
         let tmp = TempDir::new("contention");
@@ -669,5 +800,58 @@ mod tests {
         assert!(matches!(err, BackupError::Locked(_)), "{err}");
         assert!(err.to_string().contains("unreadable"), "{err}");
         assert!(job_dir.join(JOB_LOCK_NAME).exists());
+    }
+}
+
+#[cfg(test)]
+mod proof100_tests {
+    use super::*;
+
+    #[test]
+    fn proof100_lock_sanitize_field_strips_format() {
+        // sanitize_field mapped only control/whitespace, so a
+        // format-spoofed host/operation was written into a
+        // lock file from_text then refused as unreadable.
+        assert_eq!(sanitize_field("ho\u{202e}st\u{e0100}"), "ho-st-");
+        assert_eq!(sanitize_field("plain-host"), "plain-host");
+    }
+}
+
+#[cfg(test)]
+mod backup3_lock_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_lock_file_refuses_plan_and_execute() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup3-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let job_dir = dir.join("job");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(
+            job_dir.join(JOB_LOCK_NAME),
+            vec![b'x'; (MAX_LOCK_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let err = plan_lock_break(&job_dir).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        // A hand-built plan against the oversized file also
+        // refuses at execute and removes nothing.
+        let plan = LockBreakPlan {
+            job_dir: job_dir.clone(),
+            entries: vec![LockBreakEntry {
+                path: job_dir.join(JOB_LOCK_NAME),
+                raw: "x".repeat(MAX_LOCK_FILE_BYTES as usize),
+                owner: None,
+            }],
+        };
+        assert!(execute_lock_break(&plan).is_err());
+        assert!(job_dir.join(JOB_LOCK_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

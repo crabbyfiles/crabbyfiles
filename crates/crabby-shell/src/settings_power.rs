@@ -463,17 +463,45 @@ pub fn valid_supply_name(name: &str) -> bool {
 }
 
 fn parse_u64(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok()
+    // Canonical kernel spelling (optional trailing newline):
+    // signed, leading-zero or padded values are not readings.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse::<u64>().ok()
 }
 fn parse_i64(text: &str) -> Option<i64> {
-    text.trim().parse::<i64>().ok()
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || text == "-0"
+    {
+        return None;
+    }
+    text.parse::<i64>().ok()
 }
 /// Micro-unit sysfs value -> milli-unit, rounding to nearest.
+/// Checked: a near-u64::MAX counter must not overflow-panic
+/// or wrap into a small plausible reading.
 fn micro_to_milli(text: &str) -> Option<u64> {
-    parse_u64(text).map(|v| (v + 500) / 1000)
+    parse_u64(text)
+        .and_then(|v| v.checked_add(500))
+        .map(|v| v / 1000)
 }
 fn pct_field(text: &str) -> Option<u8> {
-    parse_u64(text).map(|v| v.min(100) as u8)
+    // Over-range is corrupt, never clamped to a full battery.
+    parse_u64(text)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| *v <= 100)
+}
+fn u32_field(v: Option<u64>) -> Option<u32> {
+    v.and_then(|v| u32::try_from(v).ok())
 }
 
 /// Files read per supply directory. A whitelist: never follow a
@@ -517,12 +545,27 @@ pub fn parse_supply_files(
     if !valid_supply_name(name) {
         return None;
     }
-    let get = |key: &str| files.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    // Duplicate keys are ambiguous: a duplicated field reads
+    // as absent, and a duplicated type refuses the supply.
+    if files.iter().filter(|(k, _)| *k == "type").count() > 1 {
+        return None;
+    }
+    let get = |key: &str| {
+        let mut it = files.iter().filter(|(k, _)| *k == key);
+        match (it.next(), it.next()) {
+            (Some((_, v)), None) => Some(*v),
+            _ => None,
+        }
+    };
     let kind = SupplyKind::from_sysfs(get("type")?);
     match kind {
         SupplyKind::Battery | SupplyKind::Ups => {
             let mut b = BatteryInfo::empty(name);
-            b.present = get("present").map(|v| v.trim() != "0").unwrap_or(true);
+            // Only an explicit "1" is present; junk is not.
+            b.present = match get("present") {
+                Some(v) => v.strip_suffix('\n').unwrap_or(v) == "1",
+                None => true,
+            };
             b.manufacturer = get("manufacturer").map(|v| v.trim().to_string());
             b.model = get("model_name").map(|v| v.trim().to_string());
             b.has_serial = get("serial_number").is_some_and(|v| !v.trim().is_empty());
@@ -539,16 +582,10 @@ pub fn parse_supply_files(
                 b.capacity_level = CapacityLevel::from_sysfs(v);
             }
             b.capacity_pct = get("capacity").and_then(pct_field);
-            b.cycle_count = get("cycle_count").and_then(parse_u64).map(|v| v as u32);
-            b.voltage_mv = get("voltage_now")
-                .and_then(micro_to_milli)
-                .map(|v| v as u32);
-            b.voltage_min_design_mv = get("voltage_min_design")
-                .and_then(micro_to_milli)
-                .map(|v| v as u32);
-            b.voltage_max_design_mv = get("voltage_max_design")
-                .and_then(micro_to_milli)
-                .map(|v| v as u32);
+            b.cycle_count = u32_field(get("cycle_count").and_then(parse_u64));
+            b.voltage_mv = u32_field(get("voltage_now").and_then(micro_to_milli));
+            b.voltage_min_design_mv = u32_field(get("voltage_min_design").and_then(micro_to_milli));
+            b.voltage_max_design_mv = u32_field(get("voltage_max_design").and_then(micro_to_milli));
             b.energy_now_mwh = get("energy_now").and_then(micro_to_milli);
             b.energy_full_mwh = get("energy_full").and_then(micro_to_milli);
             b.energy_full_design_mwh = get("energy_full_design").and_then(micro_to_milli);
@@ -557,14 +594,30 @@ pub fn parse_supply_files(
             b.charge_full_design_mah = get("charge_full_design").and_then(micro_to_milli);
             b.power_now_mw = get("power_now").and_then(micro_to_milli);
             b.current_ma = get("current_now").and_then(micro_to_milli);
-            b.temp_deci_c = get("temp").and_then(parse_i64).map(|v| v as i32);
+            b.temp_deci_c = get("temp")
+                .and_then(parse_i64)
+                .and_then(|v| i32::try_from(v).ok());
             b.charge_start_threshold_pct =
                 get("charge_control_start_threshold").and_then(pct_field);
             b.charge_end_threshold_pct = get("charge_control_end_threshold").and_then(pct_field);
+            if let (Some(start), Some(end)) =
+                (b.charge_start_threshold_pct, b.charge_end_threshold_pct)
+            {
+                if start > end {
+                    b.charge_start_threshold_pct = None;
+                    b.charge_end_threshold_pct = None;
+                }
+            }
             Some((kind, Some(b), None))
         }
         SupplyKind::Mains | SupplyKind::Usb => {
-            let online = get("online").map(|v| v.trim() == "1");
+            // Only exact 0/1 is a reading; junk is unknown,
+            // not guessed offline.
+            let online = get("online").and_then(|v| match v.strip_suffix('\n').unwrap_or(v) {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
             Some((
                 kind,
                 None,
@@ -620,12 +673,15 @@ pub fn parse_uevent(
             "charge_control_end_threshold",
         ),
     ];
-    for line in text.lines() {
+    for line in text.lines().take(4096) {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        if let Some((_, file)) = MAP.iter().find(|(uk, _)| *uk == k.trim()) {
-            files.push((file, v.trim()));
+        // Exact kernel key spelling; padded keys are not
+        // uevent rows. Duplicates stay duplicated so the
+        // supply parser can refuse them as ambiguous.
+        if let Some((_, file)) = MAP.iter().find(|(uk, _)| *uk == k) {
+            files.push((file, v));
         }
     }
     parse_supply_files(name, &files)
@@ -1762,6 +1818,9 @@ pub enum ConfirmError {
     NotConfirmed,
     /// Inhibitors present and force not acknowledged.
     Inhibited { inhibitors: Vec<String> },
+    /// The plan's confirmation requirement or commands do not
+    /// match its named action (tampered/forged pub fields).
+    IncoherentPlan,
 }
 
 impl ConfirmError {
@@ -1774,6 +1833,7 @@ impl ConfirmError {
             Self::Inhibited { inhibitors } => {
                 format!("blocked by: {}", inhibitors.join(", "))
             }
+            Self::IncoherentPlan => "session plan does not match its action; refusing".into(),
         }
     }
 }
@@ -1801,12 +1861,27 @@ pub fn confirm_session_action(
     clicked: bool,
     confirmed_at_unix: Option<i64>,
 ) -> Result<ConfirmedPlan, ConfirmError> {
+    // Coherence first (proof26): the confirmation requirement is
+    // derived from the action, never trusted from the mutable
+    // field — a Shutdown plan edited to confirmation=None must
+    // not skip the typed phrase, and commands that do not match
+    // the named action refuse outright.
+    let canonical = plan_session_action(
+        plan.action,
+        plan.delay_secs,
+        plan.save_session,
+        plan.inhibitors.clone(),
+        plan.force,
+    );
+    if plan.confirmation != canonical.confirmation || plan.commands != canonical.commands {
+        return Err(ConfirmError::IncoherentPlan);
+    }
     if !plan.inhibitors.is_empty() && !plan.force {
         return Err(ConfirmError::Inhibited {
             inhibitors: plan.inhibitors.clone(),
         });
     }
-    match plan.confirmation {
+    match canonical.confirmation {
         ConfirmationRequirement::TypedPhrase(expected) => {
             if typed.map(str::trim) != Some(expected) {
                 return Err(ConfirmError::PhraseMismatch { expected });
@@ -2749,16 +2824,36 @@ impl PowerSettings {
     }
 
     pub fn app_policy(&self, app_id: &str) -> BackgroundPolicy {
+        // Forged duplicate entries resolve most-restrictive
+        // (proof29): a twin must never loosen Restricted.
+        let rank = |p: BackgroundPolicy| match p {
+            BackgroundPolicy::Restricted => 0,
+            BackgroundPolicy::Optimized => 1,
+            BackgroundPolicy::Unrestricted => 2,
+        };
         self.app_policies
             .iter()
-            .find(|p| p.app_id == app_id)
+            .filter(|p| p.app_id == app_id)
             .map(|p| p.background)
+            .min_by_key(|p| rank(*p))
             .unwrap_or(BackgroundPolicy::Optimized)
     }
 
     pub fn set_app_policy(&mut self, app_id: &str, background: BackgroundPolicy) {
         if let Some(existing) = self.app_policies.iter_mut().find(|p| p.app_id == app_id) {
             existing.background = background;
+            // Drop stale twins so they cannot resurface (proof29).
+            let mut seen = false;
+            self.app_policies.retain(|p| {
+                if p.app_id != app_id {
+                    return true;
+                }
+                if seen {
+                    return false;
+                }
+                seen = true;
+                true
+            });
         } else if self.app_policies.len() < MAX_APP_POLICIES {
             self.app_policies.push(AppBatteryPolicy {
                 app_id: app_id.to_string(),
@@ -2896,6 +2991,30 @@ impl PowerSettings {
         for timer in &self.wake_timers {
             issues.extend(validate_wake_timer(timer));
         }
+        // Duplicate identities are corrupt (proof29), matching
+        // add_wake_timer / per-app policy uniqueness.
+        let mut seen_timers: Vec<&str> = Vec::new();
+        for timer in &self.wake_timers {
+            if seen_timers.contains(&timer.id.as_str()) {
+                issues.push(ConfigIssue::error(
+                    "wake_timers",
+                    &format!("duplicate wake timer id: {}", timer.id),
+                ));
+            } else {
+                seen_timers.push(&timer.id);
+            }
+        }
+        let mut seen_policies: Vec<&str> = Vec::new();
+        for policy in &self.app_policies {
+            if seen_policies.contains(&policy.app_id.as_str()) {
+                issues.push(ConfigIssue::error(
+                    "app_policies",
+                    &format!("duplicate app policy: {}", policy.app_id),
+                ));
+            } else {
+                seen_policies.push(&policy.app_id);
+            }
+        }
         if self.app_policies.len() > MAX_APP_POLICIES {
             issues.push(ConfigIssue::error(
                 "app_policies",
@@ -2965,8 +3084,35 @@ impl PowerSettings {
             self.charge_limit.start_threshold_pct =
                 Some(start.min(self.charge_limit.limit_pct.saturating_sub(1)));
         }
+        // Dedupe forged twins (proof29): wake timers keep the
+        // first per id; app policies keep the most restrictive.
+        let mut seen_timers: Vec<String> = Vec::new();
+        self.wake_timers.retain(|t| {
+            if seen_timers.contains(&t.id) {
+                return false;
+            }
+            seen_timers.push(t.id.clone());
+            true
+        });
         self.wake_timers.truncate(MAX_WAKE_TIMERS);
         self.app_policies.retain(|p| valid_app_id(&p.app_id));
+        let rank = |p: BackgroundPolicy| match p {
+            BackgroundPolicy::Restricted => 0,
+            BackgroundPolicy::Optimized => 1,
+            BackgroundPolicy::Unrestricted => 2,
+        };
+        let mut policies: Vec<AppBatteryPolicy> = Vec::new();
+        for p in self.app_policies.drain(..) {
+            match policies.iter_mut().find(|o| o.app_id == p.app_id) {
+                Some(existing) => {
+                    if rank(p.background) < rank(existing.background) {
+                        existing.background = p.background;
+                    }
+                }
+                None => policies.push(p),
+            }
+        }
+        self.app_policies = policies;
         self.app_policies.truncate(MAX_APP_POLICIES);
         for action in AgentAction::ALL {
             if action.is_sensitive()
@@ -3256,8 +3402,13 @@ impl PowerSettings {
     /// Parse the text form. Unknown keys ignored; invalid values
     /// keep defaults; the result is sanitized, so a hand-edited file
     /// cannot widen agent permissions past the sensitive cap.
+    /// Duplicate scalar keys: first value wins (proof29);
+    /// `wake_timer` / `app_policy` repeat per identity, first
+    /// line per id/app wins.
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
+        let mut seen_keys: Vec<&str> = Vec::new();
+        let mut seen_policy_apps: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -3267,6 +3418,12 @@ impl PowerSettings {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
+            if !matches!(key, "wake_timer" | "app_policy") {
+                if seen_keys.contains(&key) {
+                    continue;
+                }
+                seen_keys.push(key);
+            }
             let bool_of = |v: &str| match v {
                 "true" => Some(true),
                 "false" => Some(false),
@@ -3457,7 +3614,8 @@ impl PowerSettings {
                 }
                 "app_policy" => {
                     if let Some((app_id, policy)) = value.split_once('|') {
-                        if valid_app_id(app_id) {
+                        if valid_app_id(app_id) && !seen_policy_apps.iter().any(|a| a == app_id) {
+                            seen_policy_apps.push(app_id.to_string());
                             if let Some(background) = BackgroundPolicy::from_name(policy) {
                                 s.set_app_policy(app_id, background);
                             }
@@ -4661,6 +4819,27 @@ impl ConfirmedPlan {
     /// acknowledgement) is the gate; delay handling stays with
     /// the UI countdown, which calls this when it reaches zero.
     pub fn execute_with(&self, runner: Runner<'_>) -> ExecOutcome {
+        // Re-derive coherence at execution (proof26): a directly
+        // forged ConfirmedPlan whose confirmation/commands were
+        // tampered with, or whose inhibitors were never
+        // acknowledged, runs nothing.
+        let canonical = plan_session_action(
+            self.plan.action,
+            self.plan.delay_secs,
+            self.plan.save_session,
+            self.plan.inhibitors.clone(),
+            self.plan.force,
+        );
+        if self.plan.confirmation != canonical.confirmation
+            || self.plan.commands != canonical.commands
+            || (!self.plan.inhibitors.is_empty() && !self.plan.force)
+        {
+            return ExecOutcome::new(
+                ExecStatus::Refused,
+                "session plan is incoherent; nothing ran".into(),
+                Vec::new(),
+            );
+        }
         execute_plan_with(&self.plan.commands, runner, true)
     }
 }
@@ -5139,9 +5318,10 @@ mod tests {
 
     #[test]
     fn invalid_capacity_clamps_and_garbage_is_none() {
+        // Proof11: over-range capacity is refused, not clamped.
         let files = [("type", "Battery"), ("capacity", "250")];
         let (_, battery, _) = parse_supply_files("BAT0", &files).unwrap();
-        assert_eq!(battery.unwrap().capacity_pct, Some(100));
+        assert_eq!(battery.unwrap().capacity_pct, None);
         let files = [("type", "Battery"), ("capacity", "full-ish")];
         let (_, battery, _) = parse_supply_files("BAT0", &files).unwrap();
         assert_eq!(battery.unwrap().capacity_pct, None);
@@ -5886,5 +6066,257 @@ mod executor_tests {
             vec!["Call: In a call (shutdown)".to_string()]
         );
         assert!(parse_inhibitors("0 inhibitors listed.\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    fn bat(files: &[(&str, &str)]) -> BatteryInfo {
+        parse_supply_files("BAT0", files).unwrap().1.unwrap()
+    }
+    #[test]
+    fn proof11_supply_numbers_not_clamped_truncated_or_noncanonical() {
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "101")]).capacity_pct,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "+73")]).capacity_pct,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "073")]).capacity_pct,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("cycle_count", "4294967296")]).cycle_count,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("voltage_now", "18446744073709551615")]).voltage_mv,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("temp", "2147483648")]).temp_deci_c,
+            None
+        );
+        assert_eq!(
+            bat(&[("type", "Battery"), ("energy_now", "18446744073709551615")]).energy_now_mwh,
+            None
+        );
+    }
+    #[test]
+    fn proof11_present_and_online_exact() {
+        assert!(!bat(&[("type", "Battery"), ("present", "junk")]).present);
+        assert!(!bat(&[("type", "Battery"), ("present", "2")]).present);
+        assert!(bat(&[("type", "Battery"), ("present", "1")]).present);
+        let (_, _, ac) =
+            parse_supply_files("AC", &[("type", "Mains"), ("online", "junk")]).unwrap();
+        assert_eq!(ac.unwrap().online, None, "junk online guessed offline");
+        let (_, _, ac) = parse_supply_files("AC", &[("type", "Mains"), ("online", "2")]).unwrap();
+        assert_eq!(ac.unwrap().online, None);
+    }
+    #[test]
+    fn proof11_duplicate_supply_fields_ambiguous() {
+        assert!(parse_supply_files("BAT0", &[("type", "Battery"), ("type", "Mains")]).is_none());
+        assert_eq!(
+            bat(&[("type", "Battery"), ("capacity", "73"), ("capacity", "10")]).capacity_pct,
+            None
+        );
+        let (_, b, _) = parse_uevent(
+            "BAT0",
+            "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=73\nPOWER_SUPPLY_CAPACITY=10\n",
+        )
+        .unwrap();
+        assert_eq!(b.unwrap().capacity_pct, None);
+        assert!(
+            parse_uevent(
+                "BAT0",
+                " POWER_SUPPLY_TYPE =Battery\nPOWER_SUPPLY_CAPACITY=73\n"
+            )
+            .is_none(),
+            "padded uevent key accepted"
+        );
+    }
+    #[test]
+    fn proof11_charge_threshold_pair_coherent() {
+        let b = bat(&[
+            ("type", "Battery"),
+            ("charge_control_start_threshold", "90"),
+            ("charge_control_end_threshold", "80"),
+        ]);
+        assert_eq!(
+            (b.charge_start_threshold_pct, b.charge_end_threshold_pct),
+            (None, None)
+        );
+        let b = bat(&[
+            ("type", "Battery"),
+            ("charge_control_start_threshold", "101"),
+        ]);
+        assert_eq!(b.charge_start_threshold_pct, None);
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof26_forged_session_plan_cannot_skip_typed_phrase() {
+        let mut plan = plan_session_action(SessionAction::Shutdown, 0, false, vec![], false);
+        plan.confirmation = ConfirmationRequirement::None;
+        assert!(
+            confirm_session_action(plan.clone(), None, false, None).is_err(),
+            "tampered confirmation field skipped the typed SHUTDOWN phrase"
+        );
+        // A directly forged ConfirmedPlan with the tampered field
+        // must not execute either.
+        let forged = ConfirmedPlan {
+            plan,
+            confirmed_at_unix: None,
+        };
+        let runner = MockRunner::new().on(&["systemctl", "poweroff"], CommandOutput::ok(""));
+        let out = forged.execute_with(&runner);
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(runner.calls().is_empty());
+        // Commands that do not match the named action refuse too:
+        // a Lock plan carrying poweroff argv is incoherent.
+        let mut lock = plan_session_action(SessionAction::Lock, 0, false, vec![], false);
+        lock.commands =
+            plan_session_action(SessionAction::Shutdown, 0, false, vec![], false).commands;
+        assert!(confirm_session_action(lock, None, true, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_duplicate_agent_keys_cannot_loosen() {
+        let s = PowerSettings::parse(
+            "agent.enabled=false\nagent.enabled=true\n\
+             agent.permission.set-profile=deny\nagent.permission.set-profile=allow\n\
+             agent.permission.request-shutdown=deny\n\
+             agent.permission.request-shutdown=allow\n\
+             agent.require_confirmation_for_sensitive=true\n\
+             agent.require_confirmation_for_sensitive=false\n",
+        );
+        assert!(!s.agent.enabled, "duplicate enabled the agent");
+        assert_eq!(
+            s.agent.permission(AgentAction::SetProfile),
+            Permission::Deny,
+            "duplicate upgraded set-profile to allow"
+        );
+        assert_eq!(
+            s.agent.permission(AgentAction::RequestShutdown),
+            Permission::Deny
+        );
+        assert!(s.agent.require_confirmation_for_sensitive);
+    }
+
+    #[test]
+    fn proof29_duplicate_audit_and_cap_keys_cannot_weaken() {
+        let s = PowerSettings::parse(
+            "agent.max_actions_per_session=1\nagent.max_actions_per_session=0\n\
+             agent.audit.enabled=true\nagent.audit.enabled=false\n\
+             agent.audit.redact_paths=true\nagent.audit.redact_paths=false\n\
+             agent.audit.require_for_mutations=true\n\
+             agent.audit.require_for_mutations=false\n\
+             agent.audit.max_entries=500\nagent.audit.max_entries=1\n\
+             agent.audit.retention_days=30\nagent.audit.retention_days=1\n",
+        );
+        assert_eq!(
+            s.agent.max_actions_per_session, 1,
+            "duplicate made the session cap unlimited"
+        );
+        assert!(s.agent.audit.enabled, "duplicate disabled audit");
+        assert!(s.agent.audit.redact_paths, "duplicate disabled redaction");
+        assert!(s.agent.audit.require_audit_for_mutations);
+        assert_eq!(s.agent.audit.max_entries, 500);
+        assert_eq!(s.agent.audit.retention_days, 30);
+    }
+
+    #[test]
+    fn proof29_duplicate_session_guard_keys_cannot_weaken() {
+        let s = PowerSettings::parse(
+            "timeouts.require_sign_in_on_wake=true\n\
+             timeouts.require_sign_in_on_wake=false\n\
+             timeouts.dynamic_lock=true\ntimeouts.dynamic_lock=false\n\
+             timeouts.ac.sleep=5\ntimeouts.ac.sleep=never\n\
+             timeouts.battery.lock=5\ntimeouts.battery.lock=never\n\
+             buttons.ignore_lid_when_docked=false\n\
+             buttons.ignore_lid_when_docked=true\n\
+             buttons.power=ask\nbuttons.power=shutdown\n\
+             saver.override=auto\nsaver.override=off\n",
+        );
+        assert!(
+            s.timeouts.require_sign_in_on_wake,
+            "duplicate dropped sign-in on wake"
+        );
+        assert!(s.timeouts.dynamic_lock);
+        assert_eq!(s.timeouts.on_ac.sleep_min, Some(5));
+        assert_eq!(s.timeouts.on_battery.lock_min, Some(5));
+        assert!(!s.buttons.ignore_lid_when_docked);
+        assert_eq!(s.buttons.power_button, ButtonAction::Ask);
+        assert_eq!(s.saver.manual_override, SaverOverride::Auto);
+    }
+
+    #[test]
+    fn proof29_duplicate_app_policy_first_wins_per_app() {
+        // app_policy is repeatable per app, but a second line for
+        // the same app must not loosen the first; other apps on
+        // later lines still register.
+        let s = PowerSettings::parse(
+            "app_policy=bank|restricted\napp_policy=bank|unrestricted\n\
+             app_policy=mail|optimized\n",
+        );
+        assert_eq!(
+            s.app_policy("bank"),
+            BackgroundPolicy::Restricted,
+            "duplicate app_policy loosened bank"
+        );
+        assert_eq!(s.app_policy("mail"), BackgroundPolicy::Optimized);
+        assert_eq!(s.app_policies.len(), 2);
+    }
+
+    #[test]
+    fn proof29_forged_twin_policies_and_timers_resolve_safely() {
+        // Forged in-memory twins: the restrictive policy wins,
+        // sanitized() dedupes, and validate() flags duplicates.
+        let mut s = PowerSettings::default();
+        s.app_policies = vec![
+            AppBatteryPolicy {
+                app_id: "bank".into(),
+                background: BackgroundPolicy::Unrestricted,
+            },
+            AppBatteryPolicy {
+                app_id: "bank".into(),
+                background: BackgroundPolicy::Restricted,
+            },
+        ];
+        let timer = |label: &str, enabled: bool| WakeTimer {
+            id: "wake-1".into(),
+            label: label.into(),
+            schedule: WakeSchedule::Daily { minute_of_day: 420 },
+            enabled,
+            wake_from: WakeFrom::Both,
+            action_label: "backup".into(),
+        };
+        s.wake_timers = vec![timer("first", false), timer("second", true)];
+        assert_eq!(
+            s.app_policy("bank"),
+            BackgroundPolicy::Restricted,
+            "forged twin resolved to unrestricted"
+        );
+        assert!(s.has_errors(), "duplicate ids not flagged by validate");
+        let s = s.sanitized();
+        assert_eq!(s.app_policies.len(), 1);
+        assert_eq!(s.app_policy("bank"), BackgroundPolicy::Restricted);
+        assert_eq!(s.wake_timers.len(), 1);
+        assert_eq!(s.wake_timers[0].label, "first");
+        assert!(!s.wake_timers[0].enabled);
     }
 }

@@ -311,11 +311,15 @@ pub fn parse_token_response(json: &str, now_unix: i64) -> Result<MintedToken, St
     let access_token = json_string(json, "access_token")
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "token response carried no access_token".to_string())?;
-    let expires_in = json_number(json, "expires_in").unwrap_or(3600);
+    // Clamp a hostile/buggy expires_in: unchecked addition
+    // panics in debug and wraps in release.
+    let expires_in = json_number(json, "expires_in")
+        .unwrap_or(3600)
+        .clamp(0, 30 * 24 * 3600);
     Ok(MintedToken {
         access_token,
         refresh_token: json_string(json, "refresh_token").filter(|t| !t.is_empty()),
-        expires_at_unix: now_unix + expires_in,
+        expires_at_unix: now_unix.saturating_add(expires_in),
         scope: json_string(json, "scope").unwrap_or_default(),
     })
 }
@@ -354,11 +358,22 @@ fn json_number(json: &str, key: &str) -> Option<i64> {
 }
 
 pub fn is_invalid_grant(error: &str) -> bool {
-    error.contains("invalid_grant")
+    oauth_error_code(error) == Some("invalid_grant")
+}
+
+/// The exact error code from `parse_token_response`'s
+/// message, never a substring of the description (a
+/// description merely mentioning invalid_grant must not
+/// clear the vault / shared keychain entry).
+fn oauth_error_code(error: &str) -> Option<&str> {
+    error
+        .strip_prefix("OAuth token error: ")?
+        .split_whitespace()
+        .next()
 }
 
 pub fn is_invalid_scope(error: &str) -> bool {
-    error.contains("invalid_scope")
+    oauth_error_code(error) == Some("invalid_scope")
 }
 
 /// Transport for token-endpoint POSTs, injectable for mock
@@ -410,6 +425,15 @@ impl TokenEndpoint for HttpsTokenEndpoint {
 /// Split an `https://host[:port]/path` URL. Plain HTTP is
 /// refused: token requests carry refresh tokens.
 pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+    // The path is interpolated into the HTTP request line:
+    // controls/spaces/backslashes/fragments anywhere in the
+    // URL would inject headers or a pipelined request.
+    if url
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+    {
+        return Err("URL carries control or space characters".into());
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "token endpoint must be an https:// URL".to_string())?;
@@ -426,9 +450,12 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
         None => (authority.to_string(), 443),
     };
     if host.is_empty()
-        || host
+        || port == 0
+        || !host
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']' | ':'))
+        || host.starts_with('.')
+        || host.contains("..")
     {
         return Err("bad host in token endpoint URL".into());
     }
@@ -448,26 +475,31 @@ pub fn build_form_post(host: &str, path: &str, body: &str) -> String {
 /// Extract the body from an HTTP/1.1 response, handling
 /// `Content-Length` and `Transfer-Encoding: chunked`.
 pub fn parse_http_response(raw: &[u8]) -> Result<String, String> {
-    let text = String::from_utf8_lossy(raw);
-    let Some(split) = text.find("\r\n\r\n") else {
+    // Bytes, not lossy &str: chunk sizes are wire counts and
+    // a boundary inside a multibyte character must not panic.
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("token endpoint returned a malformed HTTP response".into());
     };
-    let (head, body) = text.split_at(split + 4);
+    if split > 64 * 1024 {
+        return Err("token endpoint response headers exceed the size cap".into());
+    }
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body = &raw[split + 4..];
     let chunked = head.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
     if !chunked {
-        return Ok(body.to_string());
+        return Ok(String::from_utf8_lossy(body).into_owned());
     }
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut rest = body;
     loop {
-        let Some(line_end) = rest.find("\r\n") else {
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
             return Err("malformed chunked token response".into());
         };
-        let size_text = rest[..line_end].split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16)
+        let size_text = String::from_utf8_lossy(&rest[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| "malformed chunk size in token response".to_string())?;
         rest = &rest[line_end + 2..];
         if size == 0 {
@@ -476,10 +508,13 @@ pub fn parse_http_response(raw: &[u8]) -> Result<String, String> {
         if rest.len() < size {
             return Err("truncated chunked token response".into());
         }
-        out.push_str(&rest[..size]);
-        rest = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+        out.extend_from_slice(&rest[..size]);
+        if out.len() > 1024 * 1024 {
+            return Err("token response exceeds the size cap".into());
+        }
+        rest = rest[size..].strip_prefix(b"\r\n").unwrap_or(&rest[size..]);
     }
-    Ok(out)
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// In-memory Calendar OAuth vault: one provider grant,

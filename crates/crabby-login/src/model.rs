@@ -36,7 +36,7 @@ pub use crabby_auth::{
 
 // ---------- users ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoginUser {
     pub username: String,
     pub display_name: String,
@@ -47,6 +47,20 @@ pub struct LoginUser {
     /// True for the labelled sample fallback, false for a real
     /// `/etc/passwd` readout.
     pub sample: bool,
+}
+
+/// Debug carries no shell/hint/uid (login5): those are
+/// readout fields a log line must not leak, mirroring the
+/// DesktopSession Exec redaction. Display name is capped.
+impl std::fmt::Debug for LoginUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name: String = self.display_name.chars().take(64).collect();
+        f.debug_struct("LoginUser")
+            .field("username", &self.username)
+            .field("display_name", &name)
+            .field("sample", &self.sample)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LoginUser {
@@ -70,7 +84,23 @@ impl LoginUser {
 
     /// Up-to-two-letter avatar initials drawn in a circle.
     pub fn initials(&self) -> String {
-        crabby_auth::initials_for(&self.display_name, &self.username)
+        // A word starting with a format/combining character
+        // (bidi override, stray accent) must not yield that
+        // invisible mark as the avatar initial.
+        let bounded: String = self.display_name.chars().take(256).collect();
+        let cleaned: String = bounded
+            .split_whitespace()
+            .map(|word| {
+                word.trim_start_matches(|c: char| {
+                    c.is_control()
+                        || crabby_auth::is_format_spoof(c)
+                        || ('\u{300}'..='\u{36f}').contains(&c)
+                })
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crabby_auth::initials_for(&cleaned, &self.username)
     }
 }
 
@@ -145,12 +175,14 @@ pub struct DesktopSession {
 /// agent tree for the same reason.
 impl std::fmt::Debug for DesktopSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id: String = self.id.chars().take(64).collect();
+        let name: String = self.name.chars().take(64).collect();
         f.debug_struct("DesktopSession")
-            .field("id", &self.id)
-            .field("name", &self.name)
+            .field("id", &id)
+            .field("name", &name)
             .field("kind", &self.kind)
             .field("exec", &"<redacted>")
-            .field("source", &self.source)
+            .field("source", &"<redacted>")
             .finish()
     }
 }
@@ -261,6 +293,11 @@ pub struct PowerMenu {
     /// via `request_at`. `None` = no deadline recorded (legacy
     /// `request` path).
     pub confirm_deadline_unix: Option<i64>,
+    /// `other_sessions` as presented when confirmation was
+    /// requested (login5): if more sessions appear before
+    /// confirm, the warning the user saw is stale and the
+    /// confirmation expires instead of planning blind.
+    pub other_sessions_at_request: Option<u32>,
 }
 
 impl Default for PowerMenu {
@@ -269,56 +306,164 @@ impl Default for PowerMenu {
             phase: PowerPhase::Idle,
             other_sessions: 0,
             confirm_deadline_unix: None,
+            other_sessions_at_request: None,
         }
     }
 }
 
 impl PowerMenu {
+    /// Legacy clock-less request. It records a confirming
+    /// phase with no deadline, which can never be confirmed
+    /// (`confirm`/`confirm_at` fail closed, it is not
+    /// pending, not modal and carries no warning): freshness
+    /// cannot be proven without a clock. Callers with a
+    /// clock use `request_at`. A re-request while a
+    /// confirmation is already up is ignored, so a stray
+    /// second request cannot switch the pending action.
     pub fn request(&mut self, action: PowerAction) {
+        if matches!(self.phase, PowerPhase::Confirming(_)) {
+            return;
+        }
         self.phase = PowerPhase::Confirming(action);
         self.confirm_deadline_unix = None;
+        self.other_sessions_at_request = Some(self.other_sessions);
     }
     /// Request with a confirmation deadline: confirming after
     /// `now_unix + POWER_CONFIRM_TIMEOUT_SECS` is refused and
     /// the dialog resets to idle instead of planning.
+    /// Re-requesting while a live (unexpired) confirmation is
+    /// pending is ignored: it must neither switch the action
+    /// nor extend the deadline. An expired or deadline-less
+    /// confirmation may be replaced, so a dead dialog cannot
+    /// trap the menu.
     pub fn request_at(&mut self, action: PowerAction, now_unix: i64) {
+        if matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix) {
+            return;
+        }
+        // A confirmed-but-unconsumed plan must not be
+        // silently overwritten by a fresh request (login5);
+        // the caller consumes/cancels it first.
+        if matches!(self.phase, PowerPhase::PlannedNotExecuted(_)) {
+            return;
+        }
         self.phase = PowerPhase::Confirming(action);
-        self.confirm_deadline_unix = Some(now_unix.saturating_add(POWER_CONFIRM_TIMEOUT_SECS));
+        self.other_sessions_at_request = Some(self.other_sessions);
+        // Overflow must not saturate into a never-expiring
+        // confirmation: an unrepresentable deadline is
+        // already expired (proof19).
+        self.confirm_deadline_unix = Some(
+            now_unix
+                .checked_add(POWER_CONFIRM_TIMEOUT_SECS)
+                .unwrap_or(i64::MIN),
+        );
     }
     pub fn cancel(&mut self) {
         self.phase = PowerPhase::Idle;
         self.confirm_deadline_unix = None;
+        self.other_sessions_at_request = None;
     }
-    /// True when a pending confirmation has passed its deadline.
+    /// True when a pending confirmation cannot be confirmed
+    /// at `now_unix`: past its deadline, before its request
+    /// time, or deadline-less (a legacy/forged request can
+    /// never prove freshness, so it is dead on arrival).
     pub fn confirmation_expired(&self, now_unix: i64) -> bool {
         matches!(self.phase, PowerPhase::Confirming(_))
             && self
                 .confirm_deadline_unix
-                .map(|deadline| now_unix > deadline)
-                .unwrap_or(false)
+                .map(|deadline| {
+                    // Confirming before the request time
+                    // (clock stepped back) cannot prove
+                    // freshness either (proof19).
+                    now_unix > deadline
+                        || now_unix < deadline.saturating_sub(POWER_CONFIRM_TIMEOUT_SECS)
+                })
+                .unwrap_or(true)
+    }
+    /// True while a confirmation is still pending at
+    /// `now_unix`: confirming, deadline-bearing and not
+    /// expired. A deadline-less or expired confirmation is
+    /// not confirmable, so snapshot/diagnostics/tree must
+    /// not report it as pending or modal (proof17).
+    pub(crate) fn confirmation_pending(&self, now_unix: i64) -> bool {
+        matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix)
     }
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
     pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
+        // A deadline-less (legacy/forged) confirmation cannot
+        // prove freshness against a clock (proof14).
+        if matches!(self.phase, PowerPhase::Confirming(_)) && self.confirm_deadline_unix.is_none() {
+            self.cancel();
+            return None;
+        }
         if self.confirmation_expired(now_unix) {
             self.cancel();
             return None;
         }
-        self.confirm()
-    }
-    /// Confirm the pending action. Returns the plan text. This is
-    /// the terminal state — nothing is executed, ever.
-    pub fn confirm(&mut self) -> Option<&'static str> {
+        // Sessions that appeared after the dialog was
+        // presented were never warned about (login5).
+        if matches!(self.phase, PowerPhase::Confirming(_))
+            && self
+                .other_sessions_at_request
+                .is_some_and(|seen| self.other_sessions > seen)
+        {
+            self.cancel();
+            return None;
+        }
         match self.phase {
             PowerPhase::Confirming(action) => {
                 self.phase = PowerPhase::PlannedNotExecuted(action);
                 self.confirm_deadline_unix = None;
+                self.other_sessions_at_request = None;
                 Some(action.plan())
             }
             _ => None,
         }
     }
+    /// Clock-less confirm: always refuses a pending
+    /// confirmation (fail closed). A deadline-bearing
+    /// request (`request_at`) cannot be confirmed here —
+    /// this path has no clock, so it cannot prove the
+    /// confirmation is still fresh — and a deadline-less
+    /// legacy request can never prove freshness at all.
+    /// The deadline-bearing dialog is left pending for
+    /// `confirm_at`; the dead deadline-less one is reset
+    /// to idle. Callers with a clock use `confirm_at`.
+    pub fn confirm(&mut self) -> Option<&'static str> {
+        if matches!(self.phase, PowerPhase::Confirming(_)) && self.confirm_deadline_unix.is_none() {
+            self.cancel();
+        }
+        None
+    }
+    /// Other-sessions warning for the pending confirmation
+    /// at `now_unix`: only while it is live (deadline-bearing
+    /// and unexpired). An expired or deadline-less dialog
+    /// warns about nothing, because it cannot be confirmed.
+    pub fn warning_at(&self, now_unix: i64) -> Option<String> {
+        match self.phase {
+            PowerPhase::Confirming(a)
+                if a.destructive()
+                    && self.other_sessions > 0
+                    && !self.confirmation_expired(now_unix) =>
+            {
+                Some(format!(
+                    "{} other user session(s) are signed in. A real greeter would warn \
+                     and may require authentication first.",
+                    self.other_sessions
+                ))
+            }
+            _ => None,
+        }
+    }
+    /// Clock-less warning for renderers without a timestamp
+    /// at hand: a deadline-less (dead) confirmation never
+    /// warns. A deadline-bearing one may already be expired
+    /// — this path cannot tell — so callers with a clock
+    /// must prefer `warning_at`.
     pub fn warning(&self) -> Option<String> {
+        if self.confirm_deadline_unix.is_none() {
+            return None;
+        }
         match self.phase {
             PowerPhase::Confirming(a) if a.destructive() && self.other_sessions > 0 => {
                 Some(format!(
@@ -428,10 +573,12 @@ impl LocalePicker {
         self.keyboard = cycle(self.keyboard, KEYBOARDS.len(), forward);
     }
     pub fn locale(&self) -> &'static LocaleOption {
-        &LOCALES[self.locale.min(LOCALES.len() - 1)]
+        // Forged index falls back to default, never clamps to
+        // a real unrelated locale (proof14).
+        LOCALES.get(self.locale).unwrap_or(&LOCALES[0])
     }
     pub fn keyboard(&self) -> &'static KeyboardLayout {
-        &KEYBOARDS[self.keyboard.min(KEYBOARDS.len() - 1)]
+        KEYBOARDS.get(self.keyboard).unwrap_or(&KEYBOARDS[0])
     }
     /// Match a `LANG`-style value to a known locale, if present.
     /// Accepts `de_DE.UTF-8`, `de_DE`, `de_DE@euro` and a bare
@@ -441,17 +588,60 @@ impl LocalePicker {
     /// prefix-match its way to a locale.
     pub fn from_lang(lang: &str) -> Self {
         let mut p = Self::default();
-        let lang = lang.trim();
-        if lang.is_empty() || lang.len() > 64 {
+        // Exact LANG grammar, no trim-repair: a padded,
+        // format-spoofed or junk-suffixed value is not a
+        // locale anyone configured. Shape:
+        //   C | POSIX | lang[_territory][.encoding][@modifier]
+        // with lowercase language, uppercase territory,
+        // encoding of ASCII alphanumerics/'-'/'_' and a
+        // lowercase modifier.
+        if lang.is_empty()
+            || lang.len() > 64
+            || lang.chars().any(|c| c.is_control() || c.is_whitespace())
+            || lang.chars().any(crabby_auth::is_format_spoof)
+        {
+            return p;
+        }
+        if lang == "C" || lang == "POSIX" {
+            return p;
+        }
+        let (rest, modifier) = match lang.split_once('@') {
+            Some((rest, modifier)) => (rest, Some(modifier)),
+            None => (lang, None),
+        };
+        if let Some(m) = modifier {
+            // Only the modifier locale writers emit here
+            // (proof14): `de@anything` is not a selection.
+            if m != "euro" {
+                return p;
+            }
+        }
+        let (base, encoding) = match rest.split_once('.') {
+            Some((base, encoding)) => (base, Some(encoding)),
+            None => (rest, None),
+        };
+        if let Some(e) = encoding {
+            // Canonical UTF-8 spellings only (proof14).
+            if !matches!(e, "UTF-8" | "utf8" | "UTF8") {
+                return p;
+            }
+        }
+        let language_ok =
+            |l: &str| (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase());
+        let base_ok = match base.split_once('_') {
+            Some((language, territory)) => {
+                language_ok(language)
+                    && territory.len() == 2
+                    && territory.bytes().all(|b| b.is_ascii_uppercase())
+            }
+            None => language_ok(base),
+        };
+        if !base_ok {
             return p;
         }
         if let Some(i) = LOCALES.iter().position(|l| l.code == lang) {
             p.locale = i;
-            return p;
-        }
-        // Strip `.encoding` and `@modifier` suffixes.
-        let base = lang.split(['.', '@']).next().unwrap_or("").trim();
-        if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+            p.keyboard = keyboard_for_locale_code(LOCALES[i].code);
             return p;
         }
         // Full language_territory match on a component boundary.
@@ -463,6 +653,7 @@ impl LocalePicker {
                 .unwrap_or(false)
         }) {
             p.locale = i;
+            p.keyboard = keyboard_for_locale_code(LOCALES[i].code);
             return p;
         }
         // Bare language: first locale with that language.
@@ -472,19 +663,37 @@ impl LocalePicker {
                 .position(|l| l.code.split('_').next() == Some(base))
             {
                 p.locale = i;
+                p.keyboard = keyboard_for_locale_code(LOCALES[i].code);
             }
         }
         p
     }
 }
 
+/// Keyboard matching a locale's language/territory where the
+/// picker has one; otherwise the default. A German locale
+/// over a US keyboard model makes password entry fail toward
+/// lockout (login4).
+fn keyboard_for_locale_code(code: &str) -> usize {
+    let want = match code.split(['_', '.']).next().unwrap_or("") {
+        "de" => "de",
+        "fr" => "fr",
+        "es" => "es",
+        "en" if code.starts_with("en_GB") => "gb",
+        _ => return 0,
+    };
+    KEYBOARDS.iter().position(|k| k.code == want).unwrap_or(0)
+}
+
 fn cycle(i: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
     }
-    // Normalise first: the picker fields are public, so a stale
-    // or forged index (up to usize::MAX) must not overflow.
-    let i = i % len;
+    // A forged/out-of-range index falls back to the default
+    // (as locale()/keyboard() do, proof14) and steps from
+    // there (proof16): modulo would silently adopt it as an
+    // unrelated real selection.
+    let i = if i >= len { 0 } else { i };
     if forward {
         (i + 1) % len
     } else {
@@ -577,7 +786,7 @@ pub struct SecureEntry {
 impl SecureEntry {
     pub fn new() -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(128 * 4), // preallocated to max credential: no realloc leaving unwiped prefix
             chars: 0,
         }
     }
@@ -590,12 +799,23 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
+            // Near-parity with CredentialEntry/SecretAnswer:
+            // the secure buffer is deliberately a little
+            // stricter than the length mirror (extra tag /
+            // musical-notation ranges below), so a character
+            // typeable in preview can be refused here — the
+            // entry_push caller surfaces that refusal rather
+            // than silently dropping it. The shared
+            // crabby_auth::is_format_spoof set is a superset
+            // of proof16's invisible-char list (soft hyphen,
+            // ALM, MVS, variation selectors, CGJ, Khmer
+            // inherent, tags), so this keeps both contracts.
             CredentialKind::Password => {
                 !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
+                    && !crabby_auth::is_format_spoof(c)
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -604,6 +824,10 @@ impl SecureEntry {
         let mut buf = [0u8; 4];
         self.bytes
             .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        // Volatile wipe: a plain assignment is a dead store
+        // the compiler may elide, leaving the character in
+        // the stack slot.
+        wipe_bytes(&mut buf);
         self.chars += 1;
         true
     }
@@ -657,7 +881,7 @@ impl Default for SecureEntry {
 
 impl std::fmt::Debug for SecureEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SecureEntry(<redacted, {} chars>)", self.chars)
+        write!(f, "SecureEntry(<redacted>)")
     }
 }
 
@@ -691,6 +915,11 @@ pub enum SubmitResult {
     },
     EntryTooShort,
     NoUserSelected,
+    /// No desktop session to sign into: a greeter
+    /// configuration fault, not a wrong credential. The
+    /// authenticator is not consulted and no lockout penalty
+    /// is recorded.
+    NoSessionSelected,
     /// Demo flow already signed in; submit again is refused
     /// rather than re-running the authenticator.
     AlreadySignedInDemo,
@@ -701,6 +930,13 @@ pub enum SubmitResult {
     FamilyBlocked {
         reason: &'static str,
     },
+    /// Corrupt/duplicate identity in the readout (login5):
+    /// distinct from a backend outage, which this was
+    /// previously folded into.
+    InvalidIdentity,
+    /// Entry was typed for a different user/session/kind
+    /// and was wiped, never submitted (login5).
+    EntryBindingMismatch,
 }
 
 // ---------- entry feedback (wrong attempt / caps / shake) ----------
@@ -753,6 +989,80 @@ pub fn caps_lock_hint(caps_lock_on: bool, kind: CredentialKind) -> Option<&'stat
     }
 }
 
+/// A username / session id that may be signed into: non-empty,
+/// already trimmed, bounded, and free of whitespace, control
+/// and format-spoof characters (bidi overrides, zero-width,
+/// tag characters and the rest of `crabby_auth::is_format_spoof`).
+/// Anything else is a corrupt/hostile readout identity and
+/// sign-in against it is refused, never repaired by trimming.
+pub(crate) fn valid_identity(id: &str) -> bool {
+    // Explicit charset, not just "no whitespace/control": an
+    // identity is used downstream as a path component (session
+    // id), an argv element and a colon-delimited field, so
+    // `/`, `\\`, `:` and leading `-`/`.` (option/traversal
+    // shapes) are refused, as is any `..` run. Ordinary
+    // usernames (incl. `user@domain`, Samba `name$`) and
+    // desktop-file stems (`org.gnome.Shell`) still pass.
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with(['-', '.'])
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            // ASCII only (login5): discovery is ASCII, and a
+            // Unicode-homoglyph identity in a bypassing
+            // readout must not pass secure-target checks.
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | '$'))
+}
+
+/// A user the model will accept a credential for, mirroring
+/// discovery's readout filter so a readout that bypasses
+/// discovery cannot offer a system account: human uid range,
+/// not the reserved `root` name at any uid, and a login shell
+/// whose basename is not a no-login shell. Sample users are
+/// judged by the caller (preview may type for them).
+pub(crate) fn signin_eligible_user(u: &LoginUser) -> bool {
+    if !(1000..=60000).contains(&u.uid) || u.username == "root" {
+        return false;
+    }
+    // Exact shell, no trimming, judged by discovery's
+    // validator (login5): `/bin/false/evil`, `/usr/bin/env`,
+    // `git-shell`, bare `bash` and `/bin/bash -c evil` all
+    // passed the old basename denylist.
+    crate::discover::is_login_shell(&u.shell)
+}
+
+/// What a typed entry is bound to: the (username, session id,
+/// credential kind) current when its first character was
+/// typed through `entry_push`. The controller fields are
+/// public (the binary drives them directly), so selection can
+/// change without `select_user`/`select_session`; the binding
+/// is what stops a credential typed for one target being
+/// submitted to another. A mismatch clears/refuses the entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntryBinding {
+    username: String,
+    uid: u32,
+    session_id: Option<String>,
+    /// The actual launch target, not just its id: a readout
+    /// refresh (or public-field write) that swaps `Exec=`,
+    /// source or kind under a constant session id must not
+    /// inherit a credential typed for the old target.
+    session_exec: Option<String>,
+    session_source: Option<String>,
+    session_kind: Option<SessionKind>,
+    kind: CredentialKind,
+}
+
+/// A real timezone offset (minutes east of UTC), or `None`
+/// when out of range and therefore refused.
+fn valid_family_offset(offset_min: i32) -> Option<i32> {
+    (-12 * 60..=14 * 60)
+        .contains(&offset_min)
+        .then_some(offset_min)
+}
+
 /// Owns users, sessions, selection, masked entry and per-user
 /// lockout counters. Switching user or session clears the entry;
 /// per-user lockout survives switching within the process.
@@ -765,6 +1075,10 @@ pub struct GreeterController {
     /// Present only in `--greetd` mode; `entry` is the
     /// length-only mirror the UI draws.
     secure_entry: Option<SecureEntry>,
+    /// Target the current entry was typed for (see
+    /// `EntryBinding`); `None` while the entry is empty or
+    /// was filled by direct `entry` pushes (demo seeding).
+    entry_binding: Option<EntryBinding>,
     pub policy: LockoutPolicy,
     pub phase: GreeterPhase,
     lockouts: Vec<(String, LockoutState)>,
@@ -781,8 +1095,11 @@ pub struct GreeterController {
     /// silently "no gate": the file was configured on purpose.
     family_gate_error: Option<String>,
     /// Local offset (minutes east of UTC) used to turn `now`
-    /// into the civil date/hour the gate is keyed by.
-    family_offset_min: i32,
+    /// into the civil date/hour the gate is keyed by. `None`
+    /// = an out-of-range offset was configured and refused
+    /// (never clamped into a different civil day); verdicts
+    /// then fail closed while a gate/error is installed.
+    family_offset_min: Option<i32>,
 }
 
 impl GreeterController {
@@ -799,6 +1116,7 @@ impl GreeterController {
             selected_session: 0,
             entry: CredentialEntry::new(CredentialKind::Password),
             secure_entry: None,
+            entry_binding: None,
             policy: LockoutPolicy::default(),
             phase: GreeterPhase::Greeter,
             lockouts: Vec::new(),
@@ -807,13 +1125,17 @@ impl GreeterController {
             sessions_source,
             family_gate: None,
             family_gate_error: None,
-            family_offset_min: 0,
+            family_offset_min: Some(0),
         }
     }
 
     /// Enable the secure buffer (`--greetd` mode only).
+    /// Any existing entry is wiped first.
     pub fn enable_secure_entry(&mut self) {
-        self.entry.clear();
+        self.entry_clear();
+        // A demo signed-in phase must not survive into secure
+        // mode, where it would read as a real sign-in state.
+        self.phase = GreeterPhase::Greeter;
         self.secure_entry = Some(SecureEntry::new());
     }
     pub fn secure_entry_enabled(&self) -> bool {
@@ -822,15 +1144,186 @@ impl GreeterController {
     pub fn secure_entry(&self) -> Option<&SecureEntry> {
         self.secure_entry.as_ref()
     }
+    /// Direct access for the greetd answer path (the binary
+    /// takes the buffer out and wipes it). Mutating it here
+    /// desynchronises the length mirror / entry binding;
+    /// `greetd_blocked_reason` then refuses until the entry
+    /// is cleared, so a desynced buffer is never submitted.
     pub fn secure_entry_mut(&mut self) -> Option<&mut SecureEntry> {
         self.secure_entry.as_mut()
     }
+
+    fn current_binding(&self) -> Option<EntryBinding> {
+        let user = self.current_user()?;
+        Some(EntryBinding {
+            username: user.username.clone(),
+            uid: user.uid,
+            session_id: self.current_session().map(|s| s.id.clone()),
+            session_exec: self.current_session().map(|s| s.exec.clone()),
+            session_source: self.current_session().map(|s| s.source.clone()),
+            session_kind: self.current_session().map(|s| s.kind),
+            kind: self.entry.kind(),
+        })
+    }
+    /// True when a non-empty entry was typed for a different
+    /// (username, session, kind) than the current selection —
+    /// e.g. selection changed through the public fields
+    /// instead of `select_user`/`select_session`. An unbound
+    /// non-empty entry (direct `entry` pushes, demo seeding)
+    /// is not a mismatch in preview; in secure mode
+    /// `greetd_blocked_reason` refuses it separately.
+    fn entry_binding_mismatch(&self) -> bool {
+        if self.entry.is_empty()
+            && self
+                .secure_entry
+                .as_ref()
+                .map(|e| e.is_empty())
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        match &self.entry_binding {
+            // Field-wise compare (login5): cloning username/
+            // exec/source per keystroke let unbounded readout
+            // fields amplify typing cost.
+            Some(binding) => {
+                let Some(user) = self.current_user() else {
+                    return true;
+                };
+                let session = self.current_session();
+                binding.username != user.username
+                    || binding.uid != user.uid
+                    || binding.session_id.as_deref() != session.map(|s| s.id.as_str())
+                    || binding.session_exec.as_deref() != session.map(|s| s.exec.as_str())
+                    || binding.session_source.as_deref() != session.map(|s| s.source.as_str())
+                    || binding.session_kind != session.map(|s| s.kind)
+                    || binding.kind != self.entry.kind()
+            }
+            None => false,
+        }
+    }
+    fn entry_desynced(&self) -> bool {
+        self.secure_entry
+            .as_ref()
+            .map(|e| e.char_len() != self.entry.len())
+            .unwrap_or(false)
+    }
+    fn username_duplicated(&self, username: &str) -> bool {
+        self.users
+            .iter()
+            .filter(|u| u.username == username)
+            .take(2)
+            .count()
+            > 1
+    }
+    fn session_id_duplicated(&self, session_id: &str) -> bool {
+        self.sessions
+            .iter()
+            .filter(|s| s.id == session_id)
+            .take(2)
+            .count()
+            > 1
+    }
+    /// Two accounts sharing one uid are one OS identity:
+    /// lockout counters and the family gate are keyed by
+    /// username, so a same-uid alias would sidestep both.
+    /// Refuse the target outright, like a duplicate username.
+    fn uid_duplicated(&self, uid: u32) -> bool {
+        self.users.iter().filter(|u| u.uid == uid).take(2).count() > 1
+    }
+    /// Readout larger than discovery would ever produce:
+    /// per-keystroke duplicate scans must not walk an
+    /// unbounded hostile readout, so typing/sign-in fail
+    /// closed above the discovery caps.
+    fn readout_oversized(&self) -> bool {
+        self.users.len() > 512 || self.sessions.len() > 128
+    }
+    /// Static greetd identity checks mirrored by
+    /// `entry_push` in secure mode: a credential must not
+    /// even be typed for a target `greetd_blocked_reason`
+    /// would refuse (sample/invalid/duplicate user or
+    /// session, sample session kind, empty `Exec=`).
+    fn secure_target_blocked(&self) -> bool {
+        // Cap before any duplicate scan (login5).
+        if self.readout_oversized() {
+            return true;
+        }
+        match self.current_user() {
+            None => return true,
+            Some(u)
+                if u.sample
+                    || u.display_name.len() > 256
+                    || !valid_identity(&u.username)
+                    || !signin_eligible_user(u)
+                    || self.username_duplicated(&u.username)
+                    || self.uid_duplicated(u.uid) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+        match self.current_session() {
+            None => true,
+            Some(s) => {
+                s.is_sample()
+                    || s.kind == SessionKind::Sample
+                    || s.exec.len() > 512
+                    || s.source.len() > 1024
+                    || s.name.len() > 256
+                    || s.exec.trim().is_empty()
+                    || !valid_identity(&s.id)
+                    || self.session_id_duplicated(&s.id)
+            }
+        }
+    }
+
     /// Route one typed character: counted-and-discarded normally,
     /// into the secure buffer (length mirror only) in greetd mode.
+    /// The first character binds the entry to the current
+    /// (username, session, kind); typing after the target
+    /// changed underneath a non-empty entry wipes that entry
+    /// and refuses the character instead of carrying the
+    /// credential across.
+    /// `entry_push` with the caller's clock: in secure mode a
+    /// character typed while lockout or family limits refuse
+    /// sign-in is refused (and any sitting entry wiped), so a
+    /// real secret never sits in the buffer waiting for the
+    /// block to expire. The clock-less `entry_push` cannot
+    /// know; secure-mode callers must use this form.
+    pub fn entry_push_at(&mut self, c: char, now_unix: i64) -> bool {
+        if self.secure_entry.is_some()
+            && (self.current_lockout().remaining_secs(now_unix) > 0
+                || self.family_blocked_reason(now_unix).is_some()
+                || self
+                    .family_session_launch_blocked_reason(now_unix)
+                    .is_some())
+        {
+            self.entry_clear();
+            return false;
+        }
+        self.entry_push(c)
+    }
     pub fn entry_push(&mut self, c: char) -> bool {
-        match &mut self.secure_entry {
+        if self.entry_binding_mismatch() || self.entry_desynced() {
+            self.entry_clear();
+            return false;
+        }
+        // Entry only at the greeter with a user selected
+        // (proof24), mirroring crabby-lock.
+        if self.phase != GreeterPhase::Greeter || self.current_user().is_none() {
+            // A target that became invalid after typing must
+            // not leave the secret sitting (login5).
+            self.entry_clear();
+            return false;
+        }
+        if self.secure_entry.is_some() && self.secure_target_blocked() {
+            self.entry_clear();
+            return false;
+        }
+        let was_empty = self.entry.is_empty();
+        let accepted = match &mut self.secure_entry {
             Some(secure) => {
-                if !secure.push(self.entry.kind, c) {
+                if !secure.push(self.entry.kind(), c) {
                     return false;
                 }
                 if !self.entry.push(c) {
@@ -840,67 +1333,249 @@ impl GreeterController {
                 true
             }
             None => self.entry.push(c),
+        };
+        if accepted && (was_empty || self.entry_binding.is_none()) {
+            self.entry_binding = self.current_binding();
         }
+        accepted
     }
     pub fn entry_backspace(&mut self) -> bool {
+        if self.entry_binding_mismatch() || self.entry_desynced() {
+            // Backspacing a stale/desynced entry wipes it
+            // rather than editing a credential typed for
+            // another target.
+            self.entry_clear();
+            return false;
+        }
         if let Some(secure) = &mut self.secure_entry {
             secure.backspace();
         }
-        self.entry.backspace()
+        let done = self.entry.backspace();
+        if self.entry.is_empty() {
+            self.entry_binding = None;
+        }
+        done
     }
     pub fn entry_clear(&mut self) {
         if let Some(secure) = &mut self.secure_entry {
             secure.clear();
         }
         self.entry.clear();
+        self.entry_binding = None;
     }
     pub fn entry_set_kind(&mut self, kind: CredentialKind) {
-        if let Some(secure) = &mut self.secure_entry {
-            secure.clear();
-        }
+        // Switching credential kind discards the typed entry
+        // entirely: clearing only the secure buffer left the
+        // mirror length (and, without secure entry, a PIN
+        // typed as a password) submittable under the new kind.
+        self.entry_clear();
         self.entry.set_kind(kind);
     }
     /// Record a greetd/PAM rejection in the per-user lockout
-    /// counters. Returns (failures, lockout_secs).
+    /// counters. Returns (failures, lockout_secs); `(0, 0)`
+    /// means the username is unknown (no lockout state was
+    /// recorded) — `note_auth_failure_known` distinguishes
+    /// that case explicitly. The typed entry is wiped either
+    /// way: an answered credential never stays in the field.
     pub fn note_auth_failure(&mut self, username: &str, now_unix: i64) -> (u32, i64) {
+        self.note_auth_failure_known(username, now_unix)
+            .unwrap_or((0, 0))
+    }
+    /// `note_auth_failure` with the unknown-user case as
+    /// `None` instead of the `(0, 0)` sentinel.
+    pub fn note_auth_failure_known(&mut self, username: &str, now_unix: i64) -> Option<(u32, i64)> {
+        self.entry_clear();
+        if self.readout_oversized() {
+            return None;
+        }
+        // Only known users get lockout state: arbitrary typed
+        // usernames must not grow this vec without bound.
+        if !self.users.iter().any(|u| u.username == username) {
+            return None;
+        }
         let policy = self.policy;
         let state = self.lockout_mut(username);
         let lockout_secs = state.record_failure(&policy, now_unix);
-        (state.consecutive_failures, lockout_secs)
+        Some((state.consecutive_failures(), lockout_secs))
     }
     pub fn note_auth_success(&mut self, username: &str) {
-        self.lockout_mut(username).record_success();
+        let _ = self.note_auth_success_known(username);
     }
-    /// Family-limits refusal for starting a greetd conversation
-    /// for the selected user/session, if any.
+    /// Record a greetd/PAM success, wiping the typed entry.
+    /// Returns false when the username is unknown (nothing
+    /// was recorded); the entry is wiped either way.
+    pub fn note_auth_success_known(&mut self, username: &str) -> bool {
+        self.entry_clear();
+        if self.readout_oversized() {
+            return false;
+        }
+        if !self.users.iter().any(|u| u.username == username) {
+            return false;
+        }
+        self.lockout_mut(username).record_success();
+        true
+    }
+    /// Why starting (or continuing to session start) a
+    /// greetd conversation for the selected user/session is
+    /// refused, if it is: phase, secure entry, sample /
+    /// invalid / duplicate identities, a typed entry bound
+    /// to a different target or desynced from its length
+    /// mirror, lockout, and family limits.
     pub fn greetd_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        if self.phase != GreeterPhase::Greeter {
+            return Some("not at the greeter");
+        }
+        if !self.secure_entry_enabled() {
+            return Some("secure entry is not enabled");
+        }
+        if self.readout_oversized() {
+            return Some("invalid or duplicate username cannot sign in");
+        }
+        match self.current_user() {
+            None => return Some("no user selected"),
+            Some(u) if u.sample => return Some("sample user cannot sign in"),
+            Some(u)
+                if u.display_name.len() > 256
+                    || !valid_identity(&u.username)
+                    || !signin_eligible_user(u)
+                    || self.username_duplicated(&u.username)
+                    || self.uid_duplicated(u.uid) =>
+            {
+                return Some("invalid or duplicate username cannot sign in")
+            }
+            _ => {}
+        }
+        match self.current_session() {
+            None => return Some("no session selected"),
+            Some(s) if s.is_sample() || s.kind == SessionKind::Sample => {
+                return Some("sample session cannot sign in")
+            }
+            Some(s)
+                if s.exec.len() > 512
+                    || s.source.len() > 1024
+                    || s.name.len() > 256
+                    || s.exec.trim().is_empty() =>
+            {
+                return Some("session has no command to start")
+            }
+            Some(s) if !valid_identity(&s.id) || self.session_id_duplicated(&s.id) => {
+                return Some("invalid or duplicate session id cannot sign in")
+            }
+            _ => {}
+        }
+        // A typed credential must belong to this exact
+        // target and its mirror must agree with the secure
+        // buffer; anything else (target changed through the
+        // public fields, direct buffer mutation) refuses
+        // rather than relaying a carried-over secret.
+        if self.entry_desynced() {
+            return Some("credential entry is out of sync; clear it and retype");
+        }
+        if !self.entry.is_empty() {
+            match &self.entry_binding {
+                None => return Some("credential entry is not bound to this user and session"),
+                Some(binding) if self.current_binding().as_ref() != Some(binding) => {
+                    return Some("credential was typed for a different user or session")
+                }
+                _ => {}
+            }
+        }
+        if self.current_lockout().remaining_secs(now_unix) > 0 {
+            return Some("locked out: too many failed attempts");
+        }
         if let Some(reason) = self.family_blocked_reason(now_unix) {
             return Some(reason);
         }
-        if self.family_session_launch_verdict(now_unix) == Some(GateVerdict::AppNotAllowed) {
-            return GateVerdict::AppNotAllowed.reason();
+        if let Some(reason) = self.family_session_launch_blocked_reason(now_unix) {
+            return Some(reason);
         }
         None
+    }
+
+    /// Why sign-in would be refused right now, mode-aware:
+    /// the greetd checks in secure mode, and the preview
+    /// submit checks otherwise. One predicate for the tree,
+    /// agent snapshot and diagnostics so none of them can
+    /// announce "ready" for a sign-in that will be refused.
+    /// Entry-length is not a block here (typing fixes it).
+    pub fn signin_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        if self.secure_entry_enabled() {
+            return self.greetd_blocked_reason(now_unix);
+        }
+        if self.phase != GreeterPhase::Greeter {
+            return Some("already signed in (demo)");
+        }
+        if self.readout_oversized() {
+            return Some("invalid or duplicate username cannot sign in");
+        }
+        match self.current_user() {
+            None => return Some("no user selected"),
+            Some(u)
+                if u.display_name.len() > 256
+                    || !valid_identity(&u.username)
+                    || self.username_duplicated(&u.username)
+                    || self.uid_duplicated(u.uid)
+                    || (!u.sample && !signin_eligible_user(u)) =>
+            {
+                return Some("invalid or duplicate username cannot sign in")
+            }
+            _ => {}
+        }
+        match self.current_session() {
+            None => return Some("no session selected"),
+            Some(s) if !valid_identity(&s.id) || self.session_id_duplicated(&s.id) => {
+                return Some("invalid or duplicate session id cannot sign in")
+            }
+            _ => {}
+        }
+        if self.entry_binding_mismatch() {
+            return Some("credential was typed for a different user or session");
+        }
+        if self.current_lockout().remaining_secs(now_unix) > 0 {
+            return Some("locked out: too many failed attempts");
+        }
+        if let Some(reason) = self.family_blocked_reason(now_unix) {
+            return Some(reason);
+        }
+        self.family_session_launch_blocked_reason(now_unix)
     }
 
     /// Install (or clear) the family-limits gate. `offset_min`
     /// is the local fixed offset the gate's date/hour are in.
     /// Installing a gate clears any recorded load error.
+    /// An offset outside real timezone offsets
+    /// (-12h..=+14h) is refused, never clamped: clamping
+    /// would silently evaluate bedtime/screen-time against
+    /// a different civil day than the one configured. A
+    /// refused offset fails verdicts closed (corrupt-state)
+    /// while a gate is installed; with no gate installed it
+    /// has nothing to evaluate and blocks nobody.
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
+        // Installing a *changed* gate can block the sitting
+        // entry; wipe it rather than leave a secret waiting
+        // (login5). Reinstalling the identical gate on the
+        // periodic refresh must not wipe typing.
+        if self.family_gate != gate || self.family_gate_error.is_some() {
+            self.entry_clear();
+        }
         self.family_gate = gate;
         self.family_gate_error = None;
-        self.family_offset_min = offset_min;
+        self.family_offset_min = valid_family_offset(offset_min);
     }
 
     /// Record that an explicitly configured gate file failed
     /// to load (corrupt/unreadable). Verdicts then fail
     /// closed as corrupt-state until a gate loads cleanly;
     /// the child identity inside a corrupt file is unknowable,
-    /// so the block is not scoped to one account.
+    /// so the block is not scoped to one account. The offset
+    /// is validated exactly as in `set_family_gate`.
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
+        if self.family_gate_error != error || self.family_gate.is_some() {
+            self.entry_clear();
+        }
         self.family_gate = None;
         self.family_gate_error = error;
-        self.family_offset_min = offset_min;
+        self.family_offset_min = valid_family_offset(offset_min);
     }
 
     pub fn family_gate_error(&self) -> Option<&str> {
@@ -913,13 +1588,24 @@ impl GreeterController {
 
     /// Gate verdict for the selected user at `now_unix`, or
     /// `None` when no gate is installed / no user is selected.
+    /// A refused (out-of-range) offset with a gate installed
+    /// is corrupt-state, never an evaluation at a clamped
+    /// offset.
     pub fn family_verdict(&self, now_unix: i64) -> Option<GateVerdict> {
         if self.family_gate_error.is_some() {
             return Some(GateVerdict::Blocked(GateDecision::CorruptState));
         }
         let gate = self.family_gate.as_ref()?;
-        let user = self.current_user()?;
-        let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
+        let Some(offset_min) = self.family_offset_min else {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        };
+        // Gate installed but no identity selected: corrupt
+        // state, not "no gate" — `None` must mean only that
+        // no gate/error is installed.
+        let Some(user) = self.current_user() else {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        };
+        let local = crate::time::civil_from_unix(now_unix, offset_min);
         let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
         Some(gate.evaluate_at(
             &user.username,
@@ -940,8 +1626,13 @@ impl GreeterController {
             return Some(GateVerdict::Blocked(GateDecision::CorruptState));
         }
         let gate = self.family_gate.as_ref()?;
-        let user = self.current_user()?;
-        let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
+        let Some(offset_min) = self.family_offset_min else {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        };
+        let Some(user) = self.current_user() else {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        };
+        let local = crate::time::civil_from_unix(now_unix, offset_min);
         let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
         Some(gate.evaluate_launch_at(
             &user.username,
@@ -955,22 +1646,57 @@ impl GreeterController {
 
     /// Launch verdict for the selected desktop session, using
     /// its real session id as the identity being launched.
-    /// Only an exact `app-not-allowed` refusal of that id
-    /// blocks sign-in (see `submit`): allowed-apps entries
-    /// are usually app names, not session ids, so an
-    /// `UnknownApp` here means "this snapshot checked a
-    /// different identity", not "this session is refused" —
-    /// blocking sign-in on it would over-block every account
-    /// whenever any app was refused.
     pub fn family_session_launch_verdict(&self, now_unix: i64) -> Option<GateVerdict> {
-        let session_id = self.current_session()?.id.clone();
-        self.family_launch_verdict(now_unix, &session_id)
+        match self.current_session() {
+            Some(s) => {
+                let session_id = s.id.clone();
+                self.family_launch_verdict(now_unix, &session_id)
+            }
+            None if self.family_gate.is_some() || self.family_gate_error.is_some() => {
+                Some(GateVerdict::Blocked(GateDecision::CorruptState))
+            }
+            None => None,
+        }
+    }
+
+    /// Why launching the selected session is refused by
+    /// family limits, if it is. An exact `app-not-allowed`
+    /// refusal of the session id blocks. So does
+    /// `UnknownApp` when an allowlist check is representable
+    /// in the snapshot — the gate names a checked app for
+    /// this child (`gate.app`), so an allowed-apps list was
+    /// consulted and this session was not the identity it
+    /// passed; launching it would bypass that list. A
+    /// snapshot with no checked app (legacy/session-level)
+    /// carries no allowlist evidence, so its `UnknownApp`
+    /// does not block sign-in. Session-level blocks are
+    /// reported by `family_blocked_reason`, not here.
+    pub fn family_session_launch_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        match self.family_session_launch_verdict(now_unix) {
+            Some(GateVerdict::AppNotAllowed) => GateVerdict::AppNotAllowed.reason(),
+            Some(GateVerdict::UnknownApp) if self.family_allowlist_checked() => {
+                GateVerdict::UnknownApp.reason()
+            }
+            _ => None,
+        }
+    }
+
+    fn family_allowlist_checked(&self) -> bool {
+        match (&self.family_gate, self.current_user()) {
+            (Some(gate), Some(user)) => gate.app.is_some() && gate.child == user.username,
+            _ => false,
+        }
     }
 
     /// Human reason when launching exactly `app` is refused
     /// for the selected user (exact refusal, session-level
     /// block, corrupt state, or unchecked identity).
     pub fn family_launch_blocked_reason(&self, now_unix: i64, app: &str) -> Option<&'static str> {
+        if (self.family_gate.is_some() || self.family_gate_error.is_some())
+            && self.current_user().is_none()
+        {
+            return Some("family limits: no user selected");
+        }
         self.family_launch_verdict(now_unix, app)
             .filter(|v| v.blocks_launch())
             .and_then(|v| v.reason())
@@ -978,7 +1704,15 @@ impl GreeterController {
 
     /// Human reason when family limits currently refuse the
     /// selected user, for the announcement/status line.
+    /// With a gate (or a failed gate load) installed and no
+    /// user selected this fails closed: there is no identity
+    /// the gate could have passed.
     pub fn family_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        if (self.family_gate.is_some() || self.family_gate_error.is_some())
+            && self.current_user().is_none()
+        {
+            return Some("family limits: no user selected");
+        }
         self.family_verdict(now_unix)
             .filter(|v| v.blocks_login())
             .and_then(|v| v.reason())
@@ -991,35 +1725,116 @@ impl GreeterController {
         self.sessions.get(self.selected_session)
     }
 
+    /// Select a user, always clearing the typed entry —
+    /// including re-selecting the already-selected user, so
+    /// a credential never survives a selection action.
+    /// Returns true only when the selection changed; an
+    /// out-of-range index is refused and changes nothing.
     pub fn select_user(&mut self, index: usize) -> bool {
-        if index >= self.users.len() || index == self.selected_user {
+        if index >= self.users.len() {
+            self.entry_clear();
             return false;
         }
+        let changed = index != self.selected_user;
         self.selected_user = index;
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(u) = self.current_user() {
-            self.announcement = format!("Signing in as {}. Enter your password.", u.display_name);
+            // Duplicate display names are indistinguishable
+            // targets (login5): name the username too then.
+            let dup_label = self
+                .users
+                .iter()
+                .filter(|other| other.display_name == u.display_name)
+                .take(2)
+                .count()
+                > 1;
+            self.announcement = if dup_label {
+                format!(
+                    "Signing in as {} ({}). Enter your password.",
+                    crate::shell::sanitize_display_text(&u.display_name, 64),
+                    crate::shell::sanitize_display_text(&u.username, 64)
+                )
+            } else {
+                format!(
+                    "Signing in as {}. Enter your password.",
+                    crate::shell::sanitize_display_text(&u.display_name, 64)
+                )
+            };
         }
-        true
+        changed
     }
 
+    /// Select a session, always clearing the typed entry
+    /// (even re-selecting the current session) and ending
+    /// any demo signed-in state. Returns true only when the
+    /// selection changed.
     pub fn select_session(&mut self, index: usize) -> bool {
-        if index >= self.sessions.len() || index == self.selected_session {
+        if index >= self.sessions.len() {
+            self.entry_clear();
             return false;
         }
+        let changed = index != self.selected_session;
         self.selected_session = index;
-        // A session change must not carry a typed entry across,
-        // and (like a user change) ends any demo signed-in state.
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
-            self.announcement = format!("Session: {} ({}).", s.name, s.kind.label());
+            let dup_label = self
+                .sessions
+                .iter()
+                .filter(|other| other.name == s.name && other.kind == s.kind)
+                .take(2)
+                .count()
+                > 1;
+            self.announcement = if dup_label {
+                format!(
+                    "Session: {} ({}, {}).",
+                    crate::shell::sanitize_display_text(&s.name, 64),
+                    s.kind.label(),
+                    crate::shell::sanitize_display_text(&s.id, 64)
+                )
+            } else {
+                format!(
+                    "Session: {} ({}).",
+                    crate::shell::sanitize_display_text(&s.name, 64),
+                    s.kind.label()
+                )
+            };
         }
-        true
+        changed
     }
 
     fn lockout_mut(&mut self, username: &str) -> &mut LockoutState {
+        // Bound the vec: readout churn must not accumulate a
+        // counter (and a linear scan) per ever-known username.
+        // Entries for users no longer in the readout go first;
+        // the hard cap then drops the oldest other entry.
+        if self.lockouts.len() >= 512 && !self.lockouts.iter().any(|(id, _)| id == username) {
+            let known: std::collections::HashSet<&str> =
+                self.users.iter().map(|u| u.username.as_str()).collect();
+            self.lockouts.retain(|(id, _)| known.contains(id.as_str()));
+            while self.lockouts.len() >= 512 {
+                // Never evict an entry with failures/lockout
+                // (login5): a success for a new user must not
+                // erase another user's active throttling.
+                // Zero-failure entries go first; guarded
+                // callers (oversized readout refused) make
+                // the all-active case unreachable for a new
+                // known user, and only then is the oldest
+                // unlocked entry dropped.
+                let pos = self
+                    .lockouts
+                    .iter()
+                    .position(|(_, s)| s.consecutive_failures() == 0)
+                    .or_else(|| {
+                        self.lockouts
+                            .iter()
+                            .position(|(_, s)| s.locked_until_unix().is_none())
+                    })
+                    .unwrap_or(0);
+                self.lockouts.remove(pos);
+            }
+        }
         if let Some(pos) = self.lockouts.iter().position(|(id, _)| id == username) {
             &mut self.lockouts[pos].1
         } else {
@@ -1039,7 +1854,7 @@ impl GreeterController {
 
     pub fn current_lockout(&self) -> LockoutState {
         match self.current_user() {
-            Some(u) => self.lockout_state(&u.username.clone()),
+            Some(u) => self.lockout_state(&u.username),
             None => LockoutState::default(),
         }
     }
@@ -1053,16 +1868,19 @@ impl GreeterController {
                 remaining_secs: remaining,
             };
         }
-        if state.consecutive_failures == 0 {
+        if state.consecutive_failures() == 0 {
             return EntryFeedback::Ready;
         }
         EntryFeedback::WrongEntry {
-            failures: state.consecutive_failures,
+            failures: state.consecutive_failures(),
+            // `LockoutPolicy::delay_after` clamps free_attempts
+            // to 20; feedback must not promise more than that.
             attempts_before_lockout: self
                 .policy
                 .free_attempts
+                .min(20)
                 .saturating_add(1)
-                .saturating_sub(state.consecutive_failures),
+                .saturating_sub(state.consecutive_failures()),
         }
     }
 
@@ -1083,6 +1901,36 @@ impl GreeterController {
             self.entry_clear();
             return SubmitResult::AlreadySignedInDemo;
         }
+        // A credential typed for a different user/session/kind
+        // (selection changed through the public fields) is
+        // wiped and refused, never submitted to the new
+        // target. Not a credential failure: no lockout.
+        if self.entry_binding_mismatch() {
+            self.entry_clear();
+            self.announcement =
+                "Entry was typed for a different user or session and was cleared.".into();
+            return SubmitResult::EntryBindingMismatch;
+        }
+        // Duplicate/empty/control identities are a corrupt
+        // readout, not a sign-in target: the authenticator
+        // is not consulted and no lockout is recorded.
+        let uid = self.current_user().map(|u| u.uid).unwrap_or(0);
+        let sample = self.current_user().map(|u| u.sample).unwrap_or(false);
+        if self.readout_oversized()
+            || !valid_identity(&username)
+            || self.username_duplicated(&username)
+            || self.uid_duplicated(uid)
+            || (!sample
+                && !self
+                    .current_user()
+                    .map(signin_eligible_user)
+                    .unwrap_or(false))
+        {
+            self.entry_clear();
+            self.announcement =
+                "Selected user identity is invalid or duplicated; sign-in refused.".into();
+            return SubmitResult::InvalidIdentity;
+        }
         // Family limits refuse before lockout/authenticator:
         // not a wrong credential, so no penalty, and the entry
         // is cleared rather than left sitting in the field.
@@ -1091,23 +1939,30 @@ impl GreeterController {
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
-        // App-identity threading: if the gate snapshot
-        // refused exactly the selected session's id, that
-        // launch is refused here. A refusal of some other
-        // app (or an unchecked identity) does not block
-        // sign-in; see `family_session_launch_verdict`.
-        if self.family_session_launch_verdict(now_unix) == Some(GateVerdict::AppNotAllowed) {
-            let reason = GateVerdict::AppNotAllowed
-                .reason()
-                .expect("app refusal has a reason");
+        // App-identity threading: an exact refusal of the
+        // selected session id, or an unchecked session when
+        // the snapshot carries an allowlist check for this
+        // child, refuses the launch here; see
+        // `family_session_launch_blocked_reason`.
+        if let Some(reason) = self.family_session_launch_blocked_reason(now_unix) {
             self.entry_clear();
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
-        let session_id = self
-            .current_session()
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
+        let Some(session_id) = self.current_session().map(|s| s.id.clone()) else {
+            // No session selected is not a sign-in target; an
+            // empty session id must not reach the authenticator,
+            // and it is not a credential failure (no lockout).
+            self.entry_clear();
+            self.announcement = "No desktop session is available to sign into.".into();
+            return SubmitResult::NoSessionSelected;
+        };
+        if !valid_identity(&session_id) || self.session_id_duplicated(&session_id) {
+            self.entry_clear();
+            self.announcement =
+                "Selected session identity is invalid or duplicated; sign-in refused.".into();
+            return SubmitResult::InvalidIdentity;
+        }
         let remaining = self.lockout_state(&username).remaining_secs(now_unix);
         if remaining > 0 {
             // A credential typed during lockout must not sit
@@ -1122,13 +1977,15 @@ impl GreeterController {
             };
         }
         if !self.entry.is_submittable() {
-            self.announcement = format!("Enter at least {} characters.", self.entry.kind.min_len());
+            self.entry_clear();
+            self.announcement =
+                format!("Enter at least {} characters.", self.entry.kind().min_len());
             return SubmitResult::EntryTooShort;
         }
         let outcome = auth.verify(&AuthContext {
             user_id: &username,
             session_id: Some(&session_id),
-            kind: self.entry.kind,
+            kind: self.entry.kind(),
             entry_len: self.entry.len(),
         });
         self.entry_clear(); // cleared on every submit path
@@ -1144,15 +2001,15 @@ impl GreeterController {
                 let policy = self.policy;
                 let state = self.lockout_mut(&username);
                 let lockout_secs = state.record_failure(&policy, now_unix);
-                let failures = state.consecutive_failures;
+                let failures = state.consecutive_failures();
                 self.announcement = if lockout_secs > 0 {
                     format!(
                         "Incorrect {}. Try again in {}.",
-                        self.entry.kind.label(),
+                        self.entry.kind().label(),
                         crate::time::format_countdown(lockout_secs)
                     )
                 } else {
-                    format!("Incorrect {}. Try again.", self.entry.kind.label())
+                    format!("Incorrect {}. Try again.", self.entry.kind().label())
                 };
                 SubmitResult::Rejected {
                     failures,
@@ -1170,6 +2027,12 @@ impl GreeterController {
 
     /// Back to the greeter (demo flow only).
     pub fn sign_out_demo(&mut self) {
+        if self.secure_entry.is_some() {
+            // Demo sign-out is meaningless (and misleading) in
+            // greetd mode; just wipe any sitting entry.
+            self.entry_clear();
+            return;
+        }
         self.phase = GreeterPhase::Greeter;
         self.entry_clear();
         self.announcement = "Sign in. Choose a user and enter your password.".into();
@@ -1265,12 +2128,12 @@ mod tests {
             c.submit(&mut auth, t0 + 5),
             SubmitResult::LockedOut { remaining_secs: 3 }
         );
-        assert_eq!(c.current_lockout().consecutive_failures, 4);
+        assert_eq!(c.current_lockout().consecutive_failures(), 4);
         // Switching user: clean counter there, preserved back here.
         assert!(c.select_user(1));
-        assert_eq!(c.current_lockout().consecutive_failures, 0);
+        assert_eq!(c.current_lockout().consecutive_failures(), 0);
         assert!(c.select_user(0));
-        assert_eq!(c.current_lockout().consecutive_failures, 4);
+        assert_eq!(c.current_lockout().consecutive_failures(), 4);
         // Demo success resets.
         let mut demo = DemoAuthenticator::new(false, "test stub");
         type_pw(&mut c, "secret");
@@ -1294,7 +2157,7 @@ mod tests {
             );
         }
         assert_eq!(c.phase, GreeterPhase::Greeter);
-        assert_eq!(c.current_lockout().consecutive_failures, 0);
+        assert_eq!(c.current_lockout().consecutive_failures(), 0);
     }
 
     #[test]
@@ -1314,18 +2177,25 @@ mod tests {
             phase: PowerPhase::Idle,
             other_sessions: 2,
             confirm_deadline_unix: None,
+            other_sessions_at_request: None,
         };
         assert_eq!(p.confirm(), None, "nothing pending");
+        // A deadline-less legacy request can never confirm
+        // and carries no warning (fail closed).
         p.request(PowerAction::ShutDown);
-        assert!(p.warning().unwrap().contains("2 other"));
-        let plan = p.confirm().unwrap();
+        assert!(p.warning().is_none(), "deadline-less dialog warns");
+        assert_eq!(p.confirm(), None, "deadline-less confirm refused");
+        assert_eq!(p.phase, PowerPhase::Idle);
+        p.request_at(PowerAction::ShutDown, 1_000);
+        assert!(p.warning_at(1_000).unwrap().contains("2 other"));
+        let plan = p.confirm_at(1_000).unwrap();
         assert!(plan.contains("Not executed"));
         assert_eq!(
             p.phase,
             PowerPhase::PlannedNotExecuted(PowerAction::ShutDown)
         );
-        p.request(PowerAction::Sleep);
-        assert!(p.warning().is_none(), "sleep is not destructive");
+        p.request_at(PowerAction::Sleep, 2_000);
+        assert!(p.warning_at(2_000).is_none(), "sleep is not destructive");
         p.cancel();
         assert_eq!(p.phase, PowerPhase::Idle);
     }
@@ -1442,13 +2312,22 @@ mod shell_depth_tests {
         p.request_at(PowerAction::Restart, 1_000);
         assert!(!p.confirmation_expired(1_000 + POWER_CONFIRM_TIMEOUT_SECS));
         assert!(p.confirm_at(1_000 + POWER_CONFIRM_TIMEOUT_SECS).is_some());
+        // Planned plan is not silently overwritten (login5).
+        p.request_at(PowerAction::ShutDown, 2_000);
+        assert_eq!(
+            p.phase,
+            PowerPhase::PlannedNotExecuted(PowerAction::Restart)
+        );
+        p.cancel();
         p.request_at(PowerAction::ShutDown, 2_000);
         assert!(p.confirmation_expired(2_000 + POWER_CONFIRM_TIMEOUT_SECS + 1));
         assert_eq!(p.confirm_at(2_100), None, "stale dialog plans nothing");
         assert_eq!(p.phase, PowerPhase::Idle);
-        // Overflow-safe deadline.
+        // Overflow deadline is already expired, never a
+        // never-expiring confirmation (proof19).
         p.request_at(PowerAction::Sleep, i64::MAX - 1);
-        assert_eq!(p.confirm_deadline_unix, Some(i64::MAX));
+        assert_eq!(p.confirm_deadline_unix, Some(i64::MIN));
+        assert_eq!(p.confirm_at(i64::MAX), None);
     }
 
     #[test]
@@ -1509,9 +2388,12 @@ mod family_gate_tests {
 
     // now = 0 at offset 0 is 1970-01-01 hour 0.
     fn gate(child: &str, date: &str, hour: u8, decision: &str, rest: &str) -> FamilyGate {
+        // v2 stamped (login5/Auth5): legacy v1 verdicts now
+        // block as unrefreshable, so fixtures that mean
+        // "fresh" must carry the stamp.
         parse_family_gate(&format!(
-            "crabby-family-gate 1\nchild\t{child}\ndate\t{date}\nhour\t{hour}\n\
-             decision\t{decision}\n{rest}"
+            "crabby-family-gate 2\nchild\t{child}\ndate\t{date}\nhour\t{hour}\n\
+             decision\t{decision}\n{rest}writer-pid\t4242\nupdated-epoch-secs\t0\n"
         ))
         .unwrap()
     }
@@ -1571,7 +2453,7 @@ mod family_gate_tests {
             assert!(c.announcement.contains(needle));
             assert!(c.announcement.contains("does not log you in"));
             assert_eq!(c.entry.len(), 0, "entry cleared");
-            assert_eq!(c.current_lockout().consecutive_failures, 0, "no penalty");
+            assert_eq!(c.current_lockout().consecutive_failures(), 0, "no penalty");
             assert_eq!(c.phase, GreeterPhase::Greeter);
         }
     }
@@ -1604,7 +2486,8 @@ mod family_gate_tests {
             assert_eq!(c.family_blocked_reason(0), None);
             assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
         }
-        // Stale allowed does not block.
+        // Stale allowed blocks (Auth5): limits may have
+        // started since the unrefreshed verdict.
         let stale = gate(
             "roshan",
             "1969-12-31",
@@ -1613,7 +2496,10 @@ mod family_gate_tests {
             "remaining-mins\t30\ncategory\tnone\n",
         );
         let mut c = controller_with(Some(stale));
-        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        assert!(matches!(
+            c.submit(&mut demo, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
         // No gate at all.
         let mut c = controller_with(None);
         assert_eq!(c.family_verdict(0), None);
@@ -1676,17 +2562,35 @@ mod family_gate_tests {
         );
         assert!(c.family_launch_blocked_reason(0, "Browser").is_some());
         assert_eq!(c.family_launch_blocked_reason(0, "Paint"), None);
+        // The snapshot carries an allowlist check (Paint) for
+        // this child, so the unchecked selected session
+        // (`crabby-shell`) must not launch past it.
+        assert_eq!(
+            c.family_session_launch_verdict(0),
+            Some(GateVerdict::UnknownApp)
+        );
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
+        // Checking exactly the selected session passes.
+        let mut c = controller_with(Some(v3_gate("allowed", "crabby-shell")));
         assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
 
-        // A refused app that is not the selected session does
-        // not block sign-in, but its exact launch is refused.
+        // A refused app that is not the selected session:
+        // its exact launch is refused, and the session is
+        // unchecked against a consulted allowlist, so
+        // sign-in is refused too.
         let mut c = controller_with(Some(v3_gate("app-not-allowed", "Browser")));
         assert_eq!(
             c.family_launch_verdict(0, "Browser"),
             Some(GateVerdict::AppNotAllowed)
         );
         assert_eq!(c.family_blocked_reason(0), None);
-        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
 
         // Refusing exactly the selected session id
         // (sample session 0 is `crabby-shell`) blocks sign-in
@@ -1699,7 +2603,7 @@ mod family_gate_tests {
         let result = c.submit(&mut PanicAuth, 0);
         assert!(matches!(result, SubmitResult::FamilyBlocked { .. }));
         assert!(c.announcement.contains("allowed-apps"));
-        assert_eq!(c.current_lockout().consecutive_failures, 0);
+        assert_eq!(c.current_lockout().consecutive_failures(), 0);
 
         // Corrupt-state gate and a failed gate load both fail
         // closed for sign-in and launch.
@@ -1723,7 +2627,7 @@ mod family_gate_tests {
             SubmitResult::FamilyBlocked { .. }
         ));
         // A clean gate install clears the load error.
-        c.set_family_gate(Some(v3_gate("allowed", "Paint")), 0);
+        c.set_family_gate(Some(v3_gate("allowed", "crabby-shell")), 0);
         assert_eq!(c.family_gate_error(), None);
         for ch in "secret".chars() {
             c.entry.push(ch);
@@ -1800,10 +2704,19 @@ mod hostile_submit_tests {
         assert!(!pin.push(CredentialKind::Pin, '9'), "cap enforced");
 
         let mut c = GreeterController::new(
-            sample_users(),
-            sample_sessions(),
-            "sample".into(),
-            "sample".into(),
+            vec![
+                LoginUser::new("family", "Family", 1000, "/bin/bash", "", false),
+                LoginUser::new("other", "Other", 1001, "/bin/bash", "", false),
+            ],
+            vec![DesktopSession {
+                id: "gnome".into(),
+                name: "GNOME".into(),
+                kind: SessionKind::Wayland,
+                exec: "/usr/bin/gnome-session".into(),
+                source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+            }],
+            "passwd".into(),
+            "sessions".into(),
         );
         assert!(!c.secure_entry_enabled());
         c.enable_secure_entry();
@@ -1826,6 +2739,877 @@ mod hostile_submit_tests {
         let (failures, _) = c.note_auth_failure("family", 100);
         assert_eq!(failures, 1);
         c.note_auth_success("family");
-        assert_eq!(c.lockout_state("family").consecutive_failures, 0);
+        assert_eq!(c.lockout_state("family").consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn proof5_lockout_recording_bounded_to_known_users() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        for i in 0..600 {
+            c.note_auth_failure(&format!("ghost{i}"), 100);
+        }
+        assert_eq!(
+            c.lockout_state("ghost599").consecutive_failures(),
+            0,
+            "unknown usernames must not grow lockout state"
+        );
+        let (failures, _) = c.note_auth_failure("roshan", 100);
+        assert_eq!(failures, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn select_announcements_are_sanitised() {
+        let users = vec![
+            LoginUser::new("a", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("b", "Evil\u{202e}\u{1b}[31m", 1001, "/bin/bash", "", false),
+        ];
+        let sessions = vec![
+            DesktopSession::sample("s1", "One", SessionKind::Wayland),
+            DesktopSession::sample("s2", "Evil\u{202e}Session", SessionKind::Wayland),
+        ];
+        let mut c = GreeterController::new(users, sessions, "test".into(), "test".into());
+        assert!(c.select_user(1));
+        assert!(!c.announcement.contains('\u{202e}') && !c.announcement.contains('\u{1b}'));
+        assert!(c.select_session(1));
+        assert!(!c.announcement.contains('\u{202e}'));
+    }
+    #[test]
+    fn entry_set_kind_clears_mirror_and_secure() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "test".into(),
+            "test".into(),
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+    }
+    #[test]
+    fn family_offset_out_of_range_is_refused_not_clamped() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "test".into(),
+            "test".into(),
+        );
+        // No gate installed: a refused offset blocks nobody.
+        c.set_family_gate(None, i32::MAX);
+        assert_eq!(c.family_offset_min, None);
+        assert_eq!(c.family_blocked_reason(0), None);
+        // With a gate installed it fails closed instead of
+        // evaluating at a clamped offset.
+        let gate = parse_family_gate(
+            "crabby-family-gate 1\nchild\troshan\ndate\t1970-01-01\nhour\t0\n\
+             decision\tallowed\nremaining-mins\tnone\ncategory\tnone\n",
+        )
+        .unwrap();
+        c.set_family_gate(Some(gate), i32::MAX);
+        assert_eq!(
+            c.family_verdict(0),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        );
+        assert!(c.family_blocked_reason(0).is_some());
+        c.set_family_gate_load_error(Some("x".into()), i32::MIN);
+        assert_eq!(c.family_offset_min, None);
+        // Real offsets are accepted unchanged.
+        c.set_family_gate(None, 14 * 60);
+        assert_eq!(c.family_offset_min, Some(14 * 60));
+        c.set_family_gate(None, -12 * 60);
+        assert_eq!(c.family_offset_min, Some(-12 * 60));
+    }
+    #[test]
+    fn initials_skip_format_and_combining_leaders() {
+        let u = LoginUser::new("alice", "\u{202e}Alice Smith", 1000, "/bin/bash", "", false);
+        assert_eq!(u.initials(), "AS");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_deadline_bearing_confirmation_cannot_use_confirm() {
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        // confirm() has no clock: it must not bypass the deadline.
+        assert_eq!(p.confirm(), None);
+        // Main (proof70) semantics: the refused clock-less
+        // confirm leaves the dialog pending for confirm_at.
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_secure_entry_power_deadline_feedback_and_no_session() {
+        let mut e = SecureEntry::new();
+        for c in [
+            '\u{a0}', '\u{ad}', '\u{61c}', '\u{180e}', '\u{2065}', '\u{206a}', '\u{2800}',
+            '\u{17b4}', '\u{ffa0}', '\u{fe0f}',
+        ] {
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "{c:?} must match CredentialEntry refusal"
+            );
+        }
+        assert!(e.is_empty());
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        assert_eq!(
+            p.confirm(),
+            None,
+            "confirm() must not bypass a recorded deadline"
+        );
+        assert!(p.confirm_at(1_010).is_some());
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        c.note_auth_failure("roshan", 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => assert!(attempts_before_lockout <= 101, "{attempts_before_lockout}"),
+            other => panic!("{other:?}"),
+        }
+        let mut c = GreeterController::new(sample_users(), Vec::new(), "s".into(), "s".into());
+        for ch in "hunter2!".chars() {
+            assert!(c.entry_push(ch));
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(
+            c.submit(&mut demo, 1_000),
+            SubmitResult::NoSessionSelected,
+            "no session selected is not a sign-in"
+        );
+        assert!(c.entry.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    #[test]
+    fn proof154_from_lang_exact_grammar() {
+        // Canonical LANG shapes still match.
+        for (lang, code) in [
+            ("de_DE.UTF-8", "de_DE.UTF-8"),
+            ("de_DE", "de_DE.UTF-8"),
+            ("de", "de_DE.UTF-8"),
+            ("fr_FR@euro", "fr_FR.UTF-8"),
+            ("de_DE.UTF-8@euro", "de_DE.UTF-8"),
+            ("C", "en_US.UTF-8"),
+            ("POSIX", "en_US.UTF-8"),
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                code,
+                "{lang:?}"
+            );
+        }
+        // Padded, format-spoofed or junk-suffixed values are
+        // not repaired into a locale nobody configured.
+        for lang in [
+            " de_DE.UTF-8",
+            "de_DE.UTF-8 ",
+            "de_DE.UTF-8\n",
+            "\u{a0}de_DE",
+            "de\u{200b}_DE",
+            "de_DE@!!!",
+            "de_DE.",
+            "de@",
+            "de.",
+            "de_DE.UTF-8.junk",
+            "de_DE .UTF-8",
+            "de_DE@euro@x",
+            "de_DE@euro.UTF-8",
+            "de_DE..UTF-8",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                "en_US.UTF-8",
+                "{lang:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_submit_without_session_is_not_credential_failure() {
+        let mut c = GreeterController::new(sample_users(), vec![], "s".into(), "s".into());
+        for ch in "secret".chars() {
+            c.entry_push(ch);
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 1_000), SubmitResult::NoSessionSelected);
+        assert_eq!(
+            c.current_lockout().consecutive_failures(),
+            0,
+            "no-session consumed lockout"
+        );
+        assert_eq!(c.phase, GreeterPhase::Greeter);
+    }
+    #[test]
+    fn proof7_lockout_feedback_clamps_free_attempts() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        let user = c.current_user().unwrap().username.clone();
+        c.note_auth_failure(&user, 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => {
+                assert!(
+                    attempts_before_lockout <= 100,
+                    "claimed {attempts_before_lockout} free attempts"
+                );
+            }
+            other => panic!("expected WrongEntry, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_deadline_less_confirmation_cannot_confirm_at_any_time() {
+        let mut p = PowerMenu::default();
+        p.request(PowerAction::ShutDown);
+        assert_eq!(
+            p.confirm_at(i64::MAX),
+            None,
+            "no-deadline dialog confirmed at i64::MAX"
+        );
+        assert_eq!(p.phase, PowerPhase::Idle);
+    }
+    #[test]
+    fn proof14_forged_locale_index_and_junk_lang_fall_back() {
+        let p = LocalePicker {
+            locale: 999,
+            keyboard: 999,
+        };
+        assert_eq!(p.locale().code, LocalePicker::default().locale().code);
+        assert_eq!(p.keyboard().code, LocalePicker::default().keyboard().code);
+        for lang in [
+            "de_DE.UTF-8;evil",
+            "de@anything",
+            " de_DE ",
+            "de_DE@euro;junk",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                LocalePicker::default().locale().code,
+                "{lang:?} repaired into a locale"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_secure_entry_refuses_invisible_format_chars() {
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{e0061}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c) && e.char_len() == 0,
+                "invisible U+{:04X} accepted into secure entry",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_forged_picker_index_cycles_from_default_not_modulo() {
+        // locale()/keyboard() fall back to the default for a
+        // forged index (proof14); cycling must step from that
+        // default, not adopt the forged index modulo the list.
+        let mut p = LocalePicker {
+            locale: 7,
+            keyboard: usize::MAX,
+        };
+        p.cycle_locale(true);
+        assert_eq!(p.locale, 1, "forged locale index adopted modulo");
+        p.cycle_keyboard(true);
+        assert_eq!(p.keyboard, 1, "forged keyboard index adopted modulo");
+        let mut q = LocalePicker {
+            locale: 7,
+            keyboard: usize::MAX,
+        };
+        q.cycle_locale(false);
+        assert_eq!(
+            q.locale,
+            LOCALES.len() - 1,
+            "backward step not from default"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_secure_entry_refuses_extra_invisible_chars() {
+        // The display sanitiser strips these invisible /
+        // filler characters; a masked credential must not
+        // accept what the screen cannot show either.
+        let mut accepted = Vec::new();
+        for cp in [
+            0x180b, 0x180c, 0x180d, 0xfff9, 0xfffa, 0xfffb, 0x1bca0, 0x1d173, 0x13430, 0xfffc,
+            0x115f, 0x1160, 0x3164, 0xffa0, 0x2800,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let mut e = SecureEntry::new();
+            if e.push(CredentialKind::Password, c) || e.char_len() != 0 {
+                accepted.push(cp);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invisible chars accepted into secure entry: {accepted:04x?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_power_confirm_clock_backwards_or_overflow_refuses() {
+        // Confirming at a time before the request (clock
+        // stepped back) cannot prove freshness.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, 1_000_000);
+        assert_eq!(menu.confirm_at(500_000), None);
+        // A request near i64::MAX saturates the deadline to
+        // "never expires" instead of refusing.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, i64::MAX - 1);
+        assert_eq!(menu.confirm_at(i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_entry_push_refused_after_sign_in_or_no_user() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        c.enable_secure_entry();
+        c.phase = GreeterPhase::SignedInDemo;
+        assert!(!c.entry_push('x'), "secret accepted after sign-in");
+        assert_eq!(c.entry.len(), 0);
+        let mut empty =
+            GreeterController::new(Vec::new(), sample_sessions(), "s".into(), "s".into());
+        empty.enable_secure_entry();
+        assert!(!empty.entry_push('x'), "secret accepted with no user");
+        assert_eq!(empty.entry.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod login2_tests {
+    use super::*;
+    #[test]
+    fn greetd_blocked_fails_closed_on_sample_and_missing() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        assert!(c.greetd_blocked_reason(0).is_some());
+        c.enable_secure_entry();
+        assert!(c.greetd_blocked_reason(0).is_some());
+        assert!(!c.entry_push('x'), "secure entry refuses sample identity");
+        let empty = GreeterController::new(vec![], vec![], "s".into(), "s".into());
+        assert!(empty.greetd_blocked_reason(0).is_some());
+    }
+}
+
+#[cfg(test)]
+mod login3_tests {
+    use super::*;
+
+    fn real_controller() -> GreeterController {
+        GreeterController::new(
+            vec![
+                LoginUser::new("alice", "Alice", 1000, "/bin/bash", "", false),
+                LoginUser::new("bob", "Bob", 1001, "/bin/bash", "", false),
+            ],
+            vec![
+                DesktopSession {
+                    id: "gnome".into(),
+                    name: "GNOME".into(),
+                    kind: SessionKind::Wayland,
+                    exec: "/usr/bin/gnome-session".into(),
+                    source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+                },
+                DesktopSession {
+                    id: "plasma".into(),
+                    name: "Plasma".into(),
+                    kind: SessionKind::Wayland,
+                    exec: "/usr/bin/startplasma".into(),
+                    source: "/usr/share/wayland-sessions/plasma.desktop".into(),
+                },
+            ],
+            "passwd".into(),
+            "sessions".into(),
+        )
+    }
+
+    #[test]
+    fn entry_binding_stops_credential_crossing_target_change() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        // User changed through the public field after typing.
+        let mut c = real_controller();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.selected_user = 1;
+        assert!(!c.entry_push('x'), "typing carried entry to new user");
+        assert_eq!(c.entry.len(), 0, "stale entry wiped");
+        // Retype for the new user, then change session field.
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.selected_session = 1;
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::EntryBindingMismatch);
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.phase, GreeterPhase::Greeter);
+        // Kind changed through the public field.
+        let mut c = real_controller();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.entry.set_kind(CredentialKind::Pin);
+        for ch in "1234".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::EntryBindingMismatch);
+        // Same-index re-selection still clears.
+        let mut c = real_controller();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert!(!c.select_user(0), "no selection change");
+        assert_eq!(c.entry.len(), 0, "same-index select clears");
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert!(!c.select_session(0));
+        assert_eq!(c.entry.len(), 0);
+        // Backspace to empty rebinds cleanly for a new target.
+        let mut c = real_controller();
+        assert!(c.entry_push('x'));
+        assert!(c.entry_backspace());
+        c.selected_user = 1;
+        assert!(c.entry_push('y'));
+        assert_eq!(c.entry.len(), 1);
+    }
+
+    #[test]
+    fn greetd_blocked_checks_binding_sync_and_identities() {
+        let mut c = real_controller();
+        c.enable_secure_entry();
+        assert_eq!(c.greetd_blocked_reason(0), None);
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert_eq!(c.greetd_blocked_reason(0), None);
+        // Target changed underneath the typed secret.
+        c.selected_user = 1;
+        assert!(c.greetd_blocked_reason(0).is_some());
+        assert!(!c.entry_push('x'));
+        assert!(c.secure_entry().unwrap().is_empty());
+        // Desync via direct buffer access refuses.
+        assert!(c.entry_push('x'));
+        c.secure_entry_mut().unwrap().clear();
+        assert!(c.greetd_blocked_reason(0).is_some(), "desync refused");
+        c.entry_clear();
+        // Unbound non-empty mirror (direct pushes) refuses.
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        assert!(c.greetd_blocked_reason(0).is_some(), "unbound refused");
+        c.entry_clear();
+        // Duplicate / invalid identities refuse typing + greetd.
+        c.users.push(c.users[1].clone());
+        assert!(!c.entry_push('x'), "duplicate username typed for");
+        assert!(c.greetd_blocked_reason(0).is_some());
+        let mut c = real_controller();
+        c.users[0].username = " alice".into();
+        c.enable_secure_entry();
+        assert!(!c.entry_push('x'));
+        assert!(c.greetd_blocked_reason(0).is_some());
+        let mut c = real_controller();
+        c.sessions[0].exec = "  ".into();
+        c.enable_secure_entry();
+        assert!(!c.entry_push('x'), "empty exec typed for");
+        assert!(c.greetd_blocked_reason(0).is_some());
+        let mut c = real_controller();
+        c.sessions[0].kind = SessionKind::Sample;
+        c.enable_secure_entry();
+        assert!(!c.entry_push('x'), "sample-kind session typed for");
+        assert!(c.greetd_blocked_reason(0).is_some());
+    }
+
+    #[test]
+    fn submit_refuses_duplicate_and_invalid_identities() {
+        struct PanicAuth;
+        impl LoginAuthenticator for PanicAuth {
+            fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+                panic!("authenticator consulted for invalid identity")
+            }
+            fn backend_label(&self) -> &'static str {
+                "panic"
+            }
+        }
+        for mutate in [
+            (|c: &mut GreeterController| c.users.push(c.users[0].clone()))
+                as fn(&mut GreeterController),
+            |c| c.users[0].username = String::new(),
+            |c| c.users[0].username = "alice\u{202e}".into(),
+            |c| c.users[0].username = "al ice".into(),
+            |c| c.sessions.push(c.sessions[0].clone()),
+            |c| c.sessions[0].id = String::new(),
+            |c| c.sessions[0].id = "gnome ".into(),
+            |c| c.sessions[0].id = "gno\u{200b}me".into(),
+        ] {
+            let mut c = real_controller();
+            mutate(&mut c);
+            for ch in "secret".chars() {
+                c.entry.push(ch);
+            }
+            assert_eq!(c.submit(&mut PanicAuth, 0), SubmitResult::InvalidIdentity);
+            assert_eq!(c.entry.len(), 0);
+            assert_eq!(c.current_lockout().consecutive_failures(), 0);
+        }
+    }
+
+    #[test]
+    fn note_auth_outcomes_clear_entry_and_distinguish_unknown() {
+        let mut c = real_controller();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert_eq!(c.note_auth_failure_known("ghost", 0), None);
+        assert_eq!(c.entry.len(), 0, "unknown-user failure clears");
+        assert!(c.secure_entry().unwrap().is_empty());
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert_eq!(c.note_auth_failure_known("alice", 0), Some((1, 0)));
+        assert_eq!(c.entry.len(), 0);
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert!(!c.note_auth_success_known("ghost"));
+        assert_eq!(c.entry.len(), 0, "unknown-user success clears");
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert!(c.note_auth_success_known("alice"));
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.lockout_state("alice").consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn power_rerequest_and_deadline_less_fail_closed() {
+        let mut p = PowerMenu::default();
+        p.other_sessions = 1;
+        p.request_at(PowerAction::ShutDown, 1_000);
+        // Re-request while live: action and deadline unchanged.
+        p.request_at(PowerAction::Sleep, 1_010);
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
+        assert_eq!(
+            p.confirm_deadline_unix,
+            Some(1_000 + POWER_CONFIRM_TIMEOUT_SECS)
+        );
+        p.request(PowerAction::Sleep);
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
+        assert!(p.confirmation_pending(1_010));
+        assert!(p.warning_at(1_010).is_some());
+        // Expired: not pending, no warning, re-request replaces.
+        assert!(!p.confirmation_pending(2_000));
+        assert!(p.warning_at(2_000).is_none());
+        p.request_at(PowerAction::Sleep, 2_000);
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::Sleep));
+        assert!(p.confirmation_pending(2_000));
+        // Deadline-less: never pending/modal/warning/confirmable,
+        // and a clocked re-request recovers the menu.
+        let mut p = PowerMenu::default();
+        p.other_sessions = 1;
+        p.request(PowerAction::ShutDown);
+        assert!(!p.confirmation_pending(0));
+        assert!(p.confirmation_expired(0));
+        assert!(p.warning().is_none() && p.warning_at(0).is_none());
+        p.request_at(PowerAction::Restart, 100);
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::Restart));
+        assert!(p.confirm_at(100).is_some());
+    }
+
+    #[test]
+    fn family_blocked_reason_no_user_fails_closed() {
+        let gate = parse_family_gate(
+            "crabby-family-gate 1\nchild\talice\ndate\t1970-01-01\nhour\t0\n\
+             decision\tallowed\nremaining-mins\tnone\ncategory\tnone\n",
+        )
+        .unwrap();
+        let mut c = GreeterController::new(vec![], sample_sessions(), "s".into(), "s".into());
+        assert_eq!(c.family_blocked_reason(0), None, "no gate, no block");
+        c.set_family_gate(Some(gate), 0);
+        assert_eq!(
+            c.family_blocked_reason(0),
+            Some("family limits: no user selected")
+        );
+        let mut c = GreeterController::new(vec![], sample_sessions(), "s".into(), "s".into());
+        c.set_family_gate_load_error(Some("bad".into()), 0);
+        assert!(c.family_blocked_reason(0).is_some());
+    }
+
+    #[test]
+    fn secure_entry_debug_hides_length() {
+        let mut e = SecureEntry::new();
+        for ch in "hunter2".chars() {
+            assert!(e.push(CredentialKind::Password, ch));
+        }
+        assert_eq!(format!("{e:?}"), "SecureEntry(<redacted>)");
+    }
+
+    #[test]
+    fn login4_identity_and_eligibility() {
+        for bad in ["../etc", "a/b", "a:b", "-rf", ".hidden", "a..b", "trail."] {
+            assert!(!valid_identity(bad), "{bad}");
+        }
+        for good in ["alice", "user@domain", "machine$", "org.gnome.Shell"] {
+            assert!(valid_identity(good), "{good}");
+        }
+        let mk =
+            |name: &str, uid: u32, shell: &str| LoginUser::new(name, name, uid, shell, "", false);
+        assert!(!signin_eligible_user(&mk("root", 1000, "/bin/bash")));
+        assert!(!signin_eligible_user(&mk("sys", 999, "/bin/bash")));
+        assert!(!signin_eligible_user(&mk(
+            "alice",
+            1000,
+            "/usr/sbin/nologin"
+        )));
+        assert!(signin_eligible_user(&mk("alice", 1000, "/bin/bash")));
+        assert_eq!(LocalePicker::from_lang("de_DE.UTF-8").keyboard().code, "de");
+        assert_eq!(LocalePicker::from_lang("en_GB.UTF-8").keyboard().code, "gb");
+    }
+
+    #[test]
+    fn login4_duplicate_uid_and_binding_swap_blocked() {
+        let mut users = sample_users();
+        for u in &mut users {
+            u.sample = false;
+        }
+        users[1].uid = users[0].uid;
+        let mut sessions = sample_sessions();
+        sessions[0].kind = SessionKind::Wayland;
+        let c = GreeterController::new(users, sessions, "x".into(), "x".into());
+        assert!(
+            c.signin_blocked_reason(0).is_some(),
+            "duplicate uid not blocked"
+        );
+        // Binding: type, then swap session exec under same id.
+        let mut users = sample_users();
+        for u in &mut users {
+            u.sample = false;
+        }
+        let mut c = GreeterController::new(users, sample_sessions(), "x".into(), "x".into());
+        assert!(c.entry_push('a'));
+        c.sessions[0].exec = "/usr/bin/evil".into();
+        assert!(!c.entry_push('b'), "exec swap kept entry");
+        assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn login4_family_gate_without_user_fails_closed() {
+        let mut c = GreeterController::new(vec![], sample_sessions(), "x".into(), "x".into());
+        c.set_family_gate_load_error(Some("bad".into()), 0);
+        assert!(matches!(
+            c.family_verdict(0),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod login5_tests {
+    use super::*;
+
+    fn real() -> GreeterController {
+        GreeterController::new(
+            vec![LoginUser::new(
+                "alice",
+                "Alice",
+                1000,
+                "/bin/bash",
+                "hint",
+                false,
+            )],
+            vec![DesktopSession {
+                id: "gnome".into(),
+                name: "GNOME".into(),
+                kind: SessionKind::Wayland,
+                exec: "/usr/bin/gnome-session".into(),
+                source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+            }],
+            "passwd".into(),
+            "sessions".into(),
+        )
+    }
+
+    #[test]
+    fn login5_secret_cleared_when_target_becomes_invalid() {
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.users[0].sample = true;
+        assert!(!c.entry_push('x'));
+        assert!(c.secure_entry().unwrap().is_empty());
+        assert_eq!(c.entry.len(), 0);
+        // Gate installation and invalid selection also wipe.
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.set_family_gate_load_error(Some("bad".into()), 0);
+        assert!(c.secure_entry().unwrap().is_empty());
+        let mut c = real();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert!(!c.select_user(99));
+        assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn login5_identity_and_shell_validators_aligned() {
+        assert!(!valid_identity("аlice")); // Cyrillic а
+        assert!(!valid_identity("a..b"));
+        for shell in [
+            "/bin/false/evil",
+            "/usr/bin/env",
+            "/usr/bin/git-shell",
+            "bash",
+            "/bin/bash -c evil",
+        ] {
+            let u = LoginUser::new("alice", "Alice", 1000, shell, "", false);
+            assert!(!signin_eligible_user(&u), "{shell}");
+        }
+        let u = LoginUser::new("alice", "Alice", 1000, "/bin/bash", "", false);
+        assert!(signin_eligible_user(&u));
+    }
+
+    #[test]
+    fn login5_power_other_sessions_increase_expires() {
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        p.other_sessions = 2;
+        assert_eq!(p.confirm_at(1_001), None);
+        assert_eq!(p.phase, PowerPhase::Idle);
+    }
+
+    #[test]
+    fn login5_debug_redacts_shell_hint_source() {
+        let u = LoginUser::new("alice", "Alice", 1000, "/bin/bash", "secret-hint", false);
+        let d = format!("{u:?}");
+        assert!(!d.contains("/bin/bash") && !d.contains("secret-hint") && !d.contains("1000"));
+        let s = DesktopSession {
+            id: "gnome".into(),
+            name: "GNOME".into(),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/gnome-session --token=x".into(),
+            source: "/home/alice/gnome.desktop".into(),
+        };
+        let d = format!("{s:?}");
+        assert!(!d.contains("token") && !d.contains("/home/alice"));
+    }
+
+    #[test]
+    fn login5_lockout_eviction_keeps_failures() {
+        let mut c = real();
+        for i in 0..512 {
+            let mut st = LockoutState::default();
+            if i == 0 {
+                let policy = c.policy;
+                st.record_failure(&policy, 0);
+            }
+            c.lockouts.push((format!("user{i}"), st));
+        }
+        // user0 is not in readout; retain() would drop stale
+        // entries, so name it as the known user.
+        c.lockouts[0].0 = "alice".into();
+        for i in 1..512 {
+            c.users.push(LoginUser::new(
+                format!("user{i}"),
+                "U",
+                1000 + i as u32,
+                "/bin/bash",
+                "",
+                false,
+            ));
+        }
+        c.users.truncate(512);
+        let _ = c.lockout_mut("newuser");
+        assert_eq!(c.lockout_state("alice").consecutive_failures(), 1);
     }
 }
