@@ -1434,7 +1434,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// stated InterColorProfile in the same IFD
 /// states an RGB data colour space, never GRAY
 /// or CMYK, while WhitePoint alone states no
-/// profile space here), ColorMap
+/// profile space here; a 768-entry
+/// TransferFunction likewise states three
+/// colour-component tables, so beside it a
+/// stated InterColorProfile in the same IFD
+/// states neither GRAY nor CMYK, while the
+/// 256-entry one-table form states no profile
+/// space here), ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one; the three YCbCr
@@ -5135,6 +5141,27 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // and primaries in another IFD state that
         // image's primaries.
         if primaries.is_some() && icc_space.is_some_and(|space| &space != b"RGB ") {
+            return false;
+        }
+        // A 768-entry TransferFunction states three
+        // 256-entry transfer tables, one for each
+        // of the three colour components stated
+        // above, and InterColorProfile in this IFD
+        // states that image's ICC profile, whose
+        // data colour space states its samples'
+        // colour model, so beside three stated
+        // tables the profile states neither GRAY,
+        // whose one component states one table,
+        // nor CMYK, whose four separations state
+        // four. The 256-entry form states one
+        // table, a grayscale curve or one shared
+        // by every component, and states no
+        // profile space here; either tag alone
+        // states as before, and tables in another
+        // IFD state that image's components.
+        if transfer_count == Some(768)
+            && icc_space.is_some_and(|space| &space == b"GRAY" || &space == b"CMYK")
+        {
             return false;
         }
         // The CCITT option words and fax line tags
