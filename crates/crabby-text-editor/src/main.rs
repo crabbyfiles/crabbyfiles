@@ -95,6 +95,9 @@ use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, W
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
+mod theme;
+use theme::TextEditorDesign;
+
 // ---------------------------------------------------------------- text
 struct Text {
     font: Option<Font>,
@@ -352,6 +355,11 @@ enum Action {
     Wrap,
 }
 
+/// Shared naming standard aliases (`<App>State/Action/Event`);
+/// the short names stay because ~8k lines already use them —
+/// renaming every use site is churn without behaviour change.
+type TextEditorAction = Action;
+
 /// One row of the references panel: the server location plus
 /// the file label and source-line preview captured when the
 /// query ran (previews are a snapshot; jumping re-reads the
@@ -465,6 +473,9 @@ struct RefsPanel {
 }
 
 struct App {
+    /// `--accent` QA override; None = shared
+    /// `appearance.accent` / crab coral (theme::load_accent).
+    accent: Option<Color>,
     editor: Editor,
     theme: Theme,
     dark: bool,
@@ -576,10 +587,14 @@ struct App {
     bracket_cache: RefCell<Option<(u64, usize, Option<usize>)>>,
 }
 
+/// See `TextEditorAction` alias note above.
+type TextEditorState = App;
+
 impl App {
     fn new(kind: ThemeKind) -> App {
         let a11y = SuiteA11y::load();
         App {
+            accent: None,
             editor: Editor::new(),
             theme: a11y.theme(kind),
             dark: kind != ThemeKind::Light,
@@ -646,6 +661,22 @@ impl App {
 
     fn s(&self, key: &str) -> &'static str {
         strings::tr(&self.lang, key)
+    }
+
+    /// Design tokens for the current theme/accent/a11y
+    /// preferences (cached derivation in `theme`).
+    fn design(&self) -> TextEditorDesign {
+        let settings = self.a11y.settings();
+        TextEditorDesign::derive(
+            self.theme.kind,
+            self.accent.unwrap_or_else(theme::load_accent),
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
     }
 
     fn theme_choice(&self) -> ThemeChoice {
@@ -3404,65 +3435,48 @@ fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
 
-fn severity_color(severity: LspSeverity, dark: bool) -> Color {
-    match (severity, dark) {
-        (LspSeverity::Error, true) => hex(0xf14c4c),
-        (LspSeverity::Error, false) => hex(0xd10e0e),
-        (LspSeverity::Warning, true) => hex(0xe8b93e),
-        (LspSeverity::Warning, false) => hex(0xb58900),
-        (LspSeverity::Information, _) => hex(0x3794ff),
-        (LspSeverity::Hint, _) => hex(0x8a8a8a),
+fn severity_color(severity: LspSeverity, design: &TextEditorDesign) -> Color {
+    match severity {
+        LspSeverity::Error => design.danger,
+        LspSeverity::Warning => design.warn,
+        LspSeverity::Information => design.info,
+        LspSeverity::Hint => design.faint,
     }
 }
 
-fn token_color(kind: TokenKind, dark: bool, theme: &Theme) -> Color {
-    match (kind, dark) {
-        (TokenKind::Keyword, true) => hex(0xc586c0),
-        (TokenKind::Keyword, false) => hex(0xaf00db),
-        (TokenKind::String, true) => hex(0xce9178),
-        (TokenKind::String, false) => hex(0xa31515),
-        (TokenKind::Comment, true) => hex(0x6a9955),
-        (TokenKind::Comment, false) => hex(0x008000),
-        (TokenKind::Number, true) => hex(0xb5cea8),
-        (TokenKind::Number, false) => hex(0x098658),
-        (TokenKind::Type, true) => hex(0x4ec9b0),
-        (TokenKind::Type, false) => hex(0x267f99),
-        (TokenKind::Function, true) => hex(0xdcdcaa),
-        (TokenKind::Function, false) => hex(0x795e26),
-        (TokenKind::Property, true) => hex(0x9cdcfe),
-        (TokenKind::Property, false) => hex(0x0451a5),
-        (TokenKind::Heading, true) => hex(0x569cd6),
-        (TokenKind::Heading, false) => hex(0x0431fa),
-        (TokenKind::Link, true) => hex(0x4ec9b0),
-        (TokenKind::Link, false) => hex(0x267f99),
-        _ => theme.text,
+fn token_color(kind: TokenKind, design: &TextEditorDesign) -> Color {
+    match kind {
+        TokenKind::Keyword => design.syntax_keyword,
+        TokenKind::String => design.syntax_string,
+        TokenKind::Comment => design.syntax_comment,
+        TokenKind::Number => design.syntax_number,
+        TokenKind::Type => design.syntax_type,
+        TokenKind::Function => design.syntax_function,
+        TokenKind::Property => design.syntax_property,
+        TokenKind::Heading => design.syntax_heading,
+        TokenKind::Link => design.syntax_link,
+        _ => design.ink,
     }
 }
 
 /// Colour for an LSP semantic token type, mapped onto the
 /// lexical palette so server tokens augment (not clash with)
 /// syntax highlighting.
-fn semantic_color(type_name: &str, dark: bool, theme: &Theme) -> Color {
+fn semantic_color(type_name: &str, design: &TextEditorDesign) -> Color {
     match type_name {
         "keyword" | "modifier" | "operator" | "decorator" => {
-            token_color(TokenKind::Keyword, dark, theme)
+            token_color(TokenKind::Keyword, design)
         }
         "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => {
-            token_color(TokenKind::Type, dark, theme)
+            token_color(TokenKind::Type, design)
         }
-        "function" | "method" | "macro" => token_color(TokenKind::Function, dark, theme),
-        "property" | "enumMember" | "event" => token_color(TokenKind::Property, dark, theme),
-        "parameter" => {
-            if dark {
-                hex(0x9cdcfe)
-            } else {
-                hex(0x001080)
-            }
-        }
-        "string" | "regexp" => token_color(TokenKind::String, dark, theme),
-        "comment" => token_color(TokenKind::Comment, dark, theme),
-        "number" => token_color(TokenKind::Number, dark, theme),
-        _ => theme.text,
+        "function" | "method" | "macro" => token_color(TokenKind::Function, design),
+        "property" | "enumMember" | "event" => token_color(TokenKind::Property, design),
+        "parameter" => design.syntax_property,
+        "string" | "regexp" => token_color(TokenKind::String, design),
+        "comment" => token_color(TokenKind::Comment, design),
+        "number" => token_color(TokenKind::Number, design),
+        _ => design.ink,
     }
 }
 
@@ -3618,7 +3632,9 @@ fn draw(
     scale: f32,
     blink_on: bool,
 ) {
-    let t = app.theme;
+    let design = app.design();
+    let hc = app.high_contrast();
+    let t = design.theme(app.theme, hc);
     app.hits.clear();
     // Path/go-to cards are modal: only their field registers,
     // so keyboard/AT cannot reach covered chrome.
@@ -3631,7 +3647,7 @@ fn draw(
     p.clear(t.background);
 
     // ---- tab bar (flat shared chrome)
-    let pal = app.a11y.palette(t.kind);
+    let pal = design.pal(app.a11y.palette(t.kind), hc);
     suite::panel(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_h()),
@@ -3734,13 +3750,7 @@ fn draw(
     }
     if let Some(last) = tabs.last() {
         let plus = Rect::new(last.right() + 6.0, 7.0, 34.0, 32.0);
-        suite::list_row(
-            &mut p,
-            plus,
-            &app.a11y.palette(t.kind),
-            plus.contains(app.hover),
-            false,
-        );
+        suite::list_row(&mut p, plus, &pal, plus.contains(app.hover), false);
         if !modal {
             app.hits.push_semantic(
                 plus,
@@ -3778,7 +3788,7 @@ fn draw(
             } else {
                 suite::Btn::Normal
             },
-            &app.a11y.palette(t.kind),
+            &pal,
             suite::BtnState {
                 hover: hovered,
                 focused: toggled,
@@ -4058,7 +4068,7 @@ fn draw(
                 let sv = vcol_of_byte(span.start);
                 let ev = vcol_of_byte(span.end);
                 draw_run(&mut p, plain_from, sv, t.text);
-                draw_run(&mut p, sv, ev, token_color(span.kind, app.dark, &t));
+                draw_run(&mut p, sv, ev, token_color(span.kind, &design));
                 plain_from = ev;
             }
         }
@@ -4098,7 +4108,7 @@ fn draw(
                             &mut p,
                             vcol_of_byte(a),
                             vcol_of_byte(b),
-                            semantic_color(token.type_name(), app.dark, &t),
+                            semantic_color(token.type_name(), &design),
                         );
                     }
                 }
@@ -4162,7 +4172,7 @@ fn draw(
             let b = doc.line_col(de.min(le)).1;
             let x = x0 + visual_col(line, a) as f32 * char_w;
             let width = ((visual_col(line, b) - visual_col(line, a)) as f32 * char_w).max(char_w);
-            let color = severity_color(severity, app.dark);
+            let color = severity_color(severity, &design);
             let base_y = baseline + 3.5;
             let mut sx = x;
             let mut up = true;
@@ -4179,7 +4189,7 @@ fn draw(
             p.circle(
                 Point::new(19.0, baseline - 4.0),
                 3.2,
-                severity_color(severity, app.dark),
+                severity_color(severity, &design),
             );
         }
         // Folded-block placeholder chip.
@@ -4955,7 +4965,7 @@ fn draw(
         );
         for (i, diag) in app.lsp_diags.iter().take(4).enumerate() {
             let y = panel.y() + 36.0 + i as f32 * 24.0;
-            let color = severity_color(diag.severity, app.dark);
+            let color = severity_color(diag.severity, &design);
             p.circle(Point::new(20.0, y + 8.0), 4.0, color);
             ui_text.draw(&mut p, diag.severity.label(), 32.0, y + 12.0, 12.0, color);
             let where_label = format!(
@@ -5317,7 +5327,6 @@ fn draw(
 
     // ---- status bar
     let sy = h - status_h();
-    let pal = app.a11y.palette(t.kind);
     suite::panel(
         &mut p,
         Rect::new(0.0, sy, w, status_h()),
@@ -5419,7 +5428,6 @@ fn draw(
     // One registry for pointer, keyboard and AT (issue #9).
     app.a11y.sync_hits(&app.hits);
     if app.chrome_focus {
-        let pal = app.a11y.palette(t.kind);
         app.a11y.draw_focus_ring(&mut p, &pal);
     }
     if let (Some(node), _issues) = app
