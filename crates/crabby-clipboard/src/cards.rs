@@ -1532,8 +1532,40 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     // Round-35: any calendar-level X-WR-*
                     // property (TIMEZONE/CALNAME/CALDESC
                     // before, RELCALID and kin now) is
-                    // dropped by render.
-                    || (upper.starts_with("X-WR-") && upper.contains([':', ';']))
+                    // dropped by render. Round-36: the
+                    // same holds for any calendar-level
+                    // X-* property, and for event
+                    // properties (DTSTART/SUMMARY/STATUS
+                    // and kin) placed at calendar level,
+                    // which are modelled nowhere.
+                    || (upper.starts_with("X-") && upper.contains([':', ';']))
+                    || (upper.contains([':', ';'])
+                        && matches!(
+                            upper.split([':', ';']).next().unwrap_or_default(),
+                            "DTSTART"
+                                | "DTEND"
+                                | "SUMMARY"
+                                | "LOCATION"
+                                | "STATUS"
+                                | "RRULE"
+                                | "DURATION"
+                                | "TRANSP"
+                                | "EXDATE"
+                                | "RDATE"
+                                | "RECURRENCE-ID"
+                                | "ATTENDEE"
+                                | "ORGANIZER"
+                                | "PRIORITY"
+                                | "CLASS"
+                                | "GEO"
+                                | "RESOURCES"
+                                | "CONTACT"
+                                | "COMMENT"
+                                | "ATTACH"
+                                | "RELATED-TO"
+                                | "PERCENT-COMPLETE"
+                                | "REQUEST-STATUS"
+                        ))
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).
@@ -1731,7 +1763,20 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     .push(format!("{} property not modelled", prop.name));
                 event.other_properties += 1;
             }
-            _ => event.other_properties += 1,
+            _ => {
+                // Round-36: event-level X-* properties
+                // (the X-WR family included) are dropped
+                // by render, as at calendar level; they
+                // must not vanish silently. (vCard X-*
+                // stays silent: existing card fixtures
+                // rely on it.)
+                if prop.name.starts_with("X-") {
+                    event
+                        .warnings
+                        .push(format!("{} property not modelled", prop.name));
+                }
+                event.other_properties += 1;
+            }
         }
     }
     if !in_calendar || !seen_event || !closed_event || !closed_calendar {
