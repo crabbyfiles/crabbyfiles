@@ -24,8 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, sidebar_token,
+    wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -198,7 +198,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
 }
 
 /// Frame geometry shared by draw and tests: deep navy sidebar
-/// (density `sidebar_w`, 264 at 100%) on wide windows,
+/// (density `sidebar_w`, 232 at 100%) on wide windows,
 /// collapsing to a section chip row below 1100px; content
 /// capped at 1720 and centred on desktop widths, full-frame
 /// on laptop widths.
@@ -216,7 +216,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar_w = if w >= 1100.0 {
         crabby_suite_ui::density_metrics()
             .sidebar_w
-            .clamp(232.0, 300.0)
+            .clamp(sidebar_token(232.0), sidebar_token(300.0))
     } else {
         0.0
     };
@@ -815,12 +815,7 @@ fn draw_pin_button(
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.rounded_rect(r, radius_token(11.5), pal.accent);
-        p.border(
-            r,
-            radius_token(11.5),
-            stroke::HAIRLINE,
-            Color::WHITE.with_alpha(90),
-        );
+        p.border(r, radius_token(11.5), 1.0, Color::WHITE.with_alpha(90));
         draw_pin_glyph(
             p,
             Point::new(r.x() + 14.0, r.y() + 11.5),
@@ -841,7 +836,7 @@ fn draw_pin_button(
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.circle(c, 13.5, pal.accent);
-        p.circle_border(c, 13.5, stroke::HAIRLINE, Color::WHITE.with_alpha(90));
+        p.circle_border(c, 13.5, 1.0, Color::WHITE.with_alpha(90));
         draw_pin_glyph(p, c, 7.5, pal.on_accent);
         r
     } else {
@@ -850,7 +845,7 @@ fn draw_pin_button(
         let c = Point::new(r.x() + 12.5, r.y() + 12.5);
         let hover = r.inflate(3.0).contains(app.hover);
         p.circle(c, 12.5, if hover { pal.card_sel } else { pal.key });
-        p.circle_border(c, 12.5, stroke::HAIRLINE, pal.border);
+        p.circle_border(c, 12.5, 1.0, pal.border);
         draw_pin_glyph(p, c, 7.6, if hover { pal.ink } else { pal.muted });
         r
     };
@@ -1201,9 +1196,9 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
-    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
+    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
-    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, app_pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
@@ -1260,12 +1255,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         radius_token(18.0),
         app_pal.content.with_alpha(255),
     );
-    p.border(
-        l.status_bar,
-        radius_token(18.0),
-        stroke::HAIRLINE,
-        app_pal.line,
-    );
+    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1314,7 +1304,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
         app_pal.shadow,
     );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
-    p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1389,7 +1379,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         app_pal.shadow,
     );
     p.rounded_rect(card, radius_token(18.0), app_pal.sidebar.with_alpha(255));
-    p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.x() + 42.0, card.y() + 44.0),
@@ -1485,7 +1475,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     let field_w = (w - 3.0 * 108.0 - 190.0).clamp(260.0, 520.0);
     let field = Rect::new(x, y, field_w, 40.0);
     p.rounded_rect(field, radius_token(10.0), pal.field);
-    p.border(field, radius_token(10.0), stroke::GLYPH, pal.accent_ink);
+    p.border(field, radius_token(10.0), 1.6, pal.accent_ink);
     crabby_suite_ui::icons::draw_glyph(
         p,
         IconGlyph::Search,
@@ -1538,7 +1528,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
                     pal.key
                 },
             );
-            p.border(r, radius_token(8.0), stroke::HAIRLINE, pal.border);
+            p.border(r, radius_token(8.0), 1.0, pal.border);
         }
         // Mini Start glyph inside the button, left of the label.
         draw_start_glyph(
@@ -1572,12 +1562,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             radius_token(12.0),
             pal.accent.with_alpha(wash_alpha::TINT),
         );
-        p.border(
-            r,
-            radius_token(12.0),
-            stroke::HAIRLINE,
-            pal.accent.with_alpha(140),
-        );
+        p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(140));
         text.draw_center(
             p,
             label,
@@ -1669,7 +1654,7 @@ fn draw_section_nav(
                     pal.key
                 },
             );
-            p.border(r, radius_token(17.0), stroke::HAIRLINE, pal.border);
+            p.border(r, radius_token(17.0), 1.0, pal.border);
         }
         text.draw_center(
             p,
@@ -1719,11 +1704,7 @@ fn draw_tile(
     p.border(
         r,
         radius_token(10.0),
-        if selected {
-            stroke::EMPHASIS
-        } else {
-            stroke::HAIRLINE
-        },
+        if selected { 1.8 } else { 1.0 },
         if selected { pal.accent_ink } else { pal.border },
     );
     // Icon sits a little low so the pin pill/badge in the
@@ -1928,8 +1909,9 @@ fn draw_filtered(
     // Linux style keeps its category sidebar while filtering,
     // unless the unified navy sidebar already is that sidebar.
     let (gx, gw) = if app.style == StartStyle::Linux && !sidebar {
-        draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-        (x + 232.0, w - 232.0)
+        let linux_w = sidebar_token(216.0);
+        draw_linux_sidebar(app, text, p, x, y, linux_w, h, pal, glass);
+        (x + linux_w + 16.0, w - linux_w - 16.0)
     } else {
         (x, w)
     };
@@ -2140,7 +2122,7 @@ fn draw_linux_sidebar(
     let panel = Rect::new(x, y, w, h);
     if glass {
         p.glass_panel(panel, radius_token(10.0), pal.sidebar, 7.0);
-        p.border(panel, radius_token(10.0), stroke::HAIRLINE, pal.border);
+        p.border(panel, radius_token(10.0), 1.0, pal.border);
     } else {
         p.rounded_rect(panel, radius_token(10.0), pal.sidebar);
     }
@@ -2229,8 +2211,9 @@ fn draw_linux_home(
     let (gx, gw) = if sidebar {
         (x, w)
     } else {
-        draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-        (x + 232.0, w - 232.0)
+        let linux_w = sidebar_token(216.0);
+        draw_linux_sidebar(app, text, p, x, y, linux_w, h, pal, glass);
+        (x + linux_w + 16.0, w - linux_w - 16.0)
     };
     chrome::heading(text, p, "All apps", gx, y + 20.0, pal);
     text.draw_right(
@@ -2274,12 +2257,7 @@ fn draw_crabby_home(
     // Hero band: big crab mark, suite counts.
     let hero = Rect::new(x, y, w, 84.0);
     p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
-    p.border(
-        hero,
-        radius_token(12.0),
-        stroke::HAIRLINE,
-        pal.accent.with_alpha(160),
-    );
+    p.border(hero, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
     chrome::crab_mark(
         p,
         Point::new(x + 58.0, y + 44.0),
@@ -3535,17 +3513,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::GLYPH, 1.6);
-        assert_eq!(stroke::EMPHASIS, 1.8);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [216.0, 232.0, 300.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
