@@ -31,7 +31,7 @@ use crabby_suite_ui::chrome;
 
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB};
+use chrome::{Btn, Hits, Pal, Text};
 use crabby_auth::greetd::AuthMessageKind;
 use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
@@ -48,6 +48,7 @@ use crabby_login::model::{
 };
 use crabby_login::persist::{default_path, GreeterPrefs, PrefsLoadStatus};
 use crabby_login::sanitize_display_text;
+use crabby_suite_ui::{app_palette, AppPalette};
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -93,10 +94,148 @@ use crabby_login::time::{
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent resolves from the shared
+// `AppPalette` (`color.*`, bridged into `Pal` for the chrome
+// helpers) plus suite `Pal` semantic tokens;
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            Self::Coral => Self::Teal,
+            Self::Teal => Self::Navy,
+            Self::Navy => Self::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Coral => "coral",
+            Self::Teal => "teal",
+            Self::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(Self::Coral),
+            "teal" => Some(Self::Teal),
+            "navy" => Some(Self::Navy),
+            _ => None,
+        }
+    }
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            Self::Coral => (pal.accent, pal.accent_ink),
+            Self::Teal => (pal.teal, pal.teal),
+            Self::Navy => (pal.sidebar, pal.ink),
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+    Dialog,
+}
+fn login_pal(kind: ThemeKind, accent: AccentChoice) -> Pal {
+    let app = app_palette(kind);
+    let mut pal = Pal::from_app_palette(&app, &chrome::palette(kind));
+    let (fill, ink) = accent.tokens(&app);
+    pal.accent = fill;
+    pal.accent_ink = ink;
+    pal.focus = ink;
+    pal
+}
+fn accent_fill(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.kind)).0
+}
+/// Content column cap: centred at desktop, full-frame laptop.
+fn content_layout(w: f32) -> (f32, f32) {
+    let cw = w.min(1720.0);
+    ((w - cw) / 2.0, cw)
+}
+/// Pending redraw flags hoisted outside the event loop: hover
+/// damage can never downgrade a pending full redraw, and a
+/// click/key coalescing inside one pacer interval cannot lose
+/// its full frame (e.g. an opened power dialog / lockout).
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+impl PendingRedraw {
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
+    }
+}
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_LOGIN_ACCENT is not valid UTF-8".to_string())?;
+            AccentChoice::from_name(&v)
+                .map(Some)
+                .ok_or_else(|| format!("unknown CRABBY_LOGIN_ACCENT {v:?} (coral|teal|navy)"))
+        }
+    }
+}
+fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_LOGIN_STATE is not valid UTF-8".to_string())?;
+            match v.as_str() {
+                "empty" => Ok(Some(UiState::Empty)),
+                "error" => Ok(Some(UiState::Error)),
+                "loading" => Ok(Some(UiState::Loading)),
+                "dialog" => Ok(Some(UiState::Dialog)),
+                _ => Err(format!(
+                    "unknown CRABBY_LOGIN_STATE {v:?} (empty|error|loading|dialog)"
+                )),
+            }
+        }
+    }
+}
+fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    if w.is_empty()
+        || h.is_empty()
+        || !w.bytes().all(|b| b.is_ascii_digit())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (1000..=3840)
+        .contains(&w)
+        .then_some(())
+        .and((720..=2160).contains(&h).then_some((w, h)))
+}
 
 /// Sanitize + cap a display string (user/session names,
 /// sources, announcements, error text) before it reaches the
@@ -176,6 +315,8 @@ enum SeedState {
 
 struct App {
     kind: ThemeKind,
+    accent: AccentChoice,
+    ui_state: UiState,
     hover: Point,
     hits: Hits,
     status: String,
@@ -378,6 +519,8 @@ impl App {
             .unwrap_or_default();
         let mut app = Self {
             kind,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
             status: if demo {
@@ -1470,6 +1613,11 @@ impl App {
         if settings_change && self.greetd && self.prompt.is_some() {
             self.cancel_greetd("settings change during PAM prompt");
         }
+        if id == "accent-cycle" {
+            self.accent = self.accent.next();
+            self.status = format!("Accent: {}", self.accent.name());
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1940,10 +2088,10 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     let (x, y, w, h) = (card.x(), card.y(), card.width(), card.height());
     // Glow orbs.
     for (cx, cy, r, color, alpha) in [
-        (x + w * 0.92, y + h * 0.06, 190.0, CRAB, 15u8),
-        (x + w * 0.92, y + h * 0.06, 120.0, CRAB, 18),
-        (x + w * 0.04, y + h * 0.30, 170.0, chrome::hex(0x2a9d8f), 13),
-        (x + w * 0.50, y + h * 1.02, 260.0, chrome::hex(0x3a6ea5), 15),
+        (x + w * 0.92, y + h * 0.06, 190.0, pal.accent, 15u8),
+        (x + w * 0.92, y + h * 0.06, 120.0, pal.accent, 18),
+        (x + w * 0.04, y + h * 0.30, 170.0, pal.info, 13),
+        (x + w * 0.50, y + h * 1.02, 260.0, pal.sidebar, 15),
     ] {
         p.circle(Point::new(cx, cy), r, color.with_alpha(alpha));
     }
@@ -1953,7 +2101,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
             Point::new(x + w / 2.0, y + h + 120.0),
             r,
             1.4,
-            CRAB.with_alpha(alpha),
+            pal.accent.with_alpha(alpha),
         );
     }
     // Fine dot field in the top corners (wallpaper texture).
@@ -1972,7 +2120,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // Accent keyline along the top edge.
     p.fill_rect(
         Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
-        CRAB.with_alpha(170),
+        pal.accent.with_alpha(170),
     );
     p.pop_clip();
 }
@@ -2030,7 +2178,19 @@ fn draw_caps_chip_label(
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let mut pal = chrome::palette(app.kind);
+    draw_clipped(app, text, fb, w, h, scale, None);
+}
+
+fn draw_clipped(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
+    let mut pal = login_pal(app.kind, app.accent);
     if app.a11y.high_contrast {
         pal.muted = pal.ink;
         pal.faint = pal.muted;
@@ -2044,53 +2204,246 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else {
         1.0
     });
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
     chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Login",
-        if app.greetd {
-            "greetd greeter - PAM sign-in, starts your session"
-        } else if app.demo && app.real_readout {
-            "Greeter demo - real readout, does not log you in"
-        } else if app.demo {
-            "Greeter demo - sample data, does not log you in"
+    // Deep navy rail (shared sidebar token, every theme):
+    // small 18px crab mark, no tile, mode + honest source.
+    let rail_w = if w >= 1100.0 { 264.0 } else { 0.0 };
+    if rail_w > 0.0 {
+        let rail = Rect::new(0.0, 0.0, rail_w, h);
+        if glass {
+            p.glass_panel(rail, 0.0, pal.sidebar, 7.0);
         } else {
-            "Greeter preview - preview only: does not log you in"
+            p.fill_rect(rail, pal.sidebar);
+        }
+        chrome::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+        text.draw_bold(&mut p, "Crabby Login", 56.0, 42.0, 17.0, Color::WHITE);
+        text.draw(
+            &mut p,
+            if app.greetd {
+                "greetd greeter"
+            } else if app.demo {
+                "Greeter demo"
+            } else {
+                "Greeter preview"
+            },
+            56.0,
+            62.0,
+            12.0,
+            pal.on_chrome_muted,
+        );
+        // Section rows: Sign in is the live surface (coral
+        // active); the rest name the side-card sections.
+        let sections = [
+            "Sign in",
+            "Users",
+            "Desktop session",
+            "Language & keyboard",
+            "Accessibility",
+            "Power",
+        ];
+        for (i, label) in sections.iter().enumerate() {
+            let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, rail_w - 28.0, 36.0);
+            if i == 0 {
+                p.rounded_rect(row, 10.0, Color::WHITE.with_alpha(26));
+                p.fill_rect(Rect::new(row.x(), row.y() + 8.0, 3.0, 20.0), pal.accent);
+            }
+            text.draw_bold(
+                &mut p,
+                label,
+                row.x() + 16.0,
+                row.y() + 23.0,
+                13.5,
+                if i == 0 {
+                    Color::WHITE
+                } else {
+                    pal.on_chrome_muted
+                },
+            );
+        }
+        let foot = [
+            if app.greetd {
+                "PAM via greetd"
+            } else {
+                "Does not log you in"
+            },
+            if app.demo {
+                "Sample data labelled"
+            } else {
+                "Real readout"
+            },
+            "Answers never stored here",
+        ];
+        for (i, line) in foot.iter().enumerate() {
+            text.draw(
+                &mut p,
+                line,
+                22.0,
+                h - 84.0 + i as f32 * 20.0,
+                11.5,
+                pal.on_chrome_muted,
+            );
+        }
+    }
+    let (cx0, cw) = content_layout(w - rail_w);
+    let x0 = rail_w + cx0;
+    // Header + command pill: accent dot | Light/Dark/Glass.
+    text.draw_bold(&mut p, "Welcome", x0 + 20.0, 42.0, 22.0, pal.ink);
+    text.draw(
+        &mut p,
+        if app.greetd {
+            "PAM sign-in, starts your session"
+        } else if app.demo && app.real_readout {
+            "Real readout, does not log you in"
+        } else if app.demo {
+            "Sample data, does not log you in"
+        } else {
+            "Preview only: does not log you in"
         },
-        app.kind,
-        &pal,
-        &mut app.hits,
+        x0 + 20.0,
+        64.0,
+        12.5,
+        pal.muted,
     );
-    let cy = chrome::title_h() + 12.0;
-    let ch = h - chrome::status_h() - cy - 12.0;
-    let left_w = 520.0f32
-        .min((w * 0.42).max(300.0))
-        .min((w - 196.0).max(160.0));
-    draw_greeter_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
-    let rx = 16.0 + left_w + 16.0;
-    let rw = w - rx - 16.0;
+    draw_command_pill(app, text, &mut p, x0 + cw - 20.0, &pal);
+    let cy = 84.0;
+    let ch = (h - cy - 56.0).max(200.0);
+    let avail = cw - 32.0;
+    let left_w = 560.0f32
+        .min((avail * 0.44).max(300.0))
+        .min((avail - 220.0).max(160.0));
+    draw_greeter_panel(app, text, &mut p, x0 + 16.0, cy, left_w, ch, &pal, glass);
+    let rx = x0 + 16.0 + left_w + 16.0;
+    let rw = (x0 + cw - 16.0 - rx).max(120.0);
     draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
+    if app.ui_state != UiState::Normal && app.ui_state != UiState::Dialog {
+        draw_state_overlay(app, text, &mut p, w, h, &pal);
+    }
     if app.controller.phase == GreeterPhase::SignedInDemo {
-        draw_signed_in_dialog(app, text, &mut p, w, h);
+        draw_signed_in_dialog(app, text, &mut p, w, h, &pal);
     }
     if app.power.phase != PowerPhase::Idle {
-        draw_power_dialog(app, text, &mut p, w, h);
+        draw_power_dialog(app, text, &mut p, w, h, &pal);
     }
-    chrome::draw_statusbar(
-        text,
+    // Footer status pill.
+    let pill = Rect::new(x0 + 16.0, h - 44.0, cw - 32.0, 32.0);
+    p.rounded_rect(pill, 16.0, pal.sidebar);
+    p.circle(
+        Point::new(pill.x() + 18.0, pill.y() + 16.0),
+        4.0,
+        pal.accent,
+    );
+    text.draw(
         &mut p,
-        w,
-        h,
-        &clean(&app.status, 240),
+        &text.fit(&clean(&app.status, 240), 12.0, pill.width() - 320.0),
+        pill.x() + 30.0,
+        pill.y() + 20.0,
+        12.0,
+        Color::WHITE,
+    );
+    text.draw_right(
+        &mut p,
         if app.greetd {
             "greetd mode: real sign-in"
         } else {
             "Preview only: does not log you in"
         },
-        app.kind,
-        &pal,
+        pill.right() - 16.0,
+        pill.y() + 20.0,
+        12.0,
+        pal.on_chrome_muted,
+        false,
+    );
+    if clip.is_some() {
+        p.pop_clip();
+    }
+}
+
+/// Command pill: accent dot (cycles coral/teal/navy) |
+/// Light/Dark/Glass segmented control. Right-aligned at `right`.
+fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal: &Pal) {
+    let pill_w = 320.0;
+    let pill = Rect::new(right - pill_w, 20.0, pill_w, 40.0);
+    p.rounded_rect(pill, 20.0, pal.sidebar);
+    let dot = Rect::new(pill.x() + 8.0, pill.y() + 8.0, 24.0, 24.0);
+    p.circle(
+        Point::new(dot.x() + 12.0, dot.y() + 12.0),
+        9.0,
+        accent_fill(app),
+    );
+    p.circle_border(
+        Point::new(dot.x() + 12.0, dot.y() + 12.0),
+        9.0,
+        1.2,
+        Color::WHITE.with_alpha(160),
+    );
+    app.hits.push(dot, "accent-cycle");
+    let labels = [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ];
+    let seg_w = 84.0;
+    for (i, (label, kind)) in labels.iter().enumerate() {
+        let r = Rect::new(
+            pill.x() + 44.0 + i as f32 * (seg_w + 4.0),
+            pill.y() + 6.0,
+            seg_w,
+            28.0,
+        );
+        if app.kind == *kind {
+            p.rounded_rect(r, 14.0, pal.accent);
+        }
+        text.draw_center(
+            p,
+            label,
+            r.x() + seg_w / 2.0,
+            r.y() + 19.0,
+            12.5,
+            if app.kind == *kind {
+                pal.on_accent
+            } else {
+                pal.on_chrome_muted
+            },
+            app.kind == *kind,
+        );
+        app.hits.push(r, format!("theme:{}", label.to_lowercase()));
+    }
+}
+
+/// Render-only forced state card (empty/error/loading QA;
+/// loading never claims async progress in the live greeter).
+fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    let (title, body) = match app.ui_state {
+        UiState::Empty => ("No users found", "The readout returned no sign-in users."),
+        UiState::Error => (
+            "Sign-in unavailable",
+            "The authentication backend refused the request.",
+        ),
+        UiState::Loading => ("Loading greeter", "Reading users and sessions."),
+        _ => return,
+    };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(70));
+    let card = Rect::new((w - 460.0) / 2.0, (h - 200.0) / 2.0, 460.0, 200.0);
+    p.rounded_rect(card, 16.0, pal.paper);
+    p.border(card, 16.0, 1.2, pal.border);
+    chrome::crab_mark(
+        p,
+        Point::new(card.x() + 40.0, card.y() + 44.0),
+        9.0,
+        pal.accent,
+    );
+    text.draw_bold(p, title, card.x() + 66.0, card.y() + 50.0, 18.0, pal.ink);
+    text.draw(p, body, card.x() + 66.0, card.y() + 80.0, 13.0, pal.muted);
+    text.draw(
+        p,
+        "Render QA state - labelled, not live data.",
+        card.x() + 66.0,
+        card.y() + 160.0,
+        11.5,
+        pal.faint,
     );
 }
 
@@ -2120,15 +2473,15 @@ fn draw_greeter_panel(
     };
     let cw = text.width(chip_label, 11.0) + 18.0;
     let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
-    p.rounded_rect(chip, 11.0, CRAB.with_alpha(36));
-    p.border(chip, 11.0, 1.0, CRAB.with_alpha(150));
+    p.rounded_rect(chip, 11.0, pal.accent.with_alpha(36));
+    p.border(chip, 11.0, 1.0, pal.accent_ink.with_alpha(150));
     text.draw_center(
         p,
         chip_label,
         chip.x() + cw / 2.0,
         y + 27.0,
         11.0,
-        CRAB,
+        pal.accent_ink,
         true,
     );
     let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, 26.0);
@@ -2177,10 +2530,10 @@ fn draw_greeter_panel(
     if let Some(user) = app.controller.current_user().cloned() {
         let center = Point::new(cx, y + 166.0);
         // Layered avatar: soft halo, accent disc, white ring.
-        p.circle(center, 40.0, CRAB.with_alpha(36));
-        p.circle(center, 34.0, CRAB);
+        p.circle(center, 40.0, pal.accent.with_alpha(36));
+        p.circle(center, 34.0, pal.accent);
         p.circle_border(center, 34.0, 2.0, Color::WHITE.with_alpha(200));
-        p.circle_border(center, 40.0, 1.2, CRAB.with_alpha(120));
+        p.circle_border(center, 40.0, 1.2, pal.accent.with_alpha(120));
         text.draw_center(
             p,
             &clean(&user.initials(), 4),
@@ -2239,7 +2592,7 @@ fn draw_greeter_panel(
     p.rounded_rect(field, 10.0, pal.paper);
     let field_border = match feedback {
         EntryFeedback::WrongEntry { .. } | EntryFeedback::LockedOut { .. } => pal.danger,
-        EntryFeedback::Ready => CRAB,
+        EntryFeedback::Ready => pal.accent_ink,
     };
     p.border(field, 10.0, 1.8, field_border);
     let lx = field.x() + 26.0;
@@ -2434,7 +2787,8 @@ fn draw_greeter_panel(
             app.hits.push(r, id);
         }
     } else {
-        let panel = Rect::new(cx - 164.0, pad_y, 328.0, 181.0);
+        let panel_h = (h - 146.0 - 378.0 - 12.0).clamp(60.0, 181.0);
+        let panel = Rect::new(cx - 164.0, pad_y, 328.0, panel_h);
         p.rounded_rect(panel, 10.0, pal.chip);
         p.border(panel, 10.0, 1.0, pal.border);
         let session_name = app
@@ -2465,7 +2819,11 @@ fn draw_greeter_panel(
                 "Escape clears, Tab switches user.".into(),
             ]
         };
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in lines
+            .iter()
+            .take(((panel_h - 16.0) / 20.0) as usize)
+            .enumerate()
+        {
             text.draw_center(
                 p,
                 &text.fit(line, 13.5, 308.0),
@@ -2591,7 +2949,7 @@ fn draw_side_cards(
     glass: bool,
 ) {
     // Users.
-    let users_h = 196.0;
+    let users_h = if h < 720.0 { 164.0 } else { 196.0 };
     chrome::card(p, Rect::new(x, y, w, users_h), pal, glass);
     chrome::heading(text, p, "Users", x + 16.0, y + 28.0, pal);
     text.draw_right(
@@ -2613,18 +2971,14 @@ fn draw_side_cards(
         .skip(user_start)
         .take(3)
     {
-        let row = Rect::new(x + 12.0, ry, w - 24.0, 44.0);
+        let row = Rect::new(x + 12.0, ry, w - 24.0, if h < 720.0 { 36.0 } else { 44.0 });
         let selected = i == app.controller.selected_user;
         if selected {
             chrome::card_selected(p, row, pal, glass);
         } else {
             chrome::list_row(p, row, pal, row.contains(app.hover), false);
         }
-        p.circle(
-            Point::new(row.x() + 26.0, ry + 22.0),
-            15.0,
-            chrome::hex(0x10243e),
-        );
+        p.circle(Point::new(row.x() + 26.0, ry + 22.0), 15.0, pal.sidebar);
         text.draw_center(
             p,
             &clean(&u.initials(), 4),
@@ -2669,12 +3023,12 @@ fn draw_side_cards(
                 row.x() + row.width() - 14.0,
                 ry + 27.0,
                 12.0,
-                CRAB,
+                pal.accent_ink,
                 true,
             );
         }
         app.hits.push(row, format!("user:{i}"));
-        ry += 50.0;
+        ry += if h < 720.0 { 40.0 } else { 50.0 };
     }
     if app.controller.users.len() > 3 {
         text.draw(
@@ -2694,7 +3048,7 @@ fn draw_side_cards(
 
     // Sessions.
     let sy = y + users_h + 12.0;
-    let sessions_h = 188.0;
+    let sessions_h = if h < 720.0 { 156.0 } else { 188.0 };
     chrome::card(p, Rect::new(x, sy, w, sessions_h), pal, glass);
     chrome::heading(text, p, "Desktop session", x + 16.0, sy + 28.0, pal);
     text.draw_right(
@@ -2724,7 +3078,7 @@ fn draw_side_cards(
         .skip(session_start)
         .take(3)
     {
-        let row = Rect::new(x + 12.0, ry, w - 24.0, 36.0);
+        let row = Rect::new(x + 12.0, ry, w - 24.0, if h < 720.0 { 32.0 } else { 36.0 });
         let selected = i == app.controller.selected_session;
         if selected {
             chrome::card_selected(p, row, pal, glass);
@@ -2735,7 +3089,7 @@ fn draw_side_cards(
             row,
             8.0,
             if selected { 1.6 } else { 1.0 },
-            if selected { CRAB } else { pal.border },
+            if selected { pal.accent_ink } else { pal.border },
         );
         // Monitor glyph: screen + stand.
         let mx = row.x() + 16.0;
@@ -2743,7 +3097,7 @@ fn draw_side_cards(
             Rect::new(mx, ry + 8.0, 26.0, 17.0),
             3.0,
             1.8,
-            if selected { CRAB } else { pal.muted },
+            if selected { pal.accent_ink } else { pal.muted },
         );
         p.line(
             Point::new(mx + 13.0, ry + 25.0),
@@ -2777,7 +3131,7 @@ fn draw_side_cards(
             false,
         );
         app.hits.push(row, format!("session:{i}"));
-        ry += 40.0;
+        ry += if h < 720.0 { 36.0 } else { 40.0 };
     }
 
     if app.controller.sessions.len() > 3 {
@@ -2899,7 +3253,11 @@ fn draw_side_cards(
             "on explicit change (live mode).".into()
         },
     ];
-    for (i, line) in notes.iter().enumerate() {
+    for (i, line) in notes
+        .iter()
+        .take(if bh < 330.0 { 2 } else { 4 })
+        .enumerate()
+    {
         text.draw(
             p,
             line,
@@ -2942,18 +3300,20 @@ fn draw_side_cards(
         );
         app.hits.push(r, *id);
     }
-    text.draw(
-        p,
-        if app.demo {
-            "Reader / keyboard / magnifier are model toggles (demo)."
-        } else {
-            "Reader / keyboard / magnifier launch real tools."
-        },
-        ax,
-        by + 44.0 + 4.0 * 40.0 + 14.0,
-        11.5,
-        pal.faint,
-    );
+    if bh >= 330.0 {
+        text.draw(
+            p,
+            if app.demo {
+                "Reader / keyboard / magnifier are model toggles (demo)."
+            } else {
+                "Reader / keyboard / magnifier launch real tools."
+            },
+            ax,
+            by + 44.0 + 4.0 * 40.0 + 14.0,
+            11.5,
+            pal.faint,
+        );
+    }
 
     // Power row.
     let py = by + bh - 78.0;
@@ -3003,7 +3363,7 @@ fn draw_side_cards(
 }
 
 /// Opaque dialog (suite rule: dialogs never use glass).
-fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32) -> Rect {
+fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -> Rect {
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.shadow(
@@ -3013,8 +3373,8 @@ fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32) -> Rect {
         16.0,
         Color::BLACK.with_alpha(80),
     );
-    p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
-    p.border(r, 14.0, 1.6, CRAB);
+    p.rounded_rect(r, 14.0, pal.sidebar.with_alpha(255));
+    p.border(r, 14.0, 1.6, pal.accent);
     r
 }
 
@@ -3026,9 +3386,10 @@ fn dialog_button(
     label: &str,
     accent: bool,
     id: &str,
+    pal: &Pal,
 ) {
     if accent {
-        p.rounded_rect(r, 9.0, CRAB);
+        p.rounded_rect(r, 9.0, pal.accent);
         text.draw_center(
             p,
             label,
@@ -3054,10 +3415,10 @@ fn dialog_button(
     app.hits.push(r, id);
 }
 
-fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let dw = 560.0f32.min((w - 48.0).max(200.0));
-    let r = opaque_dialog(p, w, h, dw, 300.0);
-    chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 22.0, CRAB);
+    let r = opaque_dialog(p, w, h, dw, 300.0, pal);
+    chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 9.0, pal.accent);
     text.draw_bold(
         p,
         "Preview only: does not log you in",
@@ -3101,12 +3462,12 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
         );
     }
     let btn = Rect::new(r.x() + dw - 16.0 - 170.0, r.y() + 300.0 - 58.0, 170.0, 42.0);
-    dialog_button(app, text, p, btn, "Back to greeter", true, "signout");
+    dialog_button(app, text, p, btn, "Back to greeter", true, "signout", pal);
 }
 
-fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let dw = 560.0f32.min((w - 48.0).max(200.0));
-    let r = opaque_dialog(p, w, h, dw, 344.0);
+    let r = opaque_dialog(p, w, h, dw, 344.0, pal);
     let (action, confirming) = match app.power.phase {
         PowerPhase::Confirming(a) => (a, true),
         PowerPhase::PlannedNotExecuted(a) => (a, false),
@@ -3114,12 +3475,12 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     };
     // Power glyph in a ring.
     let pc = Point::new(r.x() + 52.0, r.y() + 54.0);
-    p.circle_border(pc, 17.0, 3.0, CRAB);
+    p.circle_border(pc, 17.0, 3.0, pal.accent);
     p.line(
         Point::new(pc.x, pc.y - 23.0),
         Point::new(pc.x, pc.y - 4.0),
         4.0,
-        CRAB,
+        pal.accent,
     );
     let title = if confirming {
         format!("{} this computer?", action.label())
@@ -3173,7 +3534,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     let by = r.y() + 344.0 - 58.0;
     if confirming {
         let cancel = Rect::new(r.x() + dw - 16.0 - 150.0 - 12.0 - 170.0, by, 150.0, 42.0);
-        dialog_button(app, text, p, cancel, "Cancel", false, "power-cancel");
+        dialog_button(app, text, p, cancel, "Cancel", false, "power-cancel", pal);
         let confirm = Rect::new(r.x() + dw - 16.0 - 170.0, by, 170.0, 42.0);
         dialog_button(
             app,
@@ -3183,10 +3544,11 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             action.confirm_label(),
             true,
             "power-confirm",
+            pal,
         );
     } else {
         let ok = Rect::new(r.x() + dw - 16.0 - 150.0, by, 150.0, 42.0);
-        dialog_button(app, text, p, ok, "OK", true, "power-ok");
+        dialog_button(app, text, p, ok, "OK", true, "power-ok", pal);
     }
 }
 
@@ -3702,7 +4064,34 @@ fn main() {
             std::process::exit(2);
         })
     });
+    crabby_suite_ui::load_and_publish_density();
     let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
+    let accent = match env_accent(std::env::var_os("CRABBY_LOGIN_ACCENT")) {
+        Ok(v) => v.unwrap_or(AccentChoice::Coral),
+        Err(e) => {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+    };
+    let ui_state = match env_ui_state(std::env::var_os("CRABBY_LOGIN_STATE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+    };
+    let render_size = match std::env::var_os("CRABBY_LOGIN_RENDER_SIZE") {
+        None => None,
+        Some(v) => match v.into_string().ok().and_then(|v| parse_render_size(&v)) {
+            Some(sz) => Some(sz),
+            None => {
+                eprintln!(
+                    "crabby-login: CRABBY_LOGIN_RENDER_SIZE is not WxH in 1000x720..3840x2160"
+                );
+                std::process::exit(2);
+            }
+        },
+    };
     let env_render = env_or_exit("CRABBY_LOGIN_RENDER").map(|v| {
         if let Err(e) = check_path_value("CRABBY_LOGIN_RENDER", &v) {
             eprintln!("crabby-login: {e}");
@@ -3713,6 +4102,10 @@ fn main() {
     let render = args.render.clone().or(env_render);
     if args.prefs.is_some() && render.is_some() {
         eprintln!("crabby-login: --prefs cannot be combined with --demo/--state/--render");
+        std::process::exit(2);
+    }
+    if (ui_state.is_some() || render_size.is_some()) && render.is_none() {
+        eprintln!("crabby-login: CRABBY_LOGIN_STATE/RENDER_SIZE are render-only");
         std::process::exit(2);
     }
     let demo = args.demo || render.is_some();
@@ -3793,6 +4186,17 @@ fn main() {
         args.state,
         prefs_path,
     );
+    app.accent = accent;
+    if let Some(st) = ui_state {
+        app.ui_state = st;
+        if st == UiState::Dialog
+            && app.power.phase == PowerPhase::Idle
+            && app.controller.phase != GreeterPhase::SignedInDemo
+        {
+            app.power
+                .request_at(PowerAction::ShutDown, app.time.now_unix());
+        }
+    }
     if args.greetd {
         app.greetd_session = greetd_session;
         // Append, never replace: sample/prefs/family warnings
@@ -3805,7 +4209,7 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        let (w, h) = render_size.unwrap_or((1280, 820));
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -3835,10 +4239,27 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // Shared frame pacing + damage: hover moves repaint/
+    // present only the damaged region into a retained
+    // framebuffer; everything else is a full frame. Pending
+    // flags live outside the loop (see PendingRedraw) so a
+    // coalesced hover can never lose a dialog/lockout frame.
+    // The 250ms tick cap keeps clock/lockout/power expiry and
+    // PAM prompt deadlines live without full repaints.
+    let mut pacer = chrome::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
     let mut fb: Option<Framebuffer> = None;
+    let mut pending = PendingRedraw::default();
+    pending.request_full();
+    let mut last_clock_sec = app.time.now_unix();
     loop {
         app.tick();
-        match window.next_event(Duration::from_millis(250)) {
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
+        match window.next_event(wait) {
             Some(Event::Close) => {
                 // A greeter must not be closable out from under
                 // greetd: Close is ignored in greetd mode
@@ -3855,9 +4276,25 @@ fn main() {
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                fb = None;
+                pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
                 app.hover = Point::new(x as f32, y as f32);
+                if app.power.phase == PowerPhase::Idle
+                    && app.controller.phase != GreeterPhase::SignedInDemo
+                {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 280.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            560,
+                            96,
+                        ));
+                    }
+                    pending.request_damage();
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -3866,6 +4303,7 @@ fn main() {
                 ..
             }) => {
                 app.click(Point::new(x as f32, y as f32));
+                pending.request_full();
             }
             Some(Event::Text(s)) => {
                 let mut s = s;
@@ -3875,6 +4313,7 @@ fn main() {
                     app.push_text(&s);
                 }
                 wipe_string(&mut s);
+                pending.request_full();
             }
             Some(Event::Key {
                 key: PKey::Enter,
@@ -3887,85 +4326,134 @@ fn main() {
                 key,
                 pressed: true,
                 modifiers,
-            }) => match key {
-                PKey::Backspace => {
-                    if app.power.phase == PowerPhase::Idle
-                        && app.controller.phase == GreeterPhase::Greeter
-                    {
-                        if app.controller.entry_backspace() {
-                            app.note_entry_input();
+            }) => {
+                pending.request_full();
+                match key {
+                    PKey::Backspace => {
+                        if app.power.phase == PowerPhase::Idle
+                            && app.controller.phase == GreeterPhase::Greeter
+                        {
+                            if app.controller.entry_backspace() {
+                                app.note_entry_input();
+                            }
                         }
                     }
-                }
-                PKey::Enter => {
-                    if !app.enter_down {
-                        app.enter_down = true;
+                    PKey::Enter => {
+                        if !app.enter_down {
+                            app.enter_down = true;
+                            if app.power.phase != PowerPhase::Idle {
+                                // Planned dialog: Enter is OK, not a
+                                // false expiry (login6).
+                                app.activate(
+                                    if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_))
+                                    {
+                                        "power-ok"
+                                    } else {
+                                        "power-confirm"
+                                    },
+                                );
+                            } else if app.controller.phase == GreeterPhase::Greeter {
+                                app.submit();
+                            }
+                        }
+                    }
+                    PKey::Escape => {
                         if app.power.phase != PowerPhase::Idle {
-                            // Planned dialog: Enter is OK, not a
-                            // false expiry (login6).
-                            app.activate(
-                                if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_)) {
-                                    "power-ok"
-                                } else {
-                                    "power-confirm"
-                                },
-                            );
-                        } else if app.controller.phase == GreeterPhase::Greeter {
-                            app.submit();
-                        }
-                    }
-                }
-                PKey::Escape => {
-                    if app.power.phase != PowerPhase::Idle {
-                        app.activate("power-cancel");
-                    } else if app.greetd && app.prompt.is_some() {
-                        app.cancel_greetd("Escape");
-                    } else if app.controller.phase == GreeterPhase::SignedInDemo {
-                        app.activate("signout");
-                    } else {
-                        app.controller.entry_clear();
-                    }
-                }
-                PKey::Tab => {
-                    if app.power.phase == PowerPhase::Idle
-                        && app.controller.phase == GreeterPhase::Greeter
-                    {
-                        if modifiers.ctrl {
-                            // Ctrl+Tab cycles sessions (all of
-                            // them, not just the visible three).
-                            let len = app.controller.sessions.len().max(1);
-                            let next = if modifiers.shift {
-                                (app.controller.selected_session + len - 1) % len
-                            } else {
-                                (app.controller.selected_session + 1) % len
-                            };
-                            app.activate(&format!("session:{next}"));
+                            app.activate("power-cancel");
+                        } else if app.greetd && app.prompt.is_some() {
+                            app.cancel_greetd("Escape");
+                        } else if app.controller.phase == GreeterPhase::SignedInDemo {
+                            app.activate("signout");
                         } else {
-                            let len = app.controller.users.len().max(1);
-                            let next = if modifiers.shift {
-                                (app.controller.selected_user + len - 1) % len
-                            } else {
-                                (app.controller.selected_user + 1) % len
-                            };
-                            app.activate(&format!("user:{next}"));
+                            app.controller.entry_clear();
                         }
                     }
+                    PKey::Tab => {
+                        if app.power.phase == PowerPhase::Idle
+                            && app.controller.phase == GreeterPhase::Greeter
+                        {
+                            if modifiers.ctrl {
+                                // Ctrl+Tab cycles sessions (all of
+                                // them, not just the visible three).
+                                let len = app.controller.sessions.len().max(1);
+                                let next = if modifiers.shift {
+                                    (app.controller.selected_session + len - 1) % len
+                                } else {
+                                    (app.controller.selected_session + 1) % len
+                                };
+                                app.activate(&format!("session:{next}"));
+                            } else {
+                                let len = app.controller.users.len().max(1);
+                                let next = if modifiers.shift {
+                                    (app.controller.selected_user + len - 1) % len
+                                } else {
+                                    (app.controller.selected_user + 1) % len
+                                };
+                                app.activate(&format!("user:{next}"));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
         app.tick();
-        let scale = window.scale_factor();
-        let (pw, ph) = capped_fb_size(w, h, scale);
-        // Reuse the framebuffer across frames at the same size.
-        let frame = fb.get_or_insert_with(|| Framebuffer::new(pw, ph));
-        if frame.width() != pw || frame.height() != ph {
-            *frame = Framebuffer::new(pw, ph);
+        // Any non-hover event above may have changed state;
+        // hover-only damage is already queued. Conservatively
+        // request full when the clock second rolls (clock,
+        // lockout countdown, expiry) - tick() itself is cheap
+        // and refresh_live_state is 30s-cached.
+        let now_sec = app.time.now_unix();
+        if now_sec != last_clock_sec {
+            last_clock_sec = now_sec;
+            pending.request_full();
         }
-        let effective_scale = if w > 0 { pw as f32 / w as f32 } else { 1.0 };
-        draw(&mut app, &text, frame, w as f32, h as f32, effective_scale);
-        window.present(frame.pixels(), pw, ph);
+        if pending.dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) && pending.dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = capped_fb_size(w, h, scale);
+            let frame = fb.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if frame.width() != pw || frame.height() != ph {
+                *frame = Framebuffer::new(pw, ph);
+                pending.full = true;
+            }
+            let effective_scale = if w > 0 { pw as f32 / w as f32 } else { 1.0 };
+            if pending.full || damage.is_empty() {
+                draw(&mut app, &text, frame, w as f32, h as f32, effective_scale);
+                window.present(frame.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(
+                    &mut app,
+                    &text,
+                    frame,
+                    w as f32,
+                    h as f32,
+                    effective_scale,
+                    Some(clip),
+                );
+                let region = DamageRect::new(
+                    (b.x as f32 * effective_scale) as i32,
+                    (b.y as f32 * effective_scale) as i32,
+                    (b.w as f32 * effective_scale).ceil() as i32,
+                    (b.h as f32 * effective_scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(frame.pixels(), pw, ph, r),
+                    None => window.present(frame.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
+            pending.clear_after_present();
+        }
         if app.should_exit {
             // greetd started the session; the greeter exits.
             app.persist_prefs();
@@ -4789,5 +5277,64 @@ mod login7_tests {
             "greetd/PAM: password expired prompt"
         );
         assert_eq!(with_notices(&[], "prompt".into()), "prompt");
+    }
+}
+
+#[cfg(test)]
+mod ui_overhaul_tests {
+    use super::*;
+    #[test]
+    fn accent_state_size_strict() {
+        assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));
+        assert_eq!(AccentChoice::from_name("amber"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next(),
+            AccentChoice::Coral
+        );
+        assert!(env_accent(Some("teal".into())).unwrap().is_some());
+        assert!(env_accent(Some("bogus".into())).is_err());
+        assert_eq!(
+            env_ui_state(Some("dialog".into())).unwrap(),
+            Some(UiState::Dialog)
+        );
+        assert!(env_ui_state(Some("bogus".into())).is_err());
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("999x768"), None);
+        assert_eq!(parse_render_size("1366x9999"), None);
+        assert_eq!(parse_render_size("1366"), None);
+    }
+    #[test]
+    fn shared_palette_mapping_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let app = app_palette(kind);
+            let pal = login_pal(kind, AccentChoice::Coral);
+            assert_eq!(pal.accent, app.accent);
+            assert_eq!(pal.sidebar, app.sidebar);
+            assert_eq!(pal.ink, app.ink);
+            let navy = login_pal(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, app.sidebar);
+            assert_eq!(navy.accent_ink, app.ink);
+            let teal = login_pal(kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, app.teal);
+        }
+    }
+    #[test]
+    fn layout_cap_and_laptop() {
+        assert_eq!(
+            content_layout(2560.0 - 264.0),
+            ((2296.0 - 1720.0) / 2.0, 1720.0)
+        );
+        assert_eq!(content_layout(1102.0), (0.0, 1102.0));
+    }
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        pending.request_full();
+        pending.request_damage();
+        assert!(pending.dirty && pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
     }
 }
