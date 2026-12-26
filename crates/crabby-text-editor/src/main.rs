@@ -4127,27 +4127,6 @@ fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Partial-present decision over the shared damage set:
-/// `Some(region)` when the bounding damage is worth a
-/// `present_region`, `None` for a plain full present (the
-/// caller skips the present entirely when the set is
-/// empty). Same 3/4-area policy as Paint — the shared
-/// `DamageSet` only knows `covers_frame`; flagged to the
-/// chief as a shared-policy candidate so apps stop copying
-/// this threshold.
-fn partial_present_region(
-    damage: &render::framebuffer::DamageSet,
-    pw: u32,
-    ph: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if damage.covers_frame(pw, ph) {
-        return None;
-    }
-    let region = damage.bounding_rect()?.to_present_region(pw, ph)?;
-    let area = u64::from(region.2) * u64::from(region.3);
-    (area < u64::from(pw) * u64::from(ph) * 3 / 4).then_some(region)
-}
-
 fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -4941,7 +4920,7 @@ Outline + minimap: click to jump/scroll."
             );
             let damage = fb.compute_damage(prev);
             if !damage.is_empty() {
-                match partial_present_region(&damage, pw, ph) {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
                     Some(region) => window.present_region(fb.pixels(), pw, ph, region),
                     None => window.present(fb.pixels(), pw, ph),
                 }
@@ -6614,6 +6593,7 @@ mod wrap_tests {
 #[cfg(test)]
 mod damage_tests {
     use super::*;
+    use render::framebuffer::partial_present_region;
 
     #[test]
     fn shared_damage_drives_partial_present() {

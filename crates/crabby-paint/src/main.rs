@@ -5606,27 +5606,6 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
     }
 }
 
-/// Partial-present decision over the shared damage set:
-/// `Some(region)` when the bounding damage is worth a
-/// `present_region`, `None` for a plain full present (the
-/// caller skips the present entirely when the set is empty).
-/// The 3/4-area threshold is Paint policy — the shared
-/// `DamageSet` only knows `covers_frame` — kept because a
-/// near-full region present saves nothing over full present
-/// on the current backends.
-fn partial_present_region(
-    damage: &render::framebuffer::DamageSet,
-    pw: u32,
-    ph: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if damage.covers_frame(pw, ph) {
-        return None;
-    }
-    let region = damage.bounding_rect()?.to_present_region(pw, ph)?;
-    let area = u64::from(region.2) * u64::from(region.3);
-    (area < u64::from(pw) * u64::from(ph) * 3 / 4).then_some(region)
-}
-
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -6330,7 +6309,7 @@ fn main() {
                     .map(|r| (r.x(), r.y(), r.width(), r.height())),
             );
             if !damage.is_empty() {
-                match partial_present_region(&damage, pw, ph) {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
                     Some(region) => window.present_region(fb.pixels(), pw, ph, region),
                     None => window.present(fb.pixels(), pw, ph),
                 }
@@ -6352,7 +6331,7 @@ mod gui_wiring_tests {
 
     #[test]
     fn shared_damage_drives_partial_present() {
-        use render::framebuffer::{DamageRect, DamageSet};
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
         // Empty damage: caller skips the present.
         assert!(DamageSet::new().is_empty());
         assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
