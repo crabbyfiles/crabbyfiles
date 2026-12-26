@@ -6881,6 +6881,20 @@ fn normalize_transfer_encoding(encoding: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
+/// The RFC 2045 mechanisms this parser can decode (an
+/// absent header is the 7bit default). Anything else --
+/// an `x-` extension, a misspelling like `7-bit`, or a
+/// present-but-empty value -- is unrecognized: RFC 2045
+/// section 6.4 says such an entity is treated as
+/// `application/octet-stream` whatever its declared
+/// type, never rendered from its raw encoded bytes.
+fn transfer_encoding_recognized(encoding: Option<&str>) -> bool {
+    matches!(
+        normalize_transfer_encoding(encoding).as_str(),
+        "7bit" | "8bit" | "binary" | "quoted-printable" | "base64"
+    )
+}
+
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
     match normalize_transfer_encoding(encoding).as_str() {
         "base64" => base64_decode(body).unwrap_or_else(|| body.as_bytes().to_vec()),
@@ -6996,12 +7010,20 @@ fn collect_parts(
     // no duplicated copy's filename or type -- in
     // either order and even when the copies agree.
     // Absent headers keep their defaults above; only
-    // duplication quarantines.
+    // duplication quarantines. An unrecognized
+    // Content-Transfer-Encoding quarantines the same
+    // way (RFC 2045 section 6.4: treat the entity as
+    // application/octet-stream regardless of its
+    // declared type) -- decoding it as raw bytes
+    // would render/walk/expand a part another reader
+    // keeps as an opaque file.
     let duplicated = |name: &str| headers.iter().filter(|h| h.name == name).count() > 1;
     let content_type_duplicated = duplicated("content-type");
+    let unknown_encoding = !transfer_encoding_recognized(encoding);
     let quarantined = content_type_duplicated
         || duplicated("content-disposition")
-        || duplicated("content-transfer-encoding");
+        || duplicated("content-transfer-encoding")
+        || unknown_encoding;
     let disposition_attachment = quarantined
         || disposition
             .trim()
@@ -7193,10 +7215,12 @@ fn collect_parts(
                 "attachment".into()
             }
         });
-        // A duplicated Content-Type establishes no type:
-        // label the quarantined file unknown rather than
-        // the default type neither copy agreed on.
-        let attachment_ctype = if content_type_duplicated {
+        // A duplicated Content-Type establishes no type,
+        // and an unrecognized transfer encoding demotes
+        // the entity to octet-stream (RFC 2045 section
+        // 6.4): label the quarantined file unknown
+        // rather than a type no reader agreed on.
+        let attachment_ctype = if content_type_duplicated || unknown_encoding {
             "application/octet-stream"
         } else {
             ctype.as_str()
@@ -7268,8 +7292,13 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
     // A duplicated top-level Content-Type is unknown,
     // not the absent-header text/plain default: neither
     // copy is read (collect_parts quarantines the body
-    // as an attachment the same way).
-    let (content_type, _) = if headers.iter().filter(|h| h.name == "content-type").count() > 1 {
+    // as an attachment the same way). An unrecognized
+    // top-level transfer encoding demotes the message
+    // to octet-stream the same way (RFC 2045 section
+    // 6.4).
+    let (content_type, _) = if headers.iter().filter(|h| h.name == "content-type").count() > 1
+        || !transfer_encoding_recognized(get_header(&headers, "content-transfer-encoding"))
+    {
         ("application/octet-stream".to_string(), Vec::new())
     } else {
         parse_content_type(get_header(&headers, "content-type").unwrap_or("text/plain"))
@@ -16776,5 +16805,135 @@ mod address_list_corpus_912_tests {
             "application/octet-stream"
         );
         assert_eq!(parsed.attachments[0].data, b"rawbytes");
+    }
+
+    /// Issue #912 follow-up: an unrecognized
+    /// `Content-Transfer-Encoding` must not render raw.
+    /// RFC 2045 section 6.4: an entity with an
+    /// unrecognized transfer encoding is treated as
+    /// `application/octet-stream` regardless of its
+    /// declared `Content-Type`. `decode_transfer`'s
+    /// fallthrough passed the encoded bytes through
+    /// untouched, so a `text/html` part labelled
+    /// `x-uuencode` (or a misspelling like `7-bit`) was
+    /// rendered as the message's body HTML, while an
+    /// RFC reader -- and this crate's own strict
+    /// `decode_transfer_bytes` -- refuses the encoding
+    /// and keeps the part as a file: exactly the
+    /// reader differential an attacker hides behind.
+    /// Quarantine it like a duplicated singleton:
+    /// bytes preserved raw as an octet-stream
+    /// attachment, never rendered, walked, or
+    /// expanded. Absent and recognized encodings
+    /// (7bit/8bit/binary/quoted-printable/base64,
+    /// any case, CFWS comments around the token)
+    /// keep their exact readings.
+    #[test]
+    fn issue912_unknown_transfer_encoding_quarantined_not_rendered_raw() {
+        // Unknown spellings on an HTML part: never
+        // body HTML, always one octet-stream
+        // attachment carrying the raw bytes; the
+        // neighbour text part still reads.
+        for encoding in ["x-uuencode", "7-bit", "x-unknown", ""] {
+            let raw = format!(
+                "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+                 --B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+                 --B\r\nContent-Type: text/html\r\n\
+                 Content-Transfer-Encoding: {encoding}\r\n\r\n<b>hi</b>\r\n--B--\r\n"
+            );
+            let parsed = parse_mime_message(&raw);
+            assert_eq!(parsed.body_text, "see attached", "encoding {encoding:?}");
+            assert_eq!(parsed.body_html, None, "encoding {encoding:?}");
+            assert_eq!(parsed.attachments.len(), 1, "encoding {encoding:?}");
+            let att = &parsed.attachments[0];
+            assert_eq!(
+                att.content_type, "application/octet-stream",
+                "encoding {encoding:?}"
+            );
+            assert_eq!(att.data, b"<b>hi</b>", "encoding {encoding:?}");
+        }
+
+        // Top level: the message type is octet-stream
+        // too, not the declared text/plain, and no
+        // body is fabricated from the encoded bytes.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: text/plain\r\n\
+             Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin 644 hi\r\n",
+        );
+        assert_eq!(parsed.content_type, "application/octet-stream");
+        assert_eq!(parsed.body_text, "");
+        assert_eq!(parsed.body_html, None);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].content_type,
+            "application/octet-stream"
+        );
+        assert_eq!(parsed.attachments[0].data, b"begin 644 hi\r\n");
+
+        // A multipart under an unknown encoding is
+        // preserved whole as an attachment, never
+        // walked into the body its declared type
+        // implied.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: multipart/alternative; boundary=C\r\n\
+             Content-Transfer-Encoding: x-uuencode\r\n\r\n\
+             --C\r\nContent-Type: text/plain\r\n\r\ninner text\r\n--C--\r\n--B--\r\n",
+        );
+        assert_eq!(parsed.body_text, "");
+        assert_eq!(parsed.body_html, None);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].content_type,
+            "application/octet-stream"
+        );
+        assert!(
+            String::from_utf8_lossy(&parsed.attachments[0].data).contains("inner text"),
+            "multipart bytes preserved: {:?}",
+            parsed.attachments[0].data
+        );
+
+        // An explicitly attached file under an unknown
+        // encoding keeps its filename and raw bytes;
+        // only its type is demoted to octet-stream.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nContent-Type: application/pdf; name=\"x.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"x.pdf\"\r\n\
+             Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin 644 x.pdf\r\n",
+        );
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "x.pdf");
+        assert_eq!(
+            parsed.attachments[0].content_type,
+            "application/octet-stream"
+        );
+        assert_eq!(parsed.attachments[0].data, b"begin 644 x.pdf\r\n");
+
+        // Pins: absent and every recognized encoding
+        // render/decode exactly as before, including
+        // case and CFWS-comment spellings.
+        for (header, body) in [
+            ("", "hello"),
+            ("Content-Transfer-Encoding: 7bit\r\n", "hello"),
+            ("Content-Transfer-Encoding: 8BIT\r\n", "hello"),
+            ("Content-Transfer-Encoding: binary\r\n", "hello"),
+            (
+                "Content-Transfer-Encoding: quoted-printable\r\n",
+                "hel=6Co",
+            ),
+            ("Content-Transfer-Encoding: base64\r\n", "aGVsbG8="),
+            (
+                "Content-Transfer-Encoding: Base64 (generated by X)\r\n",
+                "aGVsbG8=",
+            ),
+        ] {
+            let raw = format!(
+                "From: a@example.com\r\nContent-Type: text/plain\r\n{header}\r\n{body}"
+            );
+            let parsed = parse_mime_message(&raw);
+            assert_eq!(parsed.content_type, "text/plain", "header {header:?}");
+            assert_eq!(parsed.body_text, "hello", "header {header:?}");
+            assert!(parsed.attachments.is_empty(), "header {header:?}");
+        }
     }
 }
