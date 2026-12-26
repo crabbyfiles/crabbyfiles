@@ -117,6 +117,9 @@ fn is_stripped(c: char) -> bool {
 /// all whitespace runs to one space, cap length. Returns
 /// `None` when nothing printable remains.
 pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
+    // A caller passing usize::MAX ("no truncation") must not
+    // turn this into an unbounded scan/clone.
+    let max_chars = max_chars.min(MAX_FED_ID_CHARS);
     if max_chars == 0 {
         return None;
     }
@@ -137,7 +140,7 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
             continue;
         }
         if pending_space {
-            if out_chars + 2 > max_chars {
+            if out_chars.saturating_add(2) > max_chars {
                 break; // no room for space + char; no trailing space
             }
             out.push(' ');
@@ -551,10 +554,23 @@ impl FederationPlan {
 }
 
 fn valid_id(id: &str) -> bool {
+    // Byte-length pre-check first: chars().count() over a
+    // megabyte hostile id is an unbounded scan despite the
+    // cap (4 bytes/char is the UTF-8 maximum).
     !id.is_empty()
-        && id.chars().count() <= MAX_FED_ID_CHARS
+        && id.len() <= MAX_FED_ID_CHARS * 4
+        && id.chars().take(MAX_FED_ID_CHARS + 1).count() <= MAX_FED_ID_CHARS
         && !id.chars().any(is_stripped)
         && id.trim() == id
+}
+
+/// Clone at most `max_chars` chars of `s` (bounded allocation
+/// before planner caps apply).
+fn bounded_clone(s: &str, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
 }
 
 struct Scored {
@@ -713,12 +729,23 @@ pub fn plan_federation(
             dedup_key: cand.dedup_key.as_deref().and_then(|k| {
                 sanitize_label(k, MAX_FED_ID_CHARS).map(|clean| {
                     let folded = fold(&clean);
-                    if k.chars().count() > MAX_FED_ID_CHARS {
+                    if k.chars().take(MAX_FED_ID_CHARS + 1).count() > MAX_FED_ID_CHARS {
                         // Keys differing only past the cap
-                        // must not collide: bind the whole
-                        // key with a hash suffix.
+                        // must not collide: bind the key with
+                        // a hash suffix over a bounded
+                        // head+tail sample plus total length
+                        // (hashing the whole hostile key was
+                        // an unbounded scan).
                         let mut hash = 0xcbf29ce484222325u64;
-                        for b in k.bytes() {
+                        let bytes = k.as_bytes();
+                        let head = &bytes[..bytes.len().min(4096)];
+                        let tail = &bytes[bytes.len().saturating_sub(4096)..];
+                        for b in head
+                            .iter()
+                            .chain(tail.iter())
+                            .copied()
+                            .chain(k.len().to_le_bytes())
+                        {
                             hash ^= b as u64;
                             hash = hash.wrapping_mul(0x100000001b3);
                         }
@@ -1143,10 +1170,24 @@ pub fn candidates_from_search_items(
     history: &History,
     pinned_ids: &[&str],
 ) -> Vec<Candidate> {
+    // Pinned lookup is hash-indexed and capped: a linear
+    // contains() over an uncapped slice is quadratic at the
+    // candidate cap.
+    let pinned: std::collections::HashSet<&str> = pinned_ids
+        .iter()
+        .take(MAX_FED_CANDIDATES)
+        .copied()
+        .collect();
     items
         .iter()
         .take(MAX_FED_CANDIDATES)
         .filter_map(|item| {
+            // Skip (never truncate) over-long ids: truncation
+            // could collide two items into one identity, and
+            // hashing a huge id for history is unbounded.
+            if !valid_id(&item.id) {
+                return None;
+            }
             let source = match item.category {
                 Category::App => Source::Apps,
                 Category::File => Source::Files,
@@ -1158,10 +1199,18 @@ pub fn candidates_from_search_items(
             Some(Candidate {
                 source,
                 id: item.id.clone(),
-                title: item.title.clone(),
-                subtitle: item.subtitle.clone(),
-                keywords: item.keywords.clone(),
-                pinned: pinned_ids.contains(&item.id.as_str()),
+                // Bounded clones: planner caps apply after
+                // this adapter, so allocation must be capped
+                // here (labels sanitise to 160 chars later).
+                title: bounded_clone(&item.title, MAX_FED_LABEL_CHARS * 4),
+                subtitle: bounded_clone(&item.subtitle, MAX_FED_LABEL_CHARS * 4),
+                keywords: item
+                    .keywords
+                    .iter()
+                    .take(MAX_KEYWORDS)
+                    .map(|k| bounded_clone(k, MAX_FED_LABEL_CHARS * 4))
+                    .collect(),
+                pinned: pinned.contains(item.id.as_str()),
                 private: item.sensitive,
                 uses: entry.map_or(0, |e| e.uses),
                 last_used_unix: entry.map_or(0, |e| e.last_used_unix),
@@ -1712,5 +1761,45 @@ mod hardening_tests {
         let q = sanitize_query(&hostile);
         assert!(q.text.is_empty());
         assert!(q.truncated);
+    }
+    #[test]
+    fn federation_bounds_pre_cap_scans_and_clones() {
+        // Over-long id rejected without full scan semantics change.
+        let huge = "x".repeat(1_000_000);
+        assert!(!valid_id(&huge));
+        assert!(valid_id(&"x".repeat(MAX_FED_ID_CHARS)));
+        // sanitize_label clamps a usize::MAX cap.
+        let label = sanitize_label(&"y ".repeat(100_000), usize::MAX).unwrap();
+        assert!(label.chars().count() <= MAX_FED_ID_CHARS);
+        // Adapter: over-long id skipped, keywords/labels bounded.
+        let item = SearchItem {
+            id: huge.clone(),
+            title: "t".repeat(100_000),
+            subtitle: String::new(),
+            category: Category::App,
+            keywords: vec!["k".repeat(100_000); 100],
+            provider: "test".into(),
+            status: crate::model::SourceStatus::Catalog,
+            action: crate::model::ItemAction::LaunchApp("x".into()),
+            preview: crate::model::Preview {
+                heading: String::new(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint: None,
+        };
+        assert!(candidates_from_search_items(&[item.clone()], &History::default(), &[]).is_empty());
+        let mut ok_item = item;
+        ok_item.id = "apps:test".into();
+        let cands = candidates_from_search_items(&[ok_item], &History::default(), &["apps:test"]);
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].pinned);
+        assert!(cands[0].title.chars().count() <= MAX_FED_LABEL_CHARS * 4);
+        assert!(cands[0].keywords.len() <= MAX_KEYWORDS);
+        assert!(cands[0]
+            .keywords
+            .iter()
+            .all(|k| k.chars().count() <= MAX_FED_LABEL_CHARS * 4));
     }
 }
