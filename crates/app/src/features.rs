@@ -998,19 +998,37 @@ impl App {
             ("view-grid", 88.0),
             ("view-list", 56.0),
         ];
+        // Narrow windows shrink the cluster (see
+        // `top_cluster_width`): proportional at >=700px,
+        // uniform icon-only below, four essentials below
+        // 520px. The old fixed 664px cluster clipped off the
+        // leading edge around 610px (#1333).
+        let cluster = crate::top_cluster_width(w);
+        let scaled: Vec<(&'static str, f32)> = if w >= 700.0 {
+            let scale = cluster / 664.0;
+            labels.iter().map(|(id, bw)| (*id, bw * scale)).collect()
+        } else if w >= 520.0 {
+            labels.iter().map(|(id, _)| (*id, 42.0)).collect()
+        } else {
+            labels
+                .iter()
+                .filter(|(id, _)| matches!(*id, "settings" | "theme" | "view-grid" | "view-list"))
+                .map(|(id, _)| (*id, 42.0))
+                .collect()
+        };
         let mut out = Vec::new();
         if rtl {
             // Mirrored: cluster hugs the left edge, order flipped.
             let mut x = 10.0;
-            for (id, bw) in labels.into_iter().rev() {
-                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+            for (id, bw) in scaled.into_iter().rev() {
+                out.push((id, Rect::new(x, 6.0, (bw - 6.0).max(0.0), TABS_H - 8.0)));
                 x += bw;
             }
         } else {
             let mut x = w - 10.0;
-            for (id, bw) in labels {
+            for (id, bw) in scaled {
                 x -= bw;
-                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+                out.push((id, Rect::new(x, 6.0, (bw - 6.0).max(0.0), TABS_H - 8.0)));
             }
         }
         out
@@ -1057,13 +1075,17 @@ impl App {
                 "view-columns" => Some(crate::icons::Glyph::Columns),
                 _ => Some(crate::icons::Glyph::Gallery),
             };
-            if id == "settings" {
+            // Compact (narrow-window) buttons are icon-only:
+            // the label would not fit beside the glyph, and a
+            // clipped label reads worse than a clean glyph.
+            // The a11y name still carries the full label.
+            if id == "settings" || r.width() < 54.0 {
                 if let Some(g) = glyph {
                     crate::icons::glyph(
                         p,
                         Rect::new(r.center().x - 9.0, r.center().y - 9.0, 18.0, 18.0),
                         g,
-                        t.text,
+                        if on { t.accent } else { t.text },
                     );
                 }
             } else {
@@ -4683,6 +4705,33 @@ impl App {
             _ => {}
         }
     }
+    /// An overlay with a text field is open, so Ctrl+V means
+    /// paste text into that field (delivered via
+    /// `paste_clipboard_text` -> `overlay_text`), not file
+    /// paste. Keep in sync with the field branches of
+    /// `overlay_text`; archive/network *listings* are excluded
+    /// on purpose — Ctrl+V there still pastes files.
+    fn text_overlay_active(&self) -> bool {
+        self.archive.prompt.is_some()
+            || self
+                .archive
+                .session
+                .as_ref()
+                .is_some_and(|s| s.search.as_ref().is_some_and(|q| q.editing))
+            || self.wizard.is_some()
+            || self.compare.is_some()
+            || self.links_dlg.is_some()
+            || self.saved_dlg.is_some()
+            || self.trash_dlg.is_some()
+            || self.tag_dlg.is_some()
+            || self.properties.is_some()
+            || self.settings_dlg.is_some()
+            || self.network.dialog.is_some()
+            || self.global.is_some()
+            || self.palette.is_some()
+            || self.batch.is_some()
+            || self.nearby.is_some()
+    }
     /// Some(quit) if an overlay consumed the key.
     pub(crate) fn overlay_key(
         &mut self,
@@ -4690,6 +4739,20 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        // Ctrl+V into an overlay text field: no overlay handler
+        // could request clipboard text before (edit_field_key
+        // has no window), so paste silently did nothing in
+        // every dialog. Intercept here; delivery routes back
+        // through overlay_text to the focused field.
+        if matches!(key, Key::Char('v' | 'V'))
+            && mods.primary()
+            && !mods.alt
+            && !mods.shift
+            && self.text_overlay_active()
+        {
+            window.request_clipboard_text();
+            return Some(false);
+        }
         if self.archive_job_key(key) {
             return Some(false);
         }

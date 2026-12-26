@@ -2211,6 +2211,23 @@ impl App {
         );
     }
 
+    /// Clipboard text delivered after a paste request (Ctrl+V,
+    /// middle-click primary, menu Paste). An open overlay field
+    /// or a focused address/search/rename field receives it as
+    /// text; only with no field editing does it mean file paste.
+    /// Routing straight to file paste whenever `focus` was None
+    /// meant overlay dialogs could never receive a paste.
+    fn paste_clipboard_text(&mut self, text: &str) {
+        if self.overlay_text(text) {
+            return;
+        }
+        if self.focus == Focus::None {
+            self.paste_text(text);
+        } else {
+            self.on_text(text);
+        }
+    }
+
     fn paste_text(&mut self, text: &str) {
         // A pasted password goes into the masked prompt buffer,
         // never into a file-copy operation under the modal.
@@ -2457,22 +2474,73 @@ fn nav_rect(i: usize, w: f32) -> Rect {
     };
     Rect::new(x, toolbar_y() + 13.0, 32.0, 32.0)
 }
+/// Address/search field rects for a window `w` wide (pure; `rtl`
+/// passed in so geometry is unit-testable without the global
+/// locale). The nav cluster owns the leading 182px and the
+/// trailing edge keeps a 16px margin; the two fields share what
+/// is left with a 16px gap. Search keeps its full 236px while
+/// the address field still gets a comfortable width, then both
+/// shrink together — the old fixed search width plus a 120px
+/// address floor made the fields overlap below ~570px, drawing
+/// the focused address outline over the search field (#1333).
+/// Neither rect ever overlaps the other or leaves the window,
+/// at any width.
+fn toolbar_field_rects(w: f32, rtl: bool) -> (Rect, Rect) {
+    let y = toolbar_y() + 11.0;
+    let avail = (w - 182.0 - 16.0).max(0.0);
+    let gap = if avail > 32.0 { 16.0 } else { 0.0 };
+    let search_w = if avail >= 236.0 + gap + 240.0 {
+        236.0
+    } else if avail < 80.0 {
+        0.0
+    } else {
+        (avail * 0.38).min(236.0)
+    };
+    let address_w = (avail - gap - search_w).max(0.0);
+    let address = Rect::new(182.0, y, address_w, 36.0);
+    let search = Rect::new(182.0 + address_w + gap, y, search_w, 36.0);
+    if rtl {
+        let mirror = |r: Rect| Rect::new(w - r.left() - r.width(), r.top(), r.width(), 36.0);
+        (mirror(address), mirror(search))
+    } else {
+        (address, search)
+    }
+}
+/// Width the status bar's right side may use: window minus both
+/// 16px margins, the fitted left side, and a 24px gap between
+/// them. Never negative; the caller drops the right side below
+/// a readable minimum instead of overlapping the left (#1333).
+fn status_right_budget(w: f32, left_w: f32) -> f32 {
+    (w - 32.0 - left_w - 24.0).max(0.0)
+}
 fn address_rect(w: f32) -> Rect {
-    let x = if i18n::is_rtl() { 268.0 } else { 182.0 };
-    Rect::new(x, toolbar_y() + 11.0, (w - 182.0 - 268.0).max(120.0), 36.0)
+    toolbar_field_rects(w, i18n::is_rtl()).0
 }
 fn search_rect(w: f32) -> Rect {
-    let x = if i18n::is_rtl() { 16.0 } else { w - 252.0 };
-    Rect::new(x, toolbar_y() + 11.0, 236.0, 36.0)
+    toolbar_field_rects(w, i18n::is_rtl()).1
 }
-/// Width of the top-bar button cluster opposite the tabs
-/// (sum of the label widths in `features::top_buttons`, plus its
-/// 10px edge margin and a 6px gap). Tabs must shrink to leave
-/// room for it *and* the "+" button: with the old fixed reserve
-/// the "+" slid under the cluster from the third tab on at the
-/// default window width, and clicks there hit cluster buttons
-/// (they were hit-tested first).
-const TOP_BUTTONS_RESERVE: f32 = 664.0 + 16.0;
+/// Tabs must shrink to leave room for the top-bar button
+/// cluster *and* the "+" button: with a fixed reserve the "+"
+/// slid under the cluster from the third tab on at the default
+/// window width, and clicks there hit cluster buttons (they
+/// were hit-tested first).
+/// Width of the top-button cluster at window width `w`
+/// (labels in `features::top_buttons_for` sum to 664 at full
+/// size). Narrow windows shrink the cluster instead of letting
+/// it clip off the leading edge (#1333, ~610px): proportional
+/// down to 700px, uniform icon-only buttons below that, and
+/// only the four essential buttons below 520px (the rest stay
+/// reachable by their shortcuts/menus). Tabs reserve exactly
+/// this much, so tab strip and cluster never overlap.
+fn top_cluster_width(w: f32) -> f32 {
+    if w >= 700.0 {
+        (w - 170.0).clamp(0.0, 664.0)
+    } else if w >= 520.0 {
+        9.0 * 42.0
+    } else {
+        4.0 * 42.0
+    }
+}
 /// "+" (new tab) button size: wider than the old 32px and the
 /// full tab-bar height, so it is an easy target. This one rect
 /// is both the rendered rect and the hit rect (`new_tab_rect`
@@ -2495,7 +2563,8 @@ fn tab_strip_rects(count: usize, w: f32, rtl: bool) -> Vec<Rect> {
     // exactly instead, so strip + "+" always end clear of the
     // cluster; narrow tabs just lose their close button (see
     // `tab_close_rect`).
-    let avail = w - TOP_BUTTONS_RESERVE - 10.0 - (NEW_TAB_GAP + NEW_TAB_W) - (n - 1.0) * 4.0;
+    let avail =
+        w - (top_cluster_width(w) + 16.0) - 10.0 - (NEW_TAB_GAP + NEW_TAB_W) - (n - 1.0) * 4.0;
     let tw = (avail / n).clamp(0.0, 200.0);
     (0..count.max(1))
         .map(|i| {
@@ -3453,15 +3522,24 @@ impl App {
             // announced: pills take the right end of the bar.
             self.draw_sticky_indicator(p, text, w, sy, rtl);
         } else {
-            let rw = text.width(&right, 12.5);
-            text.draw(
-                p,
-                &right,
-                if rtl { 16.0 } else { w - rw - 16.0 },
-                sy + 22.0,
-                12.5,
-                t.text_muted,
-            );
+            // The right side (index notice + current path) is
+            // fitted into whatever the left side leaves, and
+            // dropped when that is too narrow to read — drawing
+            // it at full width overlapped the item count even
+            // around 950px wide (#1333).
+            let budget = status_right_budget(w, text.width(&left_fit, 12.5));
+            if budget >= 64.0 {
+                let right_fit = text.fit(&right, 12.5, budget);
+                let rw = text.width(&right_fit, 12.5);
+                text.draw(
+                    p,
+                    &right_fit,
+                    if rtl { 16.0 } else { w - rw - 16.0 },
+                    sy + 22.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
         }
 
         self.draw_focus_ring(&mut p, w, h);
@@ -5395,6 +5473,35 @@ impl App {
                     Key::Home => field.home(mods.shift),
                     Key::End => field.end(mods.shift),
                     Key::Char('a') if mods.primary() => field.select_all(),
+                    // Clipboard keys in a focused field act on the
+                    // field's text, not on files: Ctrl+V asks the
+                    // platform for clipboard text (delivered as
+                    // PasteText and routed back into this field),
+                    // Ctrl+C/Ctrl+X copy/cut the selection. These
+                    // were missing, so Ctrl+V in the address bar
+                    // did nothing at all (#1332); the global
+                    // handlers above only cover file paste/copy
+                    // when no field is focused.
+                    Key::Char('v' | 'V') if mods.primary() && !mods.alt && !mods.shift => {
+                        window.request_clipboard_text();
+                    }
+                    Key::Char('c' | 'C') if mods.primary() && !mods.alt && !mods.shift => {
+                        let selected = field.selected_text().to_string();
+                        if !selected.is_empty() {
+                            window.set_primary_text(selected.clone());
+                            window.set_clipboard_text(selected);
+                        }
+                    }
+                    Key::Char('x' | 'X') if mods.primary() && !mods.alt && !mods.shift => {
+                        let cut = field.cut();
+                        if !cut.is_empty() {
+                            window.set_primary_text(cut.clone());
+                            window.set_clipboard_text(cut);
+                        }
+                        if self.focus == Focus::Search {
+                            self.refilter();
+                        }
+                    }
                     Key::Char('z') if mods.primary() => {
                         field.undo();
                         if self.focus == Focus::Search {
@@ -6235,10 +6342,8 @@ fn main() {
                         if !app.paste_text_as_file(&s) {
                             app.paste_text(&s);
                         }
-                    } else if app.focus == Focus::None {
-                        app.paste_text(&s);
                     } else {
-                        app.on_text(&s);
+                        app.paste_clipboard_text(&s);
                     }
                     dirty = true;
                 }
@@ -6774,19 +6879,23 @@ mod perf_tests {
 
     #[test]
     fn new_tab_wins_hit_test_even_when_geometry_overlaps() {
-        // Below the supported width the cluster alone is wider
-        // than the space opposite the tabs, so "+" geometrically
-        // overlaps it. "+" is drawn on top, so it must also be
-        // hit-tested first — the old cluster-first order is what
-        // made it unclickable.
+        // Historically, below the supported width the fixed
+        // cluster was wider than the space opposite the tabs,
+        // so "+" geometrically overlapped it and had to be
+        // hit-tested first (the old cluster-first order made
+        // it unclickable). The cluster now shrinks with the
+        // window (#1333) and tabs reserve exactly its width,
+        // so the overlap no longer occurs — assert that, and
+        // that "+" still wins its own hit test at the old
+        // overlap point.
         for rtl in [false, true] {
             let (count, w) = (12, 660.0);
             let nt = new_tab_rect_for(count, w, rtl);
             assert!(
                 App::top_buttons_for(w, rtl)
                     .iter()
-                    .any(|(_, r)| r.contains(nt.center())),
-                "precondition: + under cluster rtl={rtl}"
+                    .all(|(_, r)| !r.intersects(nt)),
+                "+ under cluster rtl={rtl}"
             );
             assert_eq!(
                 tab_bar_hit(count, w, rtl, nt.center()),
@@ -6926,5 +7035,180 @@ mod perf_tests {
             other,
             t1 + Duration::from_millis(200)
         ));
+    }
+
+    #[test]
+    fn toolbar_fields_never_overlap_at_any_width() {
+        // #1333: at ~610px toolbar controls clipped and at
+        // ~400px the address outline drew over the search
+        // field. Across the whole resize range, in both
+        // directions, address and search must stay inside the
+        // window and clear of each other and the nav cluster.
+        for rtl in [false, true] {
+            for w in (200..=1920).step_by(20).map(|w| w as f32) {
+                let (address, search) = toolbar_field_rects(w, rtl);
+                for r in [address, search] {
+                    assert!(
+                        r.left() >= 0.0 && r.right() <= w,
+                        "off-window rtl={rtl} w={w}: {r:?}"
+                    );
+                    assert!(r.width() >= 0.0, "negative width rtl={rtl} w={w}: {r:?}");
+                }
+                assert!(
+                    !address.intersects(search),
+                    "fields overlap rtl={rtl} w={w}: {address:?} {search:?}"
+                );
+                if search.width() > 0.0 {
+                    let gap = if rtl {
+                        address.left() - search.right()
+                    } else {
+                        search.left() - address.right()
+                    };
+                    assert!(gap >= 15.9, "gap {gap} rtl={rtl} w={w}");
+                }
+            }
+        }
+        // Wide windows keep the established layout exactly:
+        // address from 182, search 236 wide ending 16px from
+        // the trailing edge (mirrored in RTL).
+        let (address, search) = toolbar_field_rects(1180.0, false);
+        assert_eq!((address.left(), address.width()), (182.0, 730.0));
+        assert_eq!((search.left(), search.width()), (928.0, 236.0));
+        let (address, search) = toolbar_field_rects(1180.0, true);
+        assert_eq!((search.left(), search.width()), (16.0, 236.0));
+        assert_eq!(address.right(), 1180.0 - 182.0);
+        // The reported widths: both fields still usable.
+        let (address, search) = toolbar_field_rects(610.0, false);
+        assert!(
+            address.width() > 200.0 && search.width() > 140.0,
+            "{address:?} {search:?}"
+        );
+        let (address, search) = toolbar_field_rects(400.0, false);
+        assert!(
+            address.width() > 90.0 && search.width() > 60.0,
+            "{address:?} {search:?}"
+        );
+    }
+
+    #[test]
+    fn top_cluster_never_clips_at_narrow_widths() {
+        // #1333: around 610px the fixed 664px cluster clipped
+        // off the leading edge. At every width the cluster
+        // stays on-window, clear of the tab strip and "+".
+        for rtl in [false, true] {
+            for w in (320..=1920).step_by(20).map(|w| w as f32) {
+                let buttons = App::top_buttons_for(w, rtl);
+                assert!(!buttons.is_empty(), "rtl={rtl} w={w}");
+                for (id, r) in &buttons {
+                    assert!(
+                        r.left() >= 0.0 && r.right() <= w,
+                        "cluster {id} off-window rtl={rtl} w={w}: {r:?}"
+                    );
+                }
+                let nt = new_tab_rect_for(1, w, rtl);
+                for (id, r) in &buttons {
+                    assert!(
+                        !nt.intersects(*r),
+                        "+ overlaps cluster {id} rtl={rtl} w={w}"
+                    );
+                }
+            }
+        }
+        // Full cluster at default width, compact at 610,
+        // essentials only at 400.
+        assert_eq!(App::top_buttons_for(1180.0, false).len(), 9);
+        assert_eq!(top_cluster_width(1180.0), 664.0);
+        assert_eq!(App::top_buttons_for(610.0, false).len(), 9);
+        assert_eq!(top_cluster_width(610.0), 378.0);
+        assert_eq!(App::top_buttons_for(400.0, false).len(), 4);
+    }
+
+    #[test]
+    fn status_right_side_budget_never_overlaps_left() {
+        // #1333: the right side (index notice + path) drew at
+        // full width over the item count. Its budget is what
+        // the fitted left side leaves, floored at zero.
+        assert_eq!(
+            status_right_budget(950.0, 120.0),
+            950.0 - 32.0 - 120.0 - 24.0
+        );
+        assert_eq!(status_right_budget(400.0, 248.0), 96.0);
+        assert_eq!(status_right_budget(300.0, 400.0), 0.0);
+        assert_eq!(status_right_budget(0.0, 0.0), 0.0);
+    }
+
+    struct ClipboardWindow {
+        clipboard: String,
+        paste_requests: usize,
+    }
+    impl Window for ClipboardWindow {
+        fn next_event(&mut self, _timeout: Duration) -> Option<Event> {
+            None
+        }
+        fn present(&mut self, _fb: &[u32], _w: u32, _h: u32) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn size(&self) -> (u32, u32) {
+            (1180, 760)
+        }
+        fn set_clipboard_text(&mut self, text: String) {
+            self.clipboard = text;
+        }
+        fn request_clipboard_text(&mut self) {
+            self.paste_requests += 1;
+        }
+    }
+
+    #[test]
+    fn ctrl_v_pastes_into_address_field() {
+        // #1332 repro, end to end at the key-routing level:
+        // Ctrl+L, type z, Ctrl+A, Ctrl+V must request the
+        // clipboard and the delivered text replaces the
+        // selection; pasting into the cleared field works too.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let mut app = App::new();
+        // First-run migration wizard would eat the keys in a
+        // fresh test profile; the repro starts from the file
+        // list, so close it.
+        app.wizard = None;
+        let mut window = ClipboardWindow {
+            clipboard: String::new(),
+            paste_requests: 0,
+        };
+        app.on_key(Key::Char('l'), ctrl, 1180.0, 760.0, &mut window);
+        assert!(app.focus == Focus::Address);
+        app.on_text("z");
+        app.on_key(Key::Char('a'), ctrl, 1180.0, 760.0, &mut window);
+        app.on_key(Key::Char('v'), ctrl, 1180.0, 760.0, &mut window);
+        assert_eq!(
+            window.paste_requests, 1,
+            "Ctrl+V must request clipboard text"
+        );
+        app.paste_clipboard_text("miwa");
+        assert_eq!(app.address.text(), "miwa");
+        // Clear the field, paste again into the empty field.
+        app.address.set_text("");
+        app.on_key(Key::Char('v'), ctrl, 1180.0, 760.0, &mut window);
+        assert_eq!(window.paste_requests, 2);
+        app.paste_clipboard_text("miwa");
+        assert_eq!(app.address.text(), "miwa");
+        // Ctrl+C copies the selection; Ctrl+X cuts it.
+        app.address.select_all();
+        app.on_key(Key::Char('c'), ctrl, 1180.0, 760.0, &mut window);
+        assert_eq!(window.clipboard, "miwa");
+        assert_eq!(app.address.text(), "miwa", "copy must not delete");
+        app.on_key(Key::Char('x'), ctrl, 1180.0, 760.0, &mut window);
+        assert_eq!(window.clipboard, "miwa");
+        assert_eq!(app.address.text(), "");
+        // Search field gets the same clipboard keys.
+        app.focus = Focus::Search;
+        app.search.set_text("query");
+        app.search.select_all();
+        app.on_key(Key::Char('v'), ctrl, 1180.0, 760.0, &mut window);
+        assert_eq!(window.paste_requests, 3);
+        app.paste_clipboard_text("pasted");
+        assert_eq!(app.search.text(), "pasted");
     }
 }

@@ -2953,7 +2953,20 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         fallback: RefCell::new(None),
         glyph_cache: RefCell::new(HashMap::new()),
     };
-    let (w, h) = (1280.0f32, 820.0f32);
+    // CRABBY_RENDER_W/H override the frame size so narrow-window
+    // layout (toolbar/status responsive behaviour) can be
+    // screenshot-verified headlessly, not only at 1280x820.
+    let dim = |name: &str, default: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 120.0)
+            .unwrap_or(default)
+    };
+    let (w, h) = (
+        dim("CRABBY_RENDER_W", 1280.0),
+        dim("CRABBY_RENDER_H", 820.0),
+    );
     app.win_w = w;
     match scene {
         "explorer-home" => {
@@ -3010,6 +3023,16 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 batch.replace.set_text("final");
                 batch.case = crabby_core::RenameCase::Title;
             }
+        }
+        "address-edit" => {
+            // Address field focused mid-edit (Ctrl+L state) with
+            // a long indexing notice in the status bar: the
+            // narrow-window overlap repro from #1333, renderable
+            // at any CRABBY_RENDER_W.
+            app.focus = Focus::Address;
+            app.sync_address();
+            app.address.select_all();
+            app.index_status = "Indexing 12,408 items in the background".into();
         }
         "breadcrumb-overflow" => {
             app.navigate(

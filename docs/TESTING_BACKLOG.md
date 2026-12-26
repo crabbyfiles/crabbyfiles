@@ -6,6 +6,34 @@ testing at the end"). Because testing is deferred, it must be
 recorded, or it will be forgotten. This file is that record: per
 app, the testing still owed before the app can be called done.
 
+## Files paste + narrow-window layout retest owed (2026-12-25, chief, #1332/#1333)
+- [ ] Real-Windows retest by the reporter (@ItsYoshiSaikono)
+      or another Windows tester on a build containing the
+      2026-12-25 20:11 EST chief cycle: Ctrl+L, type, Ctrl+A,
+      Ctrl+V replaces the selection; Ctrl+V into the cleared
+      address field pastes; Ctrl+C/Ctrl+X in address/search
+      fields; Ctrl+V in global search / batch rename /
+      properties fields. Headless key-routing tests cover the
+      logic; the Windows clipboard delivery itself is unproven
+      on hardware for the field path.
+- [ ] Real-Windows resize series (Dark, List view, indexing
+      notice visible) at ~950 / ~610 / ~400px: status text
+      must not overlap the item count, top buttons must not
+      clip, address outline must not draw over search.
+      Headless renders (950 Dark / 610 Light / 400 Glass,
+      `address-edit` scene) were inspected during the fix.
+- [ ] Still owed from #1333, not in that fix: a minimum
+      window size enforced by the platform backends
+      (Windows WM_GETMINMAXINFO, X11 size hints, Wayland
+      set_min_size, macOS minSize — WindowConfig has no
+      min-size field yet), sidebar collapse at very narrow
+      widths (sidebar is a fixed 232px; at 400px it covers
+      most of the list), list-header/Hidden-pill overlap at
+      very narrow widths, and an overflow menu for the top
+      buttons hidden below 520px (shortcuts/menus reach them
+      meanwhile). Overlay dialog fields have Ctrl+V but not
+      yet Ctrl+C/Ctrl+X (edit_field_key has no window).
+
 ## Mail sidebar overlap re-capture owed (2026-12-24, chief mail-991)
 - [ ] Native X11 re-capture of the demo inbox at the default
       window size with `CRABBY_SCALE=1.25` and `1.50` in Light,

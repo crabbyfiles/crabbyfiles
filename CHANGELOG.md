@@ -6,6 +6,38 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 20:11 EST: tester-reported Files fixes
+
+- Files (#1332, reported by @ItsYoshiSaikono on real
+  Windows 11): Ctrl+V now pastes plain text into the
+  address, search, and rename fields — replacing a
+  selection or into an empty field — and Ctrl+C/Ctrl+X
+  copy/cut the field selection. Ctrl+V also works in
+  overlay dialog fields (global search, palette, batch
+  rename, properties, settings, nearby, archive
+  password/search, and friends); clipboard text
+  delivered while a dialog is open goes to that dialog
+  instead of being treated as a file paste. File
+  paste/copy/cut with no field focused is unchanged.
+- Files (#1333, same tester): narrow windows no longer
+  overlap or clip the toolbar. Address and search
+  fields shrink together with a fixed gap instead of
+  the address outline drawing over search below
+  ~570px; the top button cluster scales down, goes
+  icon-only below 700px, and keeps only the essential
+  buttons below 520px instead of clipping off the edge
+  around 610px; the status bar's right side (indexing
+  notice + path) is fitted into the space the item
+  count leaves, or dropped when too narrow, instead of
+  overlapping it even around 950px. A minimum window
+  size and sidebar collapse at very narrow widths are
+  still owed (see `docs/TESTING_BACKLOG.md`); real-
+  Windows retest of both fixes is owed before either
+  issue closes.
+- Files: headless render gained `CRABBY_RENDER_W/H`
+  size overrides and an `address-edit` scene so
+  narrow-window layout is screenshot-verifiable.
+
 ### Chief cycle 2026-12-25 18:11 EST: correctness fixes
 
 - Core: split/join manifest bare names use the same
