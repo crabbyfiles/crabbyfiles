@@ -50,7 +50,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    breakpoint, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
     wash_alpha, HoverFades,
 };
 
@@ -253,14 +253,18 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 980.0 { 264.0 } else { 0.0 };
+    let sidebar_w = if w >= breakpoint::SIDEBAR_COMPACT_W {
+        264.0
+    } else {
+        0.0
+    };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
         *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, 232.0, 42.0);
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
-    let content_w = avail.min(content::STANDARD);
+    let content_w = avail.min(1720.0);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
     let clear_btn = Rect::new(content_x + content_w - 76.0, 20.0, 76.0, 36.0);
     let tx = clear_btn.x() - 12.0 - 192.0;
@@ -4281,14 +4285,14 @@ mod stroke_token_tests {
 }
 
 #[cfg(test)]
-mod content_token_tests {
-    use super::content;
+mod breakpoint_token_tests {
+    use super::breakpoint;
 
     #[test]
-    fn content_max_width_level_pinned() {
-        // Shared layout.content.max-width.* level pins the
-        // exact nominal cap this app used before adoption;
-        // density does not scale a readability measure.
-        assert_eq!(content::STANDARD, 1720.0);
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_COMPACT_W, 980.0);
     }
 }
