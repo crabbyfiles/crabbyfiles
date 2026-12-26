@@ -75,7 +75,20 @@ pub enum A11yKeyOutcome {
 pub struct SuiteA11y {
     surface: A11ySurface,
     /// Last synced hits, for semantics + activation lookup.
+    /// Slots (and their id/label/group/shortcut string buffers)
+    /// are reused across frames: `sync_hits` updates them in
+    /// place, comparing before assigning, so a steady-state
+    /// frame allocates nothing here.
     controls: Vec<(Rect, String, HitMeta)>,
+    /// Control slots dropped by a shrinking frame, kept so a
+    /// later growing frame reuses their string buffers instead
+    /// of reallocating them (high-water mark only).
+    spare_controls: Vec<(Rect, String, HitMeta)>,
+    /// Roving-group name slots for focus-entry construction,
+    /// reused by index across syncs (never truncated, so the
+    /// string buffers survive; only the first `used` slots of
+    /// the current sync are live).
+    group_scratch: Vec<String>,
     rtl: bool,
 }
 
@@ -93,6 +106,8 @@ impl SuiteA11y {
         Self {
             surface: A11ySurface::new(settings, system),
             controls: Vec::new(),
+            spare_controls: Vec::new(),
+            group_scratch: Vec::new(),
             rtl: false,
         }
     }
@@ -143,38 +158,103 @@ impl SuiteA11y {
     /// Registration order is Tab order; group members share one
     /// Tab stop; disabled controls are skipped by every mode.
     /// Focus survives across frames by control id.
+    ///
+    /// Allocation: control slots and their strings are reused
+    /// in place (compare before assign), and when the
+    /// focus-relevant fields (count, rect, id, disabled,
+    /// selected, access key, group) are unchanged the focus
+    /// registry already holds exactly these entries, so the
+    /// rebuild is skipped entirely — a steady-state frame, and
+    /// a label/role/state-only change, allocate nothing and
+    /// retain focus, modality and each roving group's active
+    /// member. A focus-relevant change still rebuilds through
+    /// `A11ySurface::sync_entries`, which takes the entry list
+    /// by value and rebuilds the registry in the `ui` crate,
+    /// so that path still allocates one entry list plus one id
+    /// string per control.
     pub fn sync_hits(&mut self, hits: &Hits) {
-        self.controls = hits
-            .entries()
-            .map(|(r, id, m)| (r, id.to_string(), m.clone()))
-            .collect();
-        let mut groups: Vec<String> = Vec::new();
-        let entries: Vec<FocusEntry> = self
-            .controls
-            .iter()
-            .enumerate()
-            .map(|(i, (rect, id, meta))| {
-                let mut e = FocusEntry::new(WidgetId(i as u32 + 1), *rect)
-                    .action_id(id.clone())
-                    .enabled(!meta.disabled)
-                    .selected(meta.selected);
-                if let Some(key) = meta.access_key {
-                    e = e.access_key(key);
-                }
-                if let Some(group) = &meta.group {
-                    let gid = match groups.iter().position(|g| g == group) {
-                        Some(pos) => pos,
-                        None => {
-                            groups.push(group.clone());
-                            groups.len() - 1
+        if !self.update_controls(hits) {
+            return;
+        }
+        let mut groups_used = 0usize;
+        let mut entries: Vec<FocusEntry> = Vec::with_capacity(self.controls.len());
+        for (i, (rect, id, meta)) in self.controls.iter().enumerate() {
+            let mut e = FocusEntry::new(WidgetId(i as u32 + 1), *rect)
+                .action_id(id.clone())
+                .enabled(!meta.disabled)
+                .selected(meta.selected);
+            if let Some(key) = meta.access_key {
+                e = e.access_key(key);
+            }
+            if let Some(group) = &meta.group {
+                let gid = match self.group_scratch[..groups_used]
+                    .iter()
+                    .position(|g| g == group)
+                {
+                    Some(pos) => pos,
+                    None => {
+                        if groups_used < self.group_scratch.len() {
+                            assign_str(&mut self.group_scratch[groups_used], group);
+                        } else {
+                            self.group_scratch.push(group.clone());
                         }
-                    };
-                    e = e.group(GroupId(gid as u32 + 1));
-                }
-                e
-            })
-            .collect();
+                        groups_used += 1;
+                        groups_used - 1
+                    }
+                };
+                e = e.group(GroupId(gid as u32 + 1));
+            }
+            entries.push(e);
+        }
         self.surface.sync_entries(entries);
+    }
+
+    /// Fold this frame's hits into the retained control slots,
+    /// reusing every buffer that still fits. Returns whether
+    /// any focus-relevant field changed (see `sync_hits`);
+    /// semantics-only fields (label, role, checked, shortcut,
+    /// expanded, level) update the slots without forcing a
+    /// focus-registry rebuild.
+    fn update_controls(&mut self, hits: &Hits) -> bool {
+        let n = hits.len();
+        let mut focus_changed = self.controls.len() != n;
+        if self.controls.capacity() < n {
+            self.controls.reserve(n - self.controls.len());
+        }
+        for (i, (rect, id, meta)) in hits.entries().enumerate() {
+            if i < self.controls.len() {
+                let (slot_rect, slot_id, slot_meta) = &mut self.controls[i];
+                if *slot_rect != rect
+                    || slot_id != id
+                    || slot_meta.disabled != meta.disabled
+                    || slot_meta.selected != meta.selected
+                    || slot_meta.access_key != meta.access_key
+                    || slot_meta.group.as_deref() != meta.group.as_deref()
+                {
+                    focus_changed = true;
+                }
+                *slot_rect = rect;
+                assign_str(slot_id, id);
+                assign_meta(slot_meta, meta);
+            } else {
+                focus_changed = true;
+                let mut slot = self.spare_controls.pop().unwrap_or_else(empty_control);
+                slot.0 = rect;
+                assign_str(&mut slot.1, id);
+                assign_meta(&mut slot.2, meta);
+                self.controls.push(slot);
+            }
+        }
+        if self.controls.len() > n {
+            // Park the dropped slots (buffers intact) for the
+            // next growing frame instead of freeing them.
+            let excess = self.controls.len() - n;
+            if self.spare_controls.capacity() - self.spare_controls.len() < excess {
+                self.spare_controls.reserve(excess);
+            }
+            self.spare_controls.extend(self.controls.drain(n..));
+        }
+        focus_changed
     }
 
     pub fn focused_id(&self) -> Option<&str> {
@@ -390,6 +470,60 @@ impl SuiteA11y {
     pub fn publish(&self, title: &str, bounds: Rect) -> (Option<A11yNode>, Vec<SemanticIssue>) {
         ui::publish_semantics(self.semantic_tree(title, bounds))
     }
+}
+
+/// Assign only on change, reusing the existing buffer (it
+/// grows only when the new value exceeds its capacity).
+fn assign_str(slot: &mut String, value: &str) {
+    if slot != value {
+        slot.clear();
+        slot.push_str(value);
+    }
+}
+
+fn assign_opt_str(slot: &mut Option<String>, value: Option<&str>) {
+    match (slot, value) {
+        (Some(slot), Some(value)) => assign_str(slot, value),
+        (slot @ None, Some(value)) => *slot = Some(value.to_string()),
+        (slot @ Some(_), None) => *slot = None,
+        (None, None) => {}
+    }
+}
+
+/// Copy `meta` into a retained slot field by field so its
+/// label/group/shortcut buffers are reused, not cloned.
+fn assign_meta(slot: &mut HitMeta, meta: &HitMeta) {
+    assign_str(&mut slot.label, &meta.label);
+    slot.role = meta.role;
+    slot.checked = meta.checked;
+    slot.selected = meta.selected;
+    slot.disabled = meta.disabled;
+    slot.access_key = meta.access_key;
+    assign_opt_str(&mut slot.group, meta.group.as_deref());
+    assign_opt_str(&mut slot.shortcut, meta.shortcut.as_deref());
+    slot.expanded = meta.expanded;
+    slot.level = meta.level;
+}
+
+/// A fresh control slot with empty (unallocated) strings, for
+/// growth past the spare pool's high-water mark.
+fn empty_control() -> (Rect, String, HitMeta) {
+    (
+        Rect::ZERO,
+        String::new(),
+        HitMeta {
+            label: String::new(),
+            role: Role::Button,
+            checked: false,
+            selected: false,
+            disabled: false,
+            access_key: None,
+            group: None,
+            shortcut: None,
+            expanded: None,
+            level: None,
+        },
+    )
 }
 
 fn opaque_palette(mut pal: Pal) -> Pal {
@@ -653,6 +787,267 @@ mod tests {
         // Next frame: same controls, shifted layout.
         a.sync_hits(&hits());
         assert_eq!(a.focused_id(), Some("search"));
+    }
+
+    #[test]
+    fn sync_hits_reuses_buffers_across_steady_frames() {
+        // Repeated sync of the same hits must not grow or move
+        // any retained buffer: control slots, their id/label/
+        // group/shortcut strings, or the group scratch. With
+        // capacities and pointers stable and compare-before-
+        // assign on every string, the steady frame allocates
+        // nothing (the focus registry rebuild is skipped too).
+        let mut a = SuiteA11y::default();
+        let h = hits();
+        a.sync_hits(&h);
+        assert!(a.focus("search"));
+        let controls = (a.controls.as_ptr(), a.controls.capacity());
+        let groups = (a.group_scratch.as_ptr(), a.group_scratch.capacity());
+        let slots: Vec<_> = a
+            .controls
+            .iter()
+            .map(|(_, id, meta)| {
+                (
+                    (id.as_ptr(), id.capacity()),
+                    (meta.label.as_ptr(), meta.label.capacity()),
+                    meta.group.as_ref().map(|g| (g.as_ptr(), g.capacity())),
+                    meta.shortcut.as_ref().map(|s| (s.as_ptr(), s.capacity())),
+                )
+            })
+            .collect();
+        for _ in 0..50 {
+            a.sync_hits(&h);
+        }
+        assert_eq!((a.controls.as_ptr(), a.controls.capacity()), controls);
+        assert_eq!(
+            (a.group_scratch.as_ptr(), a.group_scratch.capacity()),
+            groups
+        );
+        let after: Vec<_> = a
+            .controls
+            .iter()
+            .map(|(_, id, meta)| {
+                (
+                    (id.as_ptr(), id.capacity()),
+                    (meta.label.as_ptr(), meta.label.capacity()),
+                    meta.group.as_ref().map(|g| (g.as_ptr(), g.capacity())),
+                    meta.shortcut.as_ref().map(|s| (s.as_ptr(), s.capacity())),
+                )
+            })
+            .collect();
+        assert_eq!(after, slots);
+        assert_eq!(a.focused_id(), Some("search"));
+        // Semantics survive the repeated syncs exactly: ids,
+        // labels, roles, bounds and disabled state.
+        let tree = a.semantic_tree("Demo", Rect::new(0.0, 0.0, 900.0, 600.0));
+        let search = tree
+            .children
+            .iter()
+            .find(|n| n.action_id.as_deref() == Some("search"))
+            .expect("search node");
+        assert_eq!(search.name, "Search");
+        assert_eq!(search.role, Role::TextField);
+        assert_eq!(search.bounds, Rect::new(140.0, 70.0, 220.0, 36.0));
+        assert!(search.state.focused);
+        let delete = tree
+            .children
+            .iter()
+            .find(|n| n.action_id.as_deref() == Some("delete"))
+            .expect("delete node");
+        assert!(delete.state.disabled);
+    }
+
+    #[test]
+    fn label_change_updates_semantics_and_retains_focus() {
+        // A label-only change is semantics-only: the tree sees
+        // the new name, focus stays put, and a same-length
+        // label reuses the retained string buffer.
+        let make = |label: &str| {
+            let mut h = Hits::default();
+            h.push_semantic(
+                Rect::new(0.0, 0.0, 100.0, 32.0),
+                "save",
+                HitMeta::button(label),
+            );
+            h.push_semantic(
+                Rect::new(0.0, 40.0, 100.0, 32.0),
+                "open",
+                HitMeta::button("Open"),
+            );
+            h
+        };
+        let mut a = SuiteA11y::default();
+        a.sync_hits(&make("Save"));
+        assert!(a.focus("save"));
+        let label_buf = (
+            a.controls[0].2.label.as_ptr(),
+            a.controls[0].2.label.capacity(),
+        );
+        a.sync_hits(&make("Keep"));
+        assert_eq!(a.focused_id(), Some("save"));
+        assert_eq!(
+            (
+                a.controls[0].2.label.as_ptr(),
+                a.controls[0].2.label.capacity()
+            ),
+            label_buf
+        );
+        let tree = a.semantic_tree("Demo", Rect::new(0.0, 0.0, 400.0, 300.0));
+        assert_eq!(tree.children[0].name, "Keep");
+        // A longer label still lands (buffer may grow) and
+        // focus is still retained.
+        a.sync_hits(&make("Keep everything"));
+        assert_eq!(a.focused_id(), Some("save"));
+        let tree = a.semantic_tree("Demo", Rect::new(0.0, 0.0, 400.0, 300.0));
+        assert_eq!(tree.children[0].name, "Keep everything");
+    }
+
+    #[test]
+    fn removed_focused_hit_advances_focus_and_empty_clears_it() {
+        let make = |ids: &[&str]| {
+            let mut h = Hits::default();
+            for (i, id) in ids.iter().enumerate() {
+                h.push_semantic(
+                    Rect::new(0.0, i as f32 * 40.0, 100.0, 32.0),
+                    *id,
+                    HitMeta::button(*id),
+                );
+            }
+            h
+        };
+        let mut a = SuiteA11y::default();
+        a.sync_hits(&make(&["alpha", "beta", "gamma"]));
+        assert!(a.focus("gamma"));
+        // The focused control vanished: focus is not left on
+        // the removed id, it advances to the first Tab stop.
+        a.sync_hits(&make(&["alpha", "beta"]));
+        assert_eq!(a.focused_id(), Some("alpha"));
+        // No controls at all: focus clears, and re-adding
+        // controls does not resurrect it unasked.
+        a.sync_hits(&make(&[]));
+        assert_eq!(a.focused_id(), None);
+        a.sync_hits(&make(&["alpha", "beta"]));
+        assert_eq!(a.focused_id(), None);
+        assert_eq!(
+            a.handle_key(A11yKey::Tab),
+            A11yKeyOutcome::Focused("alpha".into())
+        );
+    }
+
+    #[test]
+    fn group_active_member_retained_across_resync() {
+        // Roving-group selection state survives steady frames
+        // even while focus is outside the group: arrowing to
+        // Documents, Tabbing away and Shift+Tabbing back after
+        // resyncs lands on Documents, not the selected Home.
+        let mut a = SuiteA11y::default();
+        let h = hits();
+        a.sync_hits(&h);
+        a.handle_key(A11yKey::Tab);
+        a.handle_key(A11yKey::Tab);
+        assert_eq!(
+            a.handle_key(A11yKey::Tab),
+            A11yKeyOutcome::Focused("place:Home".into())
+        );
+        assert_eq!(
+            a.handle_key(A11yKey::Down),
+            A11yKeyOutcome::Focused("place:Documents".into())
+        );
+        assert_eq!(
+            a.handle_key(A11yKey::Tab),
+            A11yKeyOutcome::Focused("new".into())
+        );
+        for _ in 0..10 {
+            a.sync_hits(&h);
+        }
+        assert_eq!(
+            a.handle_key(A11yKey::ShiftTab),
+            A11yKeyOutcome::Focused("place:Documents".into())
+        );
+    }
+
+    #[test]
+    fn shrink_and_grow_reuse_control_buffers() {
+        // Shrinking parks dropped slots in the spare pool and
+        // growing reuses them: after one warm cycle, repeated
+        // shrink/grow moves no retained buffer and focus by id
+        // survives both directions.
+        let mut small = Hits::default();
+        small.push_semantic(
+            Rect::new(16.0, 70.0, 110.0, 36.0),
+            "new",
+            HitMeta::button("New").access_key('n').shortcut("Ctrl+N"),
+        );
+        small.push_semantic(
+            Rect::new(140.0, 70.0, 220.0, 36.0),
+            "search",
+            HitMeta::button("Search")
+                .role(Role::TextField)
+                .access_key('e'),
+        );
+        let mut a = SuiteA11y::default();
+        let h = hits();
+        a.sync_hits(&h);
+        assert!(a.focus("search"));
+        a.sync_hits(&small);
+        assert_eq!(a.controls.len(), 2);
+        assert_eq!(a.focused_id(), Some("search"));
+        a.sync_hits(&h);
+        assert_eq!(a.controls.len(), 6);
+        assert_eq!(a.focused_id(), Some("search"));
+        let buffers = (
+            a.controls.as_ptr(),
+            a.controls.capacity(),
+            a.spare_controls.capacity(),
+            a.group_scratch.as_ptr(),
+            a.group_scratch.capacity(),
+        );
+        for _ in 0..20 {
+            a.sync_hits(&small);
+            a.sync_hits(&h);
+        }
+        assert_eq!(
+            (
+                a.controls.as_ptr(),
+                a.controls.capacity(),
+                a.spare_controls.capacity(),
+                a.group_scratch.as_ptr(),
+                a.group_scratch.capacity(),
+            ),
+            buffers
+        );
+        assert_eq!(a.focused_id(), Some("search"));
+    }
+
+    #[test]
+    fn focus_relevant_change_resyncs_and_preserves_focus_by_id() {
+        // Rect moves and disabling are focus-relevant: they
+        // rebuild the registry, keep focus by id across the
+        // move, and advance it off a newly disabled control.
+        let make = |dx: f32, alpha_disabled: bool| {
+            let mut h = Hits::default();
+            h.push_semantic(
+                Rect::new(dx, 0.0, 100.0, 32.0),
+                "alpha",
+                HitMeta::button("Alpha").disabled(alpha_disabled),
+            );
+            h.push_semantic(
+                Rect::new(dx, 40.0, 100.0, 32.0),
+                "beta",
+                HitMeta::button("Beta"),
+            );
+            h
+        };
+        let mut a = SuiteA11y::default();
+        a.sync_hits(&make(0.0, false));
+        assert!(a.focus("beta"));
+        a.sync_hits(&make(24.0, false));
+        assert_eq!(a.focused_id(), Some("beta"));
+        let tree = a.semantic_tree("Demo", Rect::new(0.0, 0.0, 400.0, 300.0));
+        assert_eq!(tree.children[1].bounds, Rect::new(24.0, 40.0, 100.0, 32.0));
+        assert!(a.focus("alpha"));
+        a.sync_hits(&make(24.0, true));
+        assert_eq!(a.focused_id(), Some("beta"));
     }
 
     #[test]
