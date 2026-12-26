@@ -120,7 +120,7 @@ fn verdict(r: &ProbeReport) -> String {
     }
     if r.script_tags > 20 {
         parts.push(
-            "JS-heavy app shell: static HTML is mostly bootstrap; interactive app requires full DOM/WebAPI + JS engine compat (Boa bridge feature-gated, not yet page-wired)"
+            "JS-heavy app shell: static HTML is mostly bootstrap; Boa page wiring (feature boa-js + CRABBY_BROWSER_JS=boa) runs scripts against arena DOM with custom elements/shadow DOM/trusted types; remaining gaps are layout APIs (zeros), live event loop, and media"
                 .to_string(),
         );
     }

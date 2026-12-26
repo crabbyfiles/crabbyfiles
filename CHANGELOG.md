@@ -6,6 +6,33 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: YouTube blank-page bundle (Boa Web APIs) 2026-12-26
+
+- Boa page execution now implements the Web API surface
+  JS-heavy shells boot on: custom elements (registry,
+  upgrade, connected/disconnected/attributeChanged),
+  shadow DOM with slots and flattened render write-back,
+  `<template>` content + real DocumentFragment + deep
+  clone, Trusted Types (permissive identity; enforcement
+  not claimed), constructable stylesheets, composed/
+  bubbling events with retargeting, Mutation/Intersection/
+  Resize observers that fire, URL/URLSearchParams, Blob/
+  File/FormData/Headers/Request/Response/AbortController,
+  TextEncoder/Decoder, DOMParser/Range/TreeWalker, and
+  honest MediaSource refusal (`isTypeSupported` false, no
+  fake playback).
+- Script loading: dynamically inserted scripts execute,
+  module scripts run with a labeled minimal transform,
+  script errors are labeled by source and surfaced in page
+  notes, fetch/XHR carry method/headers/body through the
+  engine fetch API, and the body cap rises 2 MiB -> 4 MiB
+  so modern bundles (YouTube player) are not silently
+  truncated. `CRABBY_BROWSER_DEBUG_SCRIPTS=1` traces script
+  execution. Live check (debug build, Boa): YouTube watch
+  page completes script execution with the correct title;
+  layout APIs still return zeros, there is no live event
+  loop or MSE/video decoder, and debug-build load is slow.
+
 ### UI overhaul integrator sync 2026-12-26: gallery, catalog, changelog
 
 - Gallery: 69 new Light/Dark/Glass hero captures

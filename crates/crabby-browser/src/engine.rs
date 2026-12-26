@@ -143,7 +143,7 @@ use crate::transport_security::{
 use crate::url::parse_absolute;
 use crate::web_security::{CspSet, ResourceKind};
 
-pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Cap for a downloaded navigation body held in memory before
 /// the shell writes it to disk (synchronous fetch; labeled).
 pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -19495,10 +19495,10 @@ mod tests {
 
     #[test]
     fn textual_download_keeps_full_bytes_past_page_cap() {
-        // 3 MiB text/csv attachment: bytes whole (32 MiB
-        // download cap), rendered body capped at 2 MiB,
+        // 5 MiB text/csv attachment: bytes whole (32 MiB
+        // download cap), rendered body capped at 4 MiB,
         // truncated (download refusal) NOT set.
-        let body = vec![b'a'; 3 * 1024 * 1024];
+        let body = vec![b'a'; 5 * 1024 * 1024];
         let headers = vec![
             ("content-type".to_string(), "text/csv".to_string()),
             (

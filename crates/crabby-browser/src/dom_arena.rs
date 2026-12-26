@@ -27,6 +27,7 @@ pub enum ArenaKind {
     Element { tag: String },
     Text(String),
     Comment(String),
+    Fragment,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,10 @@ pub struct ArenaNode {
     pub children: Vec<NodeId>,
     /// False once removed from its parent; node stays addressable.
     pub attached: bool,
+    pub shadow_root: Option<NodeId>,
+    pub shadow_host: Option<NodeId>,
+    pub shadow_mode: String,
+    pub template_content: Option<NodeId>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +63,10 @@ impl ArenaDom {
                 parent: None,
                 children: Vec::new(),
                 attached: true,
+                shadow_root: None,
+                shadow_host: None,
+                shadow_mode: String::new(),
+                template_content: None,
             }],
             root: NodeId(0),
         }
@@ -84,7 +93,33 @@ impl ArenaDom {
                 }
             }
         }
+        dom.normalize_templates();
         dom
+    }
+
+    fn normalize_templates(&mut self) {
+        let templates: Vec<NodeId> = (0..self.nodes.len() as u32)
+            .map(NodeId)
+            .filter(|id| self.tag(*id) == Some("template"))
+            .collect();
+        for t in templates {
+            if self.get(t).and_then(|n| n.template_content).is_some() {
+                continue;
+            }
+            let content = self.alloc(ArenaKind::Fragment, Vec::new());
+            if let Some(n) = self.nodes.get_mut(content.0 as usize) {
+                n.parent = Some(t);
+                n.attached = true;
+            }
+            if let Some(n) = self.nodes.get_mut(t.0 as usize) {
+                n.template_content = Some(content);
+            }
+            let kids = self.children(t);
+            for k in kids {
+                self.detach(k);
+                self.link(content, k);
+            }
+        }
     }
 
     fn alloc(&mut self, kind: ArenaKind, attrs: Vec<(String, String)>) -> NodeId {
@@ -95,6 +130,10 @@ impl ArenaDom {
             parent: None,
             children: Vec::new(),
             attached: false,
+            shadow_root: None,
+            shadow_host: None,
+            shadow_mode: String::new(),
+            template_content: None,
         });
         id
     }
@@ -160,8 +199,24 @@ impl ArenaDom {
     /// Append `child` under `parent`, detaching from any old
     /// parent first (DOM move semantics). Refuses cycles.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
-        if parent == child || !self.is_element(parent) || self.get(child).is_none() {
+        if parent == child || self.get(child).is_none() {
             return false;
+        }
+        if matches!(self.get(parent).map(|n| &n.kind), Some(ArenaKind::Fragment)) {
+            // Fragment parent is allowed (shadow/template/fragment).
+        } else if !self.is_element(parent) {
+            return false;
+        }
+        if matches!(self.get(child).map(|n| &n.kind), Some(ArenaKind::Fragment))
+            && self.shadow_host(child).is_none()
+            && self.parent(child).is_none()
+        {
+            let kids = self.children(child);
+            let mut ok = true;
+            for k in kids {
+                ok &= self.append_child(parent, k);
+            }
+            return ok;
         }
         // Cycle check: child must not be an ancestor of parent.
         let mut cur = Some(parent);
@@ -239,6 +294,152 @@ impl ArenaDom {
         self.attr(id, name).is_some()
     }
 
+    pub fn kind_code(&self, id: NodeId) -> u32 {
+        match self.get(id).map(|n| &n.kind) {
+            Some(ArenaKind::Element { .. }) => 1,
+            Some(ArenaKind::Text(_)) => 3,
+            Some(ArenaKind::Comment(_)) => 8,
+            Some(ArenaKind::Fragment) => 11,
+            None => 0,
+        }
+    }
+    pub fn attrs(&self, id: NodeId) -> Vec<(String, String)> {
+        self.get(id).map(|n| n.attrs.clone()).unwrap_or_default()
+    }
+    pub fn create_fragment(&mut self) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        Some(self.alloc(ArenaKind::Fragment, Vec::new()))
+    }
+    pub fn create_comment(&mut self, text: &str) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        Some(self.alloc(ArenaKind::Comment(text.to_string()), Vec::new()))
+    }
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        let mut guard = 0;
+        while let Some(c) = cur {
+            if c == self.root {
+                return true;
+            }
+            guard += 1;
+            if guard > self.nodes.len() + 2 {
+                return false;
+            }
+            let Some(n) = self.get(c) else { return false };
+            cur = n.parent.or(n.shadow_host);
+        }
+        false
+    }
+    pub fn attach_shadow(&mut self, host: NodeId, mode: &str) -> Option<NodeId> {
+        if !self.is_element(host) {
+            return None;
+        }
+        if let Some(existing) = self.get(host).and_then(|n| n.shadow_root) {
+            return Some(existing);
+        }
+        let root = self.alloc(ArenaKind::Fragment, Vec::new());
+        if let Some(n) = self.nodes.get_mut(root.0 as usize) {
+            n.shadow_host = Some(host);
+            n.shadow_mode = if mode == "closed" {
+                "closed".into()
+            } else {
+                "open".into()
+            };
+            n.attached = true;
+        }
+        if let Some(n) = self.nodes.get_mut(host.0 as usize) {
+            n.shadow_root = Some(root);
+        }
+        Some(root)
+    }
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.get(host).and_then(|n| n.shadow_root)
+    }
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        self.get(root).and_then(|n| n.shadow_host)
+    }
+    pub fn shadow_mode(&self, root: NodeId) -> String {
+        self.get(root)
+            .map(|n| n.shadow_mode.clone())
+            .unwrap_or_default()
+    }
+    pub fn template_content(&mut self, id: NodeId) -> Option<NodeId> {
+        if self.tag(id) != Some("template") {
+            return None;
+        }
+        if let Some(c) = self.get(id).and_then(|n| n.template_content) {
+            return Some(c);
+        }
+        let content = self.alloc(ArenaKind::Fragment, Vec::new());
+        if let Some(n) = self.nodes.get_mut(content.0 as usize) {
+            n.parent = Some(id);
+            n.attached = true;
+        }
+        if let Some(n) = self.nodes.get_mut(id.0 as usize) {
+            n.template_content = Some(content);
+        }
+        Some(content)
+    }
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
+        let node = self.get(id)?.clone();
+        if self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        let new = self.alloc(node.kind.clone(), node.attrs.clone());
+        if let Some(content) = node.template_content {
+            if let Some(nc) = self.template_content(new) {
+                if deep {
+                    for c in self.children(content) {
+                        if let Some(cc) = self.clone_node(c, true) {
+                            self.link(nc, cc);
+                        }
+                    }
+                }
+            }
+        }
+        if deep {
+            for c in node.children {
+                if let Some(cc) = self.clone_node(c, true) {
+                    self.link(new, cc);
+                }
+            }
+            if let Some(shadow) = node.shadow_root {
+                let mode = self.shadow_mode(shadow);
+                if let Some(ns) = self.attach_shadow(new, &mode) {
+                    for c in self.children(shadow) {
+                        if let Some(cc) = self.clone_node(c, true) {
+                            self.link(ns, cc);
+                        }
+                    }
+                }
+            }
+        }
+        Some(new)
+    }
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        let Some(host) = self.shadow_host_of(slot) else {
+            return Vec::new();
+        };
+        let want = self.attr(slot, "name").unwrap_or("").to_string();
+        self.children(host)
+            .into_iter()
+            .filter(|c| self.attr(*c, "slot").unwrap_or("") == want)
+            .collect()
+    }
+    fn shadow_host_of(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if let Some(h) = self.shadow_host(c) {
+                return Some(h);
+            }
+            cur = self.parent(c);
+        }
+        None
+    }
     pub fn text_content(&self, id: NodeId) -> String {
         let mut out = String::new();
         let mut stack: Vec<NodeId> = vec![id];
@@ -246,7 +447,8 @@ impl ArenaDom {
             if let Some(n) = self.get(cur) {
                 match &n.kind {
                     ArenaKind::Text(t) => out.push_str(t),
-                    ArenaKind::Element { tag } if tag == "script" || tag == "style" => {}
+                    ArenaKind::Element { tag }
+                        if (tag == "script" || tag == "style") && cur != id => {}
                     _ => {
                         for c in n.children.iter().rev() {
                             stack.push(*c);
@@ -458,7 +660,8 @@ impl ArenaDom {
 
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        for c in self.children(id) {
+        let source = self.get(id).and_then(|n| n.template_content).unwrap_or(id);
+        for c in self.children(source) {
             self.serialize(c, &mut out);
         }
         out
@@ -490,6 +693,11 @@ impl ArenaDom {
                             out.push_str("<!--");
                             out.push_str(t);
                             out.push_str("-->");
+                        }
+                        ArenaKind::Fragment => {
+                            for c in n.children.iter().rev() {
+                                stack.push(Work::Node(*c));
+                            }
                         }
                         ArenaKind::Element { tag } => {
                             out.push('<');
@@ -527,20 +735,69 @@ impl ArenaDom {
             "about:innerhtml",
         );
         let frag = ArenaDom::from_element(doc.body());
-        // Copy fragment body children into self (fresh ids).
-        let mut map: std::collections::HashMap<NodeId, NodeId> = Default::default();
-        for old in frag.descendants(frag.root) {
-            let Some(n) = frag.get(old) else { continue };
-            let new = self.alloc(n.kind.clone(), n.attrs.clone());
-            map.insert(old, new);
+        // Copy fragment body children into self (fresh ids),
+        // including template-content and shadow subtrees which
+        // are not reachable through children alone.
+        let mut order: Vec<NodeId> = Vec::new();
+        let mut stack: Vec<NodeId> = frag.children(frag.root).into_iter().rev().collect();
+        while let Some(old) = stack.pop() {
+            order.push(old);
+            if let Some(n) = frag.get(old) {
+                if let Some(content) = n.template_content {
+                    stack.push(content);
+                }
+                if let Some(shadow) = n.shadow_root {
+                    stack.push(shadow);
+                }
+            }
+            for c in frag.children(old).into_iter().rev() {
+                stack.push(c);
+            }
         }
-        for old in frag.descendants(frag.root) {
-            let (Some(&new), Some(n)) = (map.get(&old), frag.get(old)) else {
+        let mut map: std::collections::HashMap<NodeId, NodeId> = Default::default();
+        for old in &order {
+            let Some(n) = frag.get(*old) else { continue };
+            let new = self.alloc(n.kind.clone(), n.attrs.clone());
+            map.insert(*old, new);
+        }
+        for old in &order {
+            let (Some(&new), Some(n)) = (map.get(old), frag.get(*old)) else {
                 continue;
             };
+            // Template content / shadow roots link by field, not
+            // as ordinary children.
+            let mut linked = false;
+            for (other_old, other_new) in &map {
+                if let Some(on) = frag.get(*other_old) {
+                    if on.template_content == Some(*old) {
+                        if let Some(nn) = self.nodes.get_mut(other_new.0 as usize) {
+                            nn.template_content = Some(new);
+                        }
+                        if let Some(nn) = self.nodes.get_mut(new.0 as usize) {
+                            nn.parent = Some(*other_new);
+                            nn.attached = true;
+                        }
+                        linked = true;
+                    }
+                    if on.shadow_root == Some(*old) {
+                        if let Some(nn) = self.nodes.get_mut(other_new.0 as usize) {
+                            nn.shadow_root = Some(new);
+                        }
+                        if let Some(nn) = self.nodes.get_mut(new.0 as usize) {
+                            nn.shadow_host = Some(*other_new);
+                            nn.shadow_mode = n.shadow_mode.clone();
+                            nn.attached = true;
+                        }
+                        linked = true;
+                    }
+                }
+            }
+            if linked {
+                continue;
+            }
             match n.parent {
-                Some(p) if p != frag.root => {
-                    if let Some(&np) = map.get(&p) {
+                Some(parent) if parent != frag.root => {
+                    if let Some(&np) = map.get(&parent) {
                         self.link(np, new);
                     }
                 }
@@ -549,7 +806,10 @@ impl ArenaDom {
         }
     }
 
-    /// Write back to the render tree.
+    /// Write back to the render tree, flattening shadow trees:
+    /// host light children are replaced by shadow children with
+    /// `<slot>` substituted by assigned light children (or slot
+    /// fallback). Template content stays inert (not rendered).
     pub fn to_element(&self) -> Element {
         fn build(dom: &ArenaDom, id: NodeId, depth: usize) -> Element {
             let n = dom.get(id);
@@ -561,21 +821,45 @@ impl ArenaDom {
                 None => ("div".to_string(), Vec::new()),
             };
             let mut children = Vec::new();
-            if depth < 512 {
-                for c in dom.children(id) {
-                    match dom.get(c).map(|n| &n.kind) {
-                        Some(ArenaKind::Text(t)) => children.push(Node::Text(t.clone())),
-                        Some(ArenaKind::Element { .. }) => {
-                            children.push(Node::Element(build(dom, c, depth + 1)))
-                        }
-                        _ => {}
-                    }
+            if depth < 512 && tag != "template" {
+                let source = dom.shadow_root(id).unwrap_or(id);
+                for c in dom.children(source) {
+                    push_node(dom, c, depth + 1, &mut children);
                 }
             }
             Element {
                 tag,
                 attrs,
                 children,
+            }
+        }
+        fn push_node(dom: &ArenaDom, id: NodeId, depth: usize, out: &mut Vec<Node>) {
+            if depth >= 512 {
+                return;
+            }
+            match dom.get(id).map(|n| &n.kind) {
+                Some(ArenaKind::Text(t)) => out.push(Node::Text(t.clone())),
+                Some(ArenaKind::Fragment) => {
+                    for c in dom.children(id) {
+                        push_node(dom, c, depth + 1, out);
+                    }
+                }
+                Some(ArenaKind::Element { tag }) if tag == "slot" => {
+                    let assigned = dom.assigned_nodes(id);
+                    if assigned.is_empty() {
+                        for c in dom.children(id) {
+                            push_node(dom, c, depth + 1, out);
+                        }
+                    } else {
+                        for c in assigned {
+                            push_node(dom, c, depth + 1, out);
+                        }
+                    }
+                }
+                Some(ArenaKind::Element { .. }) => {
+                    out.push(Node::Element(build(dom, id, depth)));
+                }
+                _ => {}
             }
         }
         build(self, self.root, 0)
@@ -613,6 +897,41 @@ mod tests {
         assert_eq!(d.query_selector_all(d.root, "#new").len(), 0);
         let back = d.to_element();
         assert!(back.tag == "html" || back.tag == "#document");
+    }
+    #[test]
+    fn arena_shadow_template_fragment_flatten() {
+        let mut d = dom();
+        let body = d.body();
+        let host = d.create_element("x-card").unwrap();
+        d.set_inner_html(host, "<span slot='title'>Hello</span><p>Body</p>");
+        assert!(d.append_child(body, host));
+        let shadow = d.attach_shadow(host, "open").unwrap();
+        d.set_inner_html(
+            shadow,
+            "<slot name='title'></slot><div>Shadow</div><slot></slot>",
+        );
+        let rendered = d.to_element();
+        let text = rendered.text_content();
+        assert!(text.contains("Hello"), "{text}");
+        assert!(text.contains("Shadow"), "{text}");
+        assert!(text.contains("Body"), "{text}");
+        // Document query does not cross into shadow.
+        assert_eq!(d.query_selector_all(d.root, "slot").len(), 0);
+        assert_eq!(d.query_selector_all(shadow, "slot").len(), 2);
+        assert!(d.is_connected(host));
+        // Template content inert + clone stamps independently.
+        d.set_inner_html(body, "<template id=t><b>Stamp</b></template>");
+        let t = d.get_element_by_id("t").unwrap();
+        assert_eq!(d.query_selector_all(d.root, "b").len(), 0);
+        let content = d.template_content(t).unwrap();
+        assert_eq!(d.query_selector_all(content, "b").len(), 1);
+        let frag = d.create_fragment().unwrap();
+        let b = d.query_selector(content, "b").unwrap();
+        let cloned = d.clone_node(b, true).unwrap();
+        assert!(d.append_child(frag, cloned));
+        assert!(d.append_child(body, frag));
+        assert_eq!(d.children(frag).len(), 0);
+        assert_eq!(d.query_selector_all(d.root, "b").len(), 1);
     }
     #[test]
     fn arena_inner_html_roundtrip() {
