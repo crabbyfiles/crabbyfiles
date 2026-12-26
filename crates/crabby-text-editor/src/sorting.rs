@@ -332,7 +332,24 @@ fn first_number(line: &str) -> Option<NumberKey> {
             while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
                 j += 1;
             }
-            let int_raw = &line[int_start..j];
+            // Thousands separators in valid grouping
+            // positions only ("1,000" keys as 1000, proof34;
+            // "1,5" still keys as 1 — the comma is prose).
+            let mut int_digits = line[int_start..j].to_string();
+            if (1..=3).contains(&int_digits.len()) {
+                loop {
+                    let grouped = j + 4 <= bytes.len()
+                        && bytes[j] == b','
+                        && bytes[j + 1..j + 4].iter().all(u8::is_ascii_digit)
+                        && bytes.get(j + 4).is_none_or(|b| !b.is_ascii_digit());
+                    if !grouped {
+                        break;
+                    }
+                    int_digits.push_str(&line[j + 1..j + 4]);
+                    j += 4;
+                }
+            }
+            let int_raw = &int_digits;
             let mut frac_raw = "";
             if j < bytes.len()
                 && bytes[j] == b'.'

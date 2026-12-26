@@ -473,8 +473,10 @@ pub struct RepeatedWordReport {
 }
 
 /// Find immediately repeated words (case-insensitive, only
-/// whitespace between them, same line). Capped like the
-/// spell scan.
+/// whitespace between them; a single line break does not
+/// separate — the wrap-point doubling "the\nthe" is the
+/// classic case — but a blank line / paragraph break
+/// does, proof34). Capped like the spell scan.
 pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
     let mut truncated = text.len() > MAX_SCAN_BYTES;
     let scan = if text.len() > MAX_SCAN_BYTES {
@@ -492,6 +494,7 @@ pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
     // repeats reported all-clear; lowercasing them whole
     // would allocate unboundedly instead).
     let mut prev: Option<(usize, usize)> = None; // (start, end)
+    let mut pending_newlines = 0usize;
     let mut line = 0usize;
     let mut line_start = 0usize;
     let mut col_cache = (0usize, 0usize, 0usize);
@@ -501,7 +504,13 @@ pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
         if c == '\n' {
             line += 1;
             line_start = i + 1;
-            prev = None;
+            pending_newlines += 1;
+            if pending_newlines >= 2 {
+                // Paragraph break: a word ending one
+                // paragraph and starting the next is not a
+                // doubling.
+                prev = None;
+            }
             i += 1;
             continue;
         }
@@ -510,10 +519,12 @@ pub fn find_repeated_words(text: &str) -> RepeatedWordReport {
             // ("end. End" is fine); plain spaces do not.
             if !c.is_whitespace() {
                 prev = None;
+                pending_newlines = 0;
             }
             i += c.len_utf8();
             continue;
         }
+        pending_newlines = 0;
         let start = i;
         while i < scan.len() {
             let c = scan[i..].chars().next().unwrap_or(' ');

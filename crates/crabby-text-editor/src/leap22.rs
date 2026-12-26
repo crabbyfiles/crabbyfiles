@@ -773,6 +773,28 @@ pub fn parse_authors(field: &str) -> AuthorList {
         // sort_entries hot spot on long author fields);
         // probe first with memchr-backed contains.
         let collapsed = collapse_ws(part);
+        // A fully-braced name is a corporate author: the
+        // whole phrase is the surname, not first/last
+        // (proof34: "{World Health Organization}").
+        if collapsed.starts_with('{') && collapsed.ends_with('}') && collapsed.len() > 2 {
+            let inner = &collapsed[1..collapsed.len() - 1];
+            let mut depth = 0i32;
+            let whole = inner.chars().all(|c| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                depth >= 0
+            }) && depth == 0;
+            if whole {
+                list.authors.push(Author {
+                    first: String::new(),
+                    last: inner.replace(['{', '}'], "").trim().to_string(),
+                });
+                continue;
+            }
+        }
         let name = if collapsed.contains('{') || collapsed.contains('}') {
             collapsed.replace(['{', '}'], "")
         } else {

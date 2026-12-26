@@ -111,6 +111,8 @@ mod proof31;
 mod proof32;
 #[cfg(test)]
 mod proof33;
+#[cfg(test)]
+mod proof34;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
@@ -500,12 +502,12 @@ impl Language {
             .as_deref()
         {
             Some("rs") => Language::Rust,
-            Some("py" | "pyw") => Language::Python,
+            Some("py" | "pyw" | "pyi") => Language::Python,
             Some("js" | "mjs" | "cjs" | "jsx") => Language::JavaScript,
-            Some("ts" | "tsx" | "mts") => Language::TypeScript,
+            Some("ts" | "tsx" | "mts" | "cts") => Language::TypeScript,
             Some("json" | "jsonc") => Language::Json,
             Some("toml") => Language::Toml,
-            Some("md" | "markdown") => Language::Markdown,
+            Some("md" | "markdown" | "mdx") => Language::Markdown,
             Some("sh" | "bash" | "zsh" | "fish") => Language::Shell,
             Some("c" | "h") => Language::C,
             Some("cpp" | "cc" | "cxx" | "hpp" | "hh") => Language::Cpp,
@@ -731,7 +733,12 @@ impl Language {
         )
     }
 
-    fn slash_comments(self) -> bool {
+    /// `//` line comments. CSS is absent: it has only
+    /// block comments, and painting `//` as a comment in
+    /// a stylesheet hid live rules (proof34, cf. the
+    /// proof33 toggle-comment fix). JSON stays for the
+    /// `.jsonc` files that share the variant.
+    fn slash_line_comments(self) -> bool {
         matches!(
             self,
             Language::Rust
@@ -740,9 +747,14 @@ impl Language {
                 | Language::C
                 | Language::Cpp
                 | Language::Go
-                | Language::Css
                 | Language::Json
         )
+    }
+
+    /// `/* */` block comments (the line-comment set plus
+    /// CSS).
+    fn slash_block_comments(self) -> bool {
+        self.slash_line_comments() || self == Language::Css
     }
 }
 
@@ -822,11 +834,11 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
         }
         let c = b[i] as char;
         // Comments.
-        if lang.slash_comments() && line[i..].starts_with("//") {
+        if lang.slash_line_comments() && line[i..].starts_with("//") {
             push(&mut spans, i, b.len(), TokenKind::Comment);
             break;
         }
-        if lang.slash_comments() && line[i..].starts_with("/*") {
+        if lang.slash_block_comments() && line[i..].starts_with("/*") {
             match find_sub(&b[i + 2..], b"*/") {
                 Some(off) => {
                     push(&mut spans, i, i + 2 + off + 2, TokenKind::Comment);
@@ -1610,9 +1622,18 @@ impl Document {
     /// including 0 and overflowing numbers.
     pub fn parse_goto(text: &str) -> Option<(usize, Option<usize>)> {
         let text = text.trim();
-        let (line, col) = match text.split_once([':', ',', ' ']) {
-            Some((l, c)) => (l.trim(), Some(c.trim())),
-            None => (text, None),
+        // An explicit ':'/',' separator wins over spaces, so
+        // "10 : 5" parses instead of splitting on the first
+        // space and leaving ": 5" as the column (proof34).
+        let (line, col) = if let Some((l, c)) = text.split_once([':', ',']) {
+            (l.trim(), Some(c.trim()))
+        } else {
+            let mut parts = text.split_whitespace();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(l), None, None) => (l, None),
+                (Some(l), Some(c), None) => (l, Some(c)),
+                _ => return None,
+            }
         };
         let line: usize = line.parse().ok().filter(|n| *n >= 1)?;
         let col = match col {
@@ -2617,7 +2638,12 @@ impl Document {
     }
 
     pub fn word_count(&self) -> usize {
-        self.text.split_whitespace().count()
+        // Tokens with no letter/digit (a standalone dash,
+        // emoji, "!") are not words (proof34).
+        self.text
+            .split_whitespace()
+            .filter(|token| token.chars().any(|c| c.is_alphanumeric()))
+            .count()
     }
 }
 
@@ -2652,14 +2678,26 @@ pub fn detect_indent(text: &str) -> IndentStyle {
     let mut space_lines = 0usize;
     // Width histogram of space indents (1..=16).
     let mut widths = [0usize; 17];
+    // Positive indent differences between consecutive
+    // non-blank lines: the step a nesting level adds.
+    let mut diffs = [0usize; 9];
+    let mut prev_width: Option<usize> = None;
     for line in text.lines().take(20_000) {
         if line.trim().is_empty() {
             continue;
         }
         if line.starts_with('\t') {
             tab_lines += 1;
+            prev_width = None;
         } else {
             let n = line.chars().take_while(|c| *c == ' ').count();
+            if let Some(prev) = prev_width {
+                let diff = n.saturating_sub(prev);
+                if (1..=8).contains(&diff) {
+                    diffs[diff] += 1;
+                }
+            }
+            prev_width = Some(n);
             if n > 0 {
                 space_lines += 1;
                 if n <= 16 {
@@ -2700,6 +2738,24 @@ pub fn detect_indent(text: &str) -> IndentStyle {
     }
     if gcd >= 2 {
         return IndentStyle::Spaces(gcd.min(16));
+    }
+    // Gcd 1: a consistent 1-space step (widths 1/2/3) and
+    // continuation lines at odd widths look alike in the
+    // width histogram, but not in the differences between
+    // consecutive lines — nesting adds one step at a time
+    // (proof34). The modal positive difference, when it
+    // repeats, is the step; ties go to the larger step so
+    // a continuation offset does not shrink it.
+    let mut diff_mode = 0usize;
+    let mut diff_count = 0usize;
+    for (step, &count) in diffs.iter().enumerate().skip(1) {
+        if count >= diff_count && count > 0 {
+            diff_mode = step;
+            diff_count = count;
+        }
+    }
+    if diff_count >= 2 {
+        return IndentStyle::Spaces(diff_mode);
     }
     let mut best = 4usize;
     let mut best_score = 0usize;

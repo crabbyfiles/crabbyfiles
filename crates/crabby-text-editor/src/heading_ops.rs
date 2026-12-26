@@ -80,9 +80,65 @@ fn join_lines(lines: &[String], trailing: bool) -> String {
     text
 }
 
+/// Decode one HTML entity body (between `&` and `;`):
+/// the common named entities plus decimal/hex numeric
+/// references. `None` leaves the source text as written.
+fn decode_entity(body: &str) -> Option<char> {
+    if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    if let Some(dec) = body.strip_prefix('#') {
+        return dec.parse::<u32>().ok().and_then(char::from_u32);
+    }
+    Some(match body {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "copy" => '\u{a9}',
+        "reg" => '\u{ae}',
+        "trade" => '\u{2122}',
+        "hellip" => '\u{2026}',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201c}',
+        "rdquo" => '\u{201d}',
+        "laquo" => '\u{ab}',
+        "raquo" => '\u{bb}',
+        "deg" => '\u{b0}',
+        "middot" => '\u{b7}',
+        "bull" => '\u{2022}',
+        "euro" => '\u{20ac}',
+        "pound" => '\u{a3}',
+        "yen" => '\u{a5}',
+        "cent" => '\u{a2}',
+        "sect" => '\u{a7}',
+        "para" => '\u{b6}',
+        "times" => '\u{d7}',
+        "divide" => '\u{f7}',
+        "plusmn" => '\u{b1}',
+        "minus" => '\u{2212}',
+        "eacute" => '\u{e9}',
+        "egrave" => '\u{e8}',
+        "agrave" => '\u{e0}',
+        "ccedil" => '\u{e7}',
+        "ouml" => '\u{f6}',
+        "uuml" => '\u{fc}',
+        "auml" => '\u{e4}',
+        "szlig" => '\u{df}',
+        _ => return None,
+    })
+}
+
 /// Strip inline markup for display/slug purposes: code spans
 /// keep their content, links/images keep their text,
-/// emphasis markers and HTML tags drop.
+/// emphasis markers and HTML tags drop, and HTML entities
+/// decode (proof34: "Fish &amp; Chips" labelled and
+/// slugged with a literal "amp").
 pub fn plain_title(title: &str) -> String {
     let chars: Vec<char> = title.chars().collect();
     // Precompute bracket matches in one stack pass and the
@@ -221,6 +277,26 @@ pub fn plain_title(title: &str) -> String {
             '\\' if i + 1 < chars.len() => {
                 out.push(chars[i + 1]);
                 i += 2;
+            }
+            '&' => {
+                // Entity reference `&name;` / `&#65;` /
+                // `&#x41;`, bounded so a bare `&` in prose
+                // ("R&D; x") is left as written.
+                let semi = chars[i + 1..].iter().take(12).position(|&c| c == ';');
+                let decoded = semi.and_then(|rel| {
+                    let body: String = chars[i + 1..i + 1 + rel].iter().collect();
+                    decode_entity(&body).map(|ch| (ch, rel))
+                });
+                match decoded {
+                    Some((ch, rel)) => {
+                        out.push(ch);
+                        i += rel + 2;
+                    }
+                    None => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
             }
             _ => {
                 out.push(c);

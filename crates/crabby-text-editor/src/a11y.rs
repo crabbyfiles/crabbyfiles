@@ -249,6 +249,46 @@ fn is_emoji_like(ch: char) -> bool {
     (0x1F300..=0x1FAFF).contains(&c) || (0x2600..=0x27BF).contains(&c)
 }
 
+/// The ordinal suffix that agrees with `v` ("st"/"nd"/
+/// "rd"/"th", with the 11/12/13 exception).
+fn ordinal_suffix(v: i64) -> &'static str {
+    match (v.rem_euclid(100), v.rem_euclid(10)) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    }
+}
+
+/// Speak an ordinal ("first", "twenty-first",
+/// "one hundred twelfth"). Falls back to the cardinal
+/// spelling past the exact range of [`spell_number`].
+fn spell_ordinal(v: i64) -> String {
+    const IRREGULAR: &[(&str, &str)] = &[
+        ("one", "first"),
+        ("two", "second"),
+        ("three", "third"),
+        ("five", "fifth"),
+        ("eight", "eighth"),
+        ("nine", "ninth"),
+        ("twelve", "twelfth"),
+    ];
+    let cardinal = spell_number(v);
+    // Only the final component changes: split off the
+    // last space/hyphen-separated word.
+    let split = cardinal.rfind([' ', '-']).map(|i| i + 1).unwrap_or(0);
+    let (head, last) = cardinal.split_at(split);
+    let last = if let Some((_, ord)) = IRREGULAR.iter().find(|(c, _)| *c == last) {
+        ord.to_string()
+    } else if let Some(stem) = last.strip_suffix('y') {
+        format!("{stem}ieth")
+    } else {
+        format!("{last}th")
+    };
+    format!("{head}{last}")
+}
+
 /// Turn text into its spoken form under `options`.
 /// Whitespace runs collapse to single spaces; newlines become
 /// sentence pauses (", ") at Normal and above.
@@ -260,7 +300,10 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
     // (proof33): "100%" and "$5" keep their unit at every
     // verbosity.
     let mut last_was_number = false;
-    let mut pending_dollar = false;
+    // Pending currency unit (singular, plural) from a
+    // leading $/€/£/¥: proof33 kept dollars, the other
+    // common symbols were still dropped (proof34).
+    let mut pending_currency: Option<(&str, &str)> = None;
     let push_word = |out: &mut String, word: &str, pending: &mut bool| {
         // A spoken token is its own word even when glued to
         // its neighbour in the source ("5kg" -> "five kg",
@@ -301,16 +344,41 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
                     break;
                 }
             }
+            // Ordinal suffix glued to the number ("1st",
+            // "21st") speaks as the ordinal word, not
+            // "one st" (proof34). Only the suffix that
+            // agrees with the value counts; "5kg" and
+            // friends stay units.
+            let ordinal = {
+                let suffix: String = chars.clone().take(2).collect();
+                let value: Option<i64> = number.replace(',', "").parse().ok();
+                match (value, suffix.as_str()) {
+                    (Some(v), s)
+                        if s == ordinal_suffix(v)
+                            && chars.clone().nth(2).is_none_or(|c| !c.is_alphabetic()) =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(v) = ordinal {
+                pending_currency = None;
+                chars.next();
+                chars.next();
+                push_word(&mut out, &spell_ordinal(v), &mut pending_space);
+                last_was_number = true;
+                continue;
+            }
             let spoken = speak_number_token(&number);
             push_word(&mut out, &spoken, &mut pending_space);
-            if pending_dollar {
+            if let Some((singular, plural)) = pending_currency.take() {
                 let one = number.replace(',', "").parse::<f64>() == Ok(1.0);
                 push_word(
                     &mut out,
-                    if one { "dollar" } else { "dollars" },
+                    if one { singular } else { plural },
                     &mut pending_space,
                 );
-                pending_dollar = false;
             }
             last_was_number = true;
             continue;
@@ -347,8 +415,14 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
             last_was_number = false;
             continue;
         }
-        if ch == '$' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-            pending_dollar = true;
+        if matches!(ch, '$' | '€' | '£' | '¥') && chars.peek().is_some_and(|c| c.is_ascii_digit())
+        {
+            pending_currency = Some(match ch {
+                '$' => ("dollar", "dollars"),
+                '€' => ("euro", "euros"),
+                '£' => ("pound", "pounds"),
+                _ => ("yen", "yen"),
+            });
             continue;
         }
         if ch == '%' && last_was_number {

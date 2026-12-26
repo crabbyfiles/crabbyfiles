@@ -1062,7 +1062,10 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
         lang,
         Language::Python | Language::Shell | Language::Toml | Language::Yaml
     );
-    let slash_comments = matches!(
+    // CSS has block comments only (proof34): `//` there
+    // is code, so occurrences after it are references,
+    // not comment text rename must skip.
+    let slash_line_comments = matches!(
         lang,
         Language::Rust
             | Language::JavaScript
@@ -1070,8 +1073,8 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             | Language::C
             | Language::Cpp
             | Language::Go
-            | Language::Css
     );
+    let slash_block_comments = slash_line_comments || lang == Language::Css;
     let mut i = 0usize;
     // Pending shell heredocs: (delimiter, quoted, strip
     // leading tabs). Bodies start after the newline and
@@ -1136,13 +1139,13 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             }
         }
         // Comments.
-        if slash_comments && rest.starts_with("//") {
+        if slash_line_comments && rest.starts_with("//") {
             let end = rest.find('\n').map_or(text.len(), |j| i + j);
             mark(&mut regions, i, end, Region::Comment);
             i = end;
             continue;
         }
-        if slash_comments && rest.starts_with("/*") {
+        if slash_block_comments && rest.starts_with("/*") {
             // Rust block comments nest; others do not.
             let end = if lang == Language::Rust {
                 let mut depth = 0usize;

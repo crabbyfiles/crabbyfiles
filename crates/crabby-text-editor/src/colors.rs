@@ -301,7 +301,10 @@ fn parse_number(s: &str) -> Option<f64> {
     }
 }
 
-/// A channel: `0..=255` integer or `0%..=100%`.
+/// A channel: `0..=255` number or `0%..=100%`. CSS
+/// Color 4 channels are numbers, so `rgb(127.5, 0, 0)`
+/// rounds (proof34); values that would round past the
+/// range are still refused rather than clamped.
 fn parse_channel(s: &str) -> Option<u8> {
     let s = s.trim();
     if let Some(pct) = s.strip_suffix('%') {
@@ -312,10 +315,10 @@ fn parse_channel(s: &str) -> Option<u8> {
         Some((v * 255.0 / 100.0).round() as u8)
     } else {
         let v = parse_number(s)?;
-        if v.fract() != 0.0 || !(0.0..=255.0).contains(&v) {
+        if !(0.0..=255.5).contains(&v) {
             return None;
         }
-        Some(v as u8)
+        Some(v.round().min(255.0) as u8)
     }
 }
 
