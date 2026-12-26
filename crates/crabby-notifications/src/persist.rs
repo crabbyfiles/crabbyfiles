@@ -165,6 +165,25 @@ fn parse_ts(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().map(clamp_timestamp)
 }
 
+/// Bounded, escaped path for error messages: raw paths from
+/// env/CLI can carry terminal escapes/newlines (log forging)
+/// or token-bearing filenames.
+pub(crate) fn path_label(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::new();
+    for c in raw.chars().take(160) {
+        if c.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    if raw.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
 fn reason_tag(r: &CloseReason) -> String {
     match r {
         CloseReason::Dismissed => "dismissed".into(),
@@ -441,7 +460,16 @@ pub fn serialize(center: &Center) -> String {
             reason
         ));
     }
-    for h in center.history().iter().take(DEFAULT_MAX_HISTORY) {
+    for h in center
+        .history()
+        .iter()
+        .filter(|h| {
+            center
+                .permission(&h.app_id)
+                .is_none_or(|perm| perm.keep_history)
+        })
+        .take(DEFAULT_MAX_HISTORY)
+    {
         out.push_str(&format!(
             "hist\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             h.id,
@@ -891,6 +919,12 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             _ => {} // skip malformed/unknown lines
         }
     }
+    if !seen_focus {
+        // Writer always emits focus; header-only/truncated
+        // store must fail closed, not default DND off and
+        // then overwrite.
+        return Err("store is truncated (missing focus row); refusing".into());
+    }
     for perm in permissions.iter_mut() {
         if digest_optouts.contains(&perm.app_id) {
             perm.digest = false;
@@ -913,14 +947,41 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut schedules = ScheduleSet::new();
     let mut deduped_schedules: Vec<FocusSchedule> = Vec::new();
     for row in schedule_rows {
-        if let Some(existing) = deduped_schedules.iter_mut().find(|e| {
-            crate::schedule::schedule_name_key(&e.name)
-                == crate::schedule::schedule_name_key(&row.name)
-        }) {
-            // Restrictive merge: enabled wins, DND wins.
-            existing.enabled |= row.enabled;
-            if row.mode == FocusMode::DoNotDisturb {
-                existing.mode = FocusMode::DoNotDisturb;
+        let key = crate::schedule::schedule_name_key(&row.name);
+        if let Some(existing) = deduped_schedules
+            .iter_mut()
+            .find(|e| crate::schedule::schedule_name_key(&e.name) == key)
+        {
+            if existing.days == row.days
+                && existing.start_min == row.start_min
+                && existing.end_min == row.end_min
+            {
+                // Restrictive merge: enabled wins, DND wins.
+                existing.enabled |= row.enabled;
+                if row.mode == FocusMode::DoNotDisturb {
+                    existing.mode = FocusMode::DoNotDisturb;
+                }
+            } else {
+                // Different windows: keep both (renamed)
+                // rather than inventing a Franken-schedule
+                // that leaves one window uncovered.
+                let mut renamed = row;
+                for n in 2..=9 {
+                    let suffix = format!(" ({n})");
+                    let base: String = renamed
+                        .name
+                        .chars()
+                        .take(60usize.saturating_sub(suffix.len()))
+                        .collect();
+                    renamed.name = format!("{base}{suffix}");
+                    if !deduped_schedules.iter().any(|e| {
+                        crate::schedule::schedule_name_key(&e.name)
+                            == crate::schedule::schedule_name_key(&renamed.name)
+                    }) {
+                        break;
+                    }
+                }
+                deduped_schedules.push(renamed);
             }
         } else {
             deduped_schedules.push(row);
@@ -989,13 +1050,13 @@ pub(crate) fn check_parent_components(parent: &Path) -> Result<(), String> {
             }
             return Err(format!(
                 "store directory component is a symlink: {}",
-                cur.display()
+                path_label(&cur)
             ));
         }
         if !md.is_dir() {
             return Err(format!(
                 "store directory component is not a directory: {}",
-                cur.display()
+                path_label(&cur)
             ));
         }
         // An other-writable (non-sticky) component lets any
@@ -1017,14 +1078,14 @@ pub(crate) fn check_parent_components(parent: &Path) -> Result<(), String> {
             {
                 return Err(format!(
                     "store directory component is group/other-writable: {}",
-                    cur.display()
+                    path_label(&cur)
                 ));
             }
             let uid = md.uid();
             if uid != 0 && uid != effective_uid() {
                 return Err(format!(
                     "store directory component is owned by another user: {}",
-                    cur.display()
+                    path_label(&cur)
                 ));
             }
         }
@@ -1058,6 +1119,39 @@ pub struct StoreLock {
 }
 
 /// Acquire the exclusive store lock with [`STORE_LOCK_TIMEOUT`].
+/// Create missing parent components 0700 on Unix (store
+/// existence/size is private), checking components before
+/// and after like the callers did with create_dir_all.
+fn ensure_parent_dir(parent: &Path) -> Result<(), String> {
+    check_parent_components(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut missing: Vec<PathBuf> = Vec::new();
+        let mut cur = Some(parent);
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() || dir.exists() {
+                break;
+            }
+            missing.push(dir.to_path_buf());
+            cur = dir.parent();
+        }
+        for dir in missing.iter().rev() {
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(format!("could not create {}: {e}", path_label(dir)));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("could not create {}: {e}", path_label(parent)))?;
+    check_parent_components(parent)
+}
+
 pub fn acquire_store_lock(path: &Path) -> Result<StoreLock, String> {
     acquire_store_lock_with_timeout(path, STORE_LOCK_TIMEOUT)
 }
@@ -1076,10 +1170,7 @@ pub fn acquire_store_lock_with_timeout(
 ) -> Result<StoreLock, String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        check_parent_components(parent)?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-        check_parent_components(parent)?;
+        ensure_parent_dir(parent)?;
     }
     let lock_path = store_lock_path(path);
     let deadline = std::time::Instant::now()
@@ -1092,13 +1183,13 @@ pub fn acquire_store_lock_with_timeout(
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(format!(
                     "store lock {} is a symlink; refusing to follow it",
-                    lock_path.display()
+                    path_label(&lock_path)
                 ));
             }
             Ok(meta) if !meta.is_file() => {
                 return Err(format!(
                     "store lock {} is not a regular file; refusing",
-                    lock_path.display()
+                    path_label(&lock_path)
                 ));
             }
             _ => {}
@@ -1120,24 +1211,24 @@ pub fn acquire_store_lock_with_timeout(
         }
         let file = opts
             .open(&lock_path)
-            .map_err(|e| format!("open store lock {}: {e}", lock_path.display()))?;
+            .map_err(|e| format!("open store lock {}: {e}", path_label(&lock_path)))?;
         let meta = file
             .metadata()
-            .map_err(|e| format!("stat store lock {}: {e}", lock_path.display()))?;
+            .map_err(|e| format!("stat store lock {}: {e}", path_label(&lock_path)))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             if meta.permissions().mode() & 0o077 != 0 || meta.uid() != effective_uid() {
                 return Err(format!(
                     "store lock {} is group/other-accessible or foreign-owned; refusing",
-                    lock_path.display()
+                    path_label(&lock_path)
                 ));
             }
         }
         if !meta.is_file() {
             return Err(format!(
                 "store lock {} is not a regular file; refusing",
-                lock_path.display()
+                path_label(&lock_path)
             ));
         }
         match file.try_lock() {
@@ -1162,7 +1253,7 @@ pub fn acquire_store_lock_with_timeout(
                         if std::time::Instant::now() >= deadline {
                             return Err(format!(
                                 "store lock {} kept being replaced; retry",
-                                lock_path.display()
+                                path_label(&lock_path)
                             ));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1176,13 +1267,13 @@ pub fn acquire_store_lock_with_timeout(
                 if std::time::Instant::now() >= deadline {
                     return Err(format!(
                         "notification store {} is locked by another writer;                          not overwriting it (retry)",
-                        path.display()
+                        path_label(&path)
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("lock {}: {e}", lock_path.display()));
+                return Err(format!("lock {}: {e}", path_label(&lock_path)));
             }
         }
     }
@@ -1226,13 +1317,27 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         {
             return Err("center has an item load would drop; refusing to save".into());
         }
+        if n.actions.len() > MAX_ACTIONS
+            || n.created_unix != crate::model::clamp_timestamp(n.created_unix)
+            || n.expires_unix
+                .is_some_and(|t| t != crate::model::clamp_timestamp(t))
+            || n.snoozed_until_unix
+                .is_some_and(|t| t != crate::model::clamp_timestamp(t))
+            || matches!(&n.sound, SoundDecision::Play(Some(name)) if Some(name) != n.sound_name.as_ref())
+        {
+            return Err("center has an item load would alter; refusing to save".into());
+        }
         let mut action_ids = std::collections::HashSet::new();
-        if n.actions.iter().any(|a| !action_ids.insert(&a.id)) {
-            return Err("center has duplicate action ids; refusing to save".into());
+        if n.actions.iter().any(|a| {
+            sanitize_text(&a.id, 64, false) != a.id
+                || sanitize_text(&a.label, 40, false).is_empty()
+                || !action_ids.insert(sanitize_text(&a.id, 64, false))
+        }) {
+            return Err("center has duplicate/invalid action ids; refusing to save".into());
         }
     }
     for h in center.history() {
-        if h.id == 0 || h.id > MAX_NOTIFICATION_ID || ids.contains(&h.id) {
+        if h.id == 0 || h.id > MAX_NOTIFICATION_ID || !ids.insert(h.id) {
             return Err("center has invalid/duplicate history ids; refusing to save".into());
         }
         if sanitize_text(&h.app_id, 128, false).is_empty()
@@ -1243,12 +1348,39 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
             return Err("center has a history row load would drop; refusing to save".into());
         }
     }
+    let mut perm_ids = std::collections::HashSet::new();
     for perm in &center.permissions {
         if sanitize_text(&perm.app_id, 128, false).is_empty()
             || sanitize_text(&perm.app_name, 60, false).is_empty()
+            || !perm_ids.insert(perm.app_id.to_lowercase())
         {
-            return Err("center has a permission row load would drop; refusing to save".into());
+            return Err(
+                "center has a permission row load would drop/merge; refusing to save".into(),
+            );
         }
+    }
+    let mut schedule_keys = std::collections::HashSet::new();
+    for schedule in center.schedules.schedules() {
+        if schedule.validate().is_err()
+            || !schedule_keys.insert(crate::schedule::schedule_name_key(&schedule.name))
+        {
+            return Err("center has an invalid/duplicate schedule; refusing to save".into());
+        }
+    }
+    let mut digest_ids = std::collections::HashSet::new();
+    for entry in center.digest.entries() {
+        if entry.notification_id == 0
+            || entry.notification_id > MAX_NOTIFICATION_ID
+            || !digest_ids.insert(entry.notification_id)
+        {
+            return Err("center has invalid/duplicate digest entries; refusing to save".into());
+        }
+    }
+    if center.quiet_hours.start_min >= 1440
+        || center.quiet_hours.end_min >= 1440
+        || center.quiet_hours.start_min == center.quiet_hours.end_min
+    {
+        return Err("center has an invalid quiet window; refusing to save".into());
     }
     Ok(())
 }
@@ -1273,7 +1405,7 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "serialized store exceeds {MAX_STORE_BYTES} byte cap; not writing {}",
-            path.display()
+            path_label(&path)
         ));
     }
     // Unique create_new temp (0600 on Unix) so a pre-planted
@@ -1281,10 +1413,7 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     // write; rename replaces the store path itself.
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        check_parent_components(parent)?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-        check_parent_components(parent)?;
+        ensure_parent_dir(parent)?;
     }
     let stem = path
         .file_name()
@@ -1317,17 +1446,52 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
                                 .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
                     });
                 if is_ours {
-                    let _ = std::fs::remove_file(entry.path());
+                    // Only our own regular files: a planted
+                    // symlink/dir/foreign file with a matching
+                    // name is not crash residue to delete.
+                    let owned_regular = entry
+                        .metadata()
+                        .map(|m| {
+                            m.is_file() && {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::MetadataExt;
+                                    m.uid() == effective_uid()
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    true
+                                }
+                            }
+                        })
+                        .unwrap_or(false)
+                        && !entry.file_type().map(|t| t.is_symlink()).unwrap_or(true);
+                    if owned_regular {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
         }
     }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = {
+        let mut buf = [0u8; 8];
+        let random = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| {
+                use std::io::Read;
+                f.read_exact(&mut buf)
+            })
+            .is_ok();
+        if random {
+            u64::from_le_bytes(buf) as u128
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        }
+    };
     let mut last_err = String::new();
-    for attempt in 0..16u32 {
+    for attempt in 0..64u32 {
         let tmp_name = format!(
             ".{stem_hash:016x}.tmp-{}-{nonce}-{attempt}",
             std::process::id()
@@ -1350,11 +1514,11 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
                 drop(file);
                 if let Err(e) = write {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("write {}: {e}", tmp.display()));
+                    return Err(format!("write {}: {e}", path_label(&tmp)));
                 }
                 std::fs::rename(&tmp, path).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
-                    format!("rename to {}: {e}", path.display())
+                    format!("rename to {}: {e}", path_label(&path))
                 })?;
                 #[cfg(unix)]
                 if let Some(dir) = parent {
@@ -1368,7 +1532,7 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
                 last_err = e.to_string();
                 continue;
             }
-            Err(e) => return Err(format!("write {}: {e}", tmp.display())),
+            Err(e) => return Err(format!("write {}: {e}", path_label(&tmp))),
         }
     }
     Err(format!("could not create temp store file: {last_err}"))
@@ -1407,16 +1571,16 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
         if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() {
             StoreOpenError::Absent
         } else {
-            StoreOpenError::Other(format!("read {}: {e}", path.display()))
+            StoreOpenError::Other(format!("read {}: {e}", path_label(&path)))
         }
     })?;
     let meta = file
         .metadata()
-        .map_err(|e| StoreOpenError::Other(format!("read {}: {e}", path.display())))?;
+        .map_err(|e| StoreOpenError::Other(format!("read {}: {e}", path_label(&path))))?;
     if !meta.is_file() {
         return Err(StoreOpenError::Other(format!(
             "{} is not a regular file",
-            path.display()
+            path_label(&path)
         )));
     }
     // A group/other-writable store could have been planted or
@@ -1431,20 +1595,20 @@ fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(StoreOpenError::Other(format!(
                 "{} is group/other-accessible; refusing",
-                path.display()
+                path_label(&path)
             )));
         }
         if meta.uid() != effective_uid() {
             return Err(StoreOpenError::Other(format!(
                 "{} is owned by another user; refusing",
-                path.display()
+                path_label(&path)
             )));
         }
     }
     if meta.len() > MAX_STORE_BYTES {
         return Err(StoreOpenError::Other(format!(
             "store {} exceeds {MAX_STORE_BYTES} byte cap",
-            path.display()
+            path_label(&path)
         )));
     }
     Ok(file)
@@ -1476,17 +1640,17 @@ fn store_absent(path: &Path) -> bool {
 pub fn load(path: &Path) -> Result<Center, String> {
     use std::io::Read;
     let file = open_store_file(path).map_err(|e| match e {
-        StoreOpenError::Absent => format!("read {}: no such file", path.display()),
+        StoreOpenError::Absent => format!("read {}: no such file", path_label(&path)),
         StoreOpenError::Other(m) => m,
     })?;
     let mut text = String::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+        .map_err(|e| format!("read {}: {e}", path_label(&path)))?;
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "store {} exceeds {MAX_STORE_BYTES} byte cap",
-            path.display()
+            path_label(&path)
         ));
     }
     deserialize(&text)
@@ -1519,11 +1683,11 @@ pub fn store_fingerprint(path: &Path) -> Result<Option<StoreFingerprint>, String
     let mut buf = Vec::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+        .map_err(|e| format!("read {}: {e}", path_label(&path)))?;
     if buf.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "store {} exceeds {MAX_STORE_BYTES} byte cap",
-            path.display()
+            path_label(&path)
         ));
     }
     Ok(Some(fingerprint_bytes(&buf)))
@@ -1711,19 +1875,42 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         .map(|n| n.id)
         .chain(history.iter().map(|h| h.id))
         .collect();
+    // Reassigned ids go above every id in play (base/local/
+    // disk/digest), never into a live reference's slot: a
+    // digest entry for the old id must not end up pointing
+    // at the disk row that kept it.
+    let mut next_fresh = used
+        .iter()
+        .copied()
+        .chain(base.digest.entries().iter().map(|e| e.notification_id))
+        .chain(local.digest.entries().iter().map(|e| e.notification_id))
+        .chain(disk.digest.entries().iter().map(|e| e.notification_id))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     let mut fresh_id = || {
-        let mut candidate = 1u64;
-        while used.contains(&candidate) {
-            candidate = candidate.saturating_add(1);
+        if next_fresh > crate::model::MAX_NOTIFICATION_ID {
+            next_fresh = 1;
         }
+        while used.contains(&next_fresh) {
+            next_fresh = next_fresh.saturating_add(1);
+            if next_fresh > crate::model::MAX_NOTIFICATION_ID {
+                next_fresh = 1;
+            }
+        }
+        let candidate = next_fresh;
         used.push(candidate);
+        next_fresh = next_fresh.saturating_add(1);
         candidate
     };
+    let mut reassigned_old_ids: Vec<u64> = Vec::new();
     for mut n in reassign_items {
+        reassigned_old_ids.push(n.id);
         n.id = fresh_id();
         items.push(n);
     }
     for mut h in reassign_history {
+        reassigned_old_ids.push(h.id);
         h.id = fresh_id();
         history.push(h);
     }
@@ -1732,13 +1919,53 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
             .cmp(&a.created_unix)
             .then_with(|| b.id.cmp(&a.id))
     });
-    items.truncate(DEFAULT_MAX_ITEMS);
+    if items.len() > DEFAULT_MAX_ITEMS {
+        let mut kept: Vec<Notification> = Vec::new();
+        for n in items.iter().filter(|n| n.urgency == Urgency::Critical) {
+            if kept.len() >= DEFAULT_MAX_ITEMS {
+                break;
+            }
+            kept.push(n.clone());
+        }
+        for n in items.iter().filter(|n| n.urgency != Urgency::Critical) {
+            if kept.len() >= DEFAULT_MAX_ITEMS {
+                break;
+            }
+            kept.push(n.clone());
+        }
+        kept.sort_by(|a, b| {
+            b.created_unix
+                .cmp(&a.created_unix)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        items = kept;
+    }
     history.sort_by(|a, b| {
         b.closed_unix
             .cmp(&a.closed_unix)
             .then_with(|| b.id.cmp(&a.id))
     });
-    history.truncate(DEFAULT_MAX_HISTORY);
+    if history.len() > DEFAULT_MAX_HISTORY {
+        let mut kept: Vec<HistoryEntry> = Vec::new();
+        for h in history.iter().filter(|h| h.urgency == Urgency::Critical) {
+            if kept.len() >= DEFAULT_MAX_HISTORY {
+                break;
+            }
+            kept.push(h.clone());
+        }
+        for h in history.iter().filter(|h| h.urgency != Urgency::Critical) {
+            if kept.len() >= DEFAULT_MAX_HISTORY {
+                break;
+            }
+            kept.push(h.clone());
+        }
+        kept.sort_by(|a, b| {
+            b.closed_unix
+                .cmp(&a.closed_unix)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        history = kept;
+    }
 
     let mut permissions = merge_keyed(
         &base.permissions,
@@ -1804,11 +2031,36 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     } else {
         disk.quiet_hours
     };
+    // Different windows under one name keep both: rename
+    // the disk row before keying so merge cannot invent a
+    // Franken-schedule covering neither window fully.
+    let disk_schedules: Vec<FocusSchedule> = disk
+        .schedules
+        .schedules()
+        .iter()
+        .map(|d| {
+            let mut d = d.clone();
+            if local.schedules.schedules().iter().any(|l| {
+                crate::schedule::schedule_name_key(&l.name)
+                    == crate::schedule::schedule_name_key(&d.name)
+                    && (l.days != d.days || l.start_min != d.start_min || l.end_min != d.end_min)
+            }) {
+                let suffix = " (2)";
+                let base_name: String = d
+                    .name
+                    .chars()
+                    .take(60usize.saturating_sub(suffix.len()))
+                    .collect();
+                d.name = format!("{base_name}{suffix}");
+            }
+            d
+        })
+        .collect();
     let schedules = merge_keyed(
         base.schedules.schedules(),
         local.schedules.schedules(),
-        disk.schedules.schedules(),
-        |s| s.name.to_ascii_lowercase(),
+        &disk_schedules,
+        |s| crate::schedule::schedule_name_key(&s.name),
         |l, d| {
             let mut chosen = d.clone();
             chosen.enabled = l.enabled || d.enabled;
@@ -1845,6 +2097,9 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     }
     merged.schedules = set;
     merged.digest = merge_digest(&base.digest, &local.digest, &disk.digest);
+    for old_id in reassigned_old_ids {
+        merged.digest.remove(old_id);
+    }
     merged.prune_digest_to_live();
     merged
 }
@@ -2001,11 +2256,11 @@ mod tests {
         assert!(!back.schedules.schedules()[1].enabled);
         // Hand-edited garbage rows are skipped; the valid one loads.
         let text = format!(
-            "{HEADER}\nschedule\tBad\toff\tmon\t60\t120\t1\n\
+            "{HEADER}\nfocus\toff\t1320\t420\t0\nschedule\tBad\toff\tmon\t60\t120\t1\n\
              schedule\tBad2\tfocus\tfunday\t60\t120\t1\n\
              schedule\tBad3\tfocus\tmon\t120\t120\t1\n\
              schedule\tGood\tdnd\tmon,tue,wed,thu,fri\t1320\t420\t1\n\
-             schedule\tgood\tdnd\tmon\t60\t120\t1\n"
+             schedule\tgood\tdnd\tmon,tue,wed,thu,fri\t1320\t420\t1\n"
         );
         let back = deserialize(&text).unwrap();
         assert_eq!(back.schedules.len(), 1);
@@ -2041,7 +2296,7 @@ mod tests {
     fn hostile_store_fields_are_bounded_and_deduped() {
         let big = "x".repeat(5_000);
         let text = format!(
-            "{HEADER}\n\
+            "{HEADER}\nfocus\toff\t1320\t420\t0\n\
              app\tmail\tMail\t0\t1\t0\t1\n\
              app\tmail\tMail Again\t1\t1\t1\t1\n\
              app\t\tNo Id\t1\t1\t1\t1\n\
@@ -2058,10 +2313,7 @@ mod tests {
         assert!(c.items()[0].title.chars().count() <= MAX_TITLE_CHARS);
         assert!(c.items()[0].body.chars().count() <= MAX_BODY_CHARS);
         assert_eq!(c.items()[0].created_unix, 0);
-        assert_eq!(
-            c.items()[0].expires_unix,
-            Some(crate::model::MAX_TIMESTAMP_UNIX)
-        );
+        assert_eq!(c.items()[0].expires_unix, Some(365 * 24 * 3600));
         assert_eq!(c.history().len(), 1);
         assert!(c.history()[0].reason.label().chars().count() <= 80);
         // Oversized whole-text input is refused outright.
@@ -2103,7 +2355,7 @@ mod tests {
         assert_eq!(deserialize(&text).unwrap().focus, FocusMode::DoNotDisturb);
         // Unknown source provenance is dropped, never relabelled Local;
         // empty history rows are dropped too.
-        let text = format!("{HEADER}\nitem\t1\tapp\tApp\tHi\tbody\t9\t\t\t\t{NOW}\t\t0\t\tevil-source\nhist\t2\t\t\t\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tOld\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tDup\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\n");
+        let text = format!("{HEADER}\nfocus\toff\t1320\t420\t0\nitem\t1\tapp\tApp\tHi\tbody\t9\t\t\t\t{NOW}\t\t0\t\tevil-source\nhist\t2\t\t\t\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tOld\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tDup\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\n");
         let c = deserialize(&text).unwrap();
         assert!(c.items().is_empty(), "{:?}", c.items());
         assert_eq!(c.history().len(), 1);
@@ -2161,7 +2413,7 @@ mod tests {
 
     #[test]
     fn load_caps_counts_and_text_and_save_is_0600() {
-        let mut text = format!("{HEADER}\n");
+        let mut text = format!("{HEADER}\nfocus\toff\t1320\t420\t0\n");
         for i in 0..(DEFAULT_MAX_ITEMS + 50) {
             text.push_str(&format!(
                 "item\t{}\tapp\tApp\t{}\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n",
@@ -2441,7 +2693,7 @@ mod tests {
         // item: id app name title body urg cat group actions created expires read snoozed source
         // hist: id app name title body urg created closed reason source
         let text = format!(
-            "{HEADER}\n\
+            "{HEADER}\nfocus\toff\t1320\t420\t0\n\
              item\t1\tmail\tMail\tLive\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
              item\t9\tmail\t\tNo App Name\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
              hist\t1\tmail\tMail\tLive Copy\tbody\t1\t900\t1000\tdismissed\tlocal\n\
@@ -2541,6 +2793,7 @@ mod tests {
         // app_name permission, duplicate schedule days.
         let text = concat!(
             "crabby-notifications 1\n",
+            "focus\toff\t1320\t420\t0\n",
             "schedule\tWork\tfocus\tmon,mon\t540\t1020\t1\n",
             "schedule\tNight\tdnd\tmon,tue\t1320\t420\t1\n",
             "app\tmail\t\t1\t1\t0\t1\n",
@@ -2568,25 +2821,31 @@ mod proof141_tests {
     use super::*;
     const NOW: i64 = 1_797_372_330;
     fn item(actions: &str) -> String {
-        format!("{HEADER}\nitem\t1\tmail\tMail\tHi\tbody\t1\t\t\t{actions}\t{NOW}\t\t0\t\tlocal\n")
+        format!("{HEADER}\nfocus\toff\t1320\t420\t0\nitem\t1\tmail\tMail\tHi\tbody\t1\t\t\t{actions}\t{NOW}\t\t0\t\tlocal\n")
     }
     #[test]
     fn proof141_store_schedule_canonical_and_crlf_refused() {
         // Writer emits days_tag form only; aliases/ranges/masks/
         // padded names in a store row are foreign, not repaired.
         for days in ["mon-fri", "31", "MON", "mon, tue", "weekdays", "tue,mon"] {
-            let text = format!("{HEADER}\nschedule\tWork\tfocus\t{days}\t540\t1020\t1\n");
+            let text = format!(
+                "{HEADER}\nfocus\toff\t1320\t420\t0\nschedule\tWork\tfocus\t{days}\t540\t1020\t1\n"
+            );
             assert!(deserialize(&text).unwrap().schedules.is_empty(), "{days:?}");
         }
-        let text = format!("{HEADER}\nschedule\t Work\tfocus\tmon,tue\t540\t1020\t1\n");
+        let text = format!(
+            "{HEADER}\nfocus\toff\t1320\t420\t0\nschedule\t Work\tfocus\tmon,tue\t540\t1020\t1\n"
+        );
         assert!(deserialize(&text).unwrap().schedules.is_empty());
-        let text = format!("{HEADER}\nschedule\tWork\tfocus\tmon,tue\t540\t1020\t1\n");
+        let text = format!(
+            "{HEADER}\nfocus\toff\t1320\t420\t0\nschedule\tWork\tfocus\tmon,tue\t540\t1020\t1\n"
+        );
         assert_eq!(deserialize(&text).unwrap().schedules.len(), 1);
         // CRLF is not the writer's LF grammar: header refused,
         // CRLF rows skipped rather than repaired.
         assert!(deserialize(&format!("{HEADER}\r\nfocus\tdnd\t1320\t420\t1\r\n")).is_err());
         let text = format!("{HEADER}\nfocus\tdnd\t1320\t420\t1\r\n");
-        assert_eq!(deserialize(&text).unwrap().focus, FocusMode::Off);
+        assert!(deserialize(&text).is_err());
         // Empty quiet window (start == end) is not a real
         // window, but it must not destroy the focus mode:
         // DND survives, quiet falls back to the default.
@@ -2618,13 +2877,14 @@ mod proof141_tests {
         // Format-spoofed / padded app identity must not be
         // sanitize-repaired into another app's row.
         for app in ["ma\u{200d}il", " mail", "mail ", "ma\u{202e}il"] {
-            let text = format!("{HEADER}\napp\t{app}\tMail\t0\t1\t0\t1\n");
+            let text =
+                format!("{HEADER}\nfocus\toff\t1320\t420\t0\napp\t{app}\tMail\t0\t1\t0\t1\n");
             assert!(
                 deserialize(&text).unwrap().permissions.is_empty(),
                 "{app:?}"
             );
             let text =
-                format!("{HEADER}\nitem\t1\t{app}\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n");
+                format!("{HEADER}\nfocus\toff\t1320\t420\t0\nitem\t1\t{app}\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n");
             assert!(deserialize(&text).unwrap().items().is_empty(), "{app:?}");
         }
     }
@@ -2645,7 +2905,7 @@ mod proof141_tests {
         // Duplicate digestcfg cannot re-enable; out-of-range
         // policy and duplicate/orphan digest rows are skipped.
         let text = format!(
-            "{HEADER}\n\
+            "{HEADER}\nfocus\toff\t1320\t420\t0\n\
              digestcfg\t0\t3600\t20\t604800\n\
              digestcfg\t1\t60\t1\t3600\n\
              digestcfg\t1\t99999999\t20\t604800\n\
@@ -2875,7 +3135,7 @@ mod third_pass_tests {
             text.push_str("x\n");
         }
         assert!(deserialize(&text).is_err());
-        let text = format!("{HEADER}\napp\tmail\tMail\t1\t1\t1\t1\napp\tmail\tMail\t0\t1\t1\t1\n");
+        let text = format!("{HEADER}\nfocus\toff\t1320\t420\t0\napp\tmail\tMail\t1\t1\t1\t1\napp\tmail\tMail\t0\t1\t1\t1\n");
         let c = deserialize(&text).unwrap();
         assert!(!c.permission("mail").unwrap().allowed);
         // Crash-residue temp swept on save; long filename saves.

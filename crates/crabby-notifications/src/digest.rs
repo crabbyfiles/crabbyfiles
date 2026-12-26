@@ -130,7 +130,7 @@ impl DigestEntry {
         if self.notification_id == 0 || self.notification_id > MAX_NOTIFICATION_ID {
             return None;
         }
-        self.app_id = sanitize_text(&self.app_id, 128, false);
+        self.app_id = sanitize_text(&self.app_id, 128, false).to_lowercase();
         self.app_name = sanitize_text(&self.app_name, 60, false);
         self.title = sanitize_text(&self.title, MAX_TITLE_CHARS, false);
         if self.app_id.is_empty() || self.app_name.is_empty() || self.title.is_empty() {
@@ -190,7 +190,10 @@ impl DigestSummary {
         let mut omitted_critical = 0usize;
         for (idx, group) in self.groups.iter().enumerate() {
             let app_name = sanitize_text(&group.app_name, 60, false);
-            let mut line = format!("{app_name} ({})", group.count);
+            // App id is the identity; the display name is
+            // sender-chosen and spoofable ("Crabby Security").
+            let app_id = sanitize_text(&group.app_id, 128, false).to_lowercase();
+            let mut line = format!("{app_name} ({app_id}) ({})", group.count);
             if group.critical > 0 {
                 line.push_str(&format!(", {} critical", group.critical));
             }
@@ -360,10 +363,16 @@ impl DigestQueue {
         // them. enforce_caps then evicts per-app oldest
         // non-critical first, so flooding apps evict
         // themselves and critical entries survive.
+        let cutoff = clamp_timestamp(now_unix).saturating_sub(self.policy.effective_max_age_secs());
         for entry in entries {
             let Some(entry) = entry.sanitized(now_unix) else {
                 continue;
             };
+            // Aged-out rows must not fill the cap ahead of
+            // fresh entries (stale criticals starving fresh).
+            if entry.queued_unix < cutoff {
+                continue;
+            }
             if !seen.insert(entry.notification_id) {
                 continue;
             }
@@ -474,7 +483,8 @@ impl DigestQueue {
 
     pub fn remove_app(&mut self, app_id: &str) -> usize {
         let before = self.entries.len();
-        self.entries.retain(|e| e.app_id != app_id);
+        let key = app_id.to_lowercase();
+        self.entries.retain(|e| e.app_id.to_lowercase() != key);
         before - self.entries.len()
     }
 

@@ -60,15 +60,25 @@ pub struct FocusSchedule {
 /// the same schedule for add/upsert/remove/toggle instead of
 /// coexisting twins removal cannot reach.
 pub fn schedule_name_key(name: &str) -> String {
-    name.chars()
-        .flat_map(|c| {
-            if c.is_whitespace() {
-                vec![' ']
-            } else {
-                c.to_lowercase().collect()
+    // Collapse whitespace runs: `Work  Hours` and
+    // `Work Hours` are visually identical twins otherwise.
+    // Bounded scan: identity keys never need more than the
+    // valid name length, and a hostile megabyte name must
+    // not allocate per existing schedule.
+    let mut out = String::new();
+    let mut last_space = false;
+    for c in name.chars().take(256) {
+        if c.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
             }
-        })
-        .collect()
+            last_space = true;
+        } else {
+            out.extend(c.to_lowercase());
+            last_space = false;
+        }
+    }
+    out.trim_end().to_string()
 }
 
 impl FocusSchedule {
@@ -98,6 +108,13 @@ impl FocusSchedule {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.name.len() > 512
+            || self.name.chars().take(MAX_SCHEDULE_NAME_CHARS + 1).count() > MAX_SCHEDULE_NAME_CHARS
+        {
+            return Err(format!(
+                "schedule name is longer than {MAX_SCHEDULE_NAME_CHARS} characters"
+            ));
+        }
         if self.name.trim().is_empty() {
             return Err("schedule needs a name".into());
         }
