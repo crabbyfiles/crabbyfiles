@@ -1,7 +1,7 @@
 //! Shared token-plus-offset helpers for spacing, type and
-//! icon size, plus the `elevation.*` shadow scale and the
+//! icon size, plus the `elevation.*` shadow scale, the
 //! `stroke.width.*` stroke scale and the
-//! `layout.content.max-width.*` content cap scale.
+//! `layout.breakpoint.*` threshold scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -218,6 +218,67 @@ pub fn stroke_token(nominal: f32) -> f32 {
     nominal
 }
 
+/// `layout.breakpoint.*` scale: the exact window/content
+/// size thresholds at which the system apps already
+/// collapsed a sidebar, widened a panel, compacted rows
+/// or refused to render, named by role so a future
+/// reconciliation has one place to land. Values are
+/// nominal logical pixels and deliberately not
+/// density-scaled: the window size they compare against
+/// is already logical, and the density sliders do not
+/// move collapse points today (current look only).
+/// Render-QA size validation ranges, dialog/panel size
+/// caps and OS minimum-window hints are not layout
+/// breakpoints and stay literal at call sites.
+/// Near-duplicate and same-value role levels are
+/// preserved exactly rather than reconciled.
+pub mod breakpoint {
+    /// Compact-window width guard: below it the app draws
+    /// only a resize message (launcher/notifications).
+    pub const COMPACT_W: f32 = 720.0;
+    /// Compact-window height guard (launcher/notifications).
+    pub const COMPACT_H: f32 = 520.0;
+    /// Width at which the lock user-switcher shows the
+    /// full "(sample)" label.
+    pub const LABEL_W: f32 = 520.0;
+    /// Narrow width at which lock accessibility buttons
+    /// drop their extra label padding.
+    pub const NARROW_W: f32 = 640.0;
+    /// Short-window height at which login compacts its
+    /// user/session rows.
+    pub const SHORT_H: f32 = 720.0;
+    /// Minimum supported window width (security).
+    pub const MIN_W: f32 = 1000.0;
+    /// Minimum supported window height (security).
+    pub const MIN_H: f32 = 720.0;
+    /// Sidebar collapse width, compact variant (search).
+    pub const SIDEBAR_COMPACT_W: f32 = 980.0;
+    /// Sidebar collapse width: below it the navy sidebar
+    /// hides (launcher/lock/login/notifications).
+    pub const SIDEBAR_W: f32 = 1100.0;
+    /// Content width at which lock widens its left panel
+    /// to the fixed desktop measure.
+    pub const CONTENT_WIDE_W: f32 = 1200.0;
+    /// Width at which notifications widens its side
+    /// column.
+    pub const SIDE_PANEL_WIDE_W: f32 = 1400.0;
+    /// Width at which firewall widens its sidebar.
+    pub const SIDEBAR_WIDE_W: f32 = 1500.0;
+}
+
+/// `layout.breakpoint.*` helper for an off-scale
+/// threshold: name a nominal width/height, preserving it
+/// exactly. Non-finite or negative thresholds fail
+/// closed to zero (never collapses / always passes a
+/// minimum-size guard's width arm only if the caller
+/// compares that way — callers keep their comparison).
+pub fn breakpoint_token(nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal < 0.0 {
+        return 0.0;
+    }
+    nominal
+}
+
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
 /// offset from the band base. App spacing sits between and
@@ -403,33 +464,6 @@ pub fn elevation_token(offset_y: f32, blur: f32) -> Elevation {
     Elevation::new(offset_y, blur)
 }
 
-/// `layout.content.max-width.*` scale: the exact centred
-/// content-column caps the system apps already used on
-/// wide windows, named by role so a future reconciliation
-/// has one place to land. Values are nominal layout
-/// widths and do not scale by density (the cap is a
-/// readability measure, not a density length); the two
-/// near-duplicate levels are preserved exactly rather
-/// than reconciled. Panel/dialog/column caps inside the
-/// content column stay literal at call sites.
-pub mod content {
-    /// Compact content cap (devmgr/diskmgr).
-    pub const COMPACT: f32 = 1680.0;
-    /// Standard content cap (the other system apps).
-    pub const STANDARD: f32 = 1720.0;
-}
-
-/// `layout.content.max-width.*` helper for an off-scale
-/// cap: name a nominal width, preserving it exactly.
-/// Non-finite or non-positive widths fail closed to a
-/// zero-width cap.
-pub fn content_token(nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal <= 0.0 {
-        return 0.0;
-    }
-    nominal
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +604,36 @@ mod tests {
     }
 
     #[test]
+    fn breakpoint_scale_pinned() {
+        // Levels pin the exact thresholds the apps already
+        // compared against; nominal logical pixels, not
+        // density-scaled.
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
+        assert_eq!(breakpoint::COMPACT_H, 520.0);
+        assert_eq!(breakpoint::LABEL_W, 520.0);
+        assert_eq!(breakpoint::NARROW_W, 640.0);
+        assert_eq!(breakpoint::SHORT_H, 720.0);
+        assert_eq!(breakpoint::MIN_W, 1000.0);
+        assert_eq!(breakpoint::MIN_H, 720.0);
+        assert_eq!(breakpoint::SIDEBAR_COMPACT_W, 980.0);
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::CONTENT_WIDE_W, 1200.0);
+        assert_eq!(breakpoint::SIDE_PANEL_WIDE_W, 1400.0);
+        assert_eq!(breakpoint::SIDEBAR_WIDE_W, 1500.0);
+        // Collapse ordering the apps rely on.
+        assert!(breakpoint::SIDEBAR_COMPACT_W < breakpoint::SIDEBAR_W);
+        assert!(breakpoint::SIDEBAR_W < breakpoint::SIDEBAR_WIDE_W);
+        assert!(breakpoint::COMPACT_H < breakpoint::SHORT_H);
+        // Off-scale thresholds pass through nominally;
+        // invalid thresholds fail closed to zero.
+        assert_eq!(breakpoint_token(900.0), 900.0);
+        assert_eq!(breakpoint_token(0.0), 0.0);
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -720.0] {
+            assert_eq!(breakpoint_token(nominal), 0.0);
+        }
+    }
+
+    #[test]
     fn type_token_offset_preserves_nominal() {
         // Pixel-identical to the literals at every density:
         // type_token returns the nominal size (density scaling
@@ -689,21 +753,6 @@ mod tests {
             (2.0, -8.0),
         ] {
             assert_eq!(elevation_token(y, b), Elevation::new(0.0, 0.0));
-        }
-    }
-
-    #[test]
-    fn content_max_width_scale_preserves_nominal_caps() {
-        // Levels pin the exact caps the apps already used.
-        assert_eq!(content::COMPACT, 1680.0);
-        assert_eq!(content::STANDARD, 1720.0);
-        assert_eq!(content_token(content::COMPACT), 1680.0);
-        assert_eq!(content_token(content::STANDARD), 1720.0);
-        // Off-scale caps pass through nominally; invalid
-        // widths fail closed to zero.
-        assert_eq!(content_token(1440.0), 1440.0);
-        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1720.0] {
-            assert_eq!(content_token(nominal), 0.0);
         }
     }
 }
