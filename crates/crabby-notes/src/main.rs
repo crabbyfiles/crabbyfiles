@@ -7015,7 +7015,7 @@ fn main() {
     {
         app.apply_render_state(std::env::var("CRABBY_NOTES_RENDER_STATE").ok().as_deref());
         let (w, h) = match std::env::var("CRABBY_NOTES_RENDER_SIZE") {
-            Ok(v) => match design::parse_render_size(&v) {
+            Ok(v) => match suite::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
                     eprintln!("invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)");
