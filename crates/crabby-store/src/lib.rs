@@ -2765,49 +2765,7 @@ impl SignedManifest {
 /// Places where a hard link is an escape from a contained
 /// tree (Notes ENEX attachments, installer os-release)
 /// refuse it at that call site instead.
-pub fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "not a regular non-symlink file; refusing",
-            ));
-        }
-        Ok(_) => {}
-        Err(e) => return Err(e),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = options.open(path)?;
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => Ok(file),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file (FIFO/device/directory refused)",
-        )),
-    }
-}
+pub use foundation::fs::open_regular_nofollow;
 
 /// Load + verify a signed manifest from a local file (USB, shared
 /// folder, downloaded by hand). The remote transport in
