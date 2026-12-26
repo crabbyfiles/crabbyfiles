@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    hover_fill, radius_token, shadow_alpha, space_token, type_token, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1176,57 +1176,92 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar_w = if w >= 1500.0 { 236.0 } else { 204.0 };
     let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let sidebar_btns = [
-        Rect::new(16.0, 132.0, sidebar_w - 32.0, 40.0),
-        Rect::new(16.0, 178.0, sidebar_w - 32.0, 40.0),
-        Rect::new(16.0, 224.0, sidebar_w - 32.0, 40.0),
+        Rect::new(
+            space_token(16.0),
+            132.0,
+            sidebar_w - space_token(32.0),
+            40.0,
+        ),
+        Rect::new(
+            space_token(16.0),
+            178.0,
+            sidebar_w - space_token(32.0),
+            40.0,
+        ),
+        Rect::new(
+            space_token(16.0),
+            224.0,
+            sidebar_w - space_token(32.0),
+            40.0,
+        ),
     ];
     let avail = w - sidebar_w;
     let content_w = avail.min(1720.0);
     let cx = sidebar_w + (avail - content_w) / 2.0;
-    let pad = 28.0;
+    let pad = space_token(28.0);
     let content = Rect::new(cx + pad, 0.0, content_w - pad * 2.0, h);
     // Command pill segments.
-    let refresh_btn = Rect::new(content.right() - 96.0, 24.0, 88.0, 36.0);
-    let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
+    let refresh_btn = Rect::new(content.right() - space_token(8.0) - 88.0, 24.0, 88.0, 36.0);
+    let tx = refresh_btn.x() - space_token(8.0) - 62.0 * 3.0;
     let theme_btns = [
         Rect::new(tx, 24.0, 62.0, 36.0),
         Rect::new(tx + 62.0, 24.0, 62.0, 36.0),
         Rect::new(tx + 124.0, 24.0, 62.0, 36.0),
     ];
-    let accent_btn = Rect::new(tx - 8.0 - 36.0, 24.0, 36.0, 36.0);
+    let accent_btn = Rect::new(tx - space_token(8.0) - 36.0, 24.0, 36.0, 36.0);
     let hero = Rect::new(content.x(), 86.0, content.width(), 132.0);
-    let card_y = hero.bottom() + 16.0;
+    let card_y = hero.bottom() + space_token(16.0);
     let card_h = 118.0;
-    let card_w = (content.width() - 16.0) / 2.0;
+    let card_w = (content.width() - space_token(16.0)) / 2.0;
     let cards = [
         Rect::new(content.x(), card_y, card_w, card_h),
-        Rect::new(content.x() + card_w + 16.0, card_y, card_w, card_h),
+        Rect::new(
+            content.x() + card_w + space_token(16.0),
+            card_y,
+            card_w,
+            card_h,
+        ),
     ];
-    let seg_w = (cards[0].width() - 32.0) / 3.0;
+    let seg_w = (cards[0].width() - space_token(32.0)) / 3.0;
     let profile_btns = [
-        Rect::new(cards[0].x() + 16.0, cards[0].y() + 44.0, seg_w, 32.0),
         Rect::new(
-            cards[0].x() + 16.0 + seg_w,
+            cards[0].x() + space_token(16.0),
             cards[0].y() + 44.0,
             seg_w,
             32.0,
         ),
         Rect::new(
-            cards[0].x() + 16.0 + seg_w * 2.0,
+            cards[0].x() + space_token(16.0) + seg_w,
+            cards[0].y() + 44.0,
+            seg_w,
+            32.0,
+        ),
+        Rect::new(
+            cards[0].x() + space_token(16.0) + seg_w * 2.0,
             cards[0].y() + 44.0,
             seg_w,
             32.0,
         ),
     ];
-    let toggle_btn = Rect::new(hero.right() - 148.0, hero.center().y - 20.0, 124.0, 40.0);
-    let search = Rect::new(content.x(), card_y + card_h + 16.0, 420.0, 40.0);
+    let toggle_btn = Rect::new(
+        hero.right() - space_token(24.0) - 124.0,
+        hero.center().y - 20.0,
+        124.0,
+        40.0,
+    );
+    let search = Rect::new(
+        content.x(),
+        card_y + card_h + space_token(16.0),
+        420.0,
+        40.0,
+    );
     let status_bar_h = 76.0;
-    let table_y = search.bottom() + 14.0;
+    let table_y = search.bottom() + space_token(14.0);
     let table = Rect::new(
         content.x(),
         table_y,
         content.width(),
-        (h - table_y - status_bar_h - 20.0).max(120.0),
+        (h - table_y - status_bar_h - space_token(20.0)).max(120.0),
     );
     let table_header = Rect::new(table.x(), table.y(), table.width(), 34.0);
     let rows_area = Rect::new(
@@ -1237,19 +1272,19 @@ fn layout_content(w: f32, h: f32) -> Layout {
     );
     let status_bar = Rect::new(
         content.x(),
-        h - status_bar_h - 12.0,
+        h - status_bar_h - space_token(12.0),
         content.width(),
         status_bar_h,
     );
     let delete_btn = Rect::new(
-        status_bar.right() - 140.0,
-        status_bar.bottom() - 52.0,
+        status_bar.right() - space_token(16.0) - 124.0,
+        status_bar.bottom() - space_token(12.0) - 40.0,
         124.0,
         40.0,
     );
     let new_btn = Rect::new(
-        delete_btn.x() - 12.0 - 140.0,
-        status_bar.bottom() - 52.0,
+        delete_btn.x() - space_token(12.0) - 140.0,
+        status_bar.bottom() - space_token(12.0) - 40.0,
         140.0,
         40.0,
     );
@@ -1280,8 +1315,8 @@ fn visible_count(l: &Layout) -> usize {
 
 /// Dialog geometry (opaque modal, centered).
 fn dialog_rect(w: f32, h: f32, tall: bool) -> Rect {
-    let dw = 560.0_f32.min(w - 48.0);
-    let dh = (if tall { 560.0f32 } else { 340.0f32 }).min(h - 48.0);
+    let dw = 560.0_f32.min(w - space_token(48.0));
+    let dh = (if tall { 560.0f32 } else { 340.0f32 }).min(h - space_token(48.0));
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -1350,7 +1385,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u
     let (fill, ink) = match kind {
         // Pale warn fill when Amber needs black ink.
         1 => (tk.accent, tk.on_accent),
-        2 => (tk.danger.with_alpha(wash_alpha::CHIP), tk.danger),
+        2 => (tk.danger.with_alpha(28), tk.danger),
         3 => (tk.track, tk.faint),
         _ => (tk.panel2, tk.ink),
     };
@@ -1361,7 +1396,14 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u
     if hover && kind == 0 {
         p.rounded_rect(r, r.height() / 2.0, tk.accent_soft);
     }
-    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 14.0, ink);
+    text.draw_center(
+        p,
+        label,
+        r.center().x,
+        r.center().y + 5.0,
+        type_token(14.0),
+        ink,
+    );
 }
 
 fn action_color(app: &App, a: Action) -> Color {
@@ -1384,9 +1426,30 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Small 18px crab mark, no tile.
     suite::crab_mark(p, Point::new(34.0, 36.0), 9.0, tk.accent);
-    text.draw(p, "Firewall", 52.0, 42.0, 19.0, tk.sidebar_ink);
-    text.draw(p, "CRABBY SUITE", 52.0, 60.0, 10.5, tk.sidebar_muted);
-    text.draw(p, "PROFILES", 20.0, 112.0, 11.0, tk.sidebar_muted);
+    text.draw(
+        p,
+        "Firewall",
+        space_token(52.0),
+        42.0,
+        type_token(19.0),
+        tk.sidebar_ink,
+    );
+    text.draw(
+        p,
+        "CRABBY SUITE",
+        space_token(52.0),
+        60.0,
+        type_token(10.5),
+        tk.sidebar_muted,
+    );
+    text.draw(
+        p,
+        "PROFILES",
+        space_token(20.0),
+        112.0,
+        type_token(11.0),
+        tk.sidebar_muted,
+    );
     for (i, (label, prof)) in [
         (bundle::t(app.locale, "all"), Profile::All),
         (bundle::t(app.locale, "home"), Profile::Home),
@@ -1407,7 +1470,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.rounded_rect(
                 b,
                 radius_token(12.0),
-                hover_fill(Color::WHITE.with_alpha(wash_alpha::HOVER_FAINT), fade),
+                hover_fill(Color::WHITE.with_alpha(18), fade),
             );
         }
         shield(
@@ -1428,40 +1491,40 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             label,
-            b.x() + 40.0,
+            b.x() + space_token(40.0),
             b.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             if active { tk.on_accent } else { tk.sidebar_ink },
         );
     }
     // Backend card pinned to sidebar foot.
     let st = &app.snap.status;
     let card = Rect::new(
-        16.0,
-        l.sidebar.bottom() - 132.0,
-        l.sidebar.width() - 32.0,
+        space_token(16.0),
+        l.sidebar.bottom() - space_token(20.0) - 112.0,
+        l.sidebar.width() - space_token(32.0),
         112.0,
     );
-    p.rounded_rect(
-        card,
-        radius_token(14.0),
-        Color::WHITE.with_alpha(wash_alpha::FAINT),
-    );
+    p.rounded_rect(card, radius_token(14.0), Color::WHITE.with_alpha(14));
     p.border(card, radius_token(14.0), 1.0, Color::WHITE.with_alpha(36));
     text.draw(
         p,
         "BACKEND",
-        card.x() + 14.0,
+        card.x() + space_token(14.0),
         card.y() + 24.0,
-        10.5,
+        type_token(10.5),
         tk.sidebar_muted,
     );
     text.draw(
         p,
-        &text.fit(st.backend.label(), 15.0, card.width() - 28.0),
-        card.x() + 14.0,
+        &text.fit(
+            st.backend.label(),
+            type_token(15.0),
+            card.width() - space_token(28.0),
+        ),
+        card.x() + space_token(14.0),
         card.y() + 48.0,
-        15.0,
+        type_token(15.0),
         tk.sidebar_ink,
     );
     let (dot, label) = match (st.available, st.enabled) {
@@ -1474,9 +1537,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         label,
-        card.x() + 32.0,
+        card.x() + space_token(32.0),
         card.y() + 77.0,
-        13.0,
+        type_token(13.0),
         tk.sidebar_ink,
     );
     text.draw(
@@ -1486,9 +1549,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             "Asks before changes"
         },
-        card.x() + 14.0,
+        card.x() + space_token(14.0),
         card.y() + 98.0,
-        11.5,
+        type_token(11.5),
         tk.sidebar_muted,
     );
 }
@@ -1496,9 +1559,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     let pill = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
         52.0,
     );
     panel(app, p, pill, pill.height() / 2.0);
@@ -1536,7 +1599,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             label,
             b.center().x,
             b.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if app.theme.kind == *kind {
                 tk.on_accent
             } else {
@@ -1555,7 +1618,14 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             hover_fill(tk.accent_soft, fade),
         );
     }
-    text.draw_center(p, "Refresh", r.center().x, r.center().y + 5.0, 13.0, tk.ink);
+    text.draw_center(
+        p,
+        "Refresh",
+        r.center().x,
+        r.center().y + 5.0,
+        type_token(13.0),
+        tk.ink,
+    );
 }
 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -1633,13 +1703,24 @@ fn draw_clipped(
             warn_note
         )
     };
-    text.draw(&mut p, "Crabby Firewall", l.content.x(), 44.0, 26.0, tk.ink);
     text.draw(
         &mut p,
-        &text.fit(&sub, 13.0, l.accent_btn.x() - l.content.x() - 24.0),
+        "Crabby Firewall",
+        l.content.x(),
+        44.0,
+        type_token(26.0),
+        tk.ink,
+    );
+    text.draw(
+        &mut p,
+        &text.fit(
+            &sub,
+            type_token(13.0),
+            l.accent_btn.x() - l.content.x() - space_token(24.0),
+        ),
         l.content.x(),
         66.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1675,18 +1756,22 @@ fn draw_clipped(
         text.draw(
             &mut p,
             "Search name, port, app, action…",
-            s.x() + 40.0,
+            s.x() + space_token(40.0),
             s.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             tk.faint,
         );
     } else {
         text.draw(
             &mut p,
-            &text.fit_tail(&clean(&app.query), 14.0, s.width() - 56.0),
-            s.x() + 40.0,
+            &text.fit_tail(
+                &clean(&app.query),
+                type_token(14.0),
+                s.width() - space_token(56.0),
+            ),
+            s.x() + space_token(40.0),
             s.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             tk.ink,
         );
     }
@@ -1697,7 +1782,7 @@ fn draw_clipped(
         &count_label,
         l.table.right(),
         s.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         tk.accent_ink,
     );
 
@@ -1718,13 +1803,20 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cx = r.center().x;
     let cy = r.y() + 150.0;
     shield(p, cx, cy, 44.0, tk.teal, on_fill(tk.teal), true);
-    text.draw_center(p, "Reading firewall state…", cx, cy + 92.0, 20.0, tk.ink);
+    text.draw_center(
+        p,
+        "Reading firewall state…",
+        cx,
+        cy + 92.0,
+        type_token(20.0),
+        tk.ink,
+    );
     text.draw_center(
         p,
         "Rules appear only when a backend actually answers.",
         cx,
         cy + 120.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     for i in 0..3 {
@@ -1759,9 +1851,9 @@ fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "SHIELD STATUS",
-        r.x() + 140.0,
+        r.x() + space_token(140.0),
         r.y() + 36.0,
-        11.0,
+        type_token(11.0),
         tk.faint,
     );
     let headline = if st.available && st.enabled == Some(true) {
@@ -1773,7 +1865,14 @@ fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         "Status unavailable"
     };
-    text.draw(p, headline, r.x() + 140.0, r.y() + 70.0, 28.0, tk.ink);
+    text.draw(
+        p,
+        headline,
+        r.x() + space_token(140.0),
+        r.y() + 70.0,
+        type_token(28.0),
+        tk.ink,
+    );
     let defaults = format!(
         "{} · in: {} · out: {} · profile {}",
         st.backend.label(),
@@ -1783,10 +1882,14 @@ fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &text.fit(&defaults, 13.0, l.toggle_btn.x() - r.x() - 164.0),
-        r.x() + 140.0,
+        &text.fit(
+            &defaults,
+            type_token(13.0),
+            l.toggle_btn.x() - r.x() - space_token(164.0),
+        ),
+        r.x() + space_token(140.0),
         r.y() + 96.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     let can_toggle = app.toggle_target().is_ok();
@@ -1811,11 +1914,18 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Profile card.
     let r = l.cards[0];
     panel(app, p, r, radius_token(18.0));
-    text.draw(p, "PROFILE", r.x() + 16.0, r.y() + 26.0, 11.0, tk.faint);
+    text.draw(
+        p,
+        "PROFILE",
+        r.x() + space_token(16.0),
+        r.y() + 26.0,
+        type_token(11.0),
+        tk.faint,
+    );
     let seg = Rect::new(
         l.profile_btns[0].x(),
         l.profile_btns[0].y(),
-        r.width() - 32.0,
+        r.width() - space_token(32.0),
         32.0,
     );
     p.rounded_rect(seg, radius_token(16.0), tk.panel2);
@@ -1841,7 +1951,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             label,
             b.center().x,
             b.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if app.profile_filter == *prof {
                 tk.on_accent
             } else {
@@ -1855,7 +1965,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Profile::Public => Profile::Public.description(),
     };
     for (i, line) in text
-        .wrap(desc, 12.0, r.width() - 32.0)
+        .wrap(desc, type_token(12.0), r.width() - space_token(32.0))
         .iter()
         .take(2)
         .enumerate()
@@ -1863,9 +1973,9 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             line,
-            r.x() + 16.0,
+            r.x() + space_token(16.0),
             r.y() + 96.0 + i as f32 * 16.0,
-            12.0,
+            type_token(12.0),
             tk.muted,
         );
     }
@@ -1873,7 +1983,14 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Rules card (counts from the view cache).
     let r = l.cards[1];
     panel(app, p, r, radius_token(18.0));
-    text.draw(p, "RULES", r.x() + 16.0, r.y() + 26.0, 11.0, tk.faint);
+    text.draw(
+        p,
+        "RULES",
+        r.x() + space_token(16.0),
+        r.y() + 26.0,
+        type_token(11.0),
+        tk.faint,
+    );
     let cache = app.view_cache();
     let (allow, block, disabled) = (cache.allow, cache.block, cache.disabled);
     drop(cache);
@@ -1881,19 +1998,22 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &total.to_string(),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 68.0,
-        34.0,
+        type_token(34.0),
         tk.ink,
     );
-    let bx = r.x() + 16.0 + text.width(&total.to_string(), 34.0) + 22.0;
+    let bx = r.x()
+        + space_token(16.0)
+        + text.width(&total.to_string(), type_token(34.0))
+        + space_token(22.0);
     p.circle(Point::new(bx, r.y() + 52.0), 5.0, tk.good);
     text.draw(
         p,
         &format!("{allow} allow"),
-        bx + 12.0,
+        bx + space_token(12.0),
         r.y() + 57.0,
-        13.0,
+        type_token(13.0),
         tk.ink,
     );
     p.circle(Point::new(bx, r.y() + 76.0), 5.0, tk.danger);
@@ -1907,13 +2027,18 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 String::new()
             }
         ),
-        bx + 12.0,
+        bx + space_token(12.0),
         r.y() + 81.0,
-        13.0,
+        type_token(13.0),
         tk.ink,
     );
     // Allow/block proportion bar.
-    let bar = Rect::new(r.x() + 16.0, r.bottom() - 26.0, r.width() - 32.0, 8.0);
+    let bar = Rect::new(
+        r.x() + space_token(16.0),
+        r.bottom() - space_token(18.0) - 8.0,
+        r.width() - space_token(32.0),
+        8.0,
+    );
     p.rounded_rect(bar, radius_token(4.0), tk.track);
     let denom = (allow + block).max(1) as f32;
     let aw = bar.width() * allow as f32 / denom;
@@ -1931,10 +2056,10 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw_right(
         p,
-        &text.fit(priv_label, 11.5, r.width() / 2.0),
-        r.right() - 16.0,
+        &text.fit(priv_label, type_token(11.5), r.width() / 2.0),
+        r.right() - space_token(16.0),
         r.y() + 26.0,
-        11.5,
+        type_token(11.5),
         tk.faint,
     );
 }
@@ -1950,7 +2075,14 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         ("PROFILE", cols.profile_x),
         ("SOURCE / REMOTE", cols.remote_x),
     ] {
-        text.draw(p, label, x, l.table_header.y() + 22.0, 11.0, tk.faint);
+        text.draw(
+            p,
+            label,
+            x,
+            l.table_header.y() + 22.0,
+            type_token(11.0),
+            tk.faint,
+        );
     }
     if vis.is_empty() {
         panel(
@@ -1970,7 +2102,12 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
     let page = visible_count(l);
     for (i, rule) in vis.iter().skip(app.scroll).take(page).enumerate() {
         let y = l.rows_area.y() + 2.0 + i as f32 * row_h();
-        let row = Rect::new(l.table.x(), y, l.table.width() - 12.0, row_h() - 6.0);
+        let row = Rect::new(
+            l.table.x(),
+            y,
+            l.table.width() - space_token(12.0),
+            row_h() - 6.0,
+        );
         let selected = app.selected.as_deref() == Some(rule.id.as_str());
         // Rule card: panel fill, coral edge + soft tint selected.
         if app.theme.is_glass() {
@@ -1986,11 +2123,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
                 tk.accent,
             );
         } else if row.contains(app.hover) && app.dialog.is_none() {
-            p.rounded_rect(
-                row,
-                radius_token(14.0),
-                tk.panel2.with_alpha(wash_alpha::PANEL_HOVER),
-            );
+            p.rounded_rect(row, radius_token(14.0), tk.panel2.with_alpha(160));
         }
         p.border(
             row,
@@ -2003,14 +2136,21 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         p.rounded_rect(
             pill,
             radius_token(11.0),
-            action_color(app, rule.action).with_alpha(wash_alpha::TINT),
+            action_color(app, rule.action).with_alpha(36),
         );
         p.circle(
             Point::new(pill.x() + 13.0, pill.center().y),
             4.0,
             action_color(app, rule.action),
         );
-        text.draw(p, rule.action.label(), pill.x() + 22.0, base, 12.0, tk.ink);
+        text.draw(
+            p,
+            rule.action.label(),
+            pill.x() + space_token(22.0),
+            base,
+            type_token(12.0),
+            tk.ink,
+        );
         let display_name = if rule.enabled {
             clean(&rule.name)
         } else {
@@ -2018,19 +2158,30 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         };
         text.draw(
             p,
-            &text.fit(&display_name, 14.0, cols.name_w),
+            &text.fit(&display_name, type_token(14.0), cols.name_w),
             cols.name_x,
             base,
-            14.0,
+            type_token(14.0),
             tk.ink,
         );
-        text.draw(p, rule.direction.label(), cols.dir_x, base, 13.0, tk.muted);
         text.draw(
             p,
-            &text.fit(&clean(&rule.target_label()), 13.0, cols.target_w),
+            rule.direction.label(),
+            cols.dir_x,
+            base,
+            type_token(13.0),
+            tk.muted,
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &clean(&rule.target_label()),
+                type_token(13.0),
+                cols.target_w,
+            ),
             cols.target_x,
             base,
-            13.0,
+            type_token(13.0),
             tk.ink,
         );
         text.draw(
@@ -2038,16 +2189,16 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             rule.profile.label(),
             cols.profile_x,
             base,
-            13.0,
+            type_token(13.0),
             tk.muted,
         );
         let remote = rule.remote.as_deref().unwrap_or("Anywhere");
         text.draw(
             p,
-            &text.fit(&clean(remote), 13.0, cols.remote_w),
+            &text.fit(&clean(remote), type_token(13.0), cols.remote_w),
             cols.remote_x,
             base,
-            13.0,
+            type_token(13.0),
             tk.muted,
         );
     }
@@ -2072,18 +2223,18 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
                     String::new()
                 }
             ),
-            l.table.x() + 16.0,
+            l.table.x() + space_token(16.0),
             sy,
-            12.5,
+            type_token(12.5),
             tk.muted,
         );
     }
     if vis.len() > page {
         let track = Rect::new(
-            l.table.right() - 8.0,
+            l.table.right() - space_token(8.0),
             l.rows_area.y() + 6.0,
             4.0,
-            l.rows_area.height() - 12.0,
+            l.rows_area.height() - space_token(12.0),
         );
         let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
         let thumb_y = track.y()
@@ -2109,17 +2260,17 @@ struct Cols {
 }
 
 fn columns(table: Rect) -> Cols {
-    let action_x = table.x() + 16.0;
-    let name_x = action_x + 84.0;
+    let action_x = table.x() + space_token(16.0);
+    let name_x = action_x + space_token(84.0);
     let remote_w = 190.0;
-    let remote_x = table.right() - 16.0 - remote_w;
+    let remote_x = table.right() - space_token(16.0) - remote_w;
     let profile_x = remote_x - 110.0;
     let target_x = profile_x - 240.0;
     let dir_x = target_x - 110.0;
     Cols {
         action_x,
         name_x,
-        name_w: (dir_x - name_x - 12.0).max(80.0),
+        name_w: (dir_x - name_x - space_token(12.0)).max(80.0),
         dir_x,
         target_x,
         target_w: 228.0,
@@ -2140,21 +2291,21 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "No firewall could be read on this machine",
             cx,
             cy + 50.0,
-            17.0,
+            type_token(17.0),
             tk.ink,
         );
         let mut y = cy + 72.0;
-        for line in text.wrap(&clean(&app.snap.status.detail), 13.0, 640.0) {
-            text.draw_center(p, &line, cx, y, 13.0, tk.muted);
+        for line in text.wrap(&clean(&app.snap.status.detail), type_token(13.0), 640.0) {
+            text.draw_center(p, &line, cx, y, type_token(13.0), tk.muted);
             y += 20.0;
         }
-        y += 8.0;
+        y += space_token(8.0);
         for warn in app.snap.warnings.iter().take(3) {
             if warn == &app.snap.status.detail {
                 continue;
             }
-            for line in text.wrap(&clean(warn), 12.0, 640.0) {
-                text.draw_center(p, &line, cx, y, 12.0, tk.faint);
+            for line in text.wrap(&clean(warn), type_token(12.0), 640.0) {
+                text.draw_center(p, &line, cx, y, type_token(12.0), tk.faint);
                 y += 18.0;
             }
         }
@@ -2163,7 +2314,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "Nothing is invented: rules appear only when a backend actually answers.",
             cx,
             y + 14.0,
-            12.0,
+            type_token(12.0),
             tk.faint,
         );
         // Working Refresh in the error state.
@@ -2176,13 +2327,13 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "No rules could be read (partial snapshot)",
             cx,
             cy + 62.0,
-            17.0,
+            type_token(17.0),
             tk.ink,
         );
         let mut y = cy + 90.0;
         for warn in app.snap.warnings.iter().take(3) {
-            for line in text.wrap(&clean(warn), 12.0, 640.0) {
-                text.draw_center(p, &line, cx, y, 12.0, tk.muted);
+            for line in text.wrap(&clean(warn), type_token(12.0), 640.0) {
+                text.draw_center(p, &line, cx, y, type_token(12.0), tk.muted);
                 y += 18.0;
             }
         }
@@ -2193,7 +2344,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "The firewall has no rules yet",
             cx,
             cy + 62.0,
-            17.0,
+            type_token(17.0),
             tk.ink,
         );
         text.draw_center(
@@ -2201,7 +2352,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "Use New rule to allow or block a port or app.",
             cx,
             cy + 90.0,
-            13.0,
+            type_token(13.0),
             tk.muted,
         );
     } else {
@@ -2214,7 +2365,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
             cx,
             cy + 40.0,
-            16.0,
+            type_token(16.0),
             tk.ink,
         );
         text.draw_center(
@@ -2222,7 +2373,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "Try a port number, an action like \"block\", or clear the search.",
             cx,
             cy + 68.0,
-            13.0,
+            type_token(13.0),
             tk.muted,
         );
     }
@@ -2235,15 +2386,15 @@ fn error_refresh_btn(app: &App, text: &Text, l: &Layout) -> Option<Rect> {
         let cy = l.rows_area.y() + 58.0;
         let mut y = cy + 72.0;
         y += text
-            .wrap(&clean(&app.snap.status.detail), 13.0, 640.0)
+            .wrap(&clean(&app.snap.status.detail), type_token(13.0), 640.0)
             .len() as f32
             * 20.0;
-        y += 8.0;
+        y += space_token(8.0);
         for warn in app.snap.warnings.iter().take(3) {
             if warn == &app.snap.status.detail {
                 continue;
             }
-            y += text.wrap(&clean(warn), 12.0, 640.0).len() as f32 * 18.0;
+            y += text.wrap(&clean(warn), type_token(12.0), 640.0).len() as f32 * 18.0;
         }
         Some(Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0))
     } else {
@@ -2274,10 +2425,14 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw(
         p,
-        &text.fit(&detail, 13.0, l.new_btn.x() - f.x() - 32.0),
-        f.x() + 18.0,
+        &text.fit(
+            &detail,
+            type_token(13.0),
+            l.new_btn.x() - f.x() - space_token(32.0),
+        ),
+        f.x() + space_token(18.0),
         f.y() + 28.0,
-        13.0,
+        type_token(13.0),
         tk.muted,
     );
     let hint = if app.status.is_empty() {
@@ -2288,10 +2443,14 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw(
         p,
-        &text.fit(&hint, 12.5, l.new_btn.x() - f.x() - 32.0),
-        f.x() + 18.0,
+        &text.fit(
+            &hint,
+            type_token(12.5),
+            l.new_btn.x() - f.x() - space_token(32.0),
+        ),
+        f.x() + space_token(18.0),
         f.bottom() - 18.0,
-        12.5,
+        type_token(12.5),
         if app.status.is_empty() {
             tk.faint
         } else {
@@ -2334,14 +2493,14 @@ struct FormLayout {
 }
 
 fn form_layout(d: Rect) -> FormLayout {
-    let x = d.x() + 28.0;
-    let w = d.width() - 56.0;
+    let x = d.x() + space_token(28.0);
+    let w = d.width() - space_token(56.0);
     let field = |y: f32| Rect::new(x, y, w, 40.0);
     let pair = |y: f32| {
-        let bw = (w - 10.0) / 2.0;
+        let bw = (w - space_token(10.0)) / 2.0;
         [
             Rect::new(x, y, bw, 36.0),
-            Rect::new(x + bw + 10.0, y, bw, 36.0),
+            Rect::new(x + bw + space_token(10.0), y, bw, 36.0),
         ]
     };
     let seg_w = w / 3.0;
@@ -2360,15 +2519,35 @@ fn form_layout(d: Rect) -> FormLayout {
             Rect::new(x + seg_w, d.y() + 444.0, seg_w, 32.0),
             Rect::new(x + seg_w * 2.0, d.y() + 444.0, seg_w, 32.0),
         ],
-        cancel_btn: Rect::new(d.right() - 28.0 - 236.0, d.bottom() - 58.0, 110.0, 38.0),
-        create_btn: Rect::new(d.right() - 28.0 - 116.0, d.bottom() - 58.0, 116.0, 38.0),
+        cancel_btn: Rect::new(
+            d.right() - space_token(28.0) - 110.0 - space_token(10.0) - 116.0,
+            d.bottom() - space_token(20.0) - 38.0,
+            110.0,
+            38.0,
+        ),
+        create_btn: Rect::new(
+            d.right() - space_token(28.0) - 116.0,
+            d.bottom() - space_token(20.0) - 38.0,
+            116.0,
+            38.0,
+        ),
     }
 }
 
 fn confirm_layout(d: Rect) -> (Rect, Rect) {
     (
-        Rect::new(d.right() - 28.0 - 236.0, d.bottom() - 58.0, 110.0, 38.0),
-        Rect::new(d.right() - 28.0 - 116.0, d.bottom() - 58.0, 116.0, 38.0),
+        Rect::new(
+            d.right() - space_token(28.0) - 110.0 - space_token(10.0) - 116.0,
+            d.bottom() - space_token(20.0) - 38.0,
+            110.0,
+            38.0,
+        ),
+        Rect::new(
+            d.right() - space_token(28.0) - 116.0,
+            d.bottom() - space_token(20.0) - 38.0,
+            116.0,
+            38.0,
+        ),
     )
 }
 
@@ -2386,7 +2565,7 @@ fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, act
         label,
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         if active { tk.on_accent } else { tk.ink },
     );
 }
@@ -2395,10 +2574,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
     let tk = app.tk();
     // Dim backdrop, then a fully opaque card: table text must never
     // bleed through a confirmation that changes the firewall.
-    p.fill_rect(
-        Rect::new(0.0, 0.0, w, h),
-        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
-    );
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let tall = matches!(dialog, Dialog::NewRule(_));
     let d = dialog_rect(w, h, tall);
     p.shadow(
@@ -2412,7 +2588,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
     // translucent in the palette; dialogs never are).
     p.rounded_rect(d, radius_token(16.0), tk.panel2.with_alpha(255));
     p.rounded_rect(
-        Rect::new(d.x() + 20.0, d.y(), d.width() - 40.0, 5.0),
+        Rect::new(
+            d.x() + space_token(20.0),
+            d.y(),
+            d.width() - space_token(40.0),
+            5.0,
+        ),
         2.5,
         tk.accent,
     );
@@ -2439,41 +2620,79 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 on_fill(shield_fill),
                 !plan.destructive(),
             );
-            text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, tk.ink);
+            text.draw(
+                p,
+                title,
+                d.x() + space_token(72.0),
+                d.y() + 50.0,
+                type_token(19.0),
+                tk.ink,
+            );
             let mut y = d.y() + 88.0;
-            for line in text.wrap(&clean(plan.summary()), 14.0, d.width() - 56.0) {
-                text.draw(p, &line, d.x() + 28.0, y, 14.0, tk.ink);
+            for line in text.wrap(
+                &clean(plan.summary()),
+                type_token(14.0),
+                d.width() - space_token(56.0),
+            ) {
+                text.draw(
+                    p,
+                    &line,
+                    d.x() + space_token(28.0),
+                    y,
+                    type_token(14.0),
+                    tk.ink,
+                );
                 y += 21.0;
             }
             y += 6.0;
             text.draw(
                 p,
                 "Exact command that will run:",
-                d.x() + 28.0,
+                d.x() + space_token(28.0),
                 y,
-                12.0,
+                type_token(12.0),
                 tk.muted,
             );
-            y += 10.0;
-            let cmd_lines = text.wrap(&clean(&plan.display()), 13.0, d.width() - 80.0);
+            y += space_token(10.0);
+            let cmd_lines = text.wrap(
+                &clean(&plan.display()),
+                type_token(13.0),
+                d.width() - space_token(80.0),
+            );
             let box_h = cmd_lines.len() as f32 * 20.0 + 20.0;
-            let code = Rect::new(d.x() + 28.0, y, d.width() - 56.0, box_h);
+            let code = Rect::new(
+                d.x() + space_token(28.0),
+                y,
+                d.width() - space_token(56.0),
+                box_h,
+            );
             p.rounded_rect(code, radius_token(10.0), tk.bg_bottom.with_alpha(255));
             p.border(code, radius_token(10.0), 1.0, tk.border.with_alpha(255));
             for (i, line) in cmd_lines.iter().enumerate() {
                 text.draw(
                     p,
                     line,
-                    code.x() + 14.0,
+                    code.x() + space_token(14.0),
                     code.y() + 26.0 + i as f32 * 20.0,
-                    13.0,
+                    type_token(13.0),
                     tk.ink,
                 );
             }
-            y += box_h + 26.0;
+            y += box_h + space_token(26.0);
             for warn in plan.warnings() {
-                for line in text.wrap(&clean(warn), 13.0, d.width() - 56.0) {
-                    text.draw(p, &line, d.x() + 28.0, y, 13.0, tk.warn);
+                for line in text.wrap(
+                    &clean(warn),
+                    type_token(13.0),
+                    d.width() - space_token(56.0),
+                ) {
+                    text.draw(
+                        p,
+                        &line,
+                        d.x() + space_token(28.0),
+                        y,
+                        type_token(13.0),
+                        tk.warn,
+                    );
                     y += 19.0;
                 }
             }
@@ -2481,16 +2700,23 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 text.draw(
                     p,
                     "Preview only — this dialog cannot run anything.",
-                    d.x() + 28.0,
+                    d.x() + space_token(28.0),
                     y + 2.0,
-                    12.0,
+                    type_token(12.0),
                     tk.warn,
                 );
                 y += 20.0;
             }
             if let Some(block) = &app.audit_block {
-                for line in text.wrap(block, 12.0, d.width() - 56.0) {
-                    text.draw(p, &line, d.x() + 28.0, y + 2.0, 12.0, tk.warn);
+                for line in text.wrap(block, type_token(12.0), d.width() - space_token(56.0)) {
+                    text.draw(
+                        p,
+                        &line,
+                        d.x() + space_token(28.0),
+                        y + 2.0,
+                        type_token(12.0),
+                        tk.warn,
+                    );
                     y += 18.0;
                 }
             }
@@ -2504,9 +2730,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                         Backend::MacPf => "Needs admin rights: macOS will ask for your password.",
                         _ => "Needs root/admin: the OS will ask for your password (pkexec).",
                     },
-                    d.x() + 28.0,
+                    d.x() + space_token(28.0),
                     y + 2.0,
-                    12.0,
+                    type_token(12.0),
                     tk.muted,
                 );
             }
@@ -2536,9 +2762,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             text.draw(
                 p,
                 "New firewall rule",
-                d.x() + 28.0,
+                d.x() + space_token(28.0),
                 d.y() + 42.0,
-                19.0,
+                type_token(19.0),
                 tk.ink,
             );
             text.draw(
@@ -2547,9 +2773,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     "Backend: {} · you will confirm the exact command next",
                     app.snap.status.backend.label()
                 ),
-                d.x() + 28.0,
+                d.x() + space_token(28.0),
                 d.y() + 66.0,
-                12.0,
+                type_token(12.0),
                 tk.muted,
             );
             let labels = [
@@ -2573,7 +2799,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             ];
             for i in 0..3 {
                 let f = fl.fields[i];
-                text.draw(p, labels[i], f.x(), f.y() - 8.0, 12.0, tk.muted);
+                text.draw(p, labels[i], f.x(), f.y() - 8.0, type_token(12.0), tk.muted);
                 let fill = tk.panel;
                 p.rounded_rect(f, radius_token(10.0), fill);
                 p.border(
@@ -2590,18 +2816,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     text.draw(
                         p,
                         hints[i],
-                        f.x() + 14.0,
+                        f.x() + space_token(14.0),
                         f.center().y + 5.0,
-                        13.0,
+                        type_token(13.0),
                         tk.faint,
                     );
                 } else {
                     text.draw(
                         p,
-                        &text.fit_tail(values[i], 14.0, f.width() - 28.0),
-                        f.x() + 14.0,
+                        &text.fit_tail(values[i], type_token(14.0), f.width() - space_token(28.0)),
+                        f.x() + space_token(14.0),
                         f.center().y + 5.0,
-                        14.0,
+                        type_token(14.0),
                         tk.ink,
                     );
                 }
@@ -2674,7 +2900,11 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 );
             }
             if !form.error.is_empty() {
-                let mut lines = text.wrap(&clean(&form.error), 12.0, d.width() - 56.0);
+                let mut lines = text.wrap(
+                    &clean(&form.error),
+                    type_token(12.0),
+                    d.width() - space_token(56.0),
+                );
                 if lines.len() > 2 {
                     lines.truncate(2);
                     lines[1].push_str(" …[truncated]");
@@ -2683,9 +2913,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     text.draw(
                         p,
                         line,
-                        d.x() + 28.0,
+                        d.x() + space_token(28.0),
                         d.bottom() - 70.0 + i as f32 * 16.0,
-                        12.0,
+                        type_token(12.0),
                         tk.danger,
                     );
                 }
@@ -3855,15 +4085,40 @@ mod firewall_ui_tests {
     }
 
     #[test]
-    fn scrim_wash_alpha_levels_pinned() {
-        assert_eq!(wash_alpha::CHIP, 28);
-        assert_eq!(wash_alpha::HOVER_FAINT, 18);
-        assert_eq!(wash_alpha::FAINT, 14);
-        assert_eq!(wash_alpha::PANEL_HOVER, 160);
-        assert_eq!(wash_alpha::TINT, 36);
-        assert_eq!(scrim_alpha::MEDIUM, 120);
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Call sites resolve through the current density.
+        assert_eq!(
+            super::space_token(16.0),
+            crabby_suite_ui::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // Padding slider clamps to 60..=160, so build the
+        // 200%/50% equivalents by scaling the space fields
+        // of the default (100%) metrics directly.
+        let at = |scale: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= scale;
+            m.space_sm *= scale;
+            m.space_md *= scale;
+            m.space_lg *= scale;
+            m.space_xl *= scale;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::space_token_with(at(2.0), nominal),
+                nominal * 2.0
+            );
+            assert_eq!(
+                crabby_suite_ui::space_token_with(at(0.5), nominal),
+                nominal / 2.0
+            );
+        }
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
     }
-
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Firewall call sites resolve to the shared suite-ui helper.
@@ -3890,5 +4145,28 @@ mod firewall_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_offset_preserves_nominal() {
+        use crabby_suite_ui::type_scale as ts;
+        // Pixel-identical to the nominal literals at every
+        // density (scaling happens downstream in Text).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes collapse to zero, never NaN/negative.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
     }
 }
