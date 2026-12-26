@@ -73,6 +73,35 @@ fn hover_fill(color: Color, fade: f32) -> Color {
     color.scale_alpha(fade)
 }
 
+/// `type.*` adoption: nominal font size as nearest shared
+/// `crabby_suite_ui::type_scale` token at/below it plus its
+/// offset (e.g. 13 = CAPTION + 1, 26 = TITLE + 10), so call
+/// sites name their token provenance instead of bare literals.
+/// Returns the NOMINAL size: `Text::width`/`draw` already
+/// multiply by `current_density().text()` (UI scale × text
+/// scale), so scaling here would double-apply. Pixel-identical
+/// at every density; text-scale responsive downstream.
+fn type_token(nominal: f32) -> f32 {
+    use crabby_suite_ui::type_scale as ts;
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let base = if nominal >= ts::DISPLAY {
+        ts::DISPLAY
+    } else if nominal >= ts::TITLE {
+        ts::TITLE
+    } else if nominal >= ts::BODY {
+        ts::BODY
+    } else if nominal >= ts::BODY_SM {
+        ts::BODY_SM
+    } else if nominal >= ts::CAPTION {
+        ts::CAPTION
+    } else {
+        ts::MICRO
+    };
+    base + (nominal - base)
+}
+
 /// Render-only forced UI state (refresh is synchronous, so
 /// loading never claims async progress in the live app).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -187,33 +216,33 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
         return false;
     }
     let title = format!("{} {}?", pending.action.label(), pending.service_id);
-    if width(&title, 19.0) > inner_w - 44.0 {
+    if width(&title, type_token(19.0)) > inner_w - 44.0 {
         return false;
     }
-    if width(&pending.command, 13.0) > inner_w - 24.0 {
+    if width(&pending.command, type_token(13.0)) > inner_w - 24.0 {
         return false;
     }
-    if width(&pending.undo_note, 13.0) > inner_w {
+    if width(&pending.undo_note, type_token(13.0)) > inner_w {
         return false;
     }
     // The administrator note is drawn under the undo line;
     // it must fit too (checked whether or not it will show).
-    if width("Administrator approval may be required.", 12.0) > inner_w {
+    if width("Administrator approval may be required.", type_token(12.0)) > inner_w {
         return false;
     }
     // Button labels must fit their fixed buttons (150/110px
     // minus padding), or the exact action is truncated.
     let confirm_label = format!("{} service", pending.action.label());
-    if width(&confirm_label, 14.0) > 134.0 || width("Cancel", 14.0) > 94.0 {
+    if width(&confirm_label, type_token(14.0)) > 134.0 || width("Cancel", type_token(14.0)) > 94.0 {
         return false;
     }
     // Consequence: greedy word wrap (as drawn) must finish in
     // 3 lines with no single word wider than the panel.
-    let space_w = width(" ", 14.0);
+    let space_w = width(" ", type_token(14.0));
     let mut lines = 1usize;
     let mut cur_w = 0.0f32;
     for word in pending.consequence.split_whitespace() {
-        let word_w = width(word, 14.0);
+        let word_w = width(word, type_token(14.0));
         if word_w > inner_w {
             return false;
         }
@@ -1333,13 +1362,20 @@ fn draw_clipped(
     // small 18px crab mark, no tile, coral-active filters.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
-    text.draw(&mut p, "Services", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        &mut p,
+        "Services",
+        54.0,
+        42.0,
+        type_token(17.0),
+        Color::WHITE,
+    );
     text.draw(
         &mut p,
         "Crabby service manager",
         28.0,
         72.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(200),
     );
     draw_sidebar(app, text, &mut p, &l);
@@ -1357,24 +1393,29 @@ fn draw_clipped(
     let title_max = (l.accent_btn.x() - l.content.x() - 24.0).max(80.0);
     text.draw(
         &mut p,
-        &text.fit("Crabby Services", 26.0, title_max),
+        &text.fit("Crabby Services", type_token(26.0), title_max),
         l.content.x(),
         44.0,
-        26.0,
+        type_token(26.0),
         pal.ink,
     );
     text.draw(
         &mut p,
-        &text.fit(&sub, 13.0, title_max),
+        &text.fit(&sub, type_token(13.0), title_max),
         l.content.x(),
         66.0,
-        13.0,
+        type_token(13.0),
         pal.muted,
     );
     if app.demo {
-        let bw = text.width("DEMO DATA", 11.5) + 20.0;
+        let bw = text.width("DEMO DATA", type_token(11.5)) + 20.0;
         let badge = Rect::new(
-            l.content.x() + text.width(&text.fit(&sub, 13.0, title_max), 13.0) + 14.0,
+            l.content.x()
+                + text.width(
+                    &text.fit(&sub, type_token(13.0), title_max),
+                    type_token(13.0),
+                )
+                + 14.0,
             50.0,
             bw,
             22.0,
@@ -1387,7 +1428,7 @@ fn draw_clipped(
                 "DEMO DATA",
                 badge.center().x,
                 badge.center().y + 4.0,
-                11.5,
+                type_token(11.5),
                 warn(app),
             );
         }
@@ -1418,16 +1459,16 @@ fn draw_clipped(
             labels(app.locale).search,
             sr.x() + 38.0,
             sr.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             t.text_faint,
         );
     } else {
         text.draw(
             &mut p,
-            &text.fit(&app.query, 14.0, sr.width() - 52.0),
+            &text.fit(&app.query, type_token(14.0), sr.width() - 52.0),
             sr.x() + 38.0,
             sr.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             t.text,
         );
     }
@@ -1441,7 +1482,7 @@ fn draw_clipped(
         ),
         sr.right() + 16.0,
         sr.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         accent_ink(app),
     );
 
@@ -1488,7 +1529,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { pal.on_accent } else { pal.ink },
         );
     }
@@ -1506,7 +1547,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
     );
 }
@@ -1514,7 +1555,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "FILTERS", 28.0, 112.0, 12.0, white_a);
+    text.draw(p, "FILTERS", 28.0, 112.0, type_token(12.0), white_a);
     for (i, filter) in StateFilter::ALL.iter().enumerate() {
         let r = l.nav[i];
         let active = app.filter == *filter;
@@ -1545,7 +1586,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             filter.label(),
             r.x() + 42.0,
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             fg,
         );
         text.draw_right(
@@ -1553,13 +1594,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             &app.filter_count(*filter).to_string(),
             r.right() - 16.0,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { fg } else { white_a },
         );
     }
     // Backend mini-list pinned to the sidebar foot.
     let base = l.sidebar.bottom() - 92.0;
-    text.draw(p, "BACKEND", 28.0, base, 11.5, white_a);
+    text.draw(p, "BACKEND", 28.0, base, type_token(11.5), white_a);
     p.circle(
         Point::new(34.0, base + 18.0),
         4.5,
@@ -1571,10 +1612,10 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &text.fit(app.backend.label(), 13.0, 200.0),
+        &text.fit(app.backend.label(), type_token(13.0), 200.0),
         48.0,
         base + 22.0,
-        13.0,
+        type_token(13.0),
         Color::WHITE,
     );
     text.draw(
@@ -1585,12 +1626,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             } else {
                 "not elevated"
             },
-            12.0,
+            type_token(12.0),
             220.0,
         ),
         28.0,
         base + 44.0,
-        12.0,
+        type_token(12.0),
         white_a,
     );
     text.draw(
@@ -1598,7 +1639,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Actions always ask first",
         28.0,
         base + 64.0,
-        12.0,
+        type_token(12.0),
         white_a,
     );
 }
@@ -1631,9 +1672,16 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         UiState::Normal => return,
     };
-    text.draw_center(p, title, card.center().x, card.y() + 104.0, 19.0, pal.ink);
+    text.draw_center(
+        p,
+        title,
+        card.center().x,
+        card.y() + 104.0,
+        type_token(19.0),
+        pal.ink,
+    );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - 80.0, 3)
         .iter()
         .enumerate()
     {
@@ -1642,7 +1690,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             pal.muted,
         );
     }
@@ -1691,10 +1739,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: u
     );
     text.draw(
         p,
-        &text.fit(&hint, 13.0, l.status_bar.width() - 48.0),
+        &text.fit(&hint, type_token(13.0), l.status_bar.width() - 48.0),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         if is_error { t.danger } else { pal.muted },
     );
 }
@@ -1735,22 +1783,29 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         let r = l.cards[i];
         panel(app, p, r, t.radius_lg);
         p.circle(Point::new(r.x() + 22.0, r.y() + 22.0), 5.0, *color);
-        text.draw(p, label, r.x() + 36.0, r.y() + 27.0, 12.0, t.text_muted);
+        text.draw(
+            p,
+            label,
+            r.x() + 36.0,
+            r.y() + 27.0,
+            type_token(12.0),
+            t.text_muted,
+        );
         text.draw(
             p,
             &value.to_string(),
             r.x() + 16.0,
             r.y() + 62.0,
-            30.0,
+            type_token(30.0),
             t.text,
         );
-        let num_w = text.width(&value.to_string(), 30.0);
+        let num_w = text.width(&value.to_string(), type_token(30.0));
         text.draw(
             p,
             sub,
             r.x() + 24.0 + num_w,
             r.y() + 62.0,
-            12.0,
+            type_token(12.0),
             t.text_muted,
         );
     }
@@ -1771,7 +1826,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         labels(app.locale).service,
         name_x,
         hy,
-        13.0,
+        type_token(13.0),
         t.text_muted,
     );
     text.draw(
@@ -1779,10 +1834,10 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         labels(app.locale).status,
         pill_x + 4.0,
         hy,
-        13.0,
+        type_token(13.0),
         t.text_muted,
     );
-    text.draw_right(p, "Startup", startup_r, hy, 13.0, t.text_muted);
+    text.draw_right(p, "Startup", startup_r, hy, type_token(13.0), t.text_muted);
     p.line(
         Point::new(l.table.x() + 12.0, l.table.y() + header_h()),
         Point::new(l.table.right() - 12.0, l.table.y() + header_h()),
@@ -1792,7 +1847,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
 
     if vis.is_empty() {
         let msg = if app.services.is_empty() {
-            text.fit(&app.source_note, 14.0, l.table.width() - 48.0)
+            text.fit(&app.source_note, type_token(14.0), l.table.width() - 48.0)
         } else {
             "No services match your search and filter.".to_string()
         };
@@ -1801,7 +1856,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             &msg,
             l.table.center().x,
             l.table.y() + header_h() + 48.0,
-            14.0,
+            type_token(14.0),
             t.text_muted,
         );
         return;
@@ -1844,19 +1899,19 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         p.circle(Point::new(name_x + 4.0, r.y() + 15.0), 4.0, color);
         text.draw(
             p,
-            &text.fit(&svc.name, 14.0, name_w - 18.0),
+            &text.fit(&svc.name, type_token(14.0), name_w - 18.0),
             name_x + 16.0,
             r.y() + 20.0,
-            14.0,
+            type_token(14.0),
             t.text,
         );
         if !svc.description.is_empty() {
             text.draw(
                 p,
-                &text.fit(&svc.description, 12.0, name_w - 18.0),
+                &text.fit(&svc.description, type_token(12.0), name_w - 18.0),
                 name_x + 16.0,
                 r.y() + 36.0,
-                12.0,
+                type_token(12.0),
                 t.text_faint,
             );
         }
@@ -1874,7 +1929,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             svc.state.label(),
             pill.x() + 24.0,
             pill.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             t.text,
         );
 
@@ -1883,7 +1938,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             svc.startup.label(),
             startup_r,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if svc.startup.is_enabled() {
                 t.text
             } else {
@@ -1950,7 +2005,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             labels(app.locale).no_selection,
             x,
             l.detail.y() + 36.0,
-            16.0,
+            type_token(16.0),
             t.text,
         );
         text.draw(
@@ -1958,7 +2013,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "Select a service to see its details and controls.",
             x,
             l.detail.y() + 60.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
         return;
@@ -1968,24 +2023,24 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.circle(Point::new(x + 5.0, l.detail.y() + 27.0), 5.0, color);
     text.draw(
         p,
-        &text.fit(&svc.name, 19.0, inner_w - 20.0),
+        &text.fit(&svc.name, type_token(19.0), inner_w - 20.0),
         x + 18.0,
         l.detail.y() + 34.0,
-        19.0,
+        type_token(19.0),
         t.text,
     );
     text.draw(
         p,
-        &text.fit(&svc.id, 12.0, inner_w),
+        &text.fit(&svc.id, type_token(12.0), inner_w),
         x,
         l.detail.y() + 54.0,
-        12.0,
+        type_token(12.0),
         t.text_faint,
     );
     let mut y = l.detail.y() + 78.0;
     if !svc.description.is_empty() {
-        for line in text.wrap(&svc.description, 13.0, inner_w, 2) {
-            text.draw(p, &line, x, y, 13.0, t.text_muted);
+        for line in text.wrap(&svc.description, type_token(13.0), inner_w, 2) {
+            text.draw(p, &line, x, y, type_token(13.0), t.text_muted);
             y += 18.0;
         }
         y += 4.0;
@@ -2076,16 +2131,27 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         if y > btn_top - 30.0 {
             break;
         }
-        text.draw(p, label, x, y, 13.0, t.text_muted);
-        let value = text.fit(value, 13.0, inner_w - 108.0);
-        text.draw_right(p, &value, l.detail.right() - 16.0, y, 13.0, t.text);
+        text.draw(p, label, x, y, type_token(13.0), t.text_muted);
+        let value = text.fit(value, type_token(13.0), inner_w - 108.0);
+        text.draw_right(
+            p,
+            &value,
+            l.detail.right() - 16.0,
+            y,
+            type_token(13.0),
+            t.text,
+        );
         y += 18.0;
     }
 
     if let Some(err) = &app.detail_error {
         if y < btn_top - 30.0 {
-            let msg = text.fit(&format!("Detail unavailable: {err}"), 12.0, inner_w);
-            text.draw(p, &msg, x, y, 12.0, t.text_muted);
+            let msg = text.fit(
+                &format!("Detail unavailable: {err}"),
+                type_token(12.0),
+                inner_w,
+            );
+            text.draw(p, &msg, x, y, type_token(12.0), t.text_muted);
             y += 18.0;
         }
     }
@@ -2103,8 +2169,19 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             state_guidance(svc.state)
         };
-        for (i, line) in text.wrap(note, 12.0, inner_w, 2).iter().enumerate() {
-            text.draw(p, line, x, y + 22.0 + i as f32 * 16.0, 12.0, t.text_muted);
+        for (i, line) in text
+            .wrap(note, type_token(12.0), inner_w, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                x,
+                y + 22.0 + i as f32 * 16.0,
+                type_token(12.0),
+                t.text_muted,
+            );
         }
     }
 
@@ -2147,7 +2224,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else {
             t.text_faint
         };
-        let label_w = text.width(action.label(), 14.0);
+        let label_w = text.width(action.label(), type_token(14.0));
         let start_x = r.center().x - (label_w + 24.0) / 2.0;
         action_icon(p, *action, start_x + 7.0, r.center().y, fg);
         text.draw(
@@ -2155,7 +2232,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             action.label(),
             start_x + 24.0,
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             fg,
         );
     }
@@ -2197,12 +2274,12 @@ fn draw_confirm_dialog(
                 } else {
                     "Window too small: enlarge to confirm, or press Escape to cancel"
                 },
-                13.0,
+                type_token(13.0),
                 w - 24.0,
             ),
             w / 2.0,
             24.0,
-            13.0,
+            type_token(13.0),
             Color::WHITE,
         );
     }
@@ -2231,16 +2308,16 @@ fn draw_confirm_dialog(
     let title = format!("{} {}?", pending.action.label(), pending.service_id);
     text.draw(
         p,
-        &text.fit(&title, 19.0, inner_w - 44.0),
+        &text.fit(&title, type_token(19.0), inner_w - 44.0),
         x + 42.0,
         panel_r.y() + 46.0,
-        19.0,
+        type_token(19.0),
         t.text,
     );
 
     let mut y = panel_r.y() + 82.0;
-    for line in text.wrap(&pending.consequence, 14.0, inner_w, 3) {
-        text.draw(p, &line, x, y, 14.0, t.text_muted);
+    for line in text.wrap(&pending.consequence, type_token(14.0), inner_w, 3) {
+        text.draw(p, &line, x, y, type_token(14.0), t.text_muted);
         y += 20.0;
     }
     y += 8.0;
@@ -2254,19 +2331,19 @@ fn draw_confirm_dialog(
     p.border(cmd_r, radius_token(8.0), 1.0, t.border.with_alpha(255));
     text.draw(
         p,
-        &text.fit(&pending.command, 13.0, inner_w - 24.0),
+        &text.fit(&pending.command, type_token(13.0), inner_w - 24.0),
         x + 12.0,
         cmd_r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         t.text,
     );
     y = cmd_r.bottom() + 28.0;
     text.draw(
         p,
-        &text.fit(&pending.undo_note, 13.0, inner_w),
+        &text.fit(&pending.undo_note, type_token(13.0), inner_w),
         x,
         y,
-        13.0,
+        type_token(13.0),
         t.text_faint,
     );
     if !app.elevated {
@@ -2275,7 +2352,7 @@ fn draw_confirm_dialog(
             "Administrator approval may be required.",
             x,
             y + 20.0,
-            12.0,
+            type_token(12.0),
             t.text_faint,
         );
     }
@@ -2295,7 +2372,7 @@ fn draw_confirm_dialog(
         "Cancel",
         cancel.center().x,
         cancel.center().y + 5.0,
-        14.0,
+        type_token(14.0),
         t.text,
     );
 
@@ -2319,7 +2396,7 @@ fn draw_confirm_dialog(
         &format!("{} service", pending.action.label()),
         confirm.center().x,
         confirm.center().y + 5.0,
-        14.0,
+        type_token(14.0),
         if destructive && fits {
             t.danger
         } else {
@@ -3478,5 +3555,30 @@ mod services_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_offset_preserves_nominal() {
+        use crabby_suite_ui::type_scale as ts;
+        // Pixel-identical to the literals at every density:
+        // type_token returns the nominal size (density scaling
+        // happens inside Text::width/draw).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed to zero.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(f32::INFINITY), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-13.0), 0.0);
     }
 }
