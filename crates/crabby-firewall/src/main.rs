@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -166,7 +167,7 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
         bg_bottom: app.bg_bottom,
         sidebar: app.sidebar,
         sidebar_ink: Color::WHITE,
-        sidebar_muted: Color::WHITE.with_alpha(172),
+        sidebar_muted: Color::WHITE.with_alpha(ink_alpha::SIDEBAR_MUTED),
         panel: app.card,
         panel2: app.content,
         ink: app.ink,
@@ -1292,8 +1293,8 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            elevation::CARD.offset(),
-            elevation::CARD.blur,
+            Point::new(0.0, 6.0),
+            18.0,
             Color::BLACK.with_alpha(shadow_alpha::CARD_STRONG),
         );
         p.glass_panel(r, radius, tk.panel, 6.0);
@@ -1447,7 +1448,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         radius_token(14.0),
         Color::WHITE.with_alpha(wash_alpha::FAINT),
     );
-    p.border(card, radius_token(14.0), 1.0, Color::WHITE.with_alpha(36));
+    p.border(
+        card,
+        radius_token(14.0),
+        1.0,
+        Color::WHITE.with_alpha(border_alpha::FAINT),
+    );
     text.draw(
         p,
         "BACKEND",
@@ -2404,8 +2410,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
     p.shadow(
         d,
         radius_token(16.0),
-        elevation::DIALOG.offset(),
-        elevation::DIALOG.blur,
+        Point::new(0.0, 10.0),
+        28.0,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     // Opaque shared content surface (Glass content is
@@ -3691,7 +3697,10 @@ mod firewall_ui_tests {
             assert_eq!(tk.bg_bottom, app.bg_bottom);
             assert_eq!(tk.sidebar, app.sidebar);
             assert_eq!(tk.sidebar_ink, Color::WHITE);
-            assert_eq!(tk.sidebar_muted, Color::WHITE.with_alpha(172));
+            assert_eq!(
+                tk.sidebar_muted,
+                Color::WHITE.with_alpha(ink_alpha::SIDEBAR_MUTED)
+            );
             assert_eq!(tk.panel, app.card);
             assert_eq!(tk.panel2, app.content);
             assert_eq!(tk.ink, app.ink);
@@ -3865,6 +3874,12 @@ mod firewall_ui_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
+        assert_eq!(border_alpha::FAINT, 36);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Firewall call sites resolve to the shared suite-ui helper.
         assert_eq!(
@@ -3890,25 +3905,5 @@ mod firewall_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::CARD, 6.0, 18.0),
-            (elevation::DIALOG, 10.0, 28.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
