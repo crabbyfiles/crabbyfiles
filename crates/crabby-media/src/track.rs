@@ -1430,7 +1430,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// the primaries triangle when both state (the
 /// primaries stating the three colour components,
 /// so never beside fewer than three samples or a
-/// one-component photometric), ColorMap
+/// one-component photometric, and beside them a
+/// stated InterColorProfile in the same IFD
+/// states an RGB data colour space, never GRAY
+/// or CMYK, while WhitePoint alone states no
+/// profile space here), ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one; the three YCbCr
@@ -5112,6 +5116,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // in another IFD states that image's
         // encoding.
         if ccitt_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
+            return false;
+        }
+        // PrimaryChromaticities states the CIE xy
+        // chromaticities of this image's red, green,
+        // and blue primaries, the three colour
+        // components stated above, and
+        // InterColorProfile in this IFD states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside the primaries the profile
+        // states RGB, never GRAY, which states no
+        // red/green/blue primaries, or CMYK, whose
+        // separations the three stated primaries do
+        // not state. WhitePoint alone states no
+        // primaries and states no profile space
+        // here; either tag alone states as before,
+        // and primaries in another IFD state that
+        // image's primaries.
+        if primaries.is_some() && icc_space.is_some_and(|space| &space != b"RGB ") {
             return false;
         }
         // The CCITT option words and fax line tags
