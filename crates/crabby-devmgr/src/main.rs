@@ -43,6 +43,35 @@ use ui::{Theme, ThemeKind};
 // color.accent.* / space.* / radius.* / density.* — space, radius
 // and density come from the shared owner
 // (`crabby_suite_ui::density_metrics`), never a local fork.
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
     Coral,
@@ -1781,7 +1810,7 @@ fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, right: f32, cy: f32
     let w = text.width(label, 12.0) + 26.0;
     let r = Rect::new(right - w, cy - 11.0, w, 22.0);
     let c = status_color(app, status);
-    p.rounded_rect(r, 11.0, c.with_alpha(36));
+    p.rounded_rect(r, radius_token(11.0), c.with_alpha(36));
     p.circle(Point::new(r.x() + 12.0, cy), 3.5, c);
     text.draw(p, label, r.x() + 20.0, cy + 4.5, 12.0, tk.ink_primary);
 }
@@ -2029,23 +2058,23 @@ fn draw_header(
     // Command pill: locale | accent dot | theme | refresh.
     p.shadow(
         l.command_bar,
-        20.0,
+        radius_token(20.0),
         Point::new(0.0, 3.0),
         10.0,
         Color::BLACK.with_alpha(36),
     );
     if app.theme.is_glass() {
-        p.glass_panel(l.command_bar, 20.0, tk.surface_chrome, 6.0);
+        p.glass_panel(l.command_bar, radius_token(20.0), tk.surface_chrome, 6.0);
     } else {
-        p.rounded_rect(l.command_bar, 20.0, tk.surface_chrome);
+        p.rounded_rect(l.command_bar, radius_token(20.0), tk.surface_chrome);
     }
-    p.border(l.command_bar, 20.0, 1.0, tk.border);
+    p.border(l.command_bar, radius_token(20.0), 1.0, tk.border);
     let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool| {
         if active {
-            p.rounded_rect(r, 16.0, tk.accent);
+            p.rounded_rect(r, radius_token(16.0), tk.accent);
         } else if r.contains(app.hover) {
             // Shared chrome is dark navy-teal in every theme.
-            p.rounded_rect(r, 16.0, tk.navy);
+            p.rounded_rect(r, radius_token(16.0), tk.navy);
         }
         text.draw_center(
             p,
@@ -2239,7 +2268,7 @@ fn draw_cards(
     ];
     for (i, (label, n, sub, color)) in cards.iter().enumerate() {
         let r = l.cards[i];
-        draw_panel(app, p, r, 16.0);
+        draw_panel(app, p, r, radius_token(16.0));
         p.rounded_rect(Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0), 1.5, *color);
         text.draw(p, label, r.x() + 16.0, r.y() + 24.0, 11.0, tk.ink_muted);
         text.draw(
@@ -2264,7 +2293,7 @@ fn draw_cards(
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    draw_panel(app, p, l.sidebar, 16.0);
+    draw_panel(app, p, l.sidebar, radius_token(16.0));
     text.draw(
         p,
         "CATEGORIES",
@@ -2296,14 +2325,14 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         let selected = app.category == *cat;
         if selected {
-            p.rounded_rect(r, 10.0, tk.accent_soft);
+            p.rounded_rect(r, radius_token(10.0), tk.accent_soft);
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
                 1.5,
                 tk.accent,
             );
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, tk.surface_panel2);
+            p.rounded_rect(r, radius_token(10.0), tk.surface_panel2);
         }
         category_icon(
             p,
@@ -2330,7 +2359,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let label_n = n.to_string();
         let pw = text.width(&label_n, 12.0) + 16.0;
         let pill = Rect::new(r.right() - 10.0 - pw, r.center().y - 11.0, pw, 22.0);
-        p.rounded_rect(pill, 11.0, tk.surface_panel2);
+        p.rounded_rect(pill, radius_token(11.0), tk.surface_panel2);
         text.draw_center(
             p,
             &label_n,
@@ -2344,7 +2373,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    draw_panel(app, p, l.list, 16.0);
+    draw_panel(app, p, l.list, radius_token(16.0));
     let visible_idx: Vec<usize> = app.cache.borrow().visible_idx.clone();
     text.draw(
         p,
@@ -2404,15 +2433,15 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         let selected = app.selected.as_deref() == Some(dev.id.as_str());
         if selected {
-            p.rounded_rect(r, 12.0, tk.accent_soft);
-            p.border(r, 12.0, 1.0, tk.accent.with_alpha(140));
+            p.rounded_rect(r, radius_token(12.0), tk.accent_soft);
+            p.border(r, radius_token(12.0), 1.0, tk.accent.with_alpha(140));
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 12.0, tk.surface_panel2);
+            p.rounded_rect(r, radius_token(12.0), tk.surface_panel2);
         }
         let chip = Rect::new(r.x() + 10.0, r.center().y - 18.0, 36.0, 36.0);
         p.rounded_rect(
             chip,
-            10.0,
+            radius_token(10.0),
             if selected {
                 tk.accent_soft
             } else {
@@ -2482,7 +2511,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    draw_panel(app, p, l.detail, 16.0);
+    draw_panel(app, p, l.detail, radius_token(16.0));
     let Some(dev) = app.selected_device() else {
         text.draw_center(
             p,
@@ -2497,7 +2526,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let x = l.detail.x() + 18.0;
     let inner_w = l.detail.width() - 36.0;
     let chip = Rect::new(x, l.detail.y() + 18.0, 44.0, 44.0);
-    p.rounded_rect_gradient(chip, 12.0, tk.accent.lerp(Color::WHITE, 0.12), tk.accent);
+    p.rounded_rect_gradient(
+        chip,
+        radius_token(12.0),
+        tk.accent.lerp(Color::WHITE, 0.12),
+        tk.accent,
+    );
     category_icon(p, Some(dev.category), chip.center(), Color::WHITE);
     let name_lines = text.wrap(&dev.name, 16.0, inner_w - 58.0, 2);
     for (i, line) in name_lines.iter().enumerate() {
@@ -2591,8 +2625,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Severity::Problem => tk.danger,
     };
     let card = Rect::new(x, diag_top, inner_w, diag_h);
-    p.rounded_rect(card, 14.0, sev_color.with_alpha(22));
-    p.border(card, 14.0, 1.0, sev_color.with_alpha(140));
+    p.rounded_rect(card, radius_token(14.0), sev_color.with_alpha(22));
+    p.border(card, radius_token(14.0), 1.0, sev_color.with_alpha(140));
     p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
     text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
     text.draw(
@@ -2740,8 +2774,8 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     let r = l.list;
-    p.rounded_rect(r, 16.0, tk.surface_bg_bottom);
-    p.border(r, 16.0, 1.0, tk.border);
+    p.rounded_rect(r, radius_token(16.0), tk.surface_bg_bottom);
+    p.border(r, radius_token(16.0), 1.0, tk.border);
     let (title, body) = match app.ui_state {
         DevmgrUiState::Loading => ("Scanning devices…", "Enumerating hardware and drivers."),
         DevmgrUiState::Empty => (
@@ -2809,15 +2843,15 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     let d = dialog_rect(w, h);
     p.shadow(
         d,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 10.0),
         28.0,
         Color::BLACK.with_alpha(140),
     );
     // Opaque content surface from the shared palette.
     let surface = tk.surface_panel2;
-    p.rounded_rect(d, 16.0, surface);
-    p.border(d, 16.0, 1.0, tk.border);
+    p.rounded_rect(d, radius_token(16.0), surface);
+    p.border(d, radius_token(16.0), 1.0, tk.border);
     // Identity comes from the snapshot the confirmation was issued
     // for, sanitized: the dialog must name the exact device (name,
     // id and location), not whatever the list now shows.
@@ -4019,5 +4053,24 @@ mod devmgr_ui_tests {
         assert_eq!(parse_render_size("9999x1440"), None);
         assert_eq!(parse_render_size("wide"), None);
         assert_eq!(parse_render_size("2560"), None);
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }
