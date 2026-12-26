@@ -72,7 +72,7 @@ pub const MAX_MANIFEST_PATH_BYTES: usize = 4_096;
 impl Manifest {
     pub fn total_bytes(&self) -> u64 {
         // Saturating: hostile sizes must not overflow-panic or wrap.
-        self.entries
+        self.considered()
             .iter()
             .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes))
     }
@@ -319,7 +319,11 @@ impl ManifestAudit {
     /// a duplicate alias, or an ancestor collision. Decided
     /// from the uncapped sets, never the capped report lists.
     fn refuses(&self, entry: &ManifestEntry) -> bool {
-        !manifest_path_ok(&entry.path)
+        entry
+            .sha256_hex
+            .as_deref()
+            .is_some_and(|h| !valid_sha256_hex(h))
+            || !manifest_path_ok(&entry.path)
             || entry.path.len() > MAX_MANIFEST_PATH_BYTES
             || self.refused_aliases.contains(&path_alias_key(&entry.path))
     }
@@ -354,7 +358,7 @@ fn capped_report_distinct(distinct: &std::collections::HashSet<&str>) -> (Vec<St
     }
     let list = smallest
         .into_iter()
-        .map(|p| p.chars().take(MAX_REPORT_PATH_CHARS).collect())
+        .map(|p| sanitize_text(&p.chars().take(MAX_REPORT_PATH_CHARS).collect::<String>()))
         .collect();
     (list, count)
 }
@@ -563,7 +567,11 @@ pub fn manifest_path_ok(path: &str) -> bool {
     // to a distinct key here. Fail closed.
     if path.chars().any(|c| {
         matches!(c,
-            '\u{1e00}'..='\u{1fff}'
+            '\u{180}'..='\u{24f}'
+            | '\u{1e00}'..='\u{1fff}'
+            | '\u{fb1d}'..='\u{fb4f}'
+            | '\u{531}'..='\u{58f}'
+            | '\u{f00}'..='\u{fff}'
             | '\u{1100}'..='\u{11ff}'
             | '\u{ac00}'..='\u{d7af}'
             | '\u{958}'..='\u{95f}'
@@ -594,6 +602,7 @@ pub fn manifest_path_ok(path: &str) -> bool {
             // Leading space: some Windows APIs/tools trim it,
             // aliasing the unspaced name on restore.
             && !part.starts_with(' ')
+            && !part.starts_with('-')
             // 8.3 short-name spelling (PROGRA~1): on a Windows
             // restore target this can alias a different long
             // name, so it is not a safe manifest identity.
@@ -1613,10 +1622,15 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 // Only the first spelling of an exact path is
                 // the entry by_path would name; exact duplicates
                 // are refused as duplicate aliases above.
-                let needs_restore = match current_by_path.get(entry.path.as_str()) {
-                    None => true,
-                    Some(cur) => compare_entries(entry, cur) != EntryComparison::Unchanged,
-                };
+                let current_refused_same = current
+                    .considered()
+                    .iter()
+                    .any(|c| c.path == entry.path && current_audit.refuses(c));
+                let needs_restore = current_refused_same
+                    || match current_by_path.get(entry.path.as_str()) {
+                        None => true,
+                        Some(cur) => compare_entries(entry, cur) != EntryComparison::Unchanged,
+                    };
                 if needs_restore {
                     restore_count += 1;
                     bytes = bytes.saturating_add(entry.size_bytes);
@@ -1706,6 +1720,17 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         blockers.push(format!(
             "{unverifiable} file(s) have no recorded checksum and cannot be integrity-checked"
         ));
+    }
+    if target.considered().iter().any(|e| {
+        e.sha256_hex.as_deref().is_some_and(|h| {
+            (e.size_bytes == 0)
+                != (h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        })
+    }) {
+        blockers.push(
+            "A target entry's size contradicts its checksum (empty size with non-empty hash or vice versa); the manifest does not describe real contents"
+                .to_string(),
+        );
     }
     if target_audit.invalid_count > 0 {
         blockers.push(format!(
@@ -1823,7 +1848,14 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         steps,
         files_to_restore,
         files_to_remove,
-        removals_unknown: current.is_none_or(|c| c.entries.is_empty()),
+        removals_unknown: current.is_none_or(|c| c.entries.is_empty())
+            || current_audit.as_ref().is_some_and(|a| {
+                a.entries_truncated
+                    || a.invalid_count > 0
+                    || a.duplicate_count > 0
+                    || a.ancestor_count > 0
+                    || a.malformed_count > 0
+            }),
         target_created_unix: target.created_unix,
         target_digest: target.content_digest(),
         current_digest: current.map(|c| c.content_digest()),
@@ -2951,5 +2983,40 @@ mod recovery6_tests {
             .iter()
             .all(|d| d.created_unix == Some(now - 400 * 86_400) && d.verified));
         assert_eq!(path_alias_key("\u{3ac}"), path_alias_key("\u{3b1}\u{301}"));
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn extended_alias_and_plan_counts_honest() {
+        assert!(!manifest_path_ok("\u{219}.txt"));
+        assert!(!manifest_path_ok("-rf"));
+        let now = now_unix();
+        let target = Manifest {
+            snapshot_id: "s1".into(),
+            created_unix: now - 2 * 86_400,
+            entries: vec![ManifestEntry::from_contents(
+                "a.txt",
+                b"a",
+                now - 2 * 86_400,
+            )],
+        };
+        let mut current = target.clone();
+        current.snapshot_id = "s2".into();
+        current.created_unix = now - 86_400;
+        current.entries.push(current.entries[0].clone());
+        let plan = plan_restore(&target, Some(&current));
+        assert_eq!(plan.files_to_restore, 1);
+        assert!(plan.removals_unknown);
+        // Malformed checksum excluded from restore count.
+        let mut bad = target.clone();
+        bad.entries[0].sha256_hex = Some("zz".into());
+        assert_eq!(plan_restore(&bad, None).files_to_restore, 0);
+        // Report paths sanitized.
+        let mut esc = target.clone();
+        esc.entries[0].path = "a\u{1b}[31m.txt".into();
+        assert!(!esc.invalid_paths()[0].contains('\u{1b}'));
     }
 }

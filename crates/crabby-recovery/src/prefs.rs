@@ -122,14 +122,30 @@ impl Prefs {
                         && k.len() <= 64
                         && k.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                        && !matches!(k, "theme" | "section" | "locale");
+                        && !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "theme" | "section" | "locale"
+                        );
                     let safe_value = v.len() <= 512
                         && v.chars()
                             .all(|c| !c.is_control() && !crate::is_format_char(c));
                     // Unknown keys dedup by key: conflicting
                     // duplicates are ambiguous evidence and
                     // both spellings drop, never accumulate.
-                    if safe_key && safe_value && !extra_conflicted.iter().any(|c| c == k) {
+                    if safe_key && !safe_value {
+                        // Unsafe duplicate poisons the key like
+                        // a conflicting duplicate.
+                        if let Some(pos) = p
+                            .extra
+                            .iter()
+                            .position(|l| l.split_once('=').map(|(ek, _)| ek) == Some(k))
+                        {
+                            p.extra.remove(pos);
+                        }
+                        if !extra_conflicted.iter().any(|c| c == k) {
+                            extra_conflicted.push(k.to_string());
+                        }
+                    } else if safe_key && safe_value && !extra_conflicted.iter().any(|c| c == k) {
                         if let Some(pos) = p
                             .extra
                             .iter()
@@ -172,6 +188,7 @@ impl Prefs {
         // built Prefs must not inject extra lines (in
         // particular a second theme=/section=/locale= line).
         let mut extra_keys: Vec<&str> = Vec::new();
+        let mut extra_bytes = 0usize;
         for line in self.extra.iter().take(64) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -184,11 +201,18 @@ impl Prefs {
                 && k.len() <= 64
                 && k.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                && !matches!(k, "theme" | "section" | "locale")
+                && !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "theme" | "section" | "locale"
+                )
                 && v.len() <= 512
                 && v.chars()
                     .all(|c| !c.is_control() && !crate::is_format_char(c))
             {
+                if extra_bytes + line.len() >= 16 * 1024 {
+                    continue;
+                }
+                extra_bytes += line.len();
                 out.push_str(line);
                 out.push('\n');
             }
@@ -1351,5 +1375,18 @@ mod recovery6_tests {
         }
         let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn case_variant_and_unsafe_duplicate_extras_drop() {
+        let p = Prefs::parse("Theme=dark\nSECTION=reset\nfuture=1\nfuture=\u{1b}evil\nother=3\n");
+        assert_eq!(p.extra, vec!["other=3"]);
+        let mut q = Prefs::default();
+        q.extra = vec!["Theme=dark".into()];
+        assert!(!q.serialize().contains("Theme"));
     }
 }

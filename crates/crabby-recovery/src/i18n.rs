@@ -186,7 +186,7 @@ impl Locale {
             return l;
         }
         for v in [lc_all, lc_messages, lang] {
-            if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
+            if let Some(v) = v.filter(|v| !v.is_empty()) {
                 return Locale::parse(v).unwrap_or(Locale::En);
             }
         }
@@ -458,6 +458,22 @@ mod recovery6_tests {
         assert_eq!(
             Locale::from_vars(None, Some("\u{0}non-utf8"), None, Some("fr_FR.UTF-8")),
             Locale::En
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn whitespace_lc_all_decides_english() {
+        assert_eq!(
+            Locale::from_vars(None, Some("  "), None, Some("fr_FR.UTF-8")),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_vars(None, Some(""), None, Some("fr_FR.UTF-8")),
+            Locale::Fr
         );
     }
 }

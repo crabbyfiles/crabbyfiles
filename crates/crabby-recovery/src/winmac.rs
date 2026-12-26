@@ -185,6 +185,7 @@ struct VssParser {
     seen_shadow_numbers: std::collections::HashMap<String, usize>,
     listing_machine: Option<String>,
     drive_volumes: std::collections::HashMap<String, String>,
+    volume_drives: std::collections::HashMap<String, String>,
     guid_roles: std::collections::HashMap<String, &'static str>,
     seen_no_copies: bool,
 }
@@ -224,6 +225,7 @@ impl VssParser {
             seen_shadow_numbers: std::collections::HashMap::new(),
             listing_machine: None,
             drive_volumes: std::collections::HashMap::new(),
+            volume_drives: std::collections::HashMap::new(),
             guid_roles: std::collections::HashMap::new(),
             seen_no_copies: false,
         }
@@ -263,6 +265,9 @@ impl VssParser {
     /// Record a copy field in vssadmin's printed order;
     /// a duplicate or out-of-order field poisons the copy.
     fn field(&mut self, order: i32) -> bool {
+        if !self.copy_started {
+            self.partial = true;
+        }
         let accepted = self.copy_started && order > self.last_field;
         if !accepted {
             // Duplicate/out-of-order: poison, and the first
@@ -290,6 +295,8 @@ impl VssParser {
             // copy this identity is.
             let first = self.seen_id_index[&key];
             self.points[first].verified = false;
+            self.partial = true;
+            self.set_poison = true;
             self.reset_copy();
             return;
         }
@@ -315,6 +322,7 @@ impl VssParser {
             None => false,
         };
         if duplicate_shadow_number {
+            self.partial = true;
             // Poison only the two copies sharing the number:
             // poisoning every earlier point made verdicts
             // depend on listing order.
@@ -341,9 +349,16 @@ impl VssParser {
             let guid = guid.to_ascii_lowercase();
             match self.drive_volumes.get(&drive) {
                 None => {
-                    self.drive_volumes.insert(drive, guid);
+                    self.drive_volumes.insert(drive.clone(), guid.clone());
                 }
                 Some(prev) if *prev != guid => self.partial = true,
+                _ => {}
+            }
+            match self.volume_drives.get(&guid) {
+                None => {
+                    self.volume_drives.insert(guid, drive);
+                }
+                Some(prev) if *prev != drive => self.partial = true,
                 _ => {}
             }
         }
@@ -444,6 +459,7 @@ impl VssParser {
             }
             _ => {
                 self.set_poison = true;
+                self.partial = true;
             }
         }
     }
@@ -594,6 +610,7 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
             if !parser.set_started {
                 parser.set_started = true;
                 parser.set_poison = true;
+                parser.partial = true;
             }
             if parser.contained_seen {
                 // Repeated creation header: conflicting set
@@ -638,7 +655,10 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
                         parser.copy_poison = true;
                     }
                 }
-                _ => parser.set_poison = true,
+                _ => {
+                    parser.set_poison = true;
+                    parser.partial = true;
+                }
             }
             continue;
         }
@@ -696,7 +716,7 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
                         rest.trim() == "'Microsoft Software Shadow Copy provider 1.0'";
                 }
                 6 => {
-                    parser.kind = if rest.trim().eq_ignore_ascii_case("ClientAccessible") {
+                    parser.kind = if rest.trim() == "ClientAccessible" {
                         SnapshotKind::System
                     } else {
                         SnapshotKind::Unknown
@@ -711,15 +731,13 @@ pub fn parse_vssadmin_shadows_report(text: &str) -> (Vec<RestorePoint>, bool) {
         // set. Anything else — an error banner above a
         // complete-looking set included — is partial evidence,
         // and inside a set it poisons the set.
-        if line.eq_ignore_ascii_case("No shadow copies found.")
-            || line.eq_ignore_ascii_case("No shadow copies found")
-        {
+        if line == "No shadow copies found." {
             parser.seen_no_copies = true;
         }
-        let banner = line.starts_with("vssadmin ")
-            || line.starts_with("(C) Copyright")
-            || line.eq_ignore_ascii_case("No shadow copies found.")
-            || line.eq_ignore_ascii_case("No shadow copies found");
+        let banner = (line.starts_with("vssadmin 1.")
+            && !line.to_ascii_lowercase().contains("error"))
+            || line.starts_with("(C) Copyright (C)")
+            || line == "No shadow copies found.";
         if parser.set_started {
             parser.set_poison = true;
             parser.partial = true;
@@ -770,6 +788,7 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
     let mut info = ReagentcInfo::default();
     let mut seen_status = false;
     let mut seen_location = false;
+    let mut seen_ancillary: Vec<&str> = Vec::new();
     if text.contains('\0') {
         info.partial = true;
     }
@@ -789,6 +808,9 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             if parsed.is_none() {
                 // Recognized key, unparseable value: unknown
                 // state, not a clean omission beside Available.
+                info.partial = true;
+            }
+            if seen_status {
                 info.partial = true;
             }
             if seen_status && info.winre_enabled != parsed {
@@ -883,6 +905,9 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             if parsed.is_none() && !v.is_empty() {
                 info.partial = true;
             }
+            if seen_location || !seen_status {
+                info.partial = true;
+            }
             if seen_location && info.winre_location != parsed {
                 info.winre_location = None;
                 info.partial = true;
@@ -890,10 +915,11 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
                 info.winre_location = parsed;
             }
             seen_location = true;
-        } else if !line.is_empty()
-            && !line.starts_with("Windows Recovery Environment")
-            && line != "Information:"
-            && ![
+        } else if !line.is_empty() {
+            // Ancillary lines are validated, not waved through:
+            // BCD id is a braced GUID, image locations are
+            // local paths, indexes are numbers, no duplicates.
+            let ancillary = [
                 "Boot Configuration Data (BCD) identifier:",
                 "Recovery image location:",
                 "Recovery image index:",
@@ -901,10 +927,38 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
                 "Custom image index:",
             ]
             .iter()
-            .any(|prefix| line.starts_with(prefix))
-        {
-            // Garbage beside a valid field is partial evidence.
-            info.partial = true;
+            .find(|prefix| line.starts_with(**prefix));
+            match ancillary {
+                Some(prefix) => {
+                    if seen_ancillary.contains(prefix) {
+                        info.partial = true;
+                    }
+                    seen_ancillary.push(prefix);
+                    let v = line[prefix.len()..].trim();
+                    let ok = if prefix.contains("identifier") {
+                        parse_braced_guid(v).is_some()
+                    } else if prefix.contains("index") {
+                        !v.is_empty() && v.len() <= 6 && v.bytes().all(|b| b.is_ascii_digit())
+                    } else {
+                        v.is_empty()
+                            || ((v.len() >= 3
+                                && v.as_bytes()[0].is_ascii_alphabetic()
+                                && v.as_bytes()[1] == b':')
+                                && !v.contains("://")
+                                && v.len() <= 512)
+                    };
+                    if !ok {
+                        info.partial = true;
+                    }
+                }
+                None => {
+                    if line != "Windows Recovery Environment (Windows RE) and system reset configuration"
+                        && line != "Information:"
+                    {
+                        info.partial = true;
+                    }
+                }
+            }
         }
     }
     if info.winre_enabled == Some(true) && info.winre_location.is_none() {
@@ -1083,8 +1137,25 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
                     .or_else(|| value.strip_prefix("afp://"))
                     .map(|rest| rest.split('/').next().unwrap_or(""))
                     .unwrap_or("");
+                let has_userinfo = host.contains('@');
                 let host = host.rsplit('@').next().unwrap_or("");
-                url_ok = !host.is_empty()
+                let (hostname, port_ok) = match host.rsplit_once(':') {
+                    Some((h, port)) => (
+                        h,
+                        !port.is_empty()
+                            && port.bytes().all(|b| b.is_ascii_digit())
+                            && port.parse::<u32>().is_ok_and(|n| n >= 1 && n <= 65535),
+                    ),
+                    None => (host, true),
+                };
+                url_ok = !has_userinfo
+                    && port_ok
+                    && !hostname.is_empty()
+                    && !hostname.ends_with(['.', '-'])
+                    && !hostname.contains("..")
+                    && hostname
+                        .split('.')
+                        .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
                     && host.len() <= 255
                     && !host.starts_with(['.', '-'])
                     && host.bytes().all(|b| {
@@ -1191,7 +1262,7 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
             })
             .unwrap_or(false)
         && dest.id.as_deref().map(is_guid).unwrap_or(false);
-    dest.partial = ambiguous;
+    dest.partial = ambiguous || (url_seen && dest.kind.is_none());
     dest
 }
 
@@ -1398,6 +1469,9 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
     let mut status = TmStatus::default();
     let mut seen_running = false;
     let mut seen_percent = false;
+    let mut seen_known: Vec<String> = Vec::new();
+    let mut seen_dest_id = false;
+    let mut seen_dest_mount = false;
     if text.contains('\0') {
         status.partial = true;
     }
@@ -1435,6 +1509,9 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     if parsed.is_none() {
                         status.partial = true;
                     }
+                    if seen_running {
+                        status.partial = true;
+                    }
                     if seen_running && status.running != parsed {
                         status.running = None;
                         status.partial = true;
@@ -1455,6 +1532,9 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     if parsed.is_none() {
                         status.partial = true;
                     }
+                    if seen_percent {
+                        status.partial = true;
+                    }
                     if seen_percent && status.percent != parsed {
                         status.percent = None;
                         status.partial = true;
@@ -1472,6 +1552,10 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     if parsed.is_none() {
                         status.partial = true;
                     }
+                    if seen_dest_id {
+                        status.partial = true;
+                    }
+                    seen_dest_id = true;
                     if status.destination_id.is_some() && status.destination_id != parsed {
                         status.partial = true;
                     } else if status.destination_id.is_none() {
@@ -1488,6 +1572,15 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                                     && !v
                                         .chars()
                                         .any(|c| c.is_control() || crate::is_format_char(c))
+                                    && v.rsplit('/').next().is_some_and(|part| {
+                                        !part.is_empty()
+                                            && part != "."
+                                            && part != ".."
+                                            && !part.starts_with('.')
+                                            && !part.contains(':')
+                                            && !part.ends_with(['.', ' '])
+                                            && !part.starts_with(' ')
+                                    })
                             })
                             .map(str::to_string)
                     } else {
@@ -1496,6 +1589,10 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                     if parsed.is_none() {
                         status.partial = true;
                     }
+                    if seen_dest_mount {
+                        status.partial = true;
+                    }
+                    seen_dest_mount = true;
                     if status.destination_mount_point.is_some()
                         && status.destination_mount_point != parsed
                     {
@@ -1506,8 +1603,39 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                 }
                 // Known tmutil keys beside Running/Percent;
                 // anything else is garbage beside valid fields.
-                "ClientID" | "Stopping" | "BackupPhase" | "ChangedItemCount" | "TimeRemaining"
-                | "TotalBytes" | "Bytes" | "Files" | "_raw_Percent" | "progress" => {}
+                k @ ("ClientID" | "Stopping" | "BackupPhase" | "ChangedItemCount"
+                | "TimeRemaining" | "TotalBytes" | "Bytes" | "Files" | "_raw_Percent"
+                | "progress") => {
+                    if seen_known.iter().any(|x| x == k) || !terminated {
+                        status.partial = true;
+                    }
+                    seen_known.push(k.to_string());
+                    let ok = match k {
+                        "Stopping" => matches!(value, "0" | "1") && quoted.is_none(),
+                        "ChangedItemCount" | "TimeRemaining" | "TotalBytes" | "Bytes" | "Files" => {
+                            !value.is_empty()
+                                && value.len() <= 20
+                                && value.bytes().all(|b| b.is_ascii_digit())
+                        }
+                        "_raw_Percent" => quoted.and_then(parse_percent_fraction).is_some(),
+                        _ => {
+                            !value.is_empty()
+                                && value.len() <= 128
+                                && value
+                                    .chars()
+                                    .all(|c| !c.is_control() && !crate::is_format_char(c))
+                        }
+                    };
+                    if !ok {
+                        status.partial = true;
+                    }
+                    if k == "_raw_Percent"
+                        && status.percent.is_some()
+                        && quoted.and_then(parse_percent_fraction) != status.percent
+                    {
+                        status.partial = true;
+                    }
+                }
                 _ => {
                     status.partial = true;
                 }
@@ -1658,7 +1786,11 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<(String, bool), String> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("could not wait for {prog}: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for {prog}: {e}"));
+            }
         }
     };
     let collect = |rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>| {
@@ -1687,15 +1819,24 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<(String, bool), String> {
     } else {
         let (err_buf, _) = collect(err_thread);
         let stderr = String::from_utf8_lossy(&err_buf).to_string();
-        let msg = if stderr.trim().is_empty() {
-            stdout
-        } else {
-            stderr
-        };
-        let first: String = sanitize_text(msg.lines().next().unwrap_or("").trim())
-            .chars()
-            .take(256)
-            .collect();
+        // Permission evidence may follow a banner or sit on
+        // the other stream: classify from all lines, display
+        // the permission line when there is one.
+        let combined = format!("{stderr}\n{stdout}");
+        let chosen = combined
+            .lines()
+            .find(|l| {
+                let l = l.to_ascii_lowercase();
+                l.contains("permission")
+                    || l.contains("access denied")
+                    || l.contains("administrator")
+                    || l.contains("not authorized")
+                    || l.contains("full disk access")
+                    || l.contains("operation not permitted")
+            })
+            .or_else(|| combined.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("");
+        let first: String = sanitize_text(chosen.trim()).chars().take(256).collect();
         Err(format!("{prog} {}: {first}", args.join(" ")))
     }
 }
@@ -2733,5 +2874,43 @@ mod recovery6_tests {
         assert!(parse_tmutil_status("DestinationID = garbage;;\nRunning = 1;\n").partial);
         assert!(parse_reagentc_info("Windows RE location: C:\\Recovery\\WindowsRE\n").partial);
         assert!(parse_reagentc_info("Windows RE status: Enabled\n").partial);
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn stray_and_ancillary_evidence_partial() {
+        // Stray field before a set, error banner, lowercase type.
+        let (_, partial) = parse_vssadmin_shadows_report("Type: ClientAccessible\n");
+        assert!(partial);
+        let (_, partial) = parse_vssadmin_shadows_report("vssadmin error access denied\n");
+        assert!(partial);
+        // reagentc ancillary garbage / duplicate status.
+        let base = "Windows Recovery Environment (Windows RE) and system reset configuration\nWindows RE status: Enabled\nWindows RE location: C:\\Recovery\\WindowsRE\n";
+        assert!(!parse_reagentc_info(base).partial);
+        assert!(parse_reagentc_info(&format!("{base}Recovery image index: banana\n")).partial);
+        assert!(parse_reagentc_info(&format!("{base}Windows RE status: Enabled\n")).partial);
+        assert!(
+            parse_reagentc_info(&format!(
+                "{base}Boot Configuration Data (BCD) identifier: garbage\n"
+            ))
+            .partial
+        );
+        // Stray URL-only destination block.
+        let dest = "Name : Backup\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n====================\nURL : smb://other/share\n";
+        let d = parse_tmutil_destinationinfo(dest);
+        assert!(!d.configured && d.partial, "{d:?}");
+        // tmutil status known-key validation + duplicate.
+        assert!(parse_tmutil_status("{\nRunning = 1;\nStopping = banana;\n}\n").partial);
+        assert!(parse_tmutil_status("{\nRunning = 0;\nRunning = 0;\n}\n").partial);
+        assert!(
+            parse_tmutil_status(
+                "{\nRunning = 1;\nPercent = \"0.1\";\n_raw_Percent = \"0.9\";\n}\n"
+            )
+            .partial
+        );
+        assert!(!parse_tmutil_status("{\nRunning = 0;\nStopping = 0;\n}\n").partial);
     }
 }

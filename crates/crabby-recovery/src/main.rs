@@ -40,13 +40,17 @@ const PURPLE: Color = Color::rgb(0xa7, 0x8b, 0xfa);
 /// window, and a hostile megabyte-long label is capped
 /// before it is measured or rasterised.
 fn gui_clean(s: &str) -> String {
-    sanitize_text(&s.chars().take(4096).collect::<String>())
+    sanitize_text(&redact_secret_text(
+        &s.chars().take(4096).collect::<String>(),
+    ))
 }
 
 /// Sanitized, capped echo of a path/value in terminal output:
 /// a hostile path must not inject escapes or flood stderr.
 fn echo_capped(s: &str) -> String {
-    let clean = sanitize_text(&s.chars().take(256).collect::<String>());
+    let clean = sanitize_text(&redact_secret_text(
+        &s.chars().take(256).collect::<String>(),
+    ));
     if s.chars().count() > 256 {
         format!("{clean}…")
     } else {
@@ -2776,7 +2780,11 @@ fn print_once(state: &RecoveryState) {
 /// inject terminal escapes or flood the output.
 fn render_once(state: &RecoveryState) -> String {
     use std::fmt::Write as _;
-    let clean = |v: &str| echo_capped(&sanitize_text(&v.chars().take(1024).collect::<String>()));
+    let clean = |v: &str| {
+        echo_capped(&sanitize_text(&redact_secret_text(
+            &v.chars().take(1024).collect::<String>(),
+        )))
+    };
     let now = now_unix();
     let (score, reasons) = state.readiness(now);
     let mut out = String::new();
@@ -3933,5 +3941,19 @@ mod recovery6_tests {
         write_render_png(dest.to_str().unwrap(), b"png").unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"png");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn once_and_gui_text_redacted() {
+        let mut state = sample_state(now_unix());
+        state.points[0].label = "password = hunter2".into();
+        state.providers[0].detail = "Authorization: Basic aHVudGVyMg==".into();
+        let out = render_once(&state);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!gui_clean("token=hunter2").contains("hunter2"));
     }
 }
