@@ -1,4 +1,5 @@
-//! Shared token-plus-offset helpers for spacing and type.
+//! Shared token-plus-offset helpers for spacing and type,
+//! plus the `elevation.*` shadow scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -29,6 +30,7 @@
 
 use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
+use foundation::Point;
 
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
@@ -107,6 +109,77 @@ pub fn type_token_with(scale: f32, nominal: f32) -> f32 {
         type_scale::MICRO
     };
     (base + (nominal - base)) * scale
+}
+
+/// One `elevation.*` shadow level: the nominal vertical
+/// offset and blur radius handed to `Painter::shadow`.
+/// Colour/alpha stay at the call site (palette shadow,
+/// fixed black alpha, or accent glow are per-surface
+/// choices, not elevation). Values are nominal: the
+/// painter already multiplies offset and blur by the UI
+/// scale, so scaling here would double-apply — exactly
+/// like [`type_token`]. Pixel-identical at every density.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Elevation {
+    pub offset_y: f32,
+    pub blur: f32,
+}
+
+impl Elevation {
+    pub const fn new(offset_y: f32, blur: f32) -> Self {
+        Self { offset_y, blur }
+    }
+
+    /// Shadow offset point (shadows fall straight down).
+    pub fn offset(self) -> Point {
+        Point::new(0.0, self.offset_y)
+    }
+}
+
+/// `elevation.*` shadow scale, named by surface role.
+/// The levels are the exact (offset, blur) pairs the
+/// system apps already drew with, so adoption is
+/// pixel-identical; reconciling near-duplicate levels
+/// (e.g. CARD_SM vs CARD) is a later design step.
+pub mod elevation {
+    use super::Elevation;
+
+    /// Accent badge glow (launcher pin badge).
+    pub const GLOW: Elevation = Elevation::new(1.5, 4.0);
+    /// Accent active-pill glow (launcher section pill).
+    pub const ACCENT: Elevation = Elevation::new(2.0, 5.0);
+    /// Resting panel in Light/Dark (devmgr/diskmgr panels).
+    pub const RESTING: Elevation = Elevation::new(2.0, 8.0);
+    /// Text field (lock/login credential, search field).
+    pub const FIELD: Elevation = Elevation::new(3.0, 8.0);
+    /// Small raised sheet (search preview paper).
+    pub const RAISED_SM: Elevation = Elevation::new(3.0, 9.0);
+    /// Command pill / header pill.
+    pub const PILL: Elevation = Elevation::new(3.0, 10.0);
+    /// Toast (notifications).
+    pub const TOAST: Elevation = Elevation::new(5.0, 14.0);
+    /// Small card/dialog (lock/login/notifications dialog).
+    pub const CARD_SM: Elevation = Elevation::new(6.0, 16.0);
+    /// Card / glass panel.
+    pub const CARD: Elevation = Elevation::new(6.0, 18.0);
+    /// Floating card (launcher launch dialog).
+    pub const FLOATING: Elevation = Elevation::new(8.0, 22.0);
+    /// Modal dialog, compact blur (security/services).
+    pub const DIALOG_SM: Elevation = Elevation::new(10.0, 24.0);
+    /// Modal dialog.
+    pub const DIALOG: Elevation = Elevation::new(10.0, 28.0);
+}
+
+/// `elevation.*` token-plus-offset helper for an off-scale
+/// shadow: name a nominal (offset, blur) pair as an
+/// [`Elevation`], preserving both values exactly (the
+/// painter applies UI scale downstream). Non-finite or
+/// negative components fail closed to a zero shadow.
+pub fn elevation_token(offset_y: f32, blur: f32) -> Elevation {
+    if !offset_y.is_finite() || offset_y < 0.0 || !blur.is_finite() || blur < 0.0 {
+        return Elevation::new(0.0, 0.0);
+    }
+    Elevation::new(offset_y, blur)
 }
 
 #[cfg(test)]
@@ -202,6 +275,42 @@ mod tests {
         }
         for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
             assert_eq!(type_token_with(scale, 14.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn elevation_scale_preserves_nominal_pairs() {
+        // Levels pin the exact pairs the apps already drew.
+        let levels = [
+            (elevation::GLOW, 1.5, 4.0),
+            (elevation::ACCENT, 2.0, 5.0),
+            (elevation::RESTING, 2.0, 8.0),
+            (elevation::FIELD, 3.0, 8.0),
+            (elevation::RAISED_SM, 3.0, 9.0),
+            (elevation::PILL, 3.0, 10.0),
+            (elevation::TOAST, 5.0, 14.0),
+            (elevation::CARD_SM, 6.0, 16.0),
+            (elevation::CARD, 6.0, 18.0),
+            (elevation::FLOATING, 8.0, 22.0),
+            (elevation::DIALOG_SM, 10.0, 24.0),
+            (elevation::DIALOG, 10.0, 28.0),
+        ];
+        for (level, offset_y, blur) in levels {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), Point::new(0.0, offset_y));
+            assert_eq!(elevation_token(offset_y, blur), level);
+        }
+        // Off-scale pairs pass through nominally; invalid
+        // components fail closed to a zero shadow.
+        assert_eq!(elevation_token(4.0, 12.0), Elevation::new(4.0, 12.0));
+        for (y, b) in [
+            (f32::NAN, 8.0),
+            (2.0, f32::INFINITY),
+            (-1.0, 8.0),
+            (2.0, -8.0),
+        ] {
+            assert_eq!(elevation_token(y, b), Elevation::new(0.0, 0.0));
         }
     }
 }

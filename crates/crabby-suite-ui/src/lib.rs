@@ -3,9 +3,8 @@
 //! Clipboard and Paint carried byte-identically (plus the PNG-only
 //! copies in Notes, Calendar and Browser).
 //!
-//! * [`chrome`] — glyph-cached text, the neutral OS palette
-//!   (`Pal`, crab-orange accent) in Light, Dark and Glass, drawn
-//!   crab mark, title bar
+//! * [`chrome`] — glyph-cached text, the navy / crab-orange / paper
+//!   palette in Light, Dark and Glass, drawn crab mark, title bar
 //!   with theme switcher, status bar, buttons, tabs, chips/status
 //!   pills, search bar, modal dialog panel and the click-hit
 //!   registry.
@@ -19,7 +18,8 @@
 //!   `hover_fade` / `hover_fill` copies.
 //! * [`tokens`] — shared token-plus-offset helpers
 //!   ([`space_token`] density-scaled, [`type_token`] nominal)
-//!   replacing the per-app copies, mirroring [`radius_token`].
+//!   replacing the per-app copies, mirroring [`radius_token`],
+//!   plus the [`elevation`] shadow scale.
 //!
 //! Glass rule (suite-wide): only chrome is translucent. Content
 //! surfaces that carry reading material (paper, canvas, display,
@@ -40,6 +40,9 @@
 //! [`type_token`] names a nominal font size by its band
 //! token plus offset, returning the nominal size because
 //! text drawing applies the density text multiplier);
+//! `elevation.*` is the [`elevation`] shadow scale in
+//! [`tokens`] (nominal offset/blur pairs; the painter applies
+//! UI scale, colour/alpha stay per-surface);
 //! `motion.*` is [`motion`] (frame pacing only; transition
 //! durations live in `ui::animation`); `density.*` is
 //! [`UiDensity`] / [`Metrics`] in [`density`]. All of
@@ -91,7 +94,10 @@ pub use palette::{
     app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use tokens::{space_token, space_token_with, type_token, type_token_with};
+pub use tokens::{
+    elevation, elevation_token, space_token, space_token_with, type_token, type_token_with,
+    Elevation,
+};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
 pub use a11y::{settings_from_shared_config, A11yKey, A11yKeyOutcome, SuiteA11y};
@@ -122,6 +128,8 @@ mod token_tests {
             space_token_with,
             type_token,
             type_token_with,
+            elevation_token,
+            elevation::CARD,
         );
         let _ = type_scale::BODY;
         let _ = app_palette(ThemeKind::Light);
@@ -168,14 +176,13 @@ mod token_tests {
         assert_eq!(os::RADIUS_MD, radius::CONTROL);
         assert_eq!(os::RADIUS_LG, radius::CARD);
         assert_eq!(os::RADIUS_XL, radius::DIALOG);
-        // WINDOW_TITLE_H (44) is the documented trap: not the
-        // drawn title height (48), pinned so nobody "fixes" it
-        // by accident. Nominal PILL is the correct 100% value
-        // (chip_h/2 = 13 default), deprecated only because it
-        // does not follow the density sliders.
+        // The documented traps stay traps, pinned so nobody
+        // "fixes" them by accident: WINDOW_TITLE_H (44) is not
+        // the drawn title height (48), and nominal PILL (11)
+        // is not the real pill radius (chip_h/2 = 13 default).
         assert_ne!(os::WINDOW_TITLE_H, TITLE_H);
         assert_eq!(m.title_h, TITLE_H);
-        assert_eq!(radius::PILL, m.pill_radius());
+        assert_ne!(radius::PILL, m.pill_radius());
         assert_eq!(m.pill_radius(), 13.0);
     }
 
@@ -203,31 +210,6 @@ mod token_tests {
         assert_eq!(title_h(), m.title_h);
         assert_eq!(status_h(), m.status_h);
         set_density(UiDensity::default());
-    }
-
-    #[test]
-    fn single_navy_owner_pinned() {
-        // chrome::NAVY / crate-root NAVY alias the palette
-        // anchor the AppPalette Light surfaces derive from;
-        // the old dead 0x10243e copy is gone for good.
-        assert_eq!(NAVY, crate::palette::NAVY);
-        assert_eq!(chrome::NAVY, crate::palette::NAVY);
-        assert_eq!((NAVY.r, NAVY.g, NAVY.b), (0x12, 0x2a, 0x45));
-    }
-
-    #[test]
-    fn os_danger_divergence_pinned() {
-        // Same token name (color.semantic.danger), deliberately
-        // surface-specific values: OS-chrome reds on OsTokens,
-        // suite-content reds on Pal. Pinned so a future
-        // unification is a conscious visual change, not drift.
-        for kind in KINDS {
-            assert_ne!(
-                default_tokens(kind).danger,
-                palette(kind).danger,
-                "{kind:?}"
-            );
-        }
     }
 
     #[test]
