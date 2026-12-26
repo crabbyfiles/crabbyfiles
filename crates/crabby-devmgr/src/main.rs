@@ -1558,9 +1558,9 @@ impl App {
     }
 }
 
-// ---------- layout (shared by draw + hit) ----------
+// ---------- layout_content (shared by draw + hit) ----------
 struct Layout {
-    command_pill: Rect,
+    command_bar: Rect,
     locale_btn: Rect,
     accent_btn: Rect,
     theme_btns: [Rect; 3],
@@ -1572,7 +1572,7 @@ struct Layout {
     sidebar: Rect,
     list: Rect,
     detail: Rect,
-    footer: Rect,
+    status_bar: Rect,
     state_btn: Rect,
     enable_btn: Rect,
     uninstall_btn: Rect,
@@ -1598,7 +1598,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     ];
     let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
     let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
-    let command_pill = Rect::new(
+    let command_bar = Rect::new(
         locale_btn.x() - 8.0,
         10.0,
         refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
@@ -1620,10 +1620,10 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(ox + pad + (card_w + gap) * 2.0, card_y, card_w, card_h),
         Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
     ];
-    // Body: sidebar | device list | detail. Status pill footer.
-    let footer = Rect::new(ox + pad, h - 50.0, content_w - pad * 2.0, 40.0);
+    // Body: sidebar | device list | detail. Status pill status_bar.
+    let status_bar = Rect::new(ox + pad, h - 50.0, content_w - pad * 2.0, 40.0);
     let body_y = card_y + card_h + gap;
-    let body_h = (footer.y() - gap - body_y).max(200.0);
+    let body_h = (status_bar.y() - gap - body_y).max(200.0);
     let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
     let detail_w = (content_w * 0.26).clamp(308.0, 392.0);
     let sidebar = Rect::new(ox + pad, body_y, sidebar_w, body_h);
@@ -1646,7 +1646,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         40.0,
     );
     Layout {
-        command_pill,
+        command_bar,
         locale_btn,
         accent_btn,
         theme_btns,
@@ -1658,7 +1658,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         sidebar,
         list,
         detail,
-        footer,
+        status_bar,
         state_btn,
         enable_btn,
         uninstall_btn,
@@ -2020,7 +2020,7 @@ fn draw_header(
     );
     text.draw(
         p,
-        &text.fit(&sub, 12.5, (l.command_pill.x() - hx - 44.0).max(40.0)),
+        &text.fit(&sub, 12.5, (l.command_bar.x() - hx - 44.0).max(40.0)),
         hx + 28.0,
         50.0,
         12.5,
@@ -2028,18 +2028,18 @@ fn draw_header(
     );
     // Command pill: locale | accent dot | theme | refresh.
     p.shadow(
-        l.command_pill,
+        l.command_bar,
         20.0,
         Point::new(0.0, 3.0),
         10.0,
         Color::BLACK.with_alpha(36),
     );
     if app.theme.is_glass() {
-        p.glass_panel(l.command_pill, 20.0, tk.surface_chrome, 6.0);
+        p.glass_panel(l.command_bar, 20.0, tk.surface_chrome, 6.0);
     } else {
-        p.rounded_rect(l.command_pill, 20.0, tk.surface_chrome);
+        p.rounded_rect(l.command_bar, 20.0, tk.surface_chrome);
     }
-    p.border(l.command_pill, 20.0, 1.0, tk.border);
+    p.border(l.command_bar, 20.0, 1.0, tk.border);
     let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool| {
         if active {
             p.rounded_rect(r, 16.0, tk.accent);
@@ -2693,7 +2693,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    let r = l.footer;
+    let r = l.status_bar;
     let rad = r.height() / 2.0;
     if app.theme.is_glass() {
         p.glass_panel(r, rad, tk.surface_chrome, 6.0);
@@ -3924,14 +3924,14 @@ mod devmgr_ui_tests {
         ] {
             let l = layout_content(w, h);
             for r in [
-                l.command_pill,
+                l.command_bar,
                 l.search,
                 l.problems_btn,
                 l.rescan_btn,
                 l.sidebar,
                 l.list,
                 l.detail,
-                l.footer,
+                l.status_bar,
             ] {
                 assert!(r.x() >= 0.0 && r.right() <= w + 0.5, "{w}x{h}: {r:?}");
                 assert!(r.y() >= 0.0 && r.bottom() <= h + 0.5, "{w}x{h}: {r:?}");
@@ -3997,7 +3997,7 @@ mod devmgr_ui_tests {
             assert_eq!(teal.accent_ink, app.teal);
             let navy = tokens_for(kind, AccentChoice::Navy);
             // Navy is the shared family: sidebar fill, palette
-            // ink (never the rail colour as ink).
+            // ink (never the sidebar colour as ink).
             assert_eq!(navy.accent, app.sidebar);
             assert_eq!(navy.accent_ink, app.ink);
             assert_eq!(
