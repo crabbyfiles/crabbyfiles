@@ -693,12 +693,38 @@ impl AtaSmart {
             .map(|a| (a.raw & 0xff) as u8 as i8 as i64)
             .max()
         {
-            if temp >= 60 {
+            if temp < -20 || temp > 100 {
+                reasons.push((
+                    HealthVerdict::Warning,
+                    format!("implausible drive temperature {temp} C; sensor data may be corrupt"),
+                ));
+            } else if temp >= 80 {
+                reasons.push((
+                    HealthVerdict::Critical,
+                    format!("drive temperature {temp} C"),
+                ));
+            } else if temp >= 60 {
                 reasons.push((
                     HealthVerdict::Warning,
                     format!("drive temperature {temp} C"),
                 ));
             }
+        }
+        // Benign-only tables (e.g. power-on hours alone) are
+        // insufficient evidence for OK.
+        let has_evidence = self.attributes.iter().any(|a| {
+            a.pre_failure
+                || matches!(
+                    a.id,
+                    5 | 10 | 171 | 172 | 181 | 182 | 183 | 184 | 187 | 188 | 196 | 197 | 198 | 199
+                )
+        });
+        if !has_evidence {
+            reasons.push((
+                HealthVerdict::Unknown,
+                "no pre-failure or defect attribute in this table; health is unknown, not OK"
+                    .into(),
+            ));
         }
         assess(
             reasons,
@@ -1162,7 +1188,14 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
         && aligned
         && usable_sane
         && !guid_mismatch;
-    let recovery = if primary_trusted && backup_trusted && arrays_equal == Some(true) {
+    let recovery = if hybrid_mbr && primary_trusted && backup_trusted {
+        // Legacy hybrid entries are not cross-checked against
+        // the GPT ranges here, so "Consistent" would overclaim.
+        notes.push(
+            "hybrid MBR legacy entries were not verified against GPT ranges; manual review".into(),
+        );
+        GptRecovery::ManualReview
+    } else if primary_trusted && backup_trusted && arrays_equal == Some(true) {
         GptRecovery::Consistent
     } else if guid_mismatch {
         // Never restore from a backup that names a different disk.
@@ -1715,7 +1748,8 @@ mod proof143_tests {
                 .unwrap()
                 .assessment()
                 .verdict,
-            HealthVerdict::Ok
+            // Benign-only attribute table: insufficient evidence.
+            HealthVerdict::Unknown
         );
         for bad in [
             mk(&|a| a[14 + 5] = 7), // id-0 entry with data

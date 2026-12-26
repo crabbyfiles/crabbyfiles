@@ -597,11 +597,16 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
     let mut ro_no: Vec<&'static str> = Vec::new();
     let mut ro_yes = false;
     let mut ro_poison = false;
+    if text.lines().count() > 512 {
+        // A conflicting read-only row past the cap must not be
+        // invisible: truncated info never mints writable.
+        ro_poison = true;
+    }
     for raw in text.lines().take(512) {
         // Any line that presents itself as a read-only row but is
         // not in canonical shape poisons the read-only state,
         // wherever it appears and whatever canonical rows say.
-        let trimmed = raw.trim_start_matches([' ', '\t']);
+        let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace());
         let lower = trimmed.to_ascii_lowercase();
         let presents_read_only = lower.starts_with("read-only") || lower.starts_with("read only");
         // Canonical shape (proof131): three-space indent with the
@@ -732,14 +737,27 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
 /// claims (neither side is trusted) and are reported in
 /// `warnings`; an all-zero UUID is rejected; zero parsed disks
 /// is warned rather than presented as an empty-but-healthy Mac.
+pub fn parse_diskutil_list_checked(text: &str) -> (Vec<Disk>, bool) {
+    let disks = parse_diskutil_list(text);
+    let complete = text.lines().count() <= 65_536
+        && disks.len() < 1024
+        && disks.iter().all(|d| d.partitions.len() < 1024);
+    (disks, complete)
+}
 pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSnapshot {
-    let mut disks = parse_diskutil_list(list_text);
+    let (mut disks, list_complete) = parse_diskutil_list_checked(list_text);
     let mut volumes = Vec::new();
     let mut warnings = Vec::new();
     if disks.is_empty() {
         warnings.push(
             "diskutil list parsed zero disks; enumeration may have failed or changed format".into(),
         );
+    }
+    if !list_complete {
+        warnings.push(format!(
+            "{} diskutil list was truncated at a parser cap; enumeration is incomplete",
+            crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX
+        ));
     }
     // Poison sets: mount points / UUIDs claimed by more than one
     // distinct device identifier.

@@ -247,7 +247,26 @@ pub(crate) fn clean_block_source(source: &str) -> bool {
 /// purpose: mount options are retained in public structs/Debug
 /// and printed by CLI modes, so a missed key leaks a secret.
 pub(crate) fn secret_option_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    // Percent-encoded spellings (`p%61ssword`) must not evade.
+    let raw = key.as_bytes();
+    let mut decoded = String::with_capacity(key.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && hex(raw[i + 1]).is_some()
+            && hex(raw[i + 2]).is_some()
+        {
+            let v = (hex(raw[i + 1]).unwrap() * 16 + hex(raw[i + 2]).unwrap()) as u8;
+            decoded.push(v as char);
+            i += 3;
+        } else {
+            decoded.push(raw[i] as char);
+            i += 1;
+        }
+    }
+    let k = decoded.to_ascii_lowercase();
     [
         "password",
         "passwd",
@@ -271,6 +290,11 @@ pub(crate) fn secret_option_key(key: &str) -> bool {
         "cookie",
         "signature",
         "jwt",
+        "sig",
+        "otp",
+        "pin",
+        "bindpw",
+        "identityfile",
     ]
     .iter()
     .any(|needle| k.contains(needle))
@@ -287,87 +311,60 @@ pub(crate) fn redact_mount_options(s: &str) -> String {
     // every fragment until a known-safe option may be secret
     // material (`password=a,b,c` must not leak `c`).
     fn known_safe(t: &str) -> bool {
-        let key = t.split(['=', ':']).next().unwrap_or(t).to_ascii_lowercase();
-        matches!(
-            key.as_str(),
-            "rw" | "ro"
-                | "defaults"
-                | "nofail"
-                | "relatime"
-                | "noatime"
-                | "atime"
-                | "strictatime"
-                | "nodiratime"
-                | "nosuid"
-                | "suid"
-                | "nodev"
-                | "dev"
-                | "noexec"
-                | "exec"
-                | "sync"
-                | "async"
-                | "dirsync"
-                | "mand"
-                | "nomand"
-                | "uid"
-                | "gid"
-                | "umask"
-                | "fmask"
-                | "dmask"
-                | "iocharset"
-                | "codepage"
-                | "vers"
-                | "cache"
-                | "actimeo"
-                | "soft"
-                | "hard"
-                | "intr"
-                | "nointr"
-                | "timeo"
-                | "retrans"
-                | "rsize"
-                | "wsize"
-                | "proto"
-                | "port"
-                | "mountport"
-                | "nfsvers"
-                | "minorversion"
-                | "seclabel"
-                | "context"
-                | "fscontext"
-                | "defcontext"
-                | "rootcontext"
-                | "subvol"
-                | "subvolid"
-                | "compress"
-                | "autodefrag"
-                | "discard"
-                | "nodiscard"
-                | "ssd"
-                | "nossd"
-                | "space_cache"
-                | "inode_cache"
-                | "user_xattr"
-                | "acl"
-                | "noacl"
-                | "x-systemd.automount"
-                | "x-systemd.idle-timeout"
-                | "x-systemd.device-timeout"
-                | "noauto"
-                | "auto"
-                | "_netdev"
-                | "x-gvfs-show"
-                | "x-gvfs-name"
-                | "comment"
-                | "x-comment"
-        ) || key.starts_with("x-systemd.")
+        // Resumption requires a validated value shape, not just
+        // a known key: a secret tail shaped `uid=SECRET` or
+        // `comment=SECRET` must stay redacted. Free-form options
+        // (comment, subvol, context, x-systemd.*) never resume.
+        let (key_raw, value) = match t.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (t, None),
+        };
+        let key = key_raw.to_ascii_lowercase();
+        let numeric = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        match key.as_str() {
+            "rw" | "ro" | "defaults" | "nofail" | "relatime" | "noatime" | "atime"
+            | "strictatime" | "nodiratime" | "nosuid" | "suid" | "nodev" | "dev" | "noexec"
+            | "exec" | "sync" | "async" | "dirsync" | "mand" | "nomand" | "soft" | "hard"
+            | "intr" | "nointr" | "autodefrag" | "discard" | "nodiscard" | "ssd" | "nossd"
+            | "user_xattr" | "acl" | "noacl" | "noauto" | "auto" | "_netdev" | "x-gvfs-show" => {
+                value.is_none()
+            }
+            "uid" | "gid" | "umask" | "fmask" | "dmask" | "codepage" | "actimeo" | "timeo"
+            | "retrans" | "rsize" | "wsize" | "port" | "mountport" | "subvolid"
+            | "minorversion" => value.is_some_and(numeric),
+            "vers" | "nfsvers" => value.is_some_and(|v| {
+                !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && v.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            }),
+            "iocharset" => value.is_some_and(|v| {
+                !v.is_empty()
+                    && v.len() <= 32
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            }),
+            "cache" => matches!(value, Some("loose" | "strict" | "none")),
+            "proto" => matches!(value, Some("tcp" | "udp" | "rdma")),
+            "compress" => value.is_some_and(|v| {
+                matches!(
+                    v.split(':').next(),
+                    Some("zlib" | "lzo" | "zstd" | "no" | "none")
+                ) && v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-'))
+            }),
+            "space_cache" => matches!(value, None | Some("v1" | "v2")),
+            _ => false,
+        }
     }
     let mut out: Vec<String> = Vec::new();
     let mut in_secret_tail = false;
     for t in s.split(',') {
         let kv = t.split_once('=').or_else(|| t.split_once(':'));
         if let Some((k, _)) = kv {
-            if secret_option_key(k) {
+            if secret_option_key(k)
+                || matches!(k.to_ascii_lowercase().as_str(), "comment" | "x-comment")
+            {
                 let sep = if t.contains('=') { '=' } else { ':' };
                 out.push(format!("{k}{sep}***"));
                 in_secret_tail = true;
@@ -405,6 +402,15 @@ pub(crate) fn redact_mount_source(source: &str) -> String {
         if let Some(at) = rest[..authority_end].rfind('@') {
             s = format!("{}***{}", &s[..start], &rest[at..]);
         }
+    } else if s.starts_with('/')
+        && !s.starts_with("//")
+        && s[1..].split('/').next().is_some_and(|seg| {
+            seg.contains('@') && seg.split('@').next().is_some_and(|u| u.contains(':'))
+        })
+    {
+        if let Some(at) = s.find('@') {
+            s = format!("/***{}", &s[at..]);
+        }
     } else if !s.starts_with('/') {
         if let Some(at) = s.rfind('@') {
             // scp-style `user:pass@host/share` and
@@ -417,54 +423,54 @@ pub(crate) fn redact_mount_source(source: &str) -> String {
             }
         }
     }
-    // Query/fragment parameters with secret keys; `;` is a
-    // separator too, and bare fragments after a secret value
-    // are its tail until a recognised key=value resumes.
-    for sep in ['?', '#'] {
-        if let Some(i) = s.find(sep) {
-            let (head, tail) = s.split_at(i + 1);
-            let mut out = String::new();
-            let mut in_secret_tail = false;
-            let mut rest = tail;
-            loop {
-                let cut = rest.find(['&', ';']);
-                let (param, after) = match cut {
-                    Some(j) => (
-                        &rest[..j],
-                        Some((rest.as_bytes()[j] as char, &rest[j + 1..])),
-                    ),
-                    None => (rest, None),
-                };
-                match param.split_once('=') {
-                    Some((k, _)) if secret_option_key(k) => {
-                        out.push_str(&format!("{k}=***"));
-                        in_secret_tail = true;
+    // Query/fragment/`;`-parameter secrets: after the first
+    // secret parameter the remainder is its possible tail
+    // (`token=abc&x=TAIL`, `token=abc&&TAIL`) and is dropped
+    // whole — no resumption at a later key=value, however
+    // innocent it looks. Non-secret parameters before the
+    // secret are kept.
+    {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(bytes[i], b'?' | b'#' | b'&' | b';') {
+                let param_start = i + 1;
+                let param_end = s[param_start..]
+                    .find(['&', ';', '#'])
+                    .map(|j| param_start + j)
+                    .unwrap_or(s.len());
+                let param = &s[param_start..param_end];
+                let kv = param.split_once('=').or_else(|| param.split_once(':'));
+                if let Some((k, _)) = kv {
+                    if secret_option_key(k) {
+                        let sep = if param.contains('=') { '=' } else { ':' };
+                        s = format!("{}{k}{sep}***", &s[..param_start]);
+                        break;
                     }
-                    Some(_) => {
-                        out.push_str(param);
-                        in_secret_tail = false;
-                    }
-                    None => {
-                        if in_secret_tail && !param.is_empty() {
-                            out.push_str("***");
-                        } else {
-                            out.push_str(param);
-                            in_secret_tail = false;
-                        }
-                    }
-                }
-                match after {
-                    Some((sep_char, next)) => {
-                        out.push(sep_char);
-                        rest = next;
-                    }
-                    None => break,
                 }
             }
-            s = format!("{head}{out}");
+            i += 1;
         }
     }
     s
+}
+
+/// Redact `key=secret` / `key:secret` segments embedded in a
+/// path or label (`/mnt/password=hunter2`), segment by segment.
+pub(crate) fn redact_path_secrets(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            let kv = seg.split_once('=').or_else(|| seg.split_once(':'));
+            match kv {
+                Some((k, _)) if secret_option_key(k) => {
+                    let sep = if seg.contains('=') { '=' } else { ':' };
+                    format!("{k}{sep}***")
+                }
+                _ => seg.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
@@ -938,13 +944,48 @@ pub fn display_mounts(mounts: &[String]) -> String {
 /// just as much as the parent mount. Removable-media locations
 /// are the exception and are never system mounts.
 pub fn is_system_mount(path: &str) -> bool {
-    // Dot components can spell a system path through a removable
-    // prefix (`/media/../etc`); fail closed rather than normalise
-    // a hand-built spelling into trust.
     if path.split('/').any(|c| c == "." || c == "..") {
         return true;
     }
-    // Removable exceptions first: /run/media is under /run.
+    // Windows system trees, any drive; missing SystemRoot must
+    // not fail open for the conventional system drive.
+    {
+        let b = path.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let rest = path[2..].replace('\\', "/").to_ascii_lowercase();
+            if rest.is_empty() || rest == "/" {
+                return is_windows_system_mount(&format!("{}:\\", &path[..1]))
+                    || path[..1].eq_ignore_ascii_case("C");
+            }
+            return [
+                "/windows",
+                "/users",
+                "/program files",
+                "/program files (x86)",
+                "/programdata",
+            ]
+            .iter()
+            .any(|p| rest == *p || rest.starts_with(&format!("{p}/")));
+        }
+    }
+    // Collapse duplicate slashes (`//opt` is `/opt`), compare
+    // case-insensitively (case-insensitive volumes; failing
+    // closed on `/OPT` only refuses an unmount).
+    let mut collapsed = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for c in path.chars() {
+        if c == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        collapsed.push(c);
+    }
+    let lowered = collapsed.to_ascii_lowercase();
+    let path = lowered.as_str();
     for removable in ["/run/media", "/media", "/mnt"] {
         if path == removable
             || path
@@ -971,40 +1012,24 @@ pub fn is_system_mount(path: &str) -> bool {
         "/opt",
         "/srv",
         "/snap",
-        "/System",
-        "/Library",
-        "/Users",
+        "/nix",
+        "/gnu",
+        "/ostree",
+        "/sysroot",
+        "/data",
+        "/system",
+        "/vendor",
+        "/apex",
+        "/product",
+        "/library",
+        "/users",
         "/private",
     ];
-    if SYSTEM.contains(&path) || is_windows_system_mount(path) || path == "/System/Volumes/Data" {
-        return true;
-    }
-    [
-        "/boot/",
-        "/efi/",
-        "/usr/",
-        "/var/",
-        "/etc/",
-        "/home/",
-        "/root/",
-        "/sys/",
-        "/proc/",
-        "/dev/",
-        "/run/",
-        "/opt/",
-        "/srv/",
-        "/snap/",
-        "/System/",
-        "/Library/",
-        "/Users/",
-        "/private/",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix))
+    SYSTEM
+        .iter()
+        .any(|p| path == *p || (*p != "/" && path.starts_with(&format!("{p}/"))))
 }
 
-/// `C:\` (or whichever drive holds %SystemRoot%) must never be
-/// offered for unmount/format. Pure string check so it is testable
 /// on every OS; the env lookup only applies on Windows builds.
 pub fn is_windows_system_mount(path: &str) -> bool {
     let bytes = path.as_bytes();
@@ -1021,7 +1046,7 @@ pub fn is_windows_system_mount(path: &str) -> bool {
             return root
                 .get(..2)
                 .map(|drive| drive.eq_ignore_ascii_case(&path[..2]))
-                .unwrap_or(false);
+                .unwrap_or_else(|| path[..1].eq_ignore_ascii_case("C"));
         }
     }
     // Off Windows (tests, previews) treat C: as the system drive.
@@ -1360,6 +1385,7 @@ pub fn assemble_snapshot(
     for v in &mut mounts {
         v.source = redact_mount_source(&v.source);
         v.options = redact_mount_options(&v.options);
+        v.mount_point = redact_path_secrets(&v.mount_point);
     }
     // Usage once per distinct mount point (stacked/bind mounts
     // share the point; a stale network mount must not be probed
@@ -1431,14 +1457,58 @@ pub fn assemble_snapshot(
     for m in &ambiguous_mappers {
         mapper_to_kernel.remove(m);
         warnings.push(format!(
-            "duplicate mapper name {m:?} claimed by multiple devices; \
-             its mounts are not attributed to any device"
+            "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} duplicate mapper name {m:?} \
+             claimed by multiple devices; its mounts are not attributed"
         ));
     }
     let mut mounts_by_device: HashMap<String, Vec<&Volume>> = HashMap::new();
     for v in &mounts {
         if let Some(kernel) = kernel_name_for_source(&v.source, &mapper_to_kernel) {
             mounts_by_device.entry(kernel).or_default().push(v);
+        }
+    }
+
+    // A block-device mount that cannot be attributed to a known
+    // device (`/dev/root`, `/dev/disk/by-uuid/...`, mapper name
+    // unreadable) must not read as "everything else unmounted":
+    // mount knowledge is incomplete and mutations fail closed.
+    {
+        let known: std::collections::HashSet<&str> = devices
+            .iter()
+            .flat_map(|d| {
+                std::iter::once(d.name.as_str()).chain(d.partitions.iter().map(|p| p.name.as_str()))
+            })
+            .collect();
+        for v in &mounts {
+            if v.is_pseudo() {
+                continue;
+            }
+            let by_id = v
+                .source
+                .strip_prefix("/dev/disk/by-uuid/")
+                .and_then(|u| uuids.iter().find(|(_, v)| v.as_str() == u))
+                .or_else(|| {
+                    v.source
+                        .strip_prefix("/dev/disk/by-label/")
+                        .and_then(|l| labels.iter().find(|(_, v)| v.as_str() == l))
+                })
+                .map(|(k, _)| k.clone());
+            let attributed = kernel_name_for_source(&v.source, &mapper_to_kernel)
+                .or(by_id)
+                .is_some_and(|k| known.contains(k.as_str()));
+            let block_like = v.source.starts_with("/dev/")
+                && !matches!(
+                    v.source.as_str(),
+                    "/dev/null" | "/dev/zero" | "/dev/full" | "/dev/random" | "/dev/urandom"
+                );
+            if block_like && !attributed {
+                warnings.push(format!(
+                    "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} mount {} from {} \
+                     could not be attributed to a known device",
+                    redact_path_secrets(&v.mount_point),
+                    redact_mount_source(&v.source)
+                ));
+            }
         }
     }
 
@@ -1458,7 +1528,17 @@ pub fn assemble_snapshot(
     let mut disks: Vec<Disk> = Vec::new();
     for dev in devices {
         if dev.size_bytes == 0 {
-            continue; // empty loop/ram slots are noise
+            // Empty loop/ram slots are noise, but a zero-size
+            // device carrying partitions or mounts is unknown
+            // state, not noise.
+            if !dev.partitions.is_empty() || mounts_by_device.contains_key(&dev.name) {
+                warnings.push(format!(
+                    "{MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX} device {} reports \
+                     zero size but has partitions or mounts",
+                    dev.name
+                ));
+            }
+            continue;
         }
         let kind = classify_disk(&dev.name);
         let mut partitions: Vec<Partition> = dev
@@ -1822,7 +1902,14 @@ fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
                         continue;
                     }
                 };
-                let value = sanitize_untrusted(&entry.file_name().to_string_lossy(), 256);
+                let raw_name = entry.file_name();
+                let lossy = raw_name.to_string_lossy();
+                let value = sanitize_untrusted(&lossy, 256);
+                if value != lossy.as_ref() {
+                    // Sanitisation altered identity: absence of
+                    // the true label/uuid is unknown, not clean.
+                    incomplete = true;
+                }
                 if value.is_empty() {
                     incomplete = true;
                     continue;
@@ -1869,6 +1956,11 @@ fn read_disk_by(kind: &str) -> (HashMap<String, String>, bool) {
             }
         }
         Err(_) => incomplete = true,
+    }
+    if map.is_empty() {
+        // An absent/empty by-label (or by-uuid) listing is
+        // unknown identity, never proof of "no labels".
+        incomplete = true;
     }
     (map, incomplete)
 }
@@ -2354,13 +2446,13 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
     let perm = if volume.is_system() {
         Permission::Denied(format!(
             "{} is a system mount and must stay mounted",
-            escape_mount_display(&volume.mount_point)
+            escape_mount_display(&redact_path_secrets(&volume.mount_point))
         ))
     } else if !clean_block_source(&volume.source) {
         Permission::Denied(format!(
             "{} is not a plain block-device mount (source {})",
-            escape_mount_display(&volume.mount_point),
-            escape_mount_display(&volume.source)
+            escape_mount_display(&redact_path_secrets(&volume.mount_point)),
+            escape_mount_display(&redact_mount_source(&volume.source))
         ))
     } else {
         Permission::RequiresConfirmation
@@ -2373,8 +2465,8 @@ pub fn actions_for_volume(volume: &Volume) -> Vec<ActionDescriptor> {
         requires_typed_confirmation: false,
         explanation: format!(
             "Unmount {} ({}) via udisksctl (polkit decides).",
-            escape_mount_display(&volume.mount_point),
-            escape_mount_display(&volume.source)
+            escape_mount_display(&redact_path_secrets(&volume.mount_point)),
+            escape_mount_display(&redact_mount_source(&volume.source))
         ),
     }]
 }
@@ -3079,7 +3171,7 @@ pub fn capture_target_identity(
             label,
             uuid,
             mount_points: vec![v.mount_point.clone()],
-            source: Some(v.source.clone()),
+            source: Some(redact_mount_source(&v.source)),
             layout: Vec::new(),
             parent_size_bytes,
             parent_layout,
@@ -3746,6 +3838,23 @@ impl DiskManager {
                 }
             }
         };
+        // Identity binding is not opt-in for real execution: a
+        // confirmation captured against an earlier snapshot must
+        // name the exact device it was given for. Dry runs and
+        // refresh stay unbound.
+        if req.kind != ActionKind::Refresh && !req.dry_run && req.expected_identity.is_none() {
+            let err = ActionError::Denied(
+                "execution requires expected_identity captured at confirmation time".into(),
+            );
+            self.audit.record(
+                &req.actor,
+                req.kind.id(),
+                &req.target_id,
+                "refused",
+                &err.to_string(),
+            );
+            return Err(err);
+        }
         let plan = self.plan(req)?;
         if req.dry_run {
             self.audit.record(
@@ -3796,6 +3905,27 @@ impl DiskManager {
                 return Err(e);
             }
         };
+        // Confirmation is re-enforced against the fresh plan: a
+        // stale snapshot where the action was Denied must not let
+        // an unconfirmed request become runnable after re-sample.
+        if !req.confirmed
+            && !req.kind.is_destructive()
+            && plan.descriptor.permission == Permission::RequiresConfirmation
+        {
+            let err = ActionError::ConfirmationRequired(format!(
+                "{} {}",
+                req.kind.label(),
+                req.target_id
+            ));
+            self.audit.record(
+                &req.actor,
+                req.kind.id(),
+                &req.target_id,
+                "refused",
+                &err.to_string(),
+            );
+            return Err(err);
+        }
         let result = match &plan.transport {
             PlanTransport::UdisksSetLabel { object_path, label } => {
                 run_udisks_filesystem_call(object_path, "SetLabel", Some(label))
@@ -5851,6 +5981,7 @@ mod tests {
         let mut mgr = DiskManager::with_snapshot(fixture());
         let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
         req.confirmed = true;
+        req.expected_identity = capture_target_identity(&mgr.snapshot, "sdb1").ok();
         let swapped = {
             let mut snap = fixture();
             let disk = snap.disks.iter_mut().find(|d| d.name == "sdb").unwrap();
@@ -5873,6 +6004,7 @@ mod tests {
         let mut mgr = DiskManager::with_snapshot(fixture());
         let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "nvme0n1p3", "test");
         req.confirmed = true;
+        req.expected_identity = capture_target_identity(&mgr.snapshot, "nvme0n1p3").ok();
         let mounted = {
             let mut snap = fixture();
             for d in &mut snap.disks {
@@ -5893,6 +6025,7 @@ mod tests {
         let mut mgr = DiskManager::with_snapshot(fixture());
         let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
         req.confirmed = true;
+        req.expected_identity = capture_target_identity(&mgr.snapshot, "sdb1").ok();
         let err = mgr
             .execute_with_sampler(&req, DiskSnapshot::default)
             .unwrap_err();
@@ -6238,6 +6371,7 @@ mod audit_disk3_lib_tests {
         let mut mgr = DiskManager::with_snapshot(good.clone());
         let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
         req.confirmed = true;
+        req.expected_identity = capture_target_identity(&mgr.snapshot, "sdb1").ok();
         let err = mgr
             .execute_with_sampler(&req, || {
                 let mut s = good.clone();
@@ -6711,7 +6845,7 @@ mod disk5_tests {
         );
         assert_eq!(
             redact_mount_source("//user:pass@host/share?token=a&b&x=1;session=s;t"),
-            "//***@host/share?token=***&***&x=1;session=***;***"
+            "//***@host/share?token=***"
         );
         assert_eq!(
             redact_mount_source("bob:secretpw@host:/export"),
@@ -6840,5 +6974,131 @@ mod disk5_tests {
         assert!(!h.reserved_nonzero);
         assert_eq!(h.endurance_group_warning, 1);
         assert_ne!(h.assessment().verdict, crate::health::HealthVerdict::Ok);
+    }
+}
+
+#[cfg(test)]
+mod disk6_tests {
+    use super::*;
+
+    #[test]
+    fn query_tail_and_option_resumption_redaction() {
+        // No resumption after a secret query parameter.
+        assert_eq!(
+            redact_mount_source("//host/share?token=abc&x=TAIL"),
+            "//host/share?token=***"
+        );
+        assert_eq!(
+            redact_mount_source("//host/share?token=abc&&TAIL"),
+            "//host/share?token=***"
+        );
+        assert_eq!(
+            redact_mount_source("//host/share;password=hunter2"),
+            "//host/share;password=***"
+        );
+        assert_eq!(
+            redact_mount_source("//host/share?token:abc&x=1"),
+            "//host/share?token:***"
+        );
+        assert_eq!(
+            redact_mount_source("//host/share?sig=abc&x=1"),
+            "//host/share?sig=***"
+        );
+        assert_eq!(
+            redact_mount_source("/user:pass@host/share"),
+            "/***@host/share"
+        );
+        // Known-safe key with secret-shaped value does not resume.
+        assert_eq!(
+            redact_mount_options("password=abc,uid=TAIL,rw"),
+            "password=***,***,rw"
+        );
+        assert_eq!(
+            redact_mount_options("password=abc,comment=TAIL,rw"),
+            "password=***,comment=***,rw"
+        );
+        assert_eq!(
+            redact_mount_options("p%61ssword=hunter2,rw"),
+            "p%61ssword=***,rw"
+        );
+        assert_eq!(
+            redact_path_secrets("/mnt/password=hunter2"),
+            "/mnt/password=***"
+        );
+    }
+
+    #[test]
+    fn system_mount_spellings() {
+        assert!(is_system_mount("//opt/app"));
+        assert!(is_system_mount("/OPT/app"));
+        assert!(is_system_mount("/srv/data"));
+        assert!(is_system_mount("/nix/store"));
+        assert!(is_system_mount(r"C:\Windows\System32"));
+        assert!(is_system_mount(r"D:\Users\alice"));
+        assert!(is_system_mount("C:"));
+        assert!(!is_system_mount("/media/user/USB"));
+        assert!(!is_system_mount("/opt2/app"));
+    }
+
+    #[test]
+    fn unattributed_block_mount_incomplete() {
+        let devices = vec![RawDevice {
+            name: "sdb".into(),
+            size_bytes: 64 << 30,
+            removable: true,
+            partitions: vec![RawPartition {
+                name: "sdb1".into(),
+                size_bytes: 63 << 30,
+                start_sector: Some(2048),
+                read_only: false,
+            }],
+            ..Default::default()
+        }];
+        let mounts =
+            parse_proc_mounts("/dev/root / ext4 rw 0 0\n/dev/sdb1 /mnt/data ext4 rw 0 0\n");
+        let snap = assemble_snapshot(devices, mounts, &HashMap::new(), &HashMap::new(), &|_| None);
+        assert!(!snap.mount_knowledge_complete(), "{:?}", snap.warnings);
+    }
+
+    #[test]
+    fn execute_requires_identity_and_fresh_confirmation() {
+        let devices = vec![RawDevice {
+            name: "sdb".into(),
+            size_bytes: 64 << 30,
+            removable: true,
+            partitions: vec![RawPartition {
+                name: "sdb1".into(),
+                size_bytes: 63 << 30,
+                start_sector: Some(2048),
+                read_only: false,
+            }],
+            ..Default::default()
+        }];
+        let mounts = parse_proc_mounts("/dev/sdb1 /mnt/data ext4 rw 0 0\n");
+        let snap = assemble_snapshot(devices, mounts, &HashMap::new(), &HashMap::new(), &|_| None);
+        // No identity: refused even when confirmed.
+        let mut mgr = DiskManager::with_snapshot(snap.clone());
+        let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
+        req.confirmed = true;
+        let err = mgr.execute_with_sampler(&req, || snap.clone()).unwrap_err();
+        assert!(err.to_string().contains("expected_identity"), "{err}");
+        // Identity bound but unconfirmed: fresh plan requires
+        // confirmation, refused before any helper runs.
+        let mut mgr = DiskManager::with_snapshot(snap.clone());
+        let mut req = ActionRequest::new(ActionKind::Unmount, "sdb1", "test");
+        req.expected_identity = capture_target_identity(&snap, "sdb1").ok();
+        let err = mgr.execute_with_sampler(&req, || snap.clone()).unwrap_err();
+        assert!(matches!(err, ActionError::ConfirmationRequired(_)), "{err}");
+    }
+
+    #[test]
+    fn fstab_and_analytics_checked() {
+        let (_, complete) =
+            crate::table::parse_fstab_checked("/dev/sda1 / ext4 rw 0 1\ngarbage line\n");
+        assert!(!complete);
+        let (_, complete) = crate::table::parse_fstab_checked("/dev/sda1 / ext4 rw 0 1\n");
+        assert!(complete);
+        let (_, complete) = crate::analytics::parse_mountinfo_checked("junk\n");
+        assert!(!complete);
     }
 }

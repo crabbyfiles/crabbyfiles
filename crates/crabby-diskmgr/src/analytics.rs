@@ -161,12 +161,31 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
     }
     out
 }
+/// Checked variant: `complete` is false when the line cap or
+/// any dropped record means absence is unknown, not clean.
+pub fn parse_diskstats_checked(text: &str) -> (Vec<DiskIo>, bool) {
+    let nonempty = text.split('\n').filter(|l| !l.is_empty()).count();
+    let out = parse_diskstats(text);
+    let complete = nonempty <= 8192 && out.len() == nonempty;
+    (out, complete)
+}
 pub fn sample_disk_io() -> Vec<DiskIo> {
     #[cfg(target_os = "linux")]
     {
-        crate::read_bounded_text(std::path::Path::new("/proc/diskstats"), 4 * 1024 * 1024)
-            .map(|s| parse_diskstats(&s))
-            .unwrap_or_default()
+        match crate::read_bounded_text_checked(
+            std::path::Path::new("/proc/diskstats"),
+            4 * 1024 * 1024,
+        ) {
+            Some((s, false)) if !s.contains('\u{fffd}') => {
+                let (out, complete) = parse_diskstats_checked(&s);
+                if complete {
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -489,8 +508,8 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
             mount_id: ids.0.unwrap_or(0),
             parent_id: ids.1.unwrap_or(0),
             major_minor: h[2].to_string(),
-            root,
-            mount_point,
+            root: crate::redact_path_secrets(&root),
+            mount_point: crate::redact_path_secrets(&mount_point),
             options: crate::redact_mount_options(h[5]),
             filesystem: t[0].to_string(),
             source: crate::redact_mount_source(&source),
@@ -498,6 +517,12 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         });
     }
     out
+}
+pub fn parse_mountinfo_checked(text: &str) -> (Vec<MountInfo>, bool) {
+    let nonempty = text.split('\n').filter(|l| !l.is_empty()).count();
+    let out = parse_mountinfo(text);
+    let complete = nonempty <= 8192 && out.len() == nonempty;
+    (out, complete)
 }
 pub fn sample_mountinfo() -> Vec<MountInfo> {
     #[cfg(target_os = "linux")]
@@ -508,7 +533,14 @@ pub fn sample_mountinfo() -> Vec<MountInfo> {
             std::path::Path::new("/proc/self/mountinfo"),
             4 * 1024 * 1024,
         ) {
-            Some((s, false)) => parse_mountinfo(&s),
+            Some((s, false)) if !s.contains('\u{fffd}') => {
+                let (out, complete) = parse_mountinfo_checked(&s);
+                if complete {
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         }
     }

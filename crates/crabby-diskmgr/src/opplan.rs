@@ -1350,7 +1350,7 @@ pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_si
         b"warnings_count",
         &(table.warnings.len() as u64).to_le_bytes(),
     );
-    for w in &table.warnings {
+    for w in table.warnings.iter().take(256) {
         mix(&mut h, b"warning", w.as_bytes());
     }
     mix(
@@ -1358,7 +1358,7 @@ pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_si
         b"partitions_count",
         &(table.partitions.len() as u64).to_le_bytes(),
     );
-    let mut parts: Vec<&TablePartition> = table.partitions.iter().collect();
+    let mut parts: Vec<&TablePartition> = table.partitions.iter().take(8192).collect();
     parts.sort_by_key(|p| (p.index, p.first_lba, p.last_lba));
     for part in parts {
         mix(&mut h, b"index", &part.index.to_le_bytes());
@@ -1501,7 +1501,12 @@ fn duplicate_index_blocker(table: &PartitionTable, index: u32, blockers: &mut Ve
 /// names a known type, else the stored type name. A lowercase or
 /// hand-mislabelled ESP is still recognised as EFI System.
 fn canonical_partition_type(p: &TablePartition) -> String {
-    let raw = p.raw_type.trim();
+    let raw = p
+        .raw_type
+        .trim()
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .unwrap_or(p.raw_type.trim());
     if looks_like_guid(raw) {
         let name = gpt_type_name(raw);
         if name != "Unknown type" {
@@ -1516,14 +1521,26 @@ fn canonical_partition_type(p: &TablePartition) -> String {
             }
         }
     }
+    // Hand-built lowercase names still name the same type.
+    for known in [
+        "EFI System",
+        "BIOS Boot",
+        "Microsoft Reserved",
+        "Linux filesystem",
+        "Linux swap",
+        "Linux LVM",
+        "Linux RAID",
+        "Extended (logical container)",
+    ] {
+        if p.type_name.eq_ignore_ascii_case(known) {
+            return known.to_string();
+        }
+    }
     p.type_name.clone()
 }
 
 fn is_extended_container(p: &TablePartition) -> bool {
-    matches!(
-        p.raw_type.trim().to_ascii_lowercase().as_str(),
-        "0x05" | "0x0f" | "0x85"
-    ) || p.type_name == "Extended (logical container)"
+    canonical_partition_type(p) == "Extended (logical container)"
 }
 
 /// GPT attribute guards for a target partition. Required (bit 0),
@@ -1672,6 +1689,27 @@ fn common_blockers(
                     &duplicates[..duplicates.len().min(8)]
                 ),
             ));
+        }
+        {
+            let mut guids: BTreeSet<String> = BTreeSet::new();
+            for p in &table.partitions {
+                if let Some(g) = &p.unique_guid {
+                    let g = g.trim().trim_matches(['{', '}']).to_ascii_uppercase();
+                    if g.is_empty()
+                        || g == "00000000-0000-0000-0000-000000000000"
+                        || !guids.insert(g)
+                    {
+                        out.push(PlanIssue::new(
+                            "duplicate-partition-guid",
+                            format!(
+                                "partition #{} has a duplicate, empty, or all-zero unique GUID; PARTUUID identity is ambiguous",
+                                p.index
+                            ),
+                        ));
+                        break;
+                    }
+                }
+            }
         }
         if let Some(cap) = capacity {
             if table.partitions.len() as u64 > cap as u64 {
@@ -2091,7 +2129,6 @@ pub fn plan_create_with_options(
                 ));
             } else if canonical_type == "EFI System"
                 && !matches!(token.as_str(), "vfat" | "fat32" | "fat16")
-                && KNOWN_FILESYSTEMS.contains(&token.as_str())
             {
                 blockers.push(PlanIssue::new(
                     "filesystem-type-mismatch",
@@ -3102,7 +3139,8 @@ impl CrossCheckReport {
         // Structural warnings (duplicate numbers, invalid sector
         // size, beyond-disk ends) are inconsistencies too, not
         // decoration.
-        self.mismatched == 0
+        self.start_unknown == 0
+            && self.mismatched == 0
             && self.missing_live == 0
             && self.missing_in_table == 0
             && self.warnings.is_empty()
@@ -3132,6 +3170,11 @@ pub fn cross_check_table_vs_disk(
 ) -> CrossCheckReport {
     let mut entries: Vec<CrossCheckEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    if table.partitions.len() > 4096 || disk.partitions.len() > 4096 {
+        warnings.push(
+            "partition count exceeds the 4096 cross-check cap; comparison is incomplete".into(),
+        );
+    }
     let sector_valid = sector_size_valid(sector_size);
     if !sector_valid {
         warnings.push(format!(
@@ -4096,7 +4139,8 @@ mod tests {
             live(Some(2), 20 * MIB, None), // start not reported
         ]);
         let report = cross_check_table_vs_disk(&t, &disk, SECTOR);
-        assert!(report.is_consistent());
+        // Unverified start is not agreement.
+        assert!(!report.is_consistent());
         assert_eq!(report.matched, 1);
         assert_eq!(report.start_unknown, 1);
         assert_eq!(report.entries[1].status, MatchStatus::MatchedStartUnknown);
