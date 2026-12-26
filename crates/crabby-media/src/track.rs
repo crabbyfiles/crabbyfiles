@@ -72346,6 +72346,7 @@ mod proof223b_tests {
                 let unit = match *ty {
                     3 => 2,
                     4 => 4,
+                    5 => 8,
                     _ => 1,
                 };
                 stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
@@ -74089,5 +74090,229 @@ mod proof223b_tests {
             ),
         ];
         proof351_run(&cases, "fax lines InterColorProfile placement");
+    }
+
+    fn proof364_rats(coords: &[(u32, u32)]) -> Vec<u8> {
+        let mut value = Vec::new();
+        for (num, den) in coords {
+            value.extend_from_slice(&num.to_le_bytes());
+            value.extend_from_slice(&den.to_le_bytes());
+        }
+        value
+    }
+
+    fn proof364_primaries(wide: bool) -> (u16, u16, Vec<u8>) {
+        // sRGB primaries, or a wide-gamut set: the
+        // red, green, and blue xy pairs either way.
+        let coords: &[(u32, u32)] = if wide {
+            &[
+                (7000, 10000),
+                (3000, 10000),
+                (2000, 10000),
+                (7000, 10000),
+                (1400, 10000),
+                (500, 10000),
+            ]
+        } else {
+            &[
+                (6400, 10000),
+                (3300, 10000),
+                (3000, 10000),
+                (6000, 10000),
+                (1500, 10000),
+                (600, 10000),
+            ]
+        };
+        (0x013F, 5, proof364_rats(coords))
+    }
+
+    fn proof364_white() -> (u16, u16, Vec<u8>) {
+        (0x013E, 5, proof364_rats(&[(3127, 10000), (3290, 10000)]))
+    }
+
+    #[test]
+    fn proof364_png_exif_primary_chromaticities_intercolor_profile() {
+        // PrimaryChromaticities states the CIE xy
+        // chromaticities of the image's red, green,
+        // and blue primaries -- the three colour
+        // components proof300 states, beside a
+        // YCbCr photometric as beside an RGB one,
+        // since YCbCr samples state the RGB space
+        // they derive from -- and InterColorProfile
+        // in the same IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside the
+        // primaries the profile states RGB, never
+        // GRAY (no red/green/blue primaries) or
+        // CMYK (cyan/magenta/yellow/key separations
+        // the three stated primaries do not state).
+        // WhitePoint alone states no primaries -- a
+        // grayscale image has a white -- so it
+        // states beside a GRAY or CMYK profile as
+        // before; either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |wide: bool, profile: &[u8]| {
+            proof355_case(0, &[proof364_primaries(wide), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(false, &rgb), true, "pin: primaries RGB profile"),
+            (pair(true, &rgb), true, "pin: wide primaries RGB profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof364_white(),
+                        proof364_primaries(false),
+                        proof355_prof(&rgb),
+                    ],
+                    &[],
+                ),
+                true,
+                "pin: white and primaries RGB profile",
+            ),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof364_primaries(false),
+                        proof355_prof(&rgb),
+                    ],
+                    &[],
+                ),
+                true,
+                "pin: YCbCr primaries RGB profile",
+            ),
+            (
+                proof355_case(0, &[proof364_primaries(false)], &[]),
+                true,
+                "pin: primaries alone",
+            ),
+            (
+                proof355_case(0, &[proof364_white(), proof355_prof(&gray)], &[]),
+                true,
+                "pin: WhitePoint GRAY profile",
+            ),
+            (
+                proof355_case(0, &[proof364_white(), proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: WhitePoint CMYK profile",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no primaries",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no primaries",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no primaries",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(false, &gray), false, "primaries GRAY profile"),
+            (pair(false, &cmyk), false, "primaries CMYK profile"),
+            (pair(true, &gray), false, "wide primaries GRAY profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof364_white(),
+                        proof364_primaries(false),
+                        proof355_prof(&cmyk),
+                    ],
+                    &[],
+                ),
+                false,
+                "white and primaries CMYK profile",
+            ),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof364_primaries(false),
+                        proof355_prof(&gray),
+                    ],
+                    &[],
+                ),
+                false,
+                "YCbCr primaries GRAY profile",
+            ),
+        ];
+        proof351_run(&cases, "PrimaryChromaticities InterColorProfile");
+    }
+
+    #[test]
+    fn proof364_png_exif_primary_chromaticities_intercolor_profile_placement() {
+        // The primaries and InterColorProfile state
+        // one image's red/green/blue primaries and
+        // colour model in that image's IFD, so a
+        // thumbnail (IFD1) or SubIFD image's pair
+        // answers likewise, while primaries in one
+        // IFD beside a profile in another state
+        // that other image's model and state as
+        // before; a thumbnail WhitePoint beside a
+        // GRAY profile states as before too.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |place: u8, profile: &[u8]| {
+            proof355_case(
+                place,
+                &[],
+                &[proof364_primaries(false), proof355_prof(profile)],
+            )
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[proof364_primaries(false), proof355_prof(&rgb)], &[]),
+                true,
+                "pin: IFD0 primaries RGB profile",
+            ),
+            (pair(1, &rgb), true, "pin: IFD1 primaries RGB profile"),
+            (pair(3, &rgb), true, "pin: SubIFD primaries RGB profile"),
+            (
+                proof355_case(1, &[proof364_primaries(false)], &[proof355_prof(&gray)]),
+                true,
+                "pin: IFD0 primaries beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&gray)], &[proof364_primaries(false)]),
+                true,
+                "pin: IFD1 primaries beside IFD0 GRAY profile",
+            ),
+            (
+                proof355_case(3, &[proof364_primaries(false)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 primaries beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[proof364_primaries(false), proof355_prof(&rgb)],
+                    &[proof355_prof(&gray)],
+                ),
+                true,
+                "pin: IFD0 primaries RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[], &[proof364_white(), proof355_prof(&gray)]),
+                true,
+                "pin: IFD1 WhitePoint GRAY profile",
+            ),
+            (pair(1, &gray), false, "IFD1 primaries GRAY profile"),
+            (pair(1, &cmyk), false, "IFD1 primaries CMYK profile"),
+            (pair(3, &gray), false, "SubIFD primaries GRAY profile"),
+            (pair(3, &cmyk), false, "SubIFD primaries CMYK profile"),
+        ];
+        proof351_run(&cases, "PrimaryChromaticities InterColorProfile placement");
     }
 }
