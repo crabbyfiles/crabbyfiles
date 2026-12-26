@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
     shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
@@ -1380,7 +1380,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
     );
-    let card = Rect::new(w / 2.0 - 280.0, h / 2.0 - 130.0, 560.0, 260.0);
+    let card = Rect::new(
+        w / 2.0 - dialog::LAUNCH.width / 2.0,
+        h / 2.0 - dialog::LAUNCH.height / 2.0,
+        dialog::LAUNCH.width,
+        dialog::LAUNCH.height,
+    );
     p.shadow(
         card,
         radius_token(18.0),
@@ -3575,5 +3580,19 @@ mod breakpoint_token_tests {
         assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
         assert_eq!(breakpoint::COMPACT_W, 720.0);
         assert_eq!(breakpoint::COMPACT_H, 520.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::LAUNCH.width, 560.0);
+        assert_eq!(dialog::LAUNCH.height, 260.0);
     }
 }
