@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    control_token, elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
     HoverFades,
 };
 
@@ -222,18 +222,23 @@ fn layout_content(w: f32, h: f32) -> Layout {
             16.0,
             124.0 + i as f32 * 48.0,
             (sidebar_w - 32.0).max(0.0),
-            42.0,
+            control_token(42.0),
         );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(1720.0);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
+    let refresh_btn = Rect::new(
+        content_x + content_w - 84.0,
+        20.0,
+        84.0,
+        control_token(36.0),
+    );
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
@@ -1246,7 +1251,7 @@ fn draw_clipped(
         let mut cx = l.content_x;
         for (i, label) in app.locale.tabs().iter().enumerate() {
             let cw = text.width(label, 13.0) + 36.0;
-            let r = Rect::new(cx, 76.0, cw, 36.0);
+            let r = Rect::new(cx, 76.0, cw, control_token(36.0));
             let active = app.tab == i;
             if active {
                 p.rounded_rect(r, radius_token(18.0), accent_fill(app));
@@ -1345,7 +1350,7 @@ fn draw_sidebar(
     // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active section.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
-    chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
+    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
     text.draw(p, "Notifications", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         p,
@@ -1446,7 +1451,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
@@ -1554,7 +1559,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        icon_token(13.0),
+        13.0,
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -1620,7 +1625,7 @@ fn toggle(
     // Label left, switch right-aligned within label_w.
     let shown = text.fit(label, 12.5, label_w - 56.0);
     text.draw(p, &shown, x, y + 16.0, 12.5, pal.ink);
-    let r = Rect::new(x + label_w - 46.0, y, 46.0, 24.0);
+    let r = Rect::new(x + label_w - 46.0, y, 46.0, control_token(24.0));
     p.rounded_rect(
         r,
         radius_token(12.0),
@@ -1661,7 +1666,7 @@ fn draw_inbox(
     let mut mx = x + 16.0;
     for (mode, label, id) in modes.iter() {
         let bw = btn_w(text, label, 12.0);
-        let r = Rect::new(mx, y + 44.0, bw, 34.0);
+        let r = Rect::new(mx, y + 44.0, bw, control_token(34.0));
         mx += bw + 6.0;
         let style = if app.center.focus == *mode {
             Btn::Accent
@@ -1751,7 +1756,7 @@ fn draw_inbox(
     }
     // Actions.
     let ay = sy + 130.0;
-    let send = Rect::new(x, ay, side_w, 40.0);
+    let send = Rect::new(x, ay, side_w, control_token(40.0));
     chrome::button_ex(
         text,
         p,
@@ -1770,7 +1775,7 @@ fn draw_inbox(
         app.hits.push(send, "send-test");
     }
     let half = (side_w - 8.0) / 2.0;
-    let mark = Rect::new(x, ay + 48.0, half, 36.0);
+    let mark = Rect::new(x, ay + 48.0, half, control_token(36.0));
     chrome::button(
         text,
         p,
@@ -1784,7 +1789,7 @@ fn draw_inbox(
     if mark.bottom() <= y + h {
         app.hits.push(mark, "mark-all-read");
     }
-    let clear = Rect::new(x + half + 8.0, ay + 48.0, half, 36.0);
+    let clear = Rect::new(x + half + 8.0, ay + 48.0, half, control_token(36.0));
     chrome::button(
         text,
         p,
@@ -1848,7 +1853,7 @@ fn draw_inbox(
             11.5,
             pal.faint,
         );
-        let flush = Rect::new(x + 16.0, dy + 104.0, side_w - 32.0, 34.0);
+        let flush = Rect::new(x + 16.0, dy + 104.0, side_w - 32.0, control_token(34.0));
         chrome::button(
             text,
             p,
@@ -1916,7 +1921,7 @@ fn draw_inbox(
         .unwrap_or_default();
     // Measure total height for scroll clamping.
     let card_h = 108.0;
-    let group_h = 34.0;
+    let group_h = control_token(34.0);
     let total: f32 = groups
         .iter()
         .map(|g| {
@@ -1945,7 +1950,7 @@ fn draw_inbox(
                 &group.app_name,
                 lx + 13.0,
                 cy + 15.0,
-                icon_token(13.0),
+                13.0,
                 pal,
             );
             let clear_w0 = btn_w(text, "Clear", 12.0);
@@ -2009,7 +2014,7 @@ fn draw_inbox(
                         .push(chev, format!("toggle-group:{}", hit_enc(&group.app_id)));
                 }
             }
-            let clear_r = Rect::new(lx + lw - clear_w, cy + 2.0, clear_w, 28.0);
+            let clear_r = Rect::new(lx + lw - clear_w, cy + 2.0, clear_w, control_token(28.0));
             chrome::button(
                 text,
                 p,
@@ -2055,7 +2060,7 @@ fn draw_inbox(
             let raw_label = format!("+{} more from {}", group.hidden_count(true), group.app_name);
             let label = text.fit(&raw_label, 11.5, (lw - 64.0).max(60.0));
             let pill_w = (text.width(&label, 11.5) + 28.0).min(lw - 18.0);
-            let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, 22.0);
+            let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, control_token(22.0));
             if pill.y() < y + h {
                 p.rounded_rect(pill, radius_token(11.0), pal.chip);
                 p.border(pill, radius_token(11.0), 1.0, pal.border);
@@ -2150,7 +2155,7 @@ fn draw_notification_card(
     if !n.read {
         p.circle(Point::new(tx - 8.0, y + 21.0), 3.5, pal.accent);
     }
-    let chip_r = Rect::new(x + w - 14.0 - chip_w, y + 12.0, chip_w, 20.0);
+    let chip_r = Rect::new(x + w - 14.0 - chip_w, y + 12.0, chip_w, control_token(20.0));
     p.rounded_rect(
         chip_r,
         radius_token(10.0),
@@ -2200,7 +2205,7 @@ fn draw_notification_card(
         if bw < 48.0 {
             break;
         }
-        let br = Rect::new(bx, fy, bw, 30.0);
+        let br = Rect::new(bx, fy, bw, control_token(30.0));
         chrome::button(
             text,
             p,
@@ -2227,7 +2232,7 @@ fn draw_notification_card(
     for (label, id) in right_labels {
         let bw = btn_w(text, label, 12.0);
         rx -= bw;
-        let br = Rect::new(rx, fy, bw, 30.0);
+        let br = Rect::new(rx, fy, bw, control_token(30.0));
         let style = if label == "Dismiss" {
             Btn::Danger
         } else {
@@ -2276,7 +2281,7 @@ fn draw_history(
         pal.muted,
     );
     let clear_w = btn_w(text, "Clear history", 12.5).max(150.0);
-    let clear = Rect::new(x + w - clear_w, y, clear_w, 34.0);
+    let clear = Rect::new(x + w - clear_w, y, clear_w, control_token(34.0));
     chrome::button(
         text,
         p,
@@ -2335,7 +2340,7 @@ fn draw_history(
                 &entry.app_name,
                 x + 34.0,
                 cy + row_h / 2.0,
-                icon_token(15.0),
+                15.0,
                 pal,
             );
             let reason = text.fit(&entry.reason.label(), 11.5, 200.0);
@@ -2356,7 +2361,12 @@ fn draw_history(
                 12.0,
                 pal.muted,
             );
-            let chip = Rect::new(x + w - 14.0 - reason_w, cy + 17.0, reason_w, 24.0);
+            let chip = Rect::new(
+                x + w - 14.0 - reason_w,
+                cy + 17.0,
+                reason_w,
+                control_token(24.0),
+            );
             p.rounded_rect(chip, radius_token(12.0), pal.chip);
             text.draw_center(
                 p,
@@ -2439,7 +2449,7 @@ fn draw_apps(
                 &perm.app_name,
                 x + 34.0,
                 cy + row_h / 2.0,
-                icon_token(16.0),
+                16.0,
                 pal,
             );
             let name = text.fit(&perm.app_name, 14.5, cols_x - x - 76.0);
@@ -2463,7 +2473,7 @@ fn draw_apps(
             for (i, (field, on)) in values.iter().enumerate() {
                 let tx = cols_x + i as f32 * col_w;
                 // Switch only (label is the column header).
-                let sr = Rect::new(tx + col_w - 60.0, cy + 19.0, 46.0, 24.0);
+                let sr = Rect::new(tx + col_w - 60.0, cy + 19.0, 46.0, control_token(24.0));
                 p.rounded_rect(
                     sr,
                     radius_token(12.0),
@@ -2528,7 +2538,7 @@ fn draw_platform(
         // Stub chip, top right.
         let label = bridge.status.label();
         let cw = text.width(label, 11.0) + 20.0;
-        let chip = Rect::new(x + w - 16.0 - cw, cy + 14.0, cw, 24.0);
+        let chip = Rect::new(x + w - 16.0 - cw, cy + 14.0, cw, control_token(24.0));
         p.rounded_rect(
             chip,
             radius_token(12.0),
@@ -2611,7 +2621,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         &n.app_name,
         x + 30.0,
         y + 32.0,
-        icon_token(16.0),
+        16.0,
         pal,
     );
     let app_label = text.fit(&n.app_name.to_ascii_uppercase(), 10.5, tw - 120.0);
@@ -2660,7 +2670,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         // Reserve room for Open + Snooze; a long hostile
         // action label must not overlap them.
         let bw = btn_w(text, &action.label, 12.0).min((tw - 240.0).max(0.0));
-        let br = Rect::new(bx, fy, bw, 28.0);
+        let br = Rect::new(bx, fy, bw, control_token(28.0));
         chrome::button(
             text,
             p,
@@ -2675,7 +2685,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             .push(br, format!("action:{}:{}", n.id, hit_enc(&action.id)));
         bx += bw + 8.0;
     }
-    let open = Rect::new(bx, fy, btn_w(text, "Open", 12.0), 28.0);
+    let open = Rect::new(bx, fy, btn_w(text, "Open", 12.0), control_token(28.0));
     chrome::button(
         text,
         p,
@@ -2689,7 +2699,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     app.hits.push(open, format!("toast-open:{}", n.id));
     let snooze_label = "Snooze";
     let sw = btn_w(text, snooze_label, 12.0);
-    let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, 28.0);
+    let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, control_token(28.0));
     chrome::button(
         text,
         p,
@@ -2746,7 +2756,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 &n.app_name,
                 x + 38.0,
                 y + 40.0,
-                icon_token(19.0),
+                19.0,
                 pal,
             );
             let title = text.fit(&n.title, 17.0, dw - 110.0);
@@ -2821,7 +2831,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 if bw < 48.0 {
                     break;
                 }
-                let br = Rect::new(bx, ay, bw, 34.0);
+                let br = Rect::new(bx, ay, bw, control_token(34.0));
                 chrome::button(
                     text,
                     p,
@@ -2854,7 +2864,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 ("Snooze 1h", "dialog-snooze:60"),
             ] {
                 let bw = btn_w(text, label, 12.5);
-                let br = Rect::new(bx, by, bw, 36.0);
+                let br = Rect::new(bx, by, bw, control_token(36.0));
                 chrome::button(
                     text,
                     p,
@@ -2874,7 +2884,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 x + dw - 28.0 - close_w - 8.0 - dismiss_w,
                 by,
                 dismiss_w,
-                36.0,
+                control_token(36.0),
             );
             chrome::button(
                 text,
@@ -2887,7 +2897,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 12.5,
             );
             app.hits.push(dismiss_r, "dialog-dismiss");
-            let close_r = Rect::new(x + dw - 28.0 - close_w, by, close_w, 36.0);
+            let close_r = Rect::new(x + dw - 28.0 - close_w, by, close_w, control_token(36.0));
             chrome::button(
                 text,
                 p,
@@ -2988,12 +2998,7 @@ fn confirm_dialog(
         app_palette(app.kind).content.with_alpha(255),
     );
     p.border(r, radius_token(16.0), 1.0, pal.border);
-    chrome::crab_mark(
-        p,
-        Point::new(x + 36.0, y + 40.0),
-        icon_token(14.0),
-        pal.accent,
-    );
+    chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, pal.accent);
     text.draw_bold(p, title, x + 64.0, y + 46.0, 16.5, pal.ink);
     for (i, line) in text.wrap(body, 13.0, dw - 56.0, 3).iter().enumerate() {
         text.draw(
@@ -3010,7 +3015,7 @@ fn confirm_dialog(
     for (label, id, style) in buttons.iter().rev() {
         let bw = btn_w(text, label, 12.5);
         bx -= bw;
-        let br = Rect::new(bx, by, bw, 38.0);
+        let br = Rect::new(bx, by, bw, control_token(38.0));
         chrome::button(
             text,
             p,
@@ -5759,26 +5764,31 @@ mod elevation_token_tests {
 }
 
 #[cfg(test)]
-mod icon_token_tests {
+mod control_token_tests {
     #[test]
-    fn icon_token_preserves_nominal_sizes_and_scales() {
-        // Shared icon.* tokens pin the exact nominal sizes
-        // this app drew before adoption; pixel-identical at
-        // default density, icon slider scales token+offset.
-        let at = |icon_scale_pct: u16| {
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
             crabby_suite_ui::UiDensity {
-                icon_scale_pct,
+                ui_scale_pct,
                 ..Default::default()
             }
             .metrics()
         };
-        for nominal in [9.0, 13.0, 14.0, 15.0, 16.0, 19.0] {
-            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+        for nominal in [
+            20.0, 22.0, 24.0, 28.0, 30.0, 34.0, 36.0, 38.0, 40.0, 42.0, 44.0,
+        ] {
             assert_eq!(
-                crabby_suite_ui::icon_token_with(at(200), nominal),
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
                 nominal * 2.0
             );
         }
-        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
