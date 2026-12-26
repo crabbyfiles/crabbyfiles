@@ -41,36 +41,45 @@ use ui::{Theme, ThemeKind};
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `motion.*` adoption: sidebar/command hover now
-/// fades via the shared `ui::HoverMap`
-/// (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps). The event-loop sleep
-/// cap below remains a wakeup bound — how long the
-/// loop may sleep before rechecking tick/expiry state
-/// with no following event — not a transition
-/// duration, so it stays a named local constant rather
-/// than borrowing a motion token with the wrong
-/// meaning; while a fade animates the wait is
-/// additionally capped at the frame interval
-/// (`motion.frame-interval`).
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(1000);
 
-/// Per-element sidebar/command hover fade for `slot`
-/// (category 0 = sidebar, 1 = command bar): register
-/// this frame's hover state with the shared
-/// `ui::HoverMap` and return its current opacity.
-/// Called unconditionally every frame for each element
-/// so fade-out progresses after the pointer leaves.
-fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
-    app.hover_fades.borrow_mut().set(slot, hovered)
+/// `space.*` token-plus-offset helper: resolve a nominal
+/// spacing/padding/gap to a density-scaled token,
+/// preserving its offset from the band base (shared
+/// scale xs/sm/md/lg/xl = 4/8/12/16/24 at 100%).
+/// Pixel-identical at default density; honours the
+/// padding/UI-scale sliders instead of freezing
+/// literals. Sub-8 detail offsets, sizes, font metrics
+/// and text baselines stay literal at call sites.
+fn space_token(nominal: f32) -> f32 {
+    space_token_with(crabby_suite_ui::density_metrics(), nominal)
 }
-
-/// Hover fill colour at fade opacity `fade`: the
-/// existing hover colour with its alpha scaled, so a
-/// settled fade is pixel-identical to the old instant
-/// hover fill.
-fn hover_fill(color: Color, fade: f32) -> Color {
-    color.scale_alpha(fade)
+fn space_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 24.0 {
+        (m.space_xl, 24.0)
+    } else if nominal >= 16.0 {
+        (m.space_lg, 16.0)
+    } else if nominal >= 12.0 {
+        (m.space_md, 12.0)
+    } else if nominal >= 8.0 {
+        (m.space_sm, 8.0)
+    } else {
+        (m.space_xs, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
 }
 
 /// Render-only forced UI state (refresh is synchronous, so
@@ -181,8 +190,8 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     if !w.is_finite() {
         return false;
     }
-    let dw = 540.0_f32.min(w - 48.0);
-    let inner_w = dw - 48.0;
+    let dw = 540.0_f32.min(w - space_token(48.0));
+    let inner_w = dw - space_token(48.0);
     if inner_w <= 0.0 {
         return false;
     }
@@ -190,7 +199,7 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     if width(&title, 19.0) > inner_w - 44.0 {
         return false;
     }
-    if width(&pending.command, 13.0) > inner_w - 24.0 {
+    if width(&pending.command, 13.0) > inner_w - space_token(24.0) {
         return false;
     }
     if width(&pending.undo_note, 13.0) > inner_w {
@@ -699,13 +708,6 @@ struct App {
     detail_error: Option<String>,
     scroll: usize,
     hover: Point,
-    /// Per-element sidebar/command hover fades, keyed
-    /// by (category, index) — 0 = sidebar, 1 = command
-    /// bar — via the shared `ui::HoverMap`
-    /// (`motion.hover-in` 120ms / `motion.hover-out`
-    /// 180ms; reduced motion snaps). Interior
-    /// mutability: draw takes `&App`.
-    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     status: String,
     gate: ConfirmationGate,
     /// When the pending confirmation was armed (expiry).
@@ -757,9 +759,6 @@ impl App {
             detail_error: None,
             scroll: 0,
             hover: Point::new(-100.0, -100.0),
-            hover_fades: RefCell::new(ui::HoverMap::new(
-                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
-            )),
             status: String::new(),
             gate: ConfirmationGate::new(),
             pending_since: None,
@@ -1122,47 +1121,92 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 6];
     for i in 0..6 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(
+            space_token(16.0),
+            124.0 + i as f32 * 54.0,
+            264.0 - space_token(32.0),
+            48.0,
+        );
     }
-    let avail = (w - 264.0 - 48.0).max(320.0);
+    let avail = (w - 264.0 - space_token(48.0)).max(320.0);
     let cw = avail.min(1720.0);
-    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = 264.0 + space_token(24.0) + (avail - cw) / 2.0;
     let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
     let card_h = 86.0;
-    let card_w = (cw - 36.0) / 4.0;
+    let card_w = (cw - space_token(36.0)) / 4.0;
     let cards = [
         Rect::new(cx, content.y(), card_w, card_h),
-        Rect::new(cx + (card_w + 12.0), content.y(), card_w, card_h),
-        Rect::new(cx + (card_w + 12.0) * 2.0, content.y(), card_w, card_h),
-        Rect::new(cx + (card_w + 12.0) * 3.0, content.y(), card_w, card_h),
+        Rect::new(
+            cx + (card_w + space_token(12.0)),
+            content.y(),
+            card_w,
+            card_h,
+        ),
+        Rect::new(
+            cx + (card_w + space_token(12.0)) * 2.0,
+            content.y(),
+            card_w,
+            card_h,
+        ),
+        Rect::new(
+            cx + (card_w + space_token(12.0)) * 3.0,
+            content.y(),
+            card_w,
+            card_h,
+        ),
     ];
-    let search = Rect::new(cx, content.y() + card_h + 14.0, 360.0_f32.min(cw), 38.0);
-    let main_y = search.bottom() + 14.0;
+    let search = Rect::new(
+        cx,
+        content.y() + card_h + space_token(14.0),
+        360.0_f32.min(cw),
+        38.0,
+    );
+    let main_y = search.bottom() + space_token(14.0);
     let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
-    let main_h = (status_bar.y() - 12.0 - main_y).max(80.0);
+    let main_h = (status_bar.y() - space_token(12.0) - main_y).max(80.0);
     let detail_w = 368.0_f32.min(cw * 0.42);
-    let table = Rect::new(cx, main_y, (cw - detail_w - 16.0).max(160.0), main_h);
-    let detail = Rect::new(table.right() + 16.0, main_y, detail_w, main_h);
-    let bw = (detail_w - 36.0) / 2.0;
+    let table = Rect::new(
+        cx,
+        main_y,
+        (cw - detail_w - space_token(16.0)).max(160.0),
+        main_h,
+    );
+    let detail = Rect::new(table.right() + space_token(16.0), main_y, detail_w, main_h);
+    let bw = (detail_w - space_token(36.0)) / 2.0;
     let bh = 40.0;
-    let by = detail.bottom() - 16.0 - bh * 4.0 - 30.0;
-    let bx = detail.x() + 16.0;
+    let by = detail.bottom() - space_token(16.0) - bh * 4.0 - space_token(30.0);
+    let bx = detail.x() + space_token(16.0);
     let action_btns = [
         Rect::new(bx, by, bw, bh),
-        Rect::new(bx + bw + 12.0, by, bw, bh),
-        Rect::new(bx, by + bh + 10.0, bw, bh),
-        Rect::new(bx + bw + 12.0, by + bh + 10.0, bw, bh),
-        Rect::new(bx, by + (bh + 10.0) * 2.0, bw, bh),
-        Rect::new(bx + bw + 12.0, by + (bh + 10.0) * 2.0, bw, bh),
-        Rect::new(bx, by + (bh + 10.0) * 3.0, detail_w - 32.0, bh),
+        Rect::new(bx + bw + space_token(12.0), by, bw, bh),
+        Rect::new(bx, by + bh + space_token(10.0), bw, bh),
+        Rect::new(
+            bx + bw + space_token(12.0),
+            by + bh + space_token(10.0),
+            bw,
+            bh,
+        ),
+        Rect::new(bx, by + (bh + space_token(10.0)) * 2.0, bw, bh),
+        Rect::new(
+            bx + bw + space_token(12.0),
+            by + (bh + space_token(10.0)) * 2.0,
+            bw,
+            bh,
+        ),
+        Rect::new(
+            bx,
+            by + (bh + space_token(10.0)) * 3.0,
+            detail_w - space_token(32.0),
+            bh,
+        ),
     ];
     Layout {
         accent_btn,
@@ -1181,18 +1225,23 @@ fn layout_content(w: f32, h: f32) -> Layout {
 }
 
 fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
-    let dw = 540.0_f32.min(w - 48.0);
+    let dw = 540.0_f32.min(w - space_token(48.0));
     // Tall enough for a 3-line consequence plus undo and
     // administrator lines above the button row.
     let dh = 320.0;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     let confirm = Rect::new(
-        panel.right() - 24.0 - 150.0,
-        panel.bottom() - 24.0 - 42.0,
+        panel.right() - space_token(24.0) - 150.0,
+        panel.bottom() - space_token(24.0) - 42.0,
         150.0,
         42.0,
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    let cancel = Rect::new(
+        confirm.x() - space_token(12.0) - 110.0,
+        confirm.y(),
+        110.0,
+        42.0,
+    );
     (panel, cancel, confirm)
 }
 
@@ -1354,7 +1403,7 @@ fn draw_clipped(
         "{} services  \u{b7}  {}  \u{b7}  {}",
         c.total, app.source_note, privilege
     );
-    let title_max = (l.accent_btn.x() - l.content.x() - 24.0).max(80.0);
+    let title_max = (l.accent_btn.x() - l.content.x() - space_token(24.0)).max(80.0);
     text.draw(
         &mut p,
         &text.fit("Crabby Services", 26.0, title_max),
@@ -1379,7 +1428,7 @@ fn draw_clipped(
             bw,
             22.0,
         );
-        if badge.right() < l.accent_btn.x() - 8.0 {
+        if badge.right() < l.accent_btn.x() - space_token(8.0) {
             p.rounded_rect(badge, radius_token(11.0), warn(app).with_alpha(64));
             p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
@@ -1439,7 +1488,7 @@ fn draw_clipped(
             app.filter.label(),
             app.visible().len()
         ),
-        sr.right() + 16.0,
+        sr.right() + space_token(16.0),
         sr.center().y + 5.0,
         13.0,
         accent_ink(app),
@@ -1461,9 +1510,9 @@ fn draw_clipped(
 fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
@@ -1473,15 +1522,10 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
-        let fade = hover_fade(
-            app,
-            (1, i),
-            !active && r.contains(app.hover) && app.gate.pending().is_none(),
-        );
         if active {
             p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
-        } else if fade > 0.001 {
-            p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
+        } else if r.contains(app.hover) && app.gate.pending().is_none() {
+            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
         }
         text.draw_center(
             p,
@@ -1493,13 +1537,8 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     let r = l.refresh_btn;
-    let fade = hover_fade(
-        app,
-        (1, 16),
-        r.contains(app.hover) && app.gate.pending().is_none(),
-    );
-    if fade > 0.001 {
-        p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
+    if r.contains(app.hover) && app.gate.pending().is_none() {
+        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
     }
     text.draw_center(
         p,
@@ -1518,15 +1557,10 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, filter) in StateFilter::ALL.iter().enumerate() {
         let r = l.nav[i];
         let active = app.filter == *filter;
-        let fade = hover_fade(
-            app,
-            (0, i),
-            !active && r.contains(app.hover) && app.gate.pending().is_none(),
-        );
         if active {
             p.rounded_rect(r, radius_token(12.0), accent_fill(app));
-        } else if fade > 0.001 {
-            p.rounded_rect(r, radius_token(12.0), hover_fill(pal.teal_soft, fade));
+        } else if r.contains(app.hover) && app.gate.pending().is_none() {
+            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
         }
         let fg = if active { pal.on_accent } else { Color::WHITE };
         let dot = match filter {
@@ -1551,7 +1585,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw_right(
             p,
             &app.filter_count(*filter).to_string(),
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.center().y + 5.0,
             13.0,
             if active { fg } else { white_a },
@@ -1633,7 +1667,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw_center(p, title, card.center().x, card.y() + 104.0, 19.0, pal.ink);
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, 13.5, card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1691,7 +1725,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: u
     );
     text.draw(
         p,
-        &text.fit(&hint, 13.0, l.status_bar.width() - 48.0),
+        &text.fit(&hint, 13.0, l.status_bar.width() - space_token(48.0)),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 5.0,
         13.0,
@@ -1735,11 +1769,18 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         let r = l.cards[i];
         panel(app, p, r, t.radius_lg);
         p.circle(Point::new(r.x() + 22.0, r.y() + 22.0), 5.0, *color);
-        text.draw(p, label, r.x() + 36.0, r.y() + 27.0, 12.0, t.text_muted);
+        text.draw(
+            p,
+            label,
+            r.x() + space_token(36.0),
+            r.y() + 27.0,
+            12.0,
+            t.text_muted,
+        );
         text.draw(
             p,
             &value.to_string(),
-            r.x() + 16.0,
+            r.x() + space_token(16.0),
             r.y() + 62.0,
             30.0,
             t.text,
@@ -1748,7 +1789,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         text.draw(
             p,
             sub,
-            r.x() + 24.0 + num_w,
+            r.x() + space_token(24.0) + num_w,
             r.y() + 62.0,
             12.0,
             t.text_muted,
@@ -1760,9 +1801,9 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     let t = &app.theme;
     panel(app, p, l.table, t.radius_lg);
     let pill_w = 96.0;
-    let pill_x = l.table.right() - 16.0 - 84.0 - pill_w;
-    let startup_r = l.table.right() - 16.0;
-    let name_x = l.table.x() + 16.0;
+    let pill_x = l.table.right() - space_token(16.0) - 84.0 - pill_w;
+    let startup_r = l.table.right() - space_token(16.0);
+    let name_x = l.table.x() + space_token(16.0);
     let name_w = pill_x - name_x - 16.0;
 
     let hy = l.table.y() + header_h() / 2.0 + 5.0;
@@ -1784,15 +1825,18 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     );
     text.draw_right(p, "Startup", startup_r, hy, 13.0, t.text_muted);
     p.line(
-        Point::new(l.table.x() + 12.0, l.table.y() + header_h()),
-        Point::new(l.table.right() - 12.0, l.table.y() + header_h()),
+        Point::new(l.table.x() + space_token(12.0), l.table.y() + header_h()),
+        Point::new(
+            l.table.right() - space_token(12.0),
+            l.table.y() + header_h(),
+        ),
         1.0,
         t.border,
     );
 
     if vis.is_empty() {
         let msg = if app.services.is_empty() {
-            text.fit(&app.source_note, 14.0, l.table.width() - 48.0)
+            text.fit(&app.source_note, 14.0, l.table.width() - space_token(48.0))
         } else {
             "No services match your search and filter.".to_string()
         };
@@ -1820,7 +1864,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         let r = Rect::new(
             l.table.x() + 6.0,
             rows_y + 4.0 + i as f32 * row_h(),
-            l.table.width() - 12.0,
+            l.table.width() - space_token(12.0),
             row_h() - 2.0,
         );
         let selected = app.selected.as_deref() == Some(svc.identity_key().as_str());
@@ -1872,7 +1916,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         text.draw(
             p,
             svc.state.label(),
-            pill.x() + 24.0,
+            pill.x() + space_token(24.0),
             pill.center().y + 5.0,
             13.0,
             t.text,
@@ -1895,7 +1939,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
 
     if vis.len() > page {
         let track = Rect::new(
-            l.table.right() - 8.0,
+            l.table.right() - space_token(8.0),
             rows_y + 6.0,
             4.0,
             l.table.height() - header_h() - 12.0,
@@ -1941,8 +1985,8 @@ fn state_guidance(state: ServiceState) -> &'static str {
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     panel(app, p, l.detail, t.radius_lg);
-    let x = l.detail.x() + 16.0;
-    let inner_w = l.detail.width() - 32.0;
+    let x = l.detail.x() + space_token(16.0);
+    let inner_w = l.detail.width() - space_token(32.0);
 
     let Some(svc) = app.selected_service() else {
         text.draw(
@@ -1992,7 +2036,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
     p.line(
         Point::new(x, y),
-        Point::new(l.detail.right() - 16.0, y),
+        Point::new(l.detail.right() - space_token(16.0), y),
         1.0,
         t.border,
     );
@@ -2078,7 +2122,14 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         text.draw(p, label, x, y, 13.0, t.text_muted);
         let value = text.fit(value, 13.0, inner_w - 108.0);
-        text.draw_right(p, &value, l.detail.right() - 16.0, y, 13.0, t.text);
+        text.draw_right(
+            p,
+            &value,
+            l.detail.right() - space_token(16.0),
+            y,
+            13.0,
+            t.text,
+        );
         y += 18.0;
     }
 
@@ -2094,7 +2145,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if y < btn_top - 44.0 {
         p.line(
             Point::new(x, y + 2.0),
-            Point::new(l.detail.right() - 16.0, y + 2.0),
+            Point::new(l.detail.right() - space_token(16.0), y + 2.0),
             1.0,
             t.border,
         );
@@ -2207,8 +2258,8 @@ fn draw_confirm_dialog(
         );
     }
 
-    let x = panel_r.x() + 24.0;
-    let inner_w = panel_r.width() - 48.0;
+    let x = panel_r.x() + space_token(24.0);
+    let inner_w = panel_r.width() - space_token(48.0);
     // Warning triangle (vector).
     let cx = x + 14.0;
     let cy = panel_r.y() + 38.0;
@@ -2254,13 +2305,13 @@ fn draw_confirm_dialog(
     p.border(cmd_r, radius_token(8.0), 1.0, t.border.with_alpha(255));
     text.draw(
         p,
-        &text.fit(&pending.command, 13.0, inner_w - 24.0),
-        x + 12.0,
+        &text.fit(&pending.command, 13.0, inner_w - space_token(24.0)),
+        x + space_token(12.0),
         cmd_r.center().y + 5.0,
         13.0,
         t.text,
     );
-    y = cmd_r.bottom() + 28.0;
+    y = cmd_r.bottom() + space_token(28.0);
     text.draw(
         p,
         &text.fit(&pending.undo_note, 13.0, inner_w),
@@ -2795,40 +2846,15 @@ fn main() {
     let mut retained: Option<Framebuffer> = None;
     let mut pending = PendingRedraw::default();
     pending.request_full();
-    let mut hover_last_tick = Instant::now();
-    let mut hover_prev = app.hover;
     loop {
         if app.expire_pending(Instant::now()) {
             app.swallow_next_input = true;
             pending.request_full();
         }
-        // Advance hover fades; while one animates,
-        // repaint around the previous/current hover
-        // points (same damage rect as MouseMove) and
-        // cap the wait at the frame interval below.
-        // invalidate_region never downgrades a pending
-        // full redraw.
-        let hover_now = Instant::now();
-        let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
-        hover_last_tick = hover_now;
-        if app.hover_fades.borrow_mut().tick(hover_dt) {
-            for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
-            }
-            pending.invalidate_region();
-        }
-        let mut wait = pacer
+        let wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
-        if app.hover_fades.borrow().animating() {
-            wait = wait.min(suite::motion::FRAME_INTERVAL);
-        }
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -2839,7 +2865,6 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
-                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
                 if app.gate.pending().is_none() {
                     for pt in [old, app.hover] {
@@ -3433,32 +3458,13 @@ mod services_ui_tests {
         app.generation = app.generation.wrapping_add(1);
         assert_eq!(app.visible().len(), total);
     }
-
-    #[test]
-    fn hover_fade_fill_alpha_and_slot_behaviour() {
-        // hover_fill scales alpha only.
-        let c = Color::rgba(10, 20, 30, 200);
-        assert_eq!(hover_fill(c, 0.0).a, 0);
-        assert_eq!(hover_fill(c, 0.5).a, 100);
-        assert_eq!(hover_fill(c, 1.0), c);
-        // Slot fade via the app helper: partial tick
-        // lands strictly between 0 and 1.
-        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
-        app.hover_fades = RefCell::new(ui::HoverMap::new(false));
-        assert_eq!(hover_fade(&app, (0, 1), true), 0.0);
-        assert!(app.hover_fades.borrow_mut().tick(0.06));
-        let mid = hover_fade(&app, (0, 1), true);
-        assert!(mid > 0.0 && mid < 1.0, "{mid}");
-        // A different slot is independent.
-        assert_eq!(hover_fade(&app, (1, 16), false), 0.0);
-        // Reduced motion snaps straight to settled.
-        app.hover_fades = RefCell::new(ui::HoverMap::new(true));
-        assert_eq!(hover_fade(&app, (0, 1), true), 1.0);
-        assert!(!app.hover_fades.borrow().animating());
-    }
-
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
+        // Services call sites resolve to the shared suite-ui helper.
+        assert_eq!(
+            super::radius_token(16.0),
+            crabby_suite_ui::radius_token(16.0)
+        );
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
                 radius_pct,
@@ -3478,5 +3484,33 @@ mod services_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Padding slider clamps at 60..=160, so build the
+        // 200%/50% equivalents by scaling the space tokens
+        // of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(super::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding-200 equivalent doubles, 50 halves, token
+        // and offset together.
+        assert_eq!(super::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(super::space_token_with(at(2.0), 48.0), 96.0);
+        assert_eq!(super::space_token_with(at(0.5), 18.0), 9.0);
+        assert_eq!(super::space_token_with(at(0.5), 48.0), 24.0);
+        assert_eq!(super::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), -8.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), f32::NAN), 0.0);
     }
 }
