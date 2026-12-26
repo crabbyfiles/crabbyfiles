@@ -8,7 +8,7 @@
 //!   crabby-clock --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CLOCK_THEME / _RENDER / _STORE.
 //! Screenshot QA: CRABBY_CLOCK_RENDER_SIZE=2560x1440 sizes
-//! the headless frame (1000x720..3840x2160),
+//! the headless frame (640x480..5120x2880),
 //! CRABBY_CLOCK_RENDER_STATE=<state> seeds a named surface
 //! (clock|stopwatch|timer|alarms|focus|ringing|...),
 //! CRABBY_CLOCK_ACCENT=<family> overrides the shared
@@ -29,7 +29,7 @@
 //! screen-reader pass) so AT can browse roles and invoke
 //! actions. Not yet verified with a real screen reader.
 
-use crabby_suite_ui::chrome::{self as suite, Btn, Hits, Pal, Text};
+use crabby_suite_ui::chrome::{self as suite, parse_render_size, Btn, Hits, Pal, Text};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, HoverFades, SuiteA11y};
 
 mod chrome;
@@ -2089,7 +2089,7 @@ Env CRABBY_CLOCK_RENDER_STATE=clock|stopwatch|timer|alarms|focus|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
 world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered|spanish|locale-fr|world-page2|timer-custom|clock-no-seconds
 renders those states for screenshots.
-CRABBY_CLOCK_RENDER_SIZE=WxH (1000x720..3840x2160) sizes
+CRABBY_CLOCK_RENDER_SIZE=WxH (640x480..5120x2880) sizes
 the render frame; CRABBY_CLOCK_ACCENT=coral|teal|navy
 overrides the shared appearance.accent family.
 Keyboard: Tab/Shift+Tab move focus, arrows move within the
@@ -2320,19 +2320,6 @@ fn apply_render_state(app: &mut App, state: &str) {
     }
 }
 
-/// `CRABBY_CLOCK_RENDER_SIZE` grammar: canonical `WxH`,
-/// 1000x720..3840x2160 (screenshot QA sizes sit inside;
-/// hostile values refuse instead of allocating).
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    if w.is_empty() || h.is_empty() || w.starts_with('0') || h.starts_with('0') {
-        return None;
-    }
-    let w: u32 = w.parse().ok()?;
-    let h: u32 = h.parse().ok()?;
-    ((1000..=3840).contains(&w) && (720..=2160).contains(&h)).then_some((w, h))
-}
-
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -2421,7 +2408,7 @@ fn main() {
                 Some(sz) => sz,
                 None => {
                     eprintln!(
-                        "crabby-clock: CRABBY_CLOCK_RENDER_SIZE must be WxH within 1000x720..3840x2160"
+                        "crabby-clock: CRABBY_CLOCK_RENDER_SIZE must be WxH within 640x480..5120x2880"
                     );
                     std::process::exit(2);
                 }
@@ -3767,18 +3754,28 @@ mod gui_wiring_tests {
 
     #[test]
     fn render_size_grammar_is_bounded() {
+        // Shared chrome::parse_render_size: 640x480..5120x2880,
+        // wider than the old local 1000x720..3840x2160.
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_render_size("1440x900"), Some((1440, 900)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        // Previously rejected by the narrower local bounds.
+        assert_eq!(parse_render_size("800x600"), Some((800, 600)));
+        assert_eq!(parse_render_size("3841x2161"), Some((3841, 2161)));
         for bad in [
             "",
             "2560",
             "x1440",
             "2560x",
             "02560x1440",
-            "999x720",
-            "3841x1440",
-            "2560x719",
-            "2560x2161",
+            // Canonical form only: the old local parse
+            // accepted a leading '+'.
+            "+2560x1440",
+            "639x480",
+            "5121x1440",
+            "2560x479",
+            "2560x2881",
             "-2560x1440",
             "2560X1440",
         ] {
