@@ -5632,6 +5632,11 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
+    // Shared density/scale/text settings drive chrome
+    // layout (current_density readers); publish once at
+    // startup like the sibling apps, so a standalone Paint
+    // launch does not fall back to default/stale density.
+    crabby_suite_ui::load_and_publish_density();
     let mut app = App::new(kind, demo);
     if let Some(accent) = args.accent {
         app.accent = accent;
