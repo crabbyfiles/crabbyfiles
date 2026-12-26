@@ -17882,7 +17882,7 @@ fn fetch_http_via_ctx(
     let mut wire = head.into_bytes();
     wire.extend_from_slice(&request.body);
 
-    let raw_result: FetchResult<Vec<u8>> = (|| {
+    let raw_result: FetchResult<(Vec<u8>, bool)> = (|| {
         if secure {
             // Existing foundation TLS 1.3 client: system roots,
             // hostname verification, ALPN http/1.1. No downgrade.
@@ -17911,7 +17911,7 @@ fn fetch_http_via_ctx(
             read_capped(&mut stream, kind)
         }
     })();
-    let raw = match raw_result {
+    let (raw, stopped_at_cap) = match raw_result {
         Ok(raw) => raw,
         Err(e) => match stale_rescue(None) {
             Some(entry) => {
@@ -17920,7 +17920,15 @@ fn fetch_http_via_ctx(
             None => return Err(e),
         },
     };
-    let response = match parse_http_response(&raw) {
+    // A short Content-Length body is a truncated message, not a
+    // complete one -- except HEAD, whose Content-Length is the
+    // would-be GET length with no wire body, and the intentional
+    // size cap, where `truncated` downstream drives refusal.
+    // Accepting it here would deliver, follow redirects from,
+    // and cache a prefix as the complete representation.
+    let allow_short_body =
+        request.method.eq_ignore_ascii_case("HEAD") || stopped_at_cap;
+    let response = match parse_http_response_inner(&raw, allow_short_body) {
         Ok(response) => response,
         Err(e) => match stale_rescue(None) {
             Some(entry) => {
@@ -18123,7 +18131,11 @@ fn fetch_http_via_ctx(
     )
 }
 
-fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
+/// Returns the raw bytes and whether reading stopped at the
+/// size cap (as opposed to EOF or framing-complete): a body
+/// short of its Content-Length means truncation at EOF, but
+/// deliberate truncation at the cap.
+fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<(Vec<u8>, bool)> {
     let cap = match kind {
         FetchKind::Binary => MAX_IMAGE_BYTES,
         FetchKind::Document => MAX_DOWNLOAD_BYTES,
@@ -18144,10 +18156,10 @@ fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
         }
         raw.extend_from_slice(&buf[..n]);
         if raw.len() > cap + 256 * 1024 {
-            break;
+            return Ok((raw, true));
         }
     }
-    Ok(raw)
+    Ok((raw, false))
 }
 
 /// One status line, strictly: `HTTP-version SP status-code
@@ -18643,6 +18655,13 @@ impl HttpResponse {
 }
 
 pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
+    parse_http_response_inner(raw, false)
+}
+
+fn parse_http_response_inner(
+    raw: &[u8],
+    allow_short_body: bool,
+) -> FetchResult<HttpResponse> {
     // Skip informational (1xx) heads before the final response
     // (RFC 9110 section 15.2): 100 Continue / 103 Early Hints
     // carry no body, and their headers are not the final
@@ -18727,6 +18746,12 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
             }
             TransferFraming::Absent => {
                 if let Some(len) = content_length {
+                    if body.len() < len && !allow_short_body {
+                        return Err(FetchError::Io(format!(
+                            "truncated body: Content-Length {len}, received {}",
+                            body.len()
+                        )));
+                    }
                     body.truncate(len);
                 }
             }
@@ -20264,6 +20289,40 @@ mod tests {
         assert_eq!(resp.header("x-tab"), Some("value"));
         assert_eq!(resp.header("x-note"), Some("café"));
         assert_eq!(resp.body, b"hello");
+    }
+
+    #[test]
+    fn http_response_rejects_truncated_content_length_body() {
+        // EOF before the declared length is an incomplete
+        // message, not a short-but-valid body: accepting it
+        // would deliver and cache a prefix as complete.
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 10\r\n\r\nhi",
+        ] {
+            assert!(parse_http_response(raw).is_err(), "{raw:?}");
+        }
+        // Exact length keeps trailing bytes ignored, bodyless
+        // statuses keep their would-be length, and the HEAD /
+        // size-cap allowance is explicit, not the default.
+        assert_eq!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA"
+            )
+            .unwrap()
+            .body,
+            b"hello"
+        );
+        assert!(parse_http_response(
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 9999\r\n\r\n"
+        )
+        .is_ok());
+        assert!(parse_http_response_inner(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            true
+        )
+        .is_ok());
     }
 
     #[test]
