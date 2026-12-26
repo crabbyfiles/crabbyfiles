@@ -3364,6 +3364,12 @@ impl App {
             // dragging a separator resizes.
             let spans = self.column_spans(list_x, right, rtl);
             for (i, span) in spans.iter().enumerate() {
+                // Clipped-away trailing columns draw nothing:
+                // their labels would stack over neighbours and
+                // the Hidden pill (click/focus already skip).
+                if span.width < 16.0 {
+                    continue;
+                }
                 let label = Self::column_label(span.column);
                 // Multi-key sort: every level shows its direction;
                 // secondary levels carry their level number so the

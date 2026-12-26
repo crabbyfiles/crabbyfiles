@@ -289,12 +289,30 @@ impl ColumnLayout {
         if fixed + widths[0] <= avail {
             // Name absorbs the leftover.
             widths[0] = (avail - fixed).max(widths[0]);
+        } else if avail
+            < widths[0]
+                + self.columns[1..]
+                    .iter()
+                    .map(|(c, _)| c.min_width() as f32)
+                    .sum::<f32>()
+        {
+            // Stored Name plus the other minimums cannot fit:
+            // Name falls toward its own minimum first and the
+            // rest sit at their minimums, so no trailing column
+            // clips to zero width while Name hogs its stored
+            // width. Only below name_min + other minimums do
+            // trailing columns clip in the span walk.
+            let other_mins: f32 = self.columns[1..]
+                .iter()
+                .map(|(c, _)| c.min_width() as f32)
+                .sum();
+            widths[0] = (avail - other_mins).clamp(self.columns[0].0.min_width() as f32, widths[0]);
+            for (i, (column, _)) in self.columns.iter().enumerate().skip(1) {
+                widths[i] = column.min_width() as f32;
+            }
         } else {
-            // Name keeps its stored width as a floor (it is the
-            // primary column); the rest compress first. Only
-            // when even the compressed minimums cannot fit does
-            // Name fall toward its own minimum and trailing
-            // columns clip.
+            // Name keeps its stored width; the rest compress
+            // proportionally toward their minimums.
             let name_floor = widths[0].min(avail);
             widths[0] = (avail - fixed).max(name_floor);
             let over = widths.iter().sum::<f32>() - avail;
@@ -474,6 +492,18 @@ mod tests {
         let spans = layout.spans(240.0, 760.0, 116.0, false);
         assert!(spans.last().unwrap().right() <= 760.0 - 116.0 + 0.01);
         assert!(spans[0].width >= DetailColumn::Name.min_width() as f32 - 0.01);
+        // avail (404) fits name_min + other minimums (392), so
+        // Name shrinks and no column clips below its minimum;
+        // the spans exactly fill to the reserve.
+        for span in &spans {
+            assert!(
+                span.width >= span.column.min_width() as f32 - 0.01,
+                "{:?} width {} below minimum",
+                span.column,
+                span.width
+            );
+        }
+        assert_eq!(spans.last().unwrap().right(), 760.0 - 116.0);
         for pair in spans.windows(2) {
             assert!(pair[0].right() <= pair[1].x + 0.01);
         }
