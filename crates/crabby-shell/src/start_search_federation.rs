@@ -127,13 +127,22 @@ fn is_stripped(c: char) -> bool {
 /// all whitespace runs to one space, cap length. Returns
 /// `None` when nothing printable remains.
 pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
+    // A caller passing usize::MAX ("no truncation") must not
+    // turn this into an unbounded scan/clone (mirrors the
+    // search crate's federation bounds).
+    let max_chars = max_chars.min(MAX_FED_ID_CHARS);
     if max_chars == 0 {
         return None;
     }
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut pending_space = false;
-    for c in raw.chars() {
+    // Bounded scan: a hostile label of megabytes of spaces/
+    // stripped chars must not be walked whole per candidate.
+    for c in raw
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(1_024))
+    {
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -145,7 +154,7 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
         // char must both fit, or the label ends before them —
         // never one or two chars over max_chars.
         let need = if pending_space { 2 } else { 1 };
-        if out_chars + need > max_chars {
+        if out_chars.saturating_add(need) > max_chars {
             break;
         }
         if pending_space {
@@ -176,18 +185,30 @@ pub struct SanitizedQuery {
 pub fn sanitize_query(raw: &str) -> SanitizedQuery {
     let mut stripped = 0usize;
     let mut cleaned = String::new();
+    let mut cleaned_chars = 0usize;
     let mut truncated = false;
+    // Bounded scan (stripped chars do not advance the length
+    // cap, so without this a megabyte of bidi marks is
+    // walked whole).
+    let mut scanned = 0usize;
     for c in raw.chars() {
-        if cleaned.chars().count() >= MAX_FED_QUERY_CHARS {
+        scanned += 1;
+        if scanned > MAX_FED_QUERY_CHARS * 4 + 1_024 {
+            truncated = true;
+            break;
+        }
+        if cleaned_chars >= MAX_FED_QUERY_CHARS {
             truncated = true;
             break;
         }
         if c.is_whitespace() {
             cleaned.push(' ');
+            cleaned_chars += 1;
         } else if is_stripped(c) {
             stripped += 1;
         } else {
             cleaned.push(c);
+            cleaned_chars += 1;
         }
     }
     let mut tokens: Vec<String> = Vec::new();
@@ -211,8 +232,12 @@ pub fn sanitize_query(raw: &str) -> SanitizedQuery {
 
 /// Case/diacritic fold for matching (small auditable table,
 /// mirroring `model`'s folder): `cafe` finds `café`.
+/// Callers pass only bounded strings (sanitised labels,
+/// capped tokens/keys, `bounded_clone`d adapter names), so
+/// the scan and the folded result stay bounded; the
+/// preallocation is capped regardless.
 fn fold(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(MAX_FED_ID_CHARS * 4));
     for c in s.chars() {
         match c {
             '\u{0300}'..='\u{036f}' => {}
@@ -578,17 +603,66 @@ fn valid_intent(intent: &FederatedIntent) -> bool {
         FederatedIntent::OpenFile { id } => valid_id(id),
         FederatedIntent::OpenRecent { id } => id.is_empty() || valid_id(id),
         FederatedIntent::OpenSetting { link } => {
-            crate::settings_deeplink::parse_settings_deeplink(link).is_ok()
+            // Byte-length pre-check: the deeplink parser trims
+            // and counts chars, so a megabyte of padding/link
+            // must be refused before it is walked (4 bytes/char
+            // is the UTF-8 maximum).
+            link.len() <= crate::settings_deeplink::MAX_DEEPLINK_CHARS * 4
+                && crate::settings_deeplink::parse_settings_deeplink(link).is_ok()
         }
         FederatedIntent::RunShellAction { .. } | FederatedIntent::OpenPanel { .. } => true,
     }
 }
 
 fn valid_id(id: &str) -> bool {
+    // Byte-length pre-check first: chars().count() over a
+    // megabyte hostile id is an unbounded scan despite the
+    // cap (4 bytes/char is the UTF-8 maximum). The stripped/
+    // trim checks run only after both length checks pass, so
+    // they too scan at most MAX_FED_ID_CHARS chars.
     !id.is_empty()
-        && id.chars().count() <= MAX_FED_ID_CHARS
+        && id.len() <= MAX_FED_ID_CHARS * 4
+        && id.chars().take(MAX_FED_ID_CHARS + 1).count() <= MAX_FED_ID_CHARS
         && !id.chars().any(is_stripped)
         && id.trim() == id
+}
+
+/// Clone at most `max_chars` chars of `s` (bounded allocation
+/// before planner caps apply).
+fn bounded_clone(s: &str, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+/// Normalise an explicit dedup key for comparison, or `None`
+/// when nothing printable remains. Keys differing only past
+/// the cap must not collide, so an over-cap key is bound
+/// with a hash suffix over a bounded head+tail sample plus
+/// total length (hashing the whole hostile key would be an
+/// unbounded scan).
+fn dedup_key(raw: &str) -> Option<String> {
+    let clean = sanitize_label(raw, MAX_FED_ID_CHARS)?;
+    let folded = fold(&clean);
+    if raw.chars().take(MAX_FED_ID_CHARS + 1).count() > MAX_FED_ID_CHARS {
+        let mut hash = 0xcbf29ce484222325u64;
+        let bytes = raw.as_bytes();
+        let head = &bytes[..bytes.len().min(4096)];
+        let tail = &bytes[bytes.len().saturating_sub(4096)..];
+        for b in head
+            .iter()
+            .chain(tail.iter())
+            .copied()
+            .chain(raw.len().to_le_bytes())
+        {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(format!("{folded}#{hash:016x}"))
+    } else {
+        Some(folded)
+    }
 }
 
 struct Scored {
@@ -728,11 +802,7 @@ pub fn plan_federation(
             },
             title_fold: title_f,
             subtitle_fold: fold(&subtitle),
-            dedup_key: cand
-                .dedup_key
-                .as_deref()
-                .and_then(|k| sanitize_label(k, MAX_FED_ID_CHARS))
-                .map(|k| fold(&k)),
+            dedup_key: cand.dedup_key.as_deref().and_then(dedup_key),
         });
     }
 
@@ -1101,35 +1171,80 @@ fn panel_label(panel: Panel) -> &'static str {
     }
 }
 
+/// Keywords from a whitespace-separated string, bounded
+/// before the planner caps apply: the input scan is capped
+/// (a megabyte single token or whitespace run must not be
+/// walked whole), the vec at `MAX_KEYWORDS`, and each keyword
+/// at the label bound the planner sanitises to.
+fn bounded_keywords_str(raw: &str) -> Vec<String> {
+    let bounded = bounded_clone(raw, MAX_KEYWORDS * MAX_FED_LABEL_CHARS * 4);
+    bounded
+        .split_whitespace()
+        .take(MAX_KEYWORDS)
+        .map(|k| bounded_clone(k, MAX_FED_LABEL_CHARS * 4))
+        .collect()
+}
+
+/// Keywords from a caller-supplied vec, with the same bounds
+/// as [`bounded_keywords_str`].
+fn bounded_keywords_vec(raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .take(MAX_KEYWORDS)
+        .map(|k| bounded_clone(k, MAX_FED_LABEL_CHARS * 4))
+        .collect()
+}
+
 /// Build federation candidates from the Start corpus plus
 /// host files. `pinned_ids` are the user's Start pins (app
 /// ids); pinned candidates get the within-tier boost and a
 /// browse (empty-query) slot. Suite and installed apps share
 /// a dedup key by folded name so the same app from both
 /// catalogs collapses to one row.
+///
+/// Adapter bounds (mirroring the search crate): items whose
+/// id fails `valid_id` are skipped, never truncated
+/// (truncation could collide two items into one identity);
+/// labels/keywords are `bounded_clone`d because planner caps
+/// apply only after this adapter; the pinned lookup is
+/// hash-indexed and capped.
 pub fn candidates_from_corpus(
     corpus: &SearchCorpus,
     files: &[FileCandidate],
     pinned_ids: &[&str],
 ) -> Vec<Candidate> {
+    // Pinned lookup is hash-indexed and capped at
+    // MAX_FED_CANDIDATES (as in the search adapter): a linear
+    // contains() over an uncapped slice is quadratic at the
+    // candidate cap. Only valid ids are indexed — a pin can
+    // only match a candidate that passes valid_id — which
+    // also bounds the hash scan per pinned id.
+    let pinned: std::collections::HashSet<&str> = pinned_ids
+        .iter()
+        .take(MAX_FED_CANDIDATES)
+        .copied()
+        .filter(|id| valid_id(id))
+        .collect();
     let mut out = Vec::new();
     if corpus.include_suite_apps {
         for app in SUITE_APPS {
+            if !valid_id(app.id) {
+                continue;
+            }
+            let title = bounded_clone(app.name, MAX_FED_LABEL_CHARS * 4);
             out.push(Candidate {
                 source: Source::Apps,
                 id: app.id.to_string(),
-                title: app.name.to_string(),
-                subtitle: format!("{} - {}", app.category.label(), app.description),
-                keywords: app
-                    .keywords
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect(),
-                pinned: pinned_ids.contains(&app.id),
+                dedup_key: Some(format!("app:{}", fold(&title))),
+                title,
+                subtitle: bounded_clone(
+                    &format!("{} - {}", app.category.label(), app.description),
+                    MAX_FED_LABEL_CHARS * 4,
+                ),
+                keywords: bounded_keywords_str(app.keywords),
+                pinned: pinned.contains(app.id),
                 private: false,
                 uses: 0,
                 last_used_unix: 0,
-                dedup_key: Some(format!("app:{}", fold(app.name))),
                 intent: FederatedIntent::LaunchApp {
                     id: app.id.to_string(),
                 },
@@ -1137,31 +1252,36 @@ pub fn candidates_from_corpus(
         }
     }
     for app in corpus.installed_apps.iter().take(MAX_CANDIDATES_PER_SOURCE) {
+        if !valid_id(&app.id) {
+            continue;
+        }
+        // Bounded name feeds both the title and the dedup-key
+        // fold: folding the raw name was an unbounded scan.
+        let title = bounded_clone(&app.name, MAX_FED_LABEL_CHARS * 4);
         out.push(Candidate {
             source: Source::Apps,
             id: app.id.clone(),
-            title: app.name.clone(),
+            dedup_key: Some(format!("app:{}", fold(&title))),
+            title,
             subtitle: "Installed app".to_string(),
-            keywords: app
-                .keywords
-                .split_whitespace()
-                .map(str::to_string)
-                .collect(),
-            pinned: pinned_ids.contains(&app.id.as_str()),
+            keywords: bounded_keywords_str(&app.keywords),
+            pinned: pinned.contains(app.id.as_str()),
             private: false,
             uses: 0,
             last_used_unix: 0,
-            dedup_key: Some(format!("app:{}", fold(&app.name))),
             intent: FederatedIntent::LaunchApp { id: app.id.clone() },
         });
     }
     for file in files.iter().take(MAX_CANDIDATES_PER_SOURCE) {
+        if !valid_id(&file.id) {
+            continue;
+        }
         out.push(Candidate {
             source: Source::Files,
             id: file.id.clone(),
-            title: file.title.clone(),
-            subtitle: file.subtitle.clone(),
-            keywords: file.keywords.clone(),
+            title: bounded_clone(&file.title, MAX_FED_LABEL_CHARS * 4),
+            subtitle: bounded_clone(&file.subtitle, MAX_FED_LABEL_CHARS * 4),
+            keywords: bounded_keywords_vec(&file.keywords),
             pinned: file.pinned,
             private: file.private,
             uses: file.uses,
@@ -1173,13 +1293,21 @@ pub fn candidates_from_corpus(
         });
     }
     for (category, row) in corpus.settings_rows.iter().take(MAX_CANDIDATES_PER_SOURCE) {
+        // Refuse an over-long row id before deep_link clones
+        // it into the candidate id/intent link.
+        if row.id.len() > MAX_FED_ID_CHARS * 4 {
+            continue;
+        }
         let link = crate::settings_registry::deep_link(*category, &row.id);
+        if !valid_id(&link) {
+            continue;
+        }
         out.push(Candidate {
             source: Source::Settings,
             id: link.clone(),
-            title: row.label.clone(),
+            title: bounded_clone(&row.label, MAX_FED_LABEL_CHARS * 4),
             subtitle: format!("Settings - {}", category.label()),
-            keywords: vec![row.desc.clone()],
+            keywords: vec![bounded_clone(&row.desc, MAX_FED_LABEL_CHARS * 4)],
             pinned: false,
             private: false,
             uses: 0,
@@ -1190,12 +1318,16 @@ pub fn candidates_from_corpus(
     }
     if corpus.include_actions {
         for action in ShellAction::all() {
+            let id = format!("action:{}", action.id());
+            if !valid_id(&id) {
+                continue;
+            }
             out.push(Candidate {
                 source: Source::Commands,
-                id: format!("action:{}", action.id()),
-                title: action.label(),
+                id,
+                title: bounded_clone(&action.label(), MAX_FED_LABEL_CHARS * 4),
                 subtitle: "Shell command".to_string(),
-                keywords: vec![action.id()],
+                keywords: vec![bounded_clone(&action.id(), MAX_FED_LABEL_CHARS * 4)],
                 pinned: false,
                 private: false,
                 uses: 0,
@@ -1214,12 +1346,19 @@ pub fn candidates_from_corpus(
             Panel::TaskView,
             Panel::ApprovalInbox,
         ] {
+            let id = format!("panel:{}", panel.id());
+            if !valid_id(&id) {
+                continue;
+            }
             out.push(Candidate {
                 source: Source::Commands,
-                id: format!("panel:{}", panel.id()),
-                title: format!("Open {}", panel_label(panel)),
+                id,
+                title: bounded_clone(
+                    &format!("Open {}", panel_label(panel)),
+                    MAX_FED_LABEL_CHARS * 4,
+                ),
                 subtitle: "Shell panel".to_string(),
-                keywords: vec![panel.id().to_string()],
+                keywords: vec![bounded_clone(panel.id(), MAX_FED_LABEL_CHARS * 4)],
                 pinned: false,
                 private: false,
                 uses: 0,
@@ -1230,11 +1369,14 @@ pub fn candidates_from_corpus(
         }
     }
     for item in corpus.recents.iter().take(MAX_CANDIDATES_PER_SOURCE) {
+        if !valid_id(&item.id) {
+            continue;
+        }
         out.push(Candidate {
             source: Source::Recent,
             id: item.id.clone(),
-            title: item.title.clone(),
-            subtitle: item.subtitle.clone(),
+            title: bounded_clone(&item.title, MAX_FED_LABEL_CHARS * 4),
+            subtitle: bounded_clone(&item.subtitle, MAX_FED_LABEL_CHARS * 4),
             keywords: Vec::new(),
             pinned: false,
             private: false,
@@ -1248,7 +1390,6 @@ pub fn candidates_from_corpus(
     }
     out
 }
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1608,5 +1749,141 @@ mod proof26_tests {
             p.flat.iter().map(|r| &r.id).collect::<Vec<_>>()
         );
         assert!(p.flat.is_empty(), "fold-empty query is browse, not a match");
+    }
+}
+
+#[cfg(test)]
+mod federation_bounds_tests {
+    use super::*;
+    use crate::search_overlay_model::{InstalledApp, RecentItem};
+
+    #[test]
+    fn federation_bounds_pre_cap_scans_and_clones() {
+        // Over-long id rejected; exact-cap id accepted.
+        let huge = "x".repeat(1_000_000);
+        assert!(!valid_id(&huge));
+        assert!(valid_id(&"x".repeat(MAX_FED_ID_CHARS)));
+        assert!(!valid_id(&"x".repeat(MAX_FED_ID_CHARS + 1)));
+        // sanitize_label clamps a usize::MAX cap, and megabytes
+        // of stripped chars yield no label/query (bounded scan).
+        let label = sanitize_label(&"y ".repeat(100_000), usize::MAX).unwrap();
+        assert!(label.chars().count() <= MAX_FED_ID_CHARS);
+        let hostile = "\u{200b}".repeat(1_000_000);
+        assert_eq!(sanitize_label(&hostile, MAX_FED_LABEL_CHARS), None);
+        let q = sanitize_query(&hostile);
+        assert!(q.text.is_empty() && q.truncated);
+        // A hostile settings intent link is refused pre-parse.
+        assert!(!valid_intent(&FederatedIntent::OpenSetting {
+            link: format!("{}settings://display", " ".repeat(1_000_000)),
+        }));
+
+        // Long dedup keys differing only past the cap do not
+        // collide; the identical long key still dedups.
+        let key_a = format!("{}a", "k".repeat(MAX_FED_ID_CHARS + 100));
+        let key_b = format!("{}b", "k".repeat(MAX_FED_ID_CHARS + 100));
+        let mut a = Candidate::new(Source::Apps, "a", "Terminal Alpha");
+        a.dedup_key = Some(key_a.clone());
+        let mut b = Candidate::new(Source::Apps, "b", "Terminal Beta");
+        b.dedup_key = Some(key_b);
+        let p = plan_federation(
+            "terminal",
+            &[a.clone(), b],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            0,
+        );
+        assert_eq!(p.flat.len(), 2, "long dedup keys collided: {:?}", p.flat);
+        assert_eq!(p.duplicates_removed, 0);
+        let mut a2 = Candidate::new(Source::Apps, "a2", "Terminal Alpha Two");
+        a2.dedup_key = Some(key_a);
+        let p = plan_federation(
+            "terminal",
+            &[a, a2],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            0,
+        );
+        assert_eq!(p.flat.len(), 1);
+        assert_eq!(p.duplicates_removed, 1);
+
+        // Adapter: over-long ids skipped (never truncated) for
+        // every source; labels/keywords bounded; pin still set.
+        let builtin = SearchCorpus::builtin();
+        let (cat, mut ok_row) = builtin.settings_rows[0].clone();
+        ok_row.label = "l".repeat(100_000);
+        ok_row.desc = "d".repeat(100_000);
+        let mut huge_row = ok_row.clone();
+        huge_row.id = huge.clone();
+        let corpus = SearchCorpus {
+            installed_apps: vec![
+                InstalledApp {
+                    id: huge.clone(),
+                    name: "Huge".into(),
+                    keywords: String::new(),
+                },
+                InstalledApp {
+                    id: "apps:test".into(),
+                    name: "t".repeat(100_000),
+                    keywords: (0..100)
+                        .map(|i| format!("kw{i} {}", "k".repeat(1_000)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                },
+            ],
+            settings_rows: vec![(cat, huge_row), (cat, ok_row)],
+            recents: vec![
+                RecentItem {
+                    id: huge.clone(),
+                    title: "Huge".into(),
+                    subtitle: String::new(),
+                    opens: 0,
+                    last_opened_unix: 0,
+                },
+                RecentItem {
+                    id: "recent:test".into(),
+                    title: "r".repeat(100_000),
+                    subtitle: "s".repeat(100_000),
+                    opens: 1,
+                    last_opened_unix: 0,
+                },
+            ],
+            include_suite_apps: false,
+            include_actions: false,
+            ..SearchCorpus::default()
+        };
+        let files = vec![
+            FileCandidate {
+                id: huge,
+                title: "Huge".into(),
+                ..FileCandidate::default()
+            },
+            FileCandidate {
+                id: "file:test".into(),
+                title: "f".repeat(100_000),
+                subtitle: "s".repeat(100_000),
+                keywords: vec!["k".repeat(100_000); 100],
+                ..FileCandidate::default()
+            },
+        ];
+        let cands = candidates_from_corpus(&corpus, &files, &["apps:test"]);
+        assert_eq!(cands.len(), 4, "huge-id items not skipped: {cands:?}");
+        for c in &cands {
+            assert!(valid_id(&c.id), "adapter emitted invalid id");
+            assert!(c.title.chars().count() <= MAX_FED_LABEL_CHARS * 4);
+            assert!(c.subtitle.chars().count() <= MAX_FED_LABEL_CHARS * 4);
+            assert!(c.keywords.len() <= MAX_KEYWORDS);
+            assert!(c
+                .keywords
+                .iter()
+                .all(|k| k.chars().count() <= MAX_FED_LABEL_CHARS * 4));
+        }
+        let app = cands.iter().find(|c| c.id == "apps:test").unwrap();
+        assert!(app.pinned, "pinned lookup lost the pin");
+        assert!(
+            app.dedup_key
+                .as_deref()
+                .is_some_and(|k| k.chars().count() <= MAX_FED_LABEL_CHARS * 4 + 4),
+            "dedup key folded an unbounded name"
+        );
     }
 }
