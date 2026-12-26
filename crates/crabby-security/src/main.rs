@@ -34,8 +34,8 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, stroke,
-    HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -2407,7 +2407,12 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
-    let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
+    let card = Rect::new(
+        l.content.center().x - panel_size::STATE_W / 2.0,
+        220.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     panel(app, p, card, radius_token(18.0));
     icon_shield(
         p,
@@ -2481,7 +2486,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let c = l.content;
     let score = app.report.score;
-    let top = Rect::new(c.x(), 84.0, c.width(), 150.0);
+    let top = Rect::new(c.x(), 84.0, c.width(), panel_size::SCORE_CARD_H);
     panel(app, p, top, t.radius_lg);
     let ring_color = if score.at_risk > 0 {
         sem(t.kind).2
@@ -2677,7 +2682,7 @@ struct ScanLayout {
 }
 fn scan_layout(l: &Layout) -> ScanLayout {
     let c = l.content;
-    let y = 84.0 + 132.0 + 16.0;
+    let y = 84.0 + panel_size::ENGINE_CARD_H + 16.0;
     ScanLayout {
         hash_btn: Rect::new(c.x() + 20.0, y + 118.0, 196.0, 40.0),
         scan_btn: Rect::new(c.x() + 228.0, y + 118.0, 216.0, 40.0),
@@ -2690,7 +2695,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let c = l.content;
     let sl = scan_layout(l);
 
-    let engine_card = Rect::new(c.x(), 84.0, c.width(), 132.0);
+    let engine_card = Rect::new(c.x(), 84.0, c.width(), panel_size::ENGINE_CARD_H);
     panel(app, p, engine_card, t.radius_lg);
     icon_category(
         p,
@@ -3361,11 +3366,11 @@ struct VaultLayout {
 
 fn vault_layout(l: &Layout) -> VaultLayout {
     let c = l.content;
-    let vault_card = Rect::new(c.x(), 84.0, c.width(), 196.0);
+    let vault_card = Rect::new(c.x(), 84.0, c.width(), panel_size::VAULT_CARD_H);
     let half = (c.width() - 16.0) / 2.0;
-    let totp_card = Rect::new(c.x(), 296.0, half, 232.0);
-    let passkey_card = Rect::new(c.x() + half + 16.0, 296.0, half, 232.0);
-    let generator_card = Rect::new(c.x(), 544.0, c.width(), 168.0);
+    let totp_card = Rect::new(c.x(), 296.0, half, panel_size::TOTP_CARD_H);
+    let passkey_card = Rect::new(c.x() + half + 16.0, 296.0, half, panel_size::TOTP_CARD_H);
+    let generator_card = Rect::new(c.x(), 544.0, c.width(), panel_size::GENERATOR_CARD_H);
     VaultLayout {
         create_btn: Rect::new(
             vault_card.x() + 24.0,
@@ -6049,5 +6054,23 @@ mod dialog_token_tests {
         assert_eq!(dialog::VAULT.height, 664.0);
         assert_eq!(dialog::VAULT_UNLOCK.height, 318.0);
         assert_eq!(dialog::EDGE_MARGIN_TIGHT, 32.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::SCORE_CARD_H, 150.0);
+        assert_eq!(panel_size::ENGINE_CARD_H, 132.0);
+        assert_eq!(panel_size::VAULT_CARD_H, 196.0);
+        assert_eq!(panel_size::TOTP_CARD_H, 232.0);
+        assert_eq!(panel_size::GENERATOR_CARD_H, 168.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
     }
 }
