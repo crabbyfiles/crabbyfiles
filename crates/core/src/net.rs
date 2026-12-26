@@ -2172,7 +2172,7 @@ impl FtpClient {
                 ));
                 return false;
             }
-            if !ftp_child_name_ok(&entry.name) {
+            if !ftp_local_child_name_ok(&entry.name) {
                 report.errors.push(format!(
                     "{remote}: skipped entry with unsafe name {:?}",
                     entry.name
@@ -2562,9 +2562,27 @@ impl FtpWalkBudget {
 }
 
 /// A server-supplied child name is safe to join onto a remote path
-/// and a local path only when it is a single plain component.
+/// only when it is a single plain component. This looser check is
+/// for remote-only walks (recursive delete): a Unix server may
+/// legitimately hold `a:b`, and deleting it must not be refused
+/// for a Windows rule that does not apply on the server.
 fn ftp_child_name_ok(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\r', '\n', '\0'])
+}
+
+/// A server-supplied child name is safe to join onto a *local*
+/// path only when it is legal on every platform CrabbyFiles runs
+/// on. Win32 strips trailing dots/spaces per component, so a
+/// hostile listing entry named `.. ` (or `...`, `. `) would join
+/// as the parent directory and climb out of the chosen download
+/// folder; `C:evil.txt` / `file.txt:stream` are drive-relative /
+/// NTFS alternate-data-stream spellings and `CON.txt` is a device.
+/// The union validator refuses all of those, matching archive
+/// extraction, nearby sharing, and rename policy: a Unix file
+/// whose name is Windows-illegal is skipped with an error rather
+/// than written under a different meaning.
+fn ftp_local_child_name_ok(name: &str) -> bool {
+    crate::rename::validate_new_name(name).is_ok()
 }
 
 fn ftp_join(remote: &str, name: &str) -> String {
@@ -2970,6 +2988,26 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), captured)
+    }
+
+    #[test]
+    fn ftp_download_names_use_union_validator() {
+        // Delivery proof: MLSD preserves the trailing space, so
+        // the download gate is the only thing between a hostile
+        // server and a Windows parent-directory join.
+        assert_eq!(parse_mlsd_line("type=dir; .. ").unwrap().name, ".. ");
+        for bad in [
+            ".. ", ".. .", "...", ". ", " ", "C:evil.txt",
+            "file.txt:stream", "CON.txt", "evil.txt.", "a\u{1}b.txt",
+            "../evil.txt", "x/y.txt",
+        ] {
+            assert!(!ftp_local_child_name_ok(bad), "{bad:?}");
+        }
+        assert!(ftp_local_child_name_ok("report (1).txt"));
+        assert!(ftp_local_child_name_ok(".hidden"));
+        // Remote-only delete keeps the looser check.
+        assert!(ftp_child_name_ok("a:b"));
+        assert!(!ftp_child_name_ok("../evil.txt"));
     }
 
     #[test]
