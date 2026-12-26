@@ -559,6 +559,56 @@ impl Sequence {
         if !subform_ok {
             return Risk::Malformed;
         }
+        // Span floors (proof36): every kind has a
+        // shortest honest record — C1 introducer forms
+        // are the floor (CSI: introducer + marker +
+        // intermediates + final; OSC: introducer +
+        // command digits + terminator; strings:
+        // introducer + terminator; ESC: ESC +
+        // intermediates + final). A shorter span is a
+        // relabelled record of another kind (RIS as a
+        // benign intermediate CSI form, a control as
+        // SGR, a two-byte span as an OSC title), however
+        // consistent its other fields look. Charset
+        // already carried its floor (proof35).
+        let span = self.end - self.start;
+        let marker = usize::from(self.private_marker.is_some());
+        let osc_digits = self
+            .osc_command
+            .map(|cmd| cmd.to_string().len())
+            .unwrap_or(0);
+        let min_span = match self.kind {
+            SequenceKind::Text | SequenceKind::InvalidBytes | SequenceKind::Control => 1,
+            SequenceKind::Sgr | SequenceKind::Mode if self.osc_command.is_some() => osc_digits + 2,
+            SequenceKind::Sgr
+            | SequenceKind::Cursor
+            | SequenceKind::Edit
+            | SequenceKind::Mode
+            | SequenceKind::Window => 2 + marker + inter.len(),
+            SequenceKind::Title
+            | SequenceKind::WorkingDirectory
+            | SequenceKind::Hyperlink
+            | SequenceKind::Clipboard
+            | SequenceKind::ShellIntegration
+            | SequenceKind::Color
+            | SequenceKind::Notification
+            | SequenceKind::OscOther => osc_digits + 2,
+            SequenceKind::Dcs | SequenceKind::Apc | SequenceKind::StringOther => 2,
+            SequenceKind::Charset | SequenceKind::EscapeOther => 2 + marker + inter.len(),
+            SequenceKind::Query | SequenceKind::HostCommand => {
+                if self.osc_command.is_some() {
+                    osc_digits + 2
+                } else if fin.is_none() {
+                    1 // ENQ
+                } else {
+                    2 + marker + inter.len()
+                }
+            }
+            SequenceKind::Malformed => usize::MAX,
+        };
+        if span < min_span {
+            return Risk::Malformed;
+        }
         kind_risk(self.kind)
     }
 
@@ -826,7 +876,7 @@ fn parse_param(field: &[u8]) -> Option<u32> {
 }
 
 /// The result of scanning a byte string.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
     pub sequences: Vec<Sequence>,
     /// Input was longer than the cap, a sequence cap was hit, or
@@ -836,9 +886,29 @@ pub struct ScanReport {
     pub bytes_scanned: usize,
 }
 
+// Counts/flags only, capped to the producer domain: a
+// forged sequence vec was echoed whole by derived Debug
+// (proof36, the SearchReport pattern of proof35).
+impl std::fmt::Debug for ScanReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanReport")
+            .field("sequences", &self.sequences.len().min(MAX_SEQUENCES))
+            .field(
+                "truncated_input",
+                &(self.truncated_input || self.sequences.len() > MAX_SEQUENCES),
+            )
+            .field("bytes_scanned", &self.bytes_scanned.min(MAX_SCAN_BYTES))
+            .finish()
+    }
+}
+
 impl ScanReport {
     pub fn count_kind(&self, kind: SequenceKind) -> usize {
-        self.sequences.iter().filter(|s| s.kind == kind).count()
+        self.sequences
+            .iter()
+            .take(MAX_SEQUENCES)
+            .filter(|s| s.kind == kind)
+            .count()
     }
 
     /// Highest risk present, for a one-line policy decision.
@@ -850,6 +920,9 @@ impl ScanReport {
     /// a forged/inconsistent report must not launder
     /// unscanned bytes into Benign (proof28).
     fn coverage_ok(&self) -> bool {
+        if self.sequences.len() > MAX_SEQUENCES {
+            return false;
+        }
         let mut pos = 0usize;
         for s in &self.sequences {
             if s.start != pos || s.end <= s.start || s.end > self.bytes_scanned {
@@ -882,6 +955,7 @@ impl ScanReport {
     pub fn malformed_count(&self) -> usize {
         self.sequences
             .iter()
+            .take(MAX_SEQUENCES)
             .filter(|s| s.risk() == Risk::Malformed)
             .count()
     }

@@ -123,7 +123,7 @@ impl Announcement {
         }
         let stripped = crate::vt::strip_sequences(self.text[..end].as_bytes());
         let text = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
-        if text.is_empty() {
+        if text.is_empty() || secret_reassembled(&stripped, &text) {
             return String::new();
         }
         if self.repeat_count > 1 {
@@ -138,6 +138,19 @@ impl Announcement {
 /// age 0 forever (proof14 late audit).
 fn age_ms(now_ms: u64, then_ms: u64) -> i128 {
     now_ms as i128 - then_ms as i128
+}
+
+/// A secret marker that only exists after sanitising
+/// (proof36): sanitising removes ZWJ/ZWNJ/variation
+/// selectors the marker normaliser keeps as legitimate
+/// joiners, so `pass<ZWJ>word=…` reassembled in the
+/// spoken text while every raw check missed it. Plain
+/// marker text a caller chose to announce is unchanged;
+/// only the reassembly evasion is refused here (the
+/// command/tab helpers generic-label plain markers too).
+fn secret_reassembled(before: &str, sanitised: &str) -> bool {
+    !crate::command_analytics::contains_secret_marker(before)
+        && crate::command_analytics::contains_secret_marker(sanitised)
 }
 
 /// Counts for status/agent reporting.
@@ -187,7 +200,7 @@ impl Announcer {
         }
         let stripped = crate::vt::strip_sequences(text[..end].as_bytes());
         let text = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
-        if text.is_empty() {
+        if text.is_empty() || secret_reassembled(&stripped, &text) {
             return false;
         }
         self.prune_expired(now_ms);
@@ -396,8 +409,12 @@ pub fn command_finished(
     // sequence reassembles when the sequence is removed
     // for speaking, so the raw check alone voiced it.
     let stripped = bounded_strip(command);
+    // Sanitised form too (proof36): joiner/variation-
+    // selector splits reassemble only there.
+    let sanitised = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
     if crate::command_analytics::contains_secret_marker(command)
         || crate::command_analytics::contains_secret_marker(&stripped)
+        || crate::command_analytics::contains_secret_marker(&sanitised)
     {
         return (format!("Command{suffix}"), politeness);
     }
@@ -429,9 +446,12 @@ pub fn search_results(current: Option<usize>, total: usize) -> String {
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
     let stripped = bounded_strip(title);
     // A secret-bearing title is never spoken verbatim
-    // either (proof35, same split-marker reassembly).
+    // either (proof35 escape-split, proof36 sanitised
+    // reassembly).
+    let sanitised = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
     let stripped = if crate::command_analytics::contains_secret_marker(title)
         || crate::command_analytics::contains_secret_marker(&stripped)
+        || crate::command_analytics::contains_secret_marker(&sanitised)
     {
         String::new()
     } else {

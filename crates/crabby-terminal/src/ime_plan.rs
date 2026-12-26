@@ -148,6 +148,26 @@ fn screen(text: &str) -> Result<(), ImeError> {
     Ok(())
 }
 
+/// Forged-text accessor bound (proof36): producer text
+/// is screened and capped, so an accessor handing back
+/// a forged string whole (controls included) mints paint
+/// input validate() would never have accepted. Returns
+/// the capped prefix, or empty when the examined prefix
+/// carries control/spoof-format characters.
+fn capped_clean(text: &str, max_chars: usize) -> &str {
+    let mut end = text.len();
+    for (i, (idx, c)) in text.char_indices().enumerate() {
+        if i == max_chars {
+            end = idx;
+            break;
+        }
+        if c.is_control() || crate::proof3::is_spoof_format(c) {
+            return "";
+        }
+    }
+    &text[..end]
+}
+
 /// A validated preedit snapshot.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Preedit {
@@ -307,7 +327,13 @@ impl Preedit {
         if seg.start > MAX_PREEDIT_CHARS {
             return None;
         }
-        Some(self.text.chars().skip(seg.start).take(len).collect())
+        let raw: String = self.text.chars().skip(seg.start).take(len).collect();
+        Some(
+            raw.chars()
+                .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+                .take(MAX_PREEDIT_CHARS)
+                .collect(),
+        )
     }
 }
 
@@ -430,7 +456,7 @@ impl CandidateList {
                 (
                     i,
                     self.label_for(i - start),
-                    text.as_str(),
+                    capped_clean(text, MAX_CANDIDATE_CHARS),
                     i == self.eff_selected(),
                 )
             })
@@ -510,8 +536,11 @@ impl CandidateList {
 
     pub fn selected_text(&self) -> Option<&str> {
         // Consistent with page_items' highlighted selection
-        // even for a forged selected index.
-        self.items.get(self.eff_selected()).map(|s| s.as_str())
+        // even for a forged selected index; text capped/
+        // screened like page_items (proof36).
+        self.items
+            .get(self.eff_selected())
+            .map(|s| capped_clean(s, MAX_CANDIDATE_CHARS))
     }
 }
 
@@ -932,7 +961,11 @@ impl ImeSession {
                 spans.push((start, end, seg.focused));
             }
         }
-        let candidate_origin = self.candidates.as_ref().map(|_| {
+        // One row has nowhere for the candidate window
+        // that is not the preedit row itself (proof36):
+        // claim no origin rather than paint over the
+        // composition.
+        let candidate_origin = self.candidates.as_ref().filter(|_| rows >= 2).map(|_| {
             // Below the anchor if there is room, else above;
             // clamped horizontally so the window stays on-grid.
             let row = if anchor_row + 1 < rows {
