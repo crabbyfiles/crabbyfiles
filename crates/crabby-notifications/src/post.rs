@@ -308,12 +308,6 @@ pub fn post_to_store_with_clock(
         let mut center = persist::load_if_present(store)?.unwrap_or_default();
         center.set_clock(now_unix, clock);
         let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
-        if let Some(parent) = store.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
-            }
-        }
         if persist::store_fingerprint(store)? != before {
             continue; // someone else wrote; merge on retry
         }
@@ -383,12 +377,6 @@ fn with_store<T>(
         let out = f(&mut center)?;
         if !save {
             return Ok(out);
-        }
-        if let Some(parent) = store.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
-            }
         }
         if persist::store_fingerprint(store)? != before {
             continue;

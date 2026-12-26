@@ -776,7 +776,10 @@ pub(crate) fn canonical_app_id(raw: &str) -> Result<String, String> {
     if cleaned != trimmed {
         return Err("app id is not canonical (invisible/control characters or too long)".into());
     }
-    Ok(cleaned)
+    // App identity is case-insensitive (reverse-DNS
+    // convention): `MAIL` must not mint a fresh default-allow
+    // row beside a blocked `mail`.
+    Ok(cleaned.to_lowercase())
 }
 
 pub(crate) fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
@@ -786,7 +789,10 @@ pub(crate) fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<Notifica
     for a in actions.into_iter().take(64) {
         let id = sanitize_text(&a.id, 64, false);
         let label = sanitize_text(&a.label, 40, false);
-        if id.is_empty() || label.is_empty() || out.iter().any(|x| x.id == id) {
+        // Action ids are identity: truncating/sanitizing one
+        // onto another action's id makes invoke hit the wrong
+        // target (approve vs deny sharing a 63-char prefix).
+        if id != a.id || id.is_empty() || label.is_empty() || out.iter().any(|x| x.id == id) {
             continue;
         }
         out.push(NotificationAction { id, label });
@@ -922,11 +928,19 @@ impl Center {
             {
                 continue;
             }
-            item.app_id = sanitize_text(&item.app_id, 128, false);
+            // Transient content (one-time codes) is never
+            // undoable: dismissing it must be final.
+            if item.transient {
+                continue;
+            }
+            let Ok(app_id) = canonical_app_id(&item.app_id) else {
+                continue;
+            };
+            item.app_id = app_id;
             item.app_name = sanitize_text(&item.app_name, 60, false);
             item.title = sanitize_text(&item.title, MAX_TITLE_CHARS, false);
             item.body = sanitize_text(&item.body, MAX_BODY_CHARS, true);
-            if item.app_id.is_empty() || item.app_name.is_empty() || item.title.is_empty() {
+            if item.app_name.is_empty() || item.title.is_empty() {
                 continue;
             }
             item.category = item
@@ -942,7 +956,9 @@ impl Center {
             sanitize_item_sound(&mut item);
             item.actions = sanitize_actions(std::mem::take(&mut item.actions));
             item.created_unix = clamp_timestamp(item.created_unix);
-            item.expires_unix = item.expires_unix.map(clamp_timestamp);
+            item.expires_unix = item
+                .expires_unix
+                .map(|t| clamp_timestamp(t).min(item.created_unix.saturating_add(365 * 24 * 3600)));
             item.snoozed_until_unix = item.snoozed_until_unix.map(clamp_timestamp);
             if item.expires_unix.is_some_and(|exp| exp < item.created_unix) {
                 continue;
@@ -1034,7 +1050,10 @@ impl Center {
     }
 
     pub fn permission(&self, app_id: &str) -> Option<&AppPermission> {
-        self.permissions.iter().find(|p| p.app_id == app_id)
+        let key = app_id.trim().to_lowercase();
+        self.permissions
+            .iter()
+            .find(|p| p.app_id.to_lowercase() == key)
     }
 
     /// Whether an explicit permission row for `app_id` can be
@@ -1045,10 +1064,9 @@ impl Center {
     /// filled with minted default rows never makes a new app
     /// unblockable.
     pub fn can_store_permission(&self, app_id: &str) -> bool {
-        let app_id = sanitize_text(app_id, 128, false);
-        if app_id.is_empty() {
+        let Ok(app_id) = canonical_app_id(app_id) else {
             return false;
-        }
+        };
         self.permission(&app_id).is_some()
             || self.permissions.len() < MAX_PERMISSIONS
             || self.evictable_permission().is_some()
@@ -1068,13 +1086,22 @@ impl Center {
         // Inputs are sanitized/capped here so no caller (agent
         // API included) can store control/bidi text or megabyte
         // ids in the permission table.
-        let app_id = sanitize_text(app_id, 128, false);
-        let app_name = sanitize_text(app_name, 60, false);
-        if app_id.is_empty() {
-            self.overflow_permission = AppPermission::new("", &app_name);
+        // Non-canonical ids (lookalikes, over-long) must not
+        // sanitize onto another app's row; they land in the
+        // overflow row. Empty display name falls back to the
+        // id so the row survives a store round-trip instead
+        // of being dropped (silently un-blocking the app).
+        let Ok(app_id) = canonical_app_id(app_id) else {
+            self.overflow_permission = AppPermission::overflow_silenced("", "");
             return &mut self.overflow_permission;
-        }
-        if !self.permissions.iter().any(|p| p.app_id == app_id) {
+        };
+        let app_name = sanitize_text(app_name, 60, false);
+        let app_name = if app_name.is_empty() {
+            app_id.clone()
+        } else {
+            app_name
+        };
+        if self.permission(&app_id).is_none() {
             if self.permissions.len() >= MAX_PERMISSIONS {
                 // Explicit configuration wins over minted
                 // default rows: evict one pristine row so the
@@ -1101,7 +1128,11 @@ impl Center {
         }
         // No expect: if the row somehow is not there, hand back
         // the overflow row instead of panicking.
-        match self.permissions.iter_mut().position(|p| p.app_id == app_id) {
+        match self
+            .permissions
+            .iter_mut()
+            .position(|p| p.app_id.to_lowercase() == app_id)
+        {
             Some(idx) => &mut self.permissions[idx],
             None => {
                 self.overflow_permission = AppPermission::new(&app_id, &app_name);
@@ -1330,7 +1361,7 @@ impl Center {
                 });
             }
             let id = self.alloc_id();
-            self.push_history(HistoryEntry {
+            self.push_history_suppressed(HistoryEntry {
                 id,
                 app_id,
                 app_name,
@@ -1438,7 +1469,7 @@ impl Center {
                     let why = "inbox is full of critical notifications".to_string();
                     if perm.keep_history && !new.transient {
                         let id = self.alloc_id();
-                        self.push_history(HistoryEntry {
+                        self.push_history_suppressed(HistoryEntry {
                             id,
                             app_id,
                             app_name,
@@ -1549,7 +1580,7 @@ impl Center {
         // Same revalidation as the deliver path: blocked /
         // opted-out / read / transient titles must not be
         // summarized through this door either.
-        self.prune_digest_to_live();
+        self.prune_digest_to_live_at(Some(now_unix));
         self.digest.take_due(now_unix, force)
     }
 
@@ -1563,12 +1594,34 @@ impl Center {
         // state-stale rows (blocked/opted-out/read/gone) must
         // not report queued/due. Judged on a filtered copy;
         // the queue itself is not mutated by a status read.
+        // Rebuild from live items (forged entry fields must
+        // not count) and judge snooze against `now`.
         let mut filtered = self.digest.clone();
-        filtered.retain_ids(&self.live_digest_ids());
+        filtered.retain_ids(&self.live_digest_ids_at(now_unix));
+        let rebuilt: Vec<DigestEntry> = filtered
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                self.items
+                    .iter()
+                    .find(|n| n.id == e.notification_id)
+                    .map(|item| DigestEntry {
+                        notification_id: item.id,
+                        app_id: item.app_id.clone(),
+                        app_name: item.app_name.clone(),
+                        title: item.title.clone(),
+                        urgency: item.urgency,
+                        queued_unix: e.queued_unix,
+                    })
+            })
+            .collect();
+        let policy = filtered.policy;
+        filtered = DigestQueue::new(policy);
+        filtered.restore(rebuilt, now_unix);
         filtered.status(now_unix, self.effective_focus() != FocusMode::Off)
     }
 
-    fn live_digest_ids(&self) -> std::collections::HashSet<u64> {
+    fn live_digest_ids_at(&self, now_unix: i64) -> std::collections::HashSet<u64> {
         self.digest
             .entries()
             .iter()
@@ -1579,7 +1632,8 @@ impl Center {
                     .is_some_and(|item| {
                         !item.read
                             && !item.transient
-                            && item.snoozed_until_unix.is_none()
+                            && !item.is_snoozed(now_unix)
+                            && !item.is_expired(now_unix)
                             && item.app_id != DIGEST_APP_ID
                             && !self
                                 .permission(&item.app_id)
@@ -1683,7 +1737,7 @@ impl Center {
         // blocked or opted out after queueing (or an item since
         // read/snoozed/transient) must not have its title
         // bannered by the summary.
-        self.prune_digest_to_live();
+        self.prune_digest_to_live_at(Some(now_unix));
         if self.digest.is_empty() {
             return DigestOutcome::Empty;
         }
@@ -1802,6 +1856,10 @@ impl Center {
     /// merge): summarizing a notification the inbox no longer
     /// holds would send the user looking for nothing.
     pub(crate) fn prune_digest_to_live(&mut self) {
+        self.prune_digest_to_live_at(None);
+    }
+
+    pub(crate) fn prune_digest_to_live_at(&mut self, now_unix: Option<i64>) {
         // Rebuild each entry from its live item: a crafted
         // store row must not banner a forged title/app/urgency
         // for an item that was read, transient, or opted out.
@@ -1813,7 +1871,10 @@ impl Center {
                 let item = self.items.iter().find(|n| n.id == e.notification_id)?;
                 if item.read
                     || item.transient
-                    || item.snoozed_until_unix.is_some()
+                    || match now_unix {
+                        Some(now) => item.is_snoozed(now) || item.is_expired(now),
+                        None => item.snoozed_until_unix.is_some(),
+                    }
                     || item.app_id == DIGEST_APP_ID
                     || self
                         .permission(&item.app_id)
@@ -1940,7 +2001,18 @@ impl Center {
         });
     }
 
-    fn push_history(&mut self, mut entry: HistoryEntry) {
+    fn push_history(&mut self, entry: HistoryEntry) {
+        self.push_history_inner(entry, false);
+    }
+
+    /// Suppressed posts must not evict other apps' history:
+    /// rotating fresh app ids would otherwise flush the
+    /// victim's closed notifications out of a full history.
+    fn push_history_suppressed(&mut self, entry: HistoryEntry) {
+        self.push_history_inner(entry, true);
+    }
+
+    fn push_history_inner(&mut self, mut entry: HistoryEntry, suppressed: bool) {
         entry.created_unix = clamp_timestamp(entry.created_unix);
         entry.closed_unix = clamp_timestamp(entry.closed_unix);
         // Fairness at cap: a flooding (e.g. blocked) app drops
@@ -1953,6 +2025,9 @@ impl Center {
                 }
                 None => break,
             }
+        }
+        if suppressed && self.history.len() >= self.history_cap() {
+            return;
         }
         self.history.insert(0, entry);
         self.history.truncate(self.history_cap());
@@ -2122,8 +2197,28 @@ impl Center {
     /// ones). Returns how many were purged.
     pub fn purge_history_for_app(&mut self, app_id: &str) -> usize {
         let before = self.history.len();
-        self.history.retain(|h| h.app_id != app_id);
+        let key = app_id.to_lowercase();
+        self.history.retain(|h| h.app_id.to_lowercase() != key);
         before - self.history.len()
+    }
+
+    /// Drop delivered digest summaries that embed `app_id`'s
+    /// titles (block / keep-history-off): the summary is
+    /// attributed to the digest app, so per-app purge cannot
+    /// reach it by app_id alone. Whole-summary removal when
+    /// the group marker (or legacy app name) is present.
+    pub fn purge_digest_summaries_for_app(&mut self, app_id: &str, app_name: &str) -> usize {
+        let marker = format!("({})", app_id.to_lowercase());
+        let name = sanitize_text(app_name, 60, false);
+        let hit = |body: &str| {
+            body.to_lowercase().contains(&marker) || (!name.is_empty() && body.contains(&name))
+        };
+        let before = self.items.len() + self.history.len();
+        self.items
+            .retain(|n| n.app_id != DIGEST_APP_ID || !hit(&n.body));
+        self.history
+            .retain(|h| h.app_id != DIGEST_APP_ID || !hit(&h.body));
+        before - (self.items.len() + self.history.len())
     }
 
     /// Snooze for `minutes` (clamped 1..=10080). Snoozed items
@@ -2214,7 +2309,7 @@ impl Center {
         for n in &self.items {
             if let Some(g) = groups.iter_mut().find(|g| g.app_id == n.app_id) {
                 g.notification_ids.push(n.id);
-                if !n.read {
+                if !n.read && n.snoozed_until_unix.is_none() {
                     g.unread += 1;
                 }
                 if n.urgency == Urgency::Critical {
@@ -2226,7 +2321,7 @@ impl Center {
                     app_id: n.app_id.clone(),
                     app_name: n.app_name.clone(),
                     notification_ids: vec![n.id],
-                    unread: usize::from(!n.read),
+                    unread: usize::from(!n.read && n.snoozed_until_unix.is_none()),
                     critical: usize::from(n.urgency == Urgency::Critical),
                     latest_unix: n.created_unix,
                 });
@@ -2241,12 +2336,13 @@ impl Center {
     /// hand-built oversized item cannot force unbounded
     /// lowercasing work per call.
     pub fn search<'a>(&'a self, query: &str) -> Vec<&'a Notification> {
-        let q: String = query
-            .trim()
-            .chars()
-            .take(256)
-            .collect::<String>()
-            .to_lowercase();
+        if query.trim().chars().take(257).count() > 256 {
+            // Never silently truncate identity-bearing input:
+            // a truncated phrase matching a different item is
+            // a false-positive wrong target.
+            return Vec::new();
+        }
+        let q: String = query.trim().to_lowercase();
         if q.is_empty() {
             return self.items.iter().collect();
         }
@@ -2261,7 +2357,8 @@ impl Center {
         self.items
             .iter()
             .filter(|n| {
-                bounded_contains(&n.app_name, &q, 128)
+                bounded_contains(&n.app_id, &q, 128)
+                    || bounded_contains(&n.app_name, &q, 128)
                     || bounded_contains(&n.title, &q, MAX_TITLE_CHARS + 64)
                     || bounded_contains(&n.body, &q, MAX_BODY_CHARS + 64)
             })
@@ -2288,7 +2385,9 @@ impl Center {
             .filter(|n| n.id >= 1 && n.id <= MAX_NOTIFICATION_ID && seen_ids.insert(n.id))
             .collect();
         for n in &mut items {
-            n.app_id = sanitize_text(&n.app_id, 128, false);
+            // Canonical identity only: a lookalike id must
+            // not collapse onto another app's row; case folds.
+            n.app_id = canonical_app_id(&n.app_id).unwrap_or_default();
             n.app_name = sanitize_text(&n.app_name, 60, false);
             n.title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
             n.body = sanitize_text(&n.body, MAX_BODY_CHARS, true);
@@ -2305,8 +2404,12 @@ impl Center {
                 .map(|g| sanitize_text(g, 128, false))
                 .filter(|g| !g.is_empty());
             n.created_unix = clamp_timestamp(n.created_unix);
-            n.expires_unix = n.expires_unix.map(clamp_timestamp);
-            n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
+            n.expires_unix = n
+                .expires_unix
+                .map(|t| clamp_timestamp(t).min(n.created_unix.saturating_add(365 * 24 * 3600)));
+            n.snoozed_until_unix = n
+                .snoozed_until_unix
+                .map(|t| clamp_timestamp(t).min(n.created_unix.saturating_add(7 * 24 * 3600)));
         }
         items.retain(|n| {
             !n.app_id.is_empty()
@@ -2318,6 +2421,8 @@ impl Center {
             // Critical rows survive cap-fill: junk normal rows
             // ahead of a critical one must not evict it.
             let cap = self.item_cap();
+            let order: std::collections::HashMap<u64, usize> =
+                items.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
             let mut kept: Vec<Notification> = Vec::with_capacity(cap);
             for n in items.iter().filter(|n| n.urgency == Urgency::Critical) {
                 if kept.len() >= cap {
@@ -2331,6 +2436,7 @@ impl Center {
                 }
                 kept.push(n);
             }
+            kept.sort_by_key(|n| order.get(&n.id).copied().unwrap_or(usize::MAX));
             items = kept;
         }
         let mut seen_hist = std::collections::HashSet::new();
@@ -2339,7 +2445,7 @@ impl Center {
             .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID && seen_hist.insert(h.id))
             .collect();
         for h in &mut history {
-            h.app_id = sanitize_text(&h.app_id, 128, false);
+            h.app_id = canonical_app_id(&h.app_id).unwrap_or_default();
             h.app_name = sanitize_text(&h.app_name, 60, false);
             h.title = sanitize_text(&h.title, MAX_TITLE_CHARS, false);
             h.body = sanitize_text(&h.body, MAX_BODY_CHARS, true);
@@ -2373,6 +2479,8 @@ impl Center {
         });
         if history.len() > self.history_cap() {
             let cap = self.history_cap();
+            let order: std::collections::HashMap<u64, usize> =
+                history.iter().enumerate().map(|(i, h)| (h.id, i)).collect();
             let mut kept: Vec<HistoryEntry> = Vec::with_capacity(cap);
             for h in history.iter().filter(|h| h.urgency == Urgency::Critical) {
                 if kept.len() >= cap {
@@ -2389,6 +2497,7 @@ impl Center {
                 }
                 kept.push(h);
             }
+            kept.sort_by_key(|h| order.get(&h.id).copied().unwrap_or(usize::MAX));
             history = kept;
         }
         let mut deduped: Vec<AppPermission> = Vec::new();
@@ -2398,7 +2507,7 @@ impl Center {
         // restrictively (AND every grant): first-row-wins let
         // row order silently unblock an app.
         for mut p in permissions {
-            p.app_id = sanitize_text(&p.app_id, 128, false);
+            p.app_id = canonical_app_id(&p.app_id).unwrap_or_default();
             p.app_name = sanitize_text(&p.app_name, 60, false);
             if p.app_id.is_empty() || p.app_name.is_empty() {
                 continue;
@@ -2448,6 +2557,19 @@ impl Center {
         // and exhaustion checks judge the restored rows, not
         // whatever the previous center held.
         self.permissions = deduped;
+        // keep_history=false history is gone, even from a
+        // crafted store; prior schedules/digest residue from
+        // a reused center must not survive a restore.
+        let off: std::collections::HashSet<String> = self
+            .permissions
+            .iter()
+            .filter(|p| !p.keep_history)
+            .map(|p| p.app_id.clone())
+            .collect();
+        self.history.retain(|h| !off.contains(&h.app_id));
+        self.schedules = ScheduleSet::new();
+        let policy = self.digest.policy;
+        self.digest = DigestQueue::new(policy);
         self.prune_digest_to_live();
         self.focus = focus;
         self.quiet_hours = if quiet_hours.start_min >= 1440
@@ -3079,7 +3201,7 @@ mod tests {
     fn restore_and_restore_items_bound_hostile_snapshots() {
         let hostile = |id: u64| Notification {
             id,
-            app_id: "app\u{202e}".into(),
+            app_id: "app".into(),
             app_name: "App".into(),
             title: "t".repeat(5000),
             body: "b".repeat(5000),
@@ -3108,7 +3230,7 @@ mod tests {
         assert!(item.body.chars().count() <= MAX_BODY_CHARS);
         assert_eq!(item.actions.len(), MAX_ACTIONS);
         assert_eq!(item.created_unix, 0);
-        assert_eq!(item.expires_unix, Some(MAX_TIMESTAMP_UNIX));
+        assert_eq!(item.expires_unix, Some(365 * 24 * 3600));
         // Permission table is capped; overflow rows are dropped,
         // never evicting a stored (possibly blocked) app.
         let mut c2 = Center::default();
