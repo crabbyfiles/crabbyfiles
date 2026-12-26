@@ -128,7 +128,7 @@ pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, 
 pub use os::{default_tokens, tokens, OsTokens};
 pub use palette::{
     accent_from_config, accent_from_config_str, app_pal, app_pal_with_accent, app_palette,
-    app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
+    app_palette_with_accent, ink_on, load_shared_accent, AccentChoice, AppPalette,
 };
 pub use png::{adler32, crc32, encode_png_argb, encode_png_rgba, png_chunk};
 pub use tokens::{

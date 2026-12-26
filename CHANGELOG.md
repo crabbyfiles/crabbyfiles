@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Shared `ink_on` promoted to crabby-suite-ui 2026-12-26
+
+- `crabby_suite_ui::ink_on(accent, surface)` (in
+  `palette`, re-exported at the crate root) is now the
+  single owner of the AA accent-ink derivation eight
+  suite apps carried byte-identically in their
+  `theme.rs` (Archive, Calculator, Clipboard, Clock,
+  Paint, Shell, Terminal, Text Editor). Paint/Text
+  Editor `deepen_for_white` is exactly
+  `ink_on(accent, Color::WHITE)`, so no second helper
+  was promoted. An equivalence pinning test keeps the
+  legacy body as oracle over an accent/surface grid;
+  the 8-app call-site migration follows separately
+  (Remy), no visual change expected.
+
 ### Chief 1111 cycle 2026-12-26: Office sidecar loaders single-open
 
 - All 34 crabby-office sidecar-book loaders (autocorrect,
