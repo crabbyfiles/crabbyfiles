@@ -501,6 +501,25 @@ impl Text {
         out.push('…');
         out
     }
+    /// Draw `s` truncated with an ellipsis to fit `max` logical
+    /// pixels ([`Text::fit`] + [`Text::draw`], the per-app
+    /// `draw_fit` copies this replaces). A box narrower than
+    /// the ellipsis itself draws nothing rather than an
+    /// overflowing glyph (shared `fit` rule).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fit(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        max: f32,
+        color: Color,
+    ) {
+        let fitted = self.fit(s, size, max);
+        self.draw(p, &fitted, x, baseline, size, color);
+    }
     /// Word-wrap plain text to at most `max_lines` lines.
     pub fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
         if !valid_text_size(size) || !max_w.is_finite() || max_w <= 0.0 || max_lines == 0 {
@@ -2512,6 +2531,39 @@ mod tests {
             );
         }
         assert_eq!(text.fit("short", 14.0, 500.0), "short");
+    }
+
+    #[test]
+    fn draw_fit_paints_inside_its_box_only() {
+        // Same density-global race as fit_never_overflows_its_box.
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        if !text.has_font() {
+            return; // headless box without a UI font: nothing paints
+        }
+        let mut fb = Framebuffer::new(320, 48);
+        {
+            let mut p = Painter::new(&mut fb);
+            text.draw_fit(
+                &mut p,
+                "A very long suite window title here",
+                8.0,
+                30.0,
+                14.0,
+                80.0,
+                Color::WHITE,
+            );
+            // Box narrower than the ellipsis: draws nothing.
+            text.draw_fit(&mut p, "overflow", 200.0, 30.0, 14.0, 1.0, Color::WHITE);
+        }
+        let painted = |x0: u32, x1: u32| {
+            (0..48).any(|y| (x0..x1).any(|x| fb.pixels()[(y * 320 + x) as usize] != 0))
+        };
+        assert!(painted(8, 88), "draw_fit painted nothing in its box");
+        assert!(!painted(90, 320), "draw_fit painted past its box");
     }
 
     #[test]
