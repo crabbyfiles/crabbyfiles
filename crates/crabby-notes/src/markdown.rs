@@ -150,6 +150,9 @@ const MAX_REFERENCE_DEFS: usize = 256;
 /// Link-label scan cap: a label longer than this is literal
 /// text (also bounds hostile `[[[[...` rescans).
 const MAX_LABEL_CHARS: usize = 1024;
+/// Wiki-link inner cap (title + optional alias/heading, chars);
+/// longer spans stay literal text.
+const MAX_WIKI_LINK_CHARS: usize = 4096;
 
 type ReferenceDefs = std::collections::HashMap<String, (String, Option<String>)>;
 
@@ -479,6 +482,15 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
         // <https://…> / <mailto:…> autolink.
         if c == '<' {
             if let Some(end) = find(i + 1, &['>']) {
+                // Length verdict from indices alone: slicing a
+                // distant `>` span per `<` is quadratic on
+                // `<<<<...>` (is_safe_link_target would reject
+                // over MAX_LINK_DEST_CHARS anyway).
+                if end - i - 1 > MAX_LINK_DEST_CHARS {
+                    buf.push(c);
+                    i += 1;
+                    continue;
+                }
                 let inner = slice(i + 1, end);
                 if (inner.contains("://") || inner.starts_with("mailto:"))
                     && !inner.contains(char::is_whitespace)
@@ -622,7 +634,10 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
         // [[Title]] / [[Title|alias]] / [[Title#Heading]]
         if c == '[' && chars.get(i + 1) == Some(&'[') {
             if let Some(end) = find(i + 2, &[']', ']']) {
-                if end > i + 2 {
+                // A wiki target is a note title (short field);
+                // slicing to a distant `]]` per `[[` is
+                // quadratic on `[[#[[#...]]`.
+                if end > i + 2 && end - i - 2 <= MAX_WIKI_LINK_CHARS {
                     let inner = slice(i + 2, end).replace("\\|", "|");
                     let (target_part, alias) = match inner.split_once('|') {
                         Some((t, a)) => (t, Some(a.trim().to_string())),
@@ -1606,6 +1621,10 @@ mod tests {
             "![a](".repeat(50_000),
             "[a](<".repeat(50_000),
             "<".repeat(50_000),
+            // Distant closer present: slicing to it per opener
+            // was quadratic (autolink and wiki forms).
+            "<".repeat(50_000) + ">",
+            "[[#".repeat(25_000) + "]]",
             "`".repeat(50_000),
             "h ".repeat(25_000),
             "w ".repeat(25_000),
