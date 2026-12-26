@@ -6593,10 +6593,11 @@ mod wrap_tests {
 #[cfg(test)]
 mod damage_tests {
     use super::*;
+    use render::framebuffer::partial_present_region;
 
     #[test]
     fn shared_damage_drives_partial_present() {
-        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        use render::framebuffer::{DamageRect, DamageSet};
         // Empty damage: caller skips the present.
         assert!(DamageSet::new().is_empty());
         assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
