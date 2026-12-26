@@ -67,6 +67,10 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
     let mut omitted_items = 0usize;
     let mut omitted_actions = 0usize;
     for (index, n) in center.items().iter().enumerate() {
+        if index >= DEFAULT_MAX_ITEMS.saturating_mul(4) {
+            omitted_items += center.items().len() - index;
+            break;
+        }
         if shown >= DEFAULT_MAX_ITEMS {
             omitted_items += center.items().len() - index;
             break;

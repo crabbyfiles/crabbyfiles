@@ -1307,7 +1307,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
 /// GrayResponseCurve states 2^BitsPerSample SHORT
-/// densities (agreeing with a stated BitsPerSample),
+/// densities (agreeing with a stated BitsPerSample;
+/// the gray-response tags state a grayscale image,
+/// so beside either a stated InterColorProfile in
+/// the same IFD states a GRAY data colour space,
+/// never RGB or CMYK),
 /// InterColorProfile states a structurally exact ICC
 /// profile as UNDEFINED bytes in a main IFD (its data
 /// colour space stating that image's colour model, so
@@ -1324,7 +1328,16 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// dithering/halftoning; a stated conversion, 2/3
 /// or the cell matrix, states a bilevel image, so
 /// never beside a non-grayscale photometric or
-/// sample depths all above one bit), FillOrder
+/// sample depths all above one bit, and beside it
+/// a stated InterColorProfile in the same IFD
+/// states a GRAY data colour space, never RGB or
+/// CMYK, while Thresholding 1 states no profile
+/// space here), T4Options/T6Options state the
+/// CCITT Group 3/4 encoding options (that
+/// encoding codes a bilevel image, so beside
+/// either a stated InterColorProfile in the
+/// same IFD states a GRAY data colour space,
+/// never RGB or CMYK), FillOrder
 /// states 1 or 2,
 /// JPEGProc
 /// states 1 or 14 (1, baseline sequential, coding
@@ -1352,7 +1365,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// fewer stated samples than stated inks, and
 /// photometric 5, so never beside a stated
 /// photometric, which this profile states only as
-/// 0/1/2/3/6),
+/// 0/1/2/3/6; InkSet 1 states the CMYK
+/// separations, so beside it a stated
+/// InterColorProfile in the same IFD states a
+/// CMYK data colour space, never RGB or GRAY,
+/// while InkSet 2 states no profile space here),
 /// NumberOfInks states a positive count, InkNames
 /// states one NUL-terminated name per ink (agreeing
 /// with a stated NumberOfInks), DotRange
@@ -1413,7 +1430,17 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// the primaries triangle when both state (the
 /// primaries stating the three colour components,
 /// so never beside fewer than three samples or a
-/// one-component photometric), ColorMap
+/// one-component photometric, and beside them a
+/// stated InterColorProfile in the same IFD
+/// states an RGB data colour space, never GRAY
+/// or CMYK, while WhitePoint alone states no
+/// profile space here; a 768-entry
+/// TransferFunction likewise states three
+/// colour-component tables, so beside it a
+/// stated InterColorProfile in the same IFD
+/// states neither GRAY nor CMYK, while the
+/// 256-entry one-table form states no profile
+/// space here), ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one; the three YCbCr
@@ -1585,7 +1612,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// value is unknown). InteroperabilityIndex
 /// R98 states a DCF basic file, the sRGB rule,
 /// so beside it a stated ColorSpace states
-/// sRGB, never Adobe RGB or uncalibrated.
+/// sRGB, never Adobe RGB or uncalibrated, and a
+/// stated IFD0 InterColorProfile states an RGB
+/// data colour space, never GRAY or CMYK (THM
+/// states a DCF thumbnail file, not the sRGB
+/// rule, so any profile states beside it; a
+/// thumbnail or SubIFD profile states its own
+/// image).
 /// ColorSpace 1 (sRGB) and 2 (Adobe RGB) each
 /// define their primaries and the D65 white
 /// point, so beside either a stated IFD0
@@ -1624,6 +1657,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// image, so beside it a stated IFD0
 /// SamplesPerPixel states at least that many
 /// samples (more states an extra sample).
+/// R/G/B components likewise state RGB samples,
+/// so beside them a stated IFD0 InterColorProfile
+/// states an RGB data colour space, never GRAY
+/// or CMYK (Y/Cb/Cr components state YCbCr
+/// samples a profile may state in RGB, so they
+/// state no profile space here; a thumbnail or
+/// SubIFD profile states its own image).
 /// ImageWidth/ImageLength state the main
 /// image's stored width and length and
 /// PixelXDimension/PixelYDimension its valid
@@ -5010,6 +5050,120 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // InkSet 1 states the CMYK ink set: cyan,
+        // magenta, yellow, and key, the inks of a
+        // separated image whose samples are those
+        // four separations, and InterColorProfile
+        // in this IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside
+        // InkSet 1 the profile states CMYK, never
+        // RGB or GRAY. InkSet 2 states an ink set
+        // that is not CMYK and states no profile
+        // space here; either tag alone states as
+        // before, and an InkSet in another IFD
+        // states that image's inks.
+        if ink_set_value == Some(1) && icc_space.is_some_and(|space| &space != b"CMYK") {
+            return false;
+        }
+        // GrayResponseCurve states the optical
+        // density of each possible grayscale pixel
+        // value and GrayResponseUnit the unit of
+        // that gray response, so either tag states
+        // a grayscale image, as the photometric
+        // gate above states, and InterColorProfile
+        // in this IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside
+        // either gray-response tag the profile
+        // states GRAY, never RGB or CMYK. Either
+        // tag alone states as before, and a
+        // gray-response tag in another IFD states
+        // that image's gray response.
+        if gray_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
+            return false;
+        }
+        // Thresholding 2/3 state conversion to a
+        // bilevel image and CellWidth/CellLength
+        // that conversion's dithering/halftoning
+        // matrix, as the photometric and depth gate
+        // above states, so either stated conversion
+        // states grayscale samples, and
+        // InterColorProfile in this IFD states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside a stated conversion the profile
+        // states GRAY, never RGB or CMYK.
+        // Thresholding 1 states no conversion and
+        // states no profile space here; either side
+        // alone states as before, and a
+        // thresholding tag in another IFD states
+        // that image's conversion.
+        if (matches!(thresholding_value, Some(2 | 3)) || cell_width)
+            && icc_space.is_some_and(|space| &space != b"GRAY")
+        {
+            return false;
+        }
+        // T4Options and T6Options state the options
+        // for CCITT Group 3 and Group 4 encoding,
+        // and BadFaxLines, CleanFaxData, and
+        // ConsecutiveBadFaxLines state the bad scan
+        // lines of a received CCITT fax; Group 3
+        // and Group 4 encode a bilevel image, so
+        // each of those tags states bilevel
+        // grayscale samples, as a stated
+        // thresholding conversion does, and
+        // InterColorProfile in this IFD states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside any of them the profile states
+        // GRAY, never RGB or CMYK. Either side
+        // alone states as before, and a CCITT tag
+        // in another IFD states that image's
+        // encoding.
+        if ccitt_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
+            return false;
+        }
+        // PrimaryChromaticities states the CIE xy
+        // chromaticities of this image's red, green,
+        // and blue primaries, the three colour
+        // components stated above, and
+        // InterColorProfile in this IFD states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside the primaries the profile
+        // states RGB, never GRAY, which states no
+        // red/green/blue primaries, or CMYK, whose
+        // separations the three stated primaries do
+        // not state. WhitePoint alone states no
+        // primaries and states no profile space
+        // here; either tag alone states as before,
+        // and primaries in another IFD state that
+        // image's primaries.
+        if primaries.is_some() && icc_space.is_some_and(|space| &space != b"RGB ") {
+            return false;
+        }
+        // A 768-entry TransferFunction states three
+        // 256-entry transfer tables, one for each
+        // of the three colour components stated
+        // above, and InterColorProfile in this IFD
+        // states that image's ICC profile, whose
+        // data colour space states its samples'
+        // colour model, so beside three stated
+        // tables the profile states neither GRAY,
+        // whose one component states one table,
+        // nor CMYK, whose four separations state
+        // four. The 256-entry form states one
+        // table, a grayscale curve or one shared
+        // by every component, and states no
+        // profile space here; either tag alone
+        // states as before, and tables in another
+        // IFD state that image's components.
+        if transfer_count == Some(768)
+            && icc_space.is_some_and(|space| &space == b"GRAY" || &space == b"CMYK")
+        {
+            return false;
+        }
         // The CCITT option words and fax line tags
         // state their Group 3 / Group 4 encoding, so
         // beside a stated Compression (uncompressed or
@@ -7301,6 +7455,38 @@ fn png_exif_exact(data: &[u8]) -> bool {
     if color_space.is_some_and(|space| matches!(space, 1 | 2))
         && main_icc_space.is_some_and(|space| &space != b"RGB ")
     {
+        return false;
+    }
+    // ComponentsConfiguration stating an R, G, or B
+    // component states the primary image's samples
+    // in the RGB colour model, and IFD0's
+    // InterColorProfile states that image's ICC
+    // profile, whose data colour space states its
+    // samples' colour model, so beside R/G/B
+    // components the profile states RGB, never
+    // GRAY or CMYK. Y/Cb/Cr components state YCbCr
+    // samples a profile may state in RGB, so they
+    // state no profile space here and any profile
+    // states beside them; either tag alone states
+    // as before, and a thumbnail or SubIFD profile
+    // states its own image.
+    if components_ycbcr == Some(false) && main_icc_space.is_some_and(|space| &space != b"RGB ") {
+        return false;
+    }
+    // InteroperabilityIndex R98 states a DCF
+    // basic file, the sRGB interoperability rule,
+    // so it states the main image's colour space
+    // as the sRGB (RGB) space, and IFD0's
+    // InterColorProfile states that image's ICC
+    // profile, whose data colour space states
+    // its samples' colour model, so beside R98
+    // the profile states RGB, never GRAY or
+    // CMYK. THM states a DCF thumbnail file, not
+    // the sRGB rule, so any profile states beside
+    // it; either tag alone states as before, and
+    // a thumbnail or SubIFD profile states its
+    // own image.
+    if interop_r98 && main_icc_space.is_some_and(|space| &space != b"RGB ") {
         return false;
     }
     // ImageWidth/ImageLength state the main
@@ -72210,6 +72396,7 @@ mod proof223b_tests {
                 let unit = match *ty {
                     3 => 2,
                     4 => 4,
+                    5 => 8,
                     _ => 1,
                 };
                 stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
@@ -72623,5 +72810,1726 @@ mod proof223b_tests {
             ),
         ];
         proof351_run(&cases, "ColorSpace InterColorProfile placement");
+    }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Main entries state in
+    // IFD0; components states ComponentsConfiguration
+    // in the Exif IFD when present. Entries state
+    // (tag, type, value bytes), sorted within each IFD.
+    fn proof357_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+        components: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_at = 8
+            + size(main.len() + usize::from(components.is_some()) + usize::from(place == 3))
+            + external_len(main);
+        let second_at = exif_at + if components.is_some() { size(1) } else { 0 };
+        let mut ifd0 = main.to_vec();
+        if components.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        ifd0.sort_by_key(|e| e.0);
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if let Some(components) = components {
+            assert_eq!(d.len(), exif_at);
+            let exif = [(0x9101, 7, components.to_vec())];
+            let (stated_exif, _) = stated(&exif, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+        }
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof357_png_exif_components_configuration_intercolor_profile() {
+        // ComponentsConfiguration states the primary
+        // image's component colour model: 4/5/6 are
+        // R/G/B, so a stated R, G, or B component
+        // states RGB samples, and IFD0's
+        // InterColorProfile states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside R/G/B
+        // components the profile states RGB, never
+        // GRAY or CMYK. Y/Cb/Cr components (1/2/3)
+        // state YCbCr samples a profile may state
+        // in RGB (as a JPEG's does), so they state
+        // no profile space here and any profile
+        // states beside them; either tag alone, and
+        // absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |components: [u8; 4], profile: &[u8]| {
+            proof357_case(0, &[proof355_prof(profile)], &[], Some(components))
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair([4, 5, 6, 0], &rgb),
+                true,
+                "pin: RGB components RGB profile",
+            ),
+            (
+                pair([6, 5, 4, 0], &rgb),
+                true,
+                "pin: BGR components RGB profile",
+            ),
+            (
+                pair([4, 0, 0, 0], &rgb),
+                true,
+                "pin: R component RGB profile",
+            ),
+            (
+                pair([1, 2, 3, 0], &rgb),
+                true,
+                "pin: YCbCr components RGB profile",
+            ),
+            (
+                pair([1, 2, 3, 0], &gray),
+                true,
+                "pin: YCbCr components GRAY profile",
+            ),
+            (
+                pair([1, 2, 3, 0], &cmyk),
+                true,
+                "pin: YCbCr components CMYK profile",
+            ),
+            (
+                pair([1, 0, 0, 0], &gray),
+                true,
+                "pin: Y component GRAY profile",
+            ),
+            (
+                proof357_case(0, &[], &[], Some([4, 5, 6, 0])),
+                true,
+                "pin: RGB components alone",
+            ),
+            (
+                proof357_case(0, &[proof355_prof(&rgb)], &[], None),
+                true,
+                "pin: RGB profile no components",
+            ),
+            (
+                proof357_case(0, &[proof355_prof(&gray)], &[], None),
+                true,
+                "pin: GRAY profile no components",
+            ),
+            (
+                proof357_case(0, &[proof355_prof(&cmyk)], &[], None),
+                true,
+                "pin: CMYK profile no components",
+            ),
+            (proof357_case(0, &[], &[], None), true, "pin: both absent"),
+            (
+                pair([4, 5, 6, 0], &gray),
+                false,
+                "RGB components GRAY profile",
+            ),
+            (
+                pair([4, 5, 6, 0], &cmyk),
+                false,
+                "RGB components CMYK profile",
+            ),
+            (
+                pair([6, 5, 4, 0], &gray),
+                false,
+                "BGR components GRAY profile",
+            ),
+            (pair([4, 0, 0, 0], &cmyk), false, "R component CMYK profile"),
+            (pair([5, 0, 0, 0], &gray), false, "G component GRAY profile"),
+            (
+                pair([4, 5, 0, 0], &gray),
+                false,
+                "RG components GRAY profile",
+            ),
+        ];
+        proof351_run(&cases, "ComponentsConfiguration InterColorProfile");
+    }
+
+    #[test]
+    fn proof357_png_exif_components_configuration_intercolor_profile_placement() {
+        // ComponentsConfiguration and IFD0's
+        // InterColorProfile state the main image, so
+        // a thumbnail (IFD1) or SubIFD image's
+        // profile states that image's colour model
+        // and states as before beside the main
+        // R/G/B components, while an IFD0 profile
+        // denying those components states against
+        // them however a second image's profile
+        // states.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let components = Some([4, 5, 6, 0]);
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof357_case(1, &[], &[proof355_prof(&gray)], components),
+                true,
+                "pin: RGB components beside IFD1 GRAY profile",
+            ),
+            (
+                proof357_case(3, &[], &[proof355_prof(&gray)], components),
+                true,
+                "pin: RGB components beside SubIFD GRAY profile",
+            ),
+            (
+                proof357_case(1, &[], &[proof355_prof(&cmyk)], components),
+                true,
+                "pin: RGB components beside IFD1 CMYK profile",
+            ),
+            (
+                proof357_case(
+                    1,
+                    &[proof355_prof(&rgb)],
+                    &[proof355_prof(&gray)],
+                    components,
+                ),
+                true,
+                "pin: IFD0 RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof357_case(
+                    3,
+                    &[proof355_prof(&rgb)],
+                    &[proof355_prof(&cmyk)],
+                    components,
+                ),
+                true,
+                "pin: IFD0 RGB beside SubIFD CMYK profile",
+            ),
+            (
+                proof357_case(
+                    1,
+                    &[proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                    components,
+                ),
+                false,
+                "IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                proof357_case(
+                    3,
+                    &[proof355_prof(&cmyk)],
+                    &[proof355_prof(&rgb)],
+                    components,
+                ),
+                false,
+                "IFD0 CMYK beside SubIFD RGB profile",
+            ),
+        ];
+        proof351_run(
+            &cases,
+            "ComponentsConfiguration InterColorProfile placement",
+        );
+    }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Main entries state in
+    // IFD0; index states InteroperabilityIndex in
+    // the Interoperability IFD (inside the Exif
+    // IFD) when present. Entries state (tag, type,
+    // value bytes), sorted within each IFD.
+    fn proof358_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+        index: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_at = 8
+            + size(main.len() + usize::from(index.is_some()) + usize::from(place == 3))
+            + external_len(main);
+        let interop_at = exif_at + if index.is_some() { size(1) } else { 0 };
+        let second_at = interop_at + if index.is_some() { size(1) } else { 0 };
+        let mut ifd0 = main.to_vec();
+        if index.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        ifd0.sort_by_key(|e| e.0);
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if let Some(index) = index {
+            assert_eq!(d.len(), exif_at);
+            let exif = [(0xA005, 4, (interop_at as u32).to_le_bytes().to_vec())];
+            let (stated_exif, _) = stated(&exif, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+            assert_eq!(d.len(), interop_at);
+            let interop = [(0x0001, 2, index.to_vec())];
+            let (stated_interop, _) = stated(&interop, interop_at);
+            d.extend_from_slice(&ifd(&stated_interop, 0));
+        }
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof358_png_exif_interop_index_intercolor_profile() {
+        // InteroperabilityIndex R98 states a DCF
+        // basic file, the sRGB interoperability
+        // rule, so it states the main image's
+        // colour space as the sRGB (RGB) space, and
+        // IFD0's InterColorProfile states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside R98 the profile states RGB,
+        // never GRAY or CMYK. THM states a DCF
+        // thumbnail file, not the sRGB rule, so any
+        // profile states beside it; either tag
+        // alone, and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |index: [u8; 4], profile: &[u8]| {
+            proof358_case(0, &[proof355_prof(profile)], &[], Some(index))
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(*b"R98\0", &rgb), true, "pin: R98 RGB profile"),
+            (pair(*b"THM\0", &rgb), true, "pin: THM RGB profile"),
+            (pair(*b"THM\0", &gray), true, "pin: THM GRAY profile"),
+            (pair(*b"THM\0", &cmyk), true, "pin: THM CMYK profile"),
+            (
+                proof358_case(0, &[], &[], Some(*b"R98\0")),
+                true,
+                "pin: R98 alone",
+            ),
+            (
+                proof358_case(0, &[proof355_prof(&rgb)], &[], None),
+                true,
+                "pin: RGB profile no index",
+            ),
+            (
+                proof358_case(0, &[proof355_prof(&gray)], &[], None),
+                true,
+                "pin: GRAY profile no index",
+            ),
+            (
+                proof358_case(0, &[proof355_prof(&cmyk)], &[], None),
+                true,
+                "pin: CMYK profile no index",
+            ),
+            (proof358_case(0, &[], &[], None), true, "pin: both absent"),
+            (pair(*b"R98\0", &gray), false, "R98 GRAY profile"),
+            (pair(*b"R98\0", &cmyk), false, "R98 CMYK profile"),
+        ];
+        proof351_run(&cases, "InteroperabilityIndex InterColorProfile");
+    }
+
+    #[test]
+    fn proof358_png_exif_interop_index_intercolor_profile_placement() {
+        // R98 and IFD0's InterColorProfile state
+        // the main image, so a thumbnail (IFD1) or
+        // SubIFD image's profile states that
+        // image's colour model and states as before
+        // beside R98, while an IFD0 profile denying
+        // the sRGB rule states against it however a
+        // second image's profile states.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let index = Some(*b"R98\0");
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof358_case(1, &[], &[proof355_prof(&gray)], index),
+                true,
+                "pin: R98 beside IFD1 GRAY profile",
+            ),
+            (
+                proof358_case(3, &[], &[proof355_prof(&gray)], index),
+                true,
+                "pin: R98 beside SubIFD GRAY profile",
+            ),
+            (
+                proof358_case(1, &[], &[proof355_prof(&cmyk)], index),
+                true,
+                "pin: R98 beside IFD1 CMYK profile",
+            ),
+            (
+                proof358_case(1, &[proof355_prof(&rgb)], &[proof355_prof(&gray)], index),
+                true,
+                "pin: IFD0 RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof358_case(3, &[proof355_prof(&rgb)], &[proof355_prof(&cmyk)], index),
+                true,
+                "pin: IFD0 RGB beside SubIFD CMYK profile",
+            ),
+            (
+                proof358_case(1, &[proof355_prof(&gray)], &[proof355_prof(&rgb)], index),
+                false,
+                "IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                proof358_case(3, &[proof355_prof(&cmyk)], &[proof355_prof(&rgb)], index),
+                false,
+                "IFD0 CMYK beside SubIFD RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "InteroperabilityIndex InterColorProfile placement");
+    }
+
+    #[test]
+    fn proof359_png_exif_ink_set_intercolor_profile() {
+        // InkSet 1 states the CMYK ink set: cyan,
+        // magenta, yellow, and key, the inks of a
+        // separated image whose samples are those
+        // four separations, and InterColorProfile
+        // in the same IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside
+        // InkSet 1 the profile states CMYK, never
+        // RGB or GRAY. InkSet 2 states an ink set
+        // that is not CMYK and states no profile
+        // space here; either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let ink = |value: u16| (0x014C, 3, value.to_le_bytes().to_vec());
+        let pair = |value: u16, profile: &[u8]| {
+            proof355_case(0, &[ink(value), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(1, &cmyk), true, "pin: InkSet CMYK CMYK profile"),
+            (pair(2, &rgb), true, "pin: InkSet not CMYK RGB profile"),
+            (pair(2, &gray), true, "pin: InkSet not CMYK GRAY profile"),
+            (
+                proof355_case(0, &[ink(1)], &[]),
+                true,
+                "pin: InkSet CMYK alone",
+            ),
+            (
+                proof355_case(0, &[ink(2)], &[]),
+                true,
+                "pin: InkSet not CMYK alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no InkSet",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no InkSet",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no InkSet",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(1, &rgb), false, "InkSet CMYK RGB profile"),
+            (pair(1, &gray), false, "InkSet CMYK GRAY profile"),
+        ];
+        proof351_run(&cases, "InkSet InterColorProfile");
+    }
+
+    #[test]
+    fn proof359_png_exif_ink_set_intercolor_profile_placement() {
+        // InkSet and InterColorProfile state one
+        // image's inks and colour model in that
+        // image's IFD, so a thumbnail (IFD1) or
+        // SubIFD image's pair answers likewise,
+        // while an InkSet in one IFD beside a
+        // profile in another states that other
+        // image's model and states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let ink = |value: u16| (0x014C, 3, value.to_le_bytes().to_vec());
+        let pair = |place: u8, profile: &[u8]| {
+            proof355_case(place, &[], &[ink(1), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[ink(1), proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: IFD0 InkSet CMYK CMYK profile",
+            ),
+            (pair(1, &cmyk), true, "pin: IFD1 InkSet CMYK CMYK profile"),
+            (pair(3, &cmyk), true, "pin: SubIFD InkSet CMYK CMYK profile"),
+            (
+                proof355_case(1, &[ink(1)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 InkSet CMYK beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[ink(1)]),
+                true,
+                "pin: IFD1 InkSet CMYK beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[ink(1)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 InkSet CMYK beside SubIFD RGB profile",
+            ),
+            (
+                proof355_case(1, &[ink(1), proof355_prof(&cmyk)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 CMYK beside IFD1 RGB profile",
+            ),
+            (pair(1, &rgb), false, "IFD1 InkSet CMYK RGB profile"),
+            (pair(1, &gray), false, "IFD1 InkSet CMYK GRAY profile"),
+            (pair(3, &rgb), false, "SubIFD InkSet CMYK RGB profile"),
+            (pair(3, &gray), false, "SubIFD InkSet CMYK GRAY profile"),
+        ];
+        proof351_run(&cases, "InkSet InterColorProfile placement");
+    }
+
+    #[test]
+    fn proof360_png_exif_gray_response_intercolor_profile() {
+        // GrayResponseCurve states the optical
+        // density of each possible grayscale pixel
+        // value and GrayResponseUnit the unit of
+        // that gray response, so either tag states
+        // a grayscale image, as the photometric
+        // gate already states, and
+        // InterColorProfile in the same IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside either gray-response
+        // tag the profile states GRAY, never RGB
+        // or CMYK. Either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let unit = (0x0122, 3, 3u16.to_le_bytes().to_vec());
+        let curve = (
+            0x0123,
+            3,
+            [0u16, 100]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let pair = |tag: &(u16, u16, Vec<u8>), profile: &[u8]| {
+            proof355_case(0, &[tag.clone(), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(&curve, &gray),
+                true,
+                "pin: GrayResponseCurve GRAY profile",
+            ),
+            (
+                pair(&unit, &gray),
+                true,
+                "pin: GrayResponseUnit GRAY profile",
+            ),
+            (
+                proof355_case(0, &[unit.clone(), curve.clone(), proof355_prof(&gray)], &[]),
+                true,
+                "pin: GrayResponseUnit and Curve GRAY profile",
+            ),
+            (
+                proof355_case(0, &[curve.clone()], &[]),
+                true,
+                "pin: GrayResponseCurve alone",
+            ),
+            (
+                proof355_case(0, &[unit.clone()], &[]),
+                true,
+                "pin: GrayResponseUnit alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no gray response",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no gray response",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no gray response",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(&curve, &rgb), false, "GrayResponseCurve RGB profile"),
+            (pair(&curve, &cmyk), false, "GrayResponseCurve CMYK profile"),
+            (pair(&unit, &rgb), false, "GrayResponseUnit RGB profile"),
+            (pair(&unit, &cmyk), false, "GrayResponseUnit CMYK profile"),
+        ];
+        proof351_run(&cases, "GrayResponse InterColorProfile");
+    }
+
+    #[test]
+    fn proof360_png_exif_gray_response_intercolor_profile_placement() {
+        // The gray-response tags and
+        // InterColorProfile state one image's
+        // grayscale samples and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while a gray-response tag in one IFD
+        // beside a profile in another states that
+        // other image's model and states as
+        // before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let unit = (0x0122, 3, 3u16.to_le_bytes().to_vec());
+        let curve = (
+            0x0123,
+            3,
+            [0u16, 100]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let pair = |place: u8, tag: &(u16, u16, Vec<u8>), profile: &[u8]| {
+            proof355_case(place, &[], &[tag.clone(), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[curve.clone(), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 GrayResponseCurve GRAY profile",
+            ),
+            (
+                pair(1, &unit, &gray),
+                true,
+                "pin: IFD1 GrayResponseUnit GRAY profile",
+            ),
+            (
+                pair(3, &curve, &gray),
+                true,
+                "pin: SubIFD GrayResponseCurve GRAY profile",
+            ),
+            (
+                proof355_case(1, &[curve.clone()], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 GrayResponseCurve beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[curve.clone()]),
+                true,
+                "pin: IFD1 GrayResponseCurve beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[unit.clone()], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 GrayResponseUnit beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[curve.clone(), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, &curve, &rgb),
+                false,
+                "IFD1 GrayResponseCurve RGB profile",
+            ),
+            (
+                pair(1, &unit, &cmyk),
+                false,
+                "IFD1 GrayResponseUnit CMYK profile",
+            ),
+            (
+                pair(3, &curve, &cmyk),
+                false,
+                "SubIFD GrayResponseCurve CMYK profile",
+            ),
+            (
+                pair(3, &unit, &rgb),
+                false,
+                "SubIFD GrayResponseUnit RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "GrayResponse InterColorProfile placement");
+    }
+
+    #[test]
+    fn proof361_png_exif_thresholding_intercolor_profile() {
+        // Thresholding 2 (ordered dither/halftone)
+        // and 3 (randomized) state conversion to a
+        // bilevel image, and CellWidth/CellLength
+        // state that conversion's dithering/
+        // halftoning matrix, as the photometric and
+        // depth gate already states: a bilevel
+        // image's samples are grayscale, so
+        // InterColorProfile in the same IFD, whose
+        // data colour space states its samples'
+        // colour model, states GRAY, never RGB or
+        // CMYK. Thresholding 1 states no conversion
+        // (it is also the default), so it states no
+        // profile space here; either side alone,
+        // and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let thresholding = |value: u16| (0x0107, 3, value.to_le_bytes().to_vec());
+        let cell = vec![
+            (0x0108, 3, 8u16.to_le_bytes().to_vec()),
+            (0x0109, 3, 8u16.to_le_bytes().to_vec()),
+        ];
+        let pair = |entries: &[(u16, u16, Vec<u8>)], profile: &[u8]| {
+            let mut stated = entries.to_vec();
+            stated.push(proof355_prof(profile));
+            proof355_case(0, &stated, &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(&[thresholding(2)], &gray),
+                true,
+                "pin: Thresholding 2 GRAY profile",
+            ),
+            (
+                pair(&[thresholding(3)], &gray),
+                true,
+                "pin: Thresholding 3 GRAY profile",
+            ),
+            (pair(&cell, &gray), true, "pin: cell matrix GRAY profile"),
+            (
+                pair(&[thresholding(2), cell[0].clone(), cell[1].clone()], &gray),
+                true,
+                "pin: Thresholding 2 and cell matrix GRAY profile",
+            ),
+            (
+                pair(&[thresholding(1)], &rgb),
+                true,
+                "pin: Thresholding 1 RGB profile",
+            ),
+            (
+                pair(&[thresholding(1)], &gray),
+                true,
+                "pin: Thresholding 1 GRAY profile",
+            ),
+            (
+                pair(&[thresholding(1)], &cmyk),
+                true,
+                "pin: Thresholding 1 CMYK profile",
+            ),
+            (
+                proof355_case(0, &[thresholding(2)], &[]),
+                true,
+                "pin: Thresholding 2 alone",
+            ),
+            (
+                proof355_case(0, &[thresholding(3)], &[]),
+                true,
+                "pin: Thresholding 3 alone",
+            ),
+            (proof355_case(0, &cell, &[]), true, "pin: cell matrix alone"),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no thresholding",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no thresholding",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no thresholding",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (
+                pair(&[thresholding(2)], &rgb),
+                false,
+                "Thresholding 2 RGB profile",
+            ),
+            (
+                pair(&[thresholding(2)], &cmyk),
+                false,
+                "Thresholding 2 CMYK profile",
+            ),
+            (
+                pair(&[thresholding(3)], &rgb),
+                false,
+                "Thresholding 3 RGB profile",
+            ),
+            (
+                pair(&[thresholding(3)], &cmyk),
+                false,
+                "Thresholding 3 CMYK profile",
+            ),
+            (pair(&cell, &rgb), false, "cell matrix RGB profile"),
+            (pair(&cell, &cmyk), false, "cell matrix CMYK profile"),
+        ];
+        proof351_run(&cases, "Thresholding InterColorProfile");
+    }
+
+    #[test]
+    fn proof361_png_exif_thresholding_intercolor_profile_placement() {
+        // The thresholding/cell tags and
+        // InterColorProfile state one image's
+        // bilevel conversion and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while a thresholding tag in one IFD
+        // beside a profile in another states that
+        // other image's model and states as
+        // before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let thresholding = |value: u16| (0x0107, 3, value.to_le_bytes().to_vec());
+        let cell = vec![
+            (0x0108, 3, 8u16.to_le_bytes().to_vec()),
+            (0x0109, 3, 8u16.to_le_bytes().to_vec()),
+        ];
+        let pair = |place: u8, entries: &[(u16, u16, Vec<u8>)], profile: &[u8]| {
+            let mut stated = entries.to_vec();
+            stated.push(proof355_prof(profile));
+            proof355_case(place, &[], &stated)
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[thresholding(2), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 Thresholding 2 GRAY profile",
+            ),
+            (
+                pair(1, &[thresholding(3)], &gray),
+                true,
+                "pin: IFD1 Thresholding 3 GRAY profile",
+            ),
+            (
+                pair(3, &cell, &gray),
+                true,
+                "pin: SubIFD cell matrix GRAY profile",
+            ),
+            (
+                pair(1, &[thresholding(1)], &rgb),
+                true,
+                "pin: IFD1 Thresholding 1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[thresholding(2)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 Thresholding 2 beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[thresholding(2)]),
+                true,
+                "pin: IFD1 Thresholding 2 beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &cell, &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 cell matrix beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[thresholding(2), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, &[thresholding(2)], &rgb),
+                false,
+                "IFD1 Thresholding 2 RGB profile",
+            ),
+            (
+                pair(1, &cell, &cmyk),
+                false,
+                "IFD1 cell matrix CMYK profile",
+            ),
+            (
+                pair(3, &[thresholding(3)], &cmyk),
+                false,
+                "SubIFD Thresholding 3 CMYK profile",
+            ),
+            (
+                pair(3, &cell, &rgb),
+                false,
+                "SubIFD cell matrix RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "Thresholding InterColorProfile placement");
+    }
+
+    #[test]
+    fn proof362_png_exif_ccitt_options_intercolor_profile() {
+        // T4Options and T6Options state the options
+        // for CCITT Group 3 and Group 4 encoding,
+        // which encode a bilevel image, so either
+        // tag states bilevel grayscale samples, as
+        // a stated thresholding conversion does,
+        // and InterColorProfile in the same IFD
+        // states that image's ICC profile, whose
+        // data colour space states its samples'
+        // colour model, so beside either option
+        // word the profile states GRAY, never RGB
+        // or CMYK. Either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let options = |tag: u16, value: u32| (tag, 4, value.to_le_bytes().to_vec());
+        let pair = |tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(0, &[options(tag, value), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(0x0124, 1, &gray), true, "pin: T4Options GRAY profile"),
+            (pair(0x0125, 2, &gray), true, "pin: T6Options GRAY profile"),
+            (
+                pair(0x0124, 0, &gray),
+                true,
+                "pin: T4Options zero GRAY profile",
+            ),
+            (
+                proof355_case(0, &[options(0x0124, 1)], &[]),
+                true,
+                "pin: T4Options alone",
+            ),
+            (
+                proof355_case(0, &[options(0x0125, 2)], &[]),
+                true,
+                "pin: T6Options alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no CCITT options",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no CCITT options",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no CCITT options",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(0x0124, 1, &rgb), false, "T4Options RGB profile"),
+            (pair(0x0124, 1, &cmyk), false, "T4Options CMYK profile"),
+            (pair(0x0125, 2, &rgb), false, "T6Options RGB profile"),
+            (pair(0x0125, 2, &cmyk), false, "T6Options CMYK profile"),
+        ];
+        proof351_run(&cases, "CCITT options InterColorProfile");
+    }
+
+    #[test]
+    fn proof362_png_exif_ccitt_options_intercolor_profile_placement() {
+        // The CCITT option words and
+        // InterColorProfile state one image's
+        // bilevel fax encoding and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while an option word in one IFD beside a
+        // profile in another states that other
+        // image's model and states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let options = |tag: u16, value: u32| (tag, 4, value.to_le_bytes().to_vec());
+        let pair = |place: u8, tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(place, &[], &[options(tag, value), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[options(0x0124, 1), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 T4Options GRAY profile",
+            ),
+            (
+                pair(1, 0x0125, 2, &gray),
+                true,
+                "pin: IFD1 T6Options GRAY profile",
+            ),
+            (
+                pair(3, 0x0124, 1, &gray),
+                true,
+                "pin: SubIFD T4Options GRAY profile",
+            ),
+            (
+                proof355_case(1, &[options(0x0124, 1)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 T4Options beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[options(0x0124, 1)]),
+                true,
+                "pin: IFD1 T4Options beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[options(0x0125, 2)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 T6Options beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[options(0x0124, 1), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, 0x0124, 1, &rgb),
+                false,
+                "IFD1 T4Options RGB profile",
+            ),
+            (
+                pair(1, 0x0125, 2, &cmyk),
+                false,
+                "IFD1 T6Options CMYK profile",
+            ),
+            (
+                pair(3, 0x0125, 2, &rgb),
+                false,
+                "SubIFD T6Options RGB profile",
+            ),
+            (
+                pair(3, 0x0124, 1, &cmyk),
+                false,
+                "SubIFD T4Options CMYK profile",
+            ),
+        ];
+        proof351_run(&cases, "CCITT options InterColorProfile placement");
+    }
+
+    #[test]
+    fn proof363_png_exif_fax_lines_intercolor_profile() {
+        // BadFaxLines, CleanFaxData, and
+        // ConsecutiveBadFaxLines state the bad
+        // scan lines of a received CCITT fax, as
+        // the T4/T6 option words state that fax
+        // encoding: Group 3 and Group 4 encode a
+        // bilevel image, so each fax line tag
+        // states bilevel grayscale samples, and
+        // InterColorProfile in the same IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside any fax line tag the
+        // profile states GRAY, never RGB or CMYK.
+        // A zero count still states the fax
+        // reception, as a zero option word states
+        // the encoding. Either tag alone, and
+        // absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let fax = |tag: u16, value: u32| {
+            if tag == 0x0147 {
+                (tag, 3, (value as u16).to_le_bytes().to_vec())
+            } else {
+                (tag, 4, value.to_le_bytes().to_vec())
+            }
+        };
+        let pair = |tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(0, &[fax(tag, value), proof355_prof(profile)], &[])
+        };
+        let all = |profile: &[u8]| {
+            proof355_case(
+                0,
+                &[
+                    fax(0x0146, 5),
+                    fax(0x0147, 2),
+                    fax(0x0148, 3),
+                    proof355_prof(profile),
+                ],
+                &[],
+            )
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(0x0146, 5, &gray),
+                true,
+                "pin: BadFaxLines GRAY profile",
+            ),
+            (
+                pair(0x0147, 2, &gray),
+                true,
+                "pin: CleanFaxData GRAY profile",
+            ),
+            (
+                pair(0x0148, 3, &gray),
+                true,
+                "pin: ConsecutiveBadFaxLines GRAY profile",
+            ),
+            (all(&gray), true, "pin: fax line tags GRAY profile"),
+            (
+                pair(0x0146, 0, &gray),
+                true,
+                "pin: BadFaxLines zero GRAY profile",
+            ),
+            (
+                proof355_case(0, &[fax(0x0146, 5)], &[]),
+                true,
+                "pin: BadFaxLines alone",
+            ),
+            (
+                proof355_case(0, &[fax(0x0147, 2)], &[]),
+                true,
+                "pin: CleanFaxData alone",
+            ),
+            (
+                proof355_case(0, &[fax(0x0148, 3)], &[]),
+                true,
+                "pin: ConsecutiveBadFaxLines alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no fax lines",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no fax lines",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no fax lines",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(0x0146, 5, &rgb), false, "BadFaxLines RGB profile"),
+            (pair(0x0146, 5, &cmyk), false, "BadFaxLines CMYK profile"),
+            (pair(0x0147, 2, &rgb), false, "CleanFaxData RGB profile"),
+            (pair(0x0147, 2, &cmyk), false, "CleanFaxData CMYK profile"),
+            (
+                pair(0x0148, 3, &rgb),
+                false,
+                "ConsecutiveBadFaxLines RGB profile",
+            ),
+            (
+                pair(0x0148, 3, &cmyk),
+                false,
+                "ConsecutiveBadFaxLines CMYK profile",
+            ),
+            (all(&rgb), false, "fax line tags RGB profile"),
+        ];
+        proof351_run(&cases, "fax lines InterColorProfile");
+    }
+
+    #[test]
+    fn proof363_png_exif_fax_lines_intercolor_profile_placement() {
+        // The fax line tags and InterColorProfile
+        // state one image's bilevel fax reception
+        // and colour model in that image's IFD, so
+        // a thumbnail (IFD1) or SubIFD image's pair
+        // answers likewise, while a fax line tag
+        // in one IFD beside a profile in another
+        // states that other image's model and
+        // states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let fax = |tag: u16, value: u32| {
+            if tag == 0x0147 {
+                (tag, 3, (value as u16).to_le_bytes().to_vec())
+            } else {
+                (tag, 4, value.to_le_bytes().to_vec())
+            }
+        };
+        let pair = |place: u8, tag: u16, value: u32, profile: &[u8]| {
+            proof355_case(place, &[], &[fax(tag, value), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[fax(0x0146, 5), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 BadFaxLines GRAY profile",
+            ),
+            (
+                pair(1, 0x0147, 2, &gray),
+                true,
+                "pin: IFD1 CleanFaxData GRAY profile",
+            ),
+            (
+                pair(3, 0x0148, 3, &gray),
+                true,
+                "pin: SubIFD ConsecutiveBadFaxLines GRAY profile",
+            ),
+            (
+                proof355_case(1, &[fax(0x0146, 5)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 BadFaxLines beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[fax(0x0146, 5)]),
+                true,
+                "pin: IFD1 BadFaxLines beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[fax(0x0147, 2)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 CleanFaxData beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[fax(0x0146, 5), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, 0x0146, 5, &rgb),
+                false,
+                "IFD1 BadFaxLines RGB profile",
+            ),
+            (
+                pair(1, 0x0147, 2, &cmyk),
+                false,
+                "IFD1 CleanFaxData CMYK profile",
+            ),
+            (
+                pair(3, 0x0148, 3, &cmyk),
+                false,
+                "SubIFD ConsecutiveBadFaxLines CMYK profile",
+            ),
+            (
+                pair(3, 0x0146, 5, &rgb),
+                false,
+                "SubIFD BadFaxLines RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "fax lines InterColorProfile placement");
+    }
+
+    fn proof364_rats(coords: &[(u32, u32)]) -> Vec<u8> {
+        let mut value = Vec::new();
+        for (num, den) in coords {
+            value.extend_from_slice(&num.to_le_bytes());
+            value.extend_from_slice(&den.to_le_bytes());
+        }
+        value
+    }
+
+    fn proof364_primaries(wide: bool) -> (u16, u16, Vec<u8>) {
+        // sRGB primaries, or a wide-gamut set: the
+        // red, green, and blue xy pairs either way.
+        let coords: &[(u32, u32)] = if wide {
+            &[
+                (7000, 10000),
+                (3000, 10000),
+                (2000, 10000),
+                (7000, 10000),
+                (1400, 10000),
+                (500, 10000),
+            ]
+        } else {
+            &[
+                (6400, 10000),
+                (3300, 10000),
+                (3000, 10000),
+                (6000, 10000),
+                (1500, 10000),
+                (600, 10000),
+            ]
+        };
+        (0x013F, 5, proof364_rats(coords))
+    }
+
+    fn proof364_white() -> (u16, u16, Vec<u8>) {
+        (0x013E, 5, proof364_rats(&[(3127, 10000), (3290, 10000)]))
+    }
+
+    #[test]
+    fn proof364_png_exif_primary_chromaticities_intercolor_profile() {
+        // PrimaryChromaticities states the CIE xy
+        // chromaticities of the image's red, green,
+        // and blue primaries -- the three colour
+        // components proof300 states, beside a
+        // YCbCr photometric as beside an RGB one,
+        // since YCbCr samples state the RGB space
+        // they derive from -- and InterColorProfile
+        // in the same IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside the
+        // primaries the profile states RGB, never
+        // GRAY (no red/green/blue primaries) or
+        // CMYK (cyan/magenta/yellow/key separations
+        // the three stated primaries do not state).
+        // WhitePoint alone states no primaries -- a
+        // grayscale image has a white -- so it
+        // states beside a GRAY or CMYK profile as
+        // before; either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |wide: bool, profile: &[u8]| {
+            proof355_case(0, &[proof364_primaries(wide), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(false, &rgb), true, "pin: primaries RGB profile"),
+            (pair(true, &rgb), true, "pin: wide primaries RGB profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof364_white(),
+                        proof364_primaries(false),
+                        proof355_prof(&rgb),
+                    ],
+                    &[],
+                ),
+                true,
+                "pin: white and primaries RGB profile",
+            ),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof364_primaries(false),
+                        proof355_prof(&rgb),
+                    ],
+                    &[],
+                ),
+                true,
+                "pin: YCbCr primaries RGB profile",
+            ),
+            (
+                proof355_case(0, &[proof364_primaries(false)], &[]),
+                true,
+                "pin: primaries alone",
+            ),
+            (
+                proof355_case(0, &[proof364_white(), proof355_prof(&gray)], &[]),
+                true,
+                "pin: WhitePoint GRAY profile",
+            ),
+            (
+                proof355_case(0, &[proof364_white(), proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: WhitePoint CMYK profile",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no primaries",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no primaries",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no primaries",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(false, &gray), false, "primaries GRAY profile"),
+            (pair(false, &cmyk), false, "primaries CMYK profile"),
+            (pair(true, &gray), false, "wide primaries GRAY profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof364_white(),
+                        proof364_primaries(false),
+                        proof355_prof(&cmyk),
+                    ],
+                    &[],
+                ),
+                false,
+                "white and primaries CMYK profile",
+            ),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof364_primaries(false),
+                        proof355_prof(&gray),
+                    ],
+                    &[],
+                ),
+                false,
+                "YCbCr primaries GRAY profile",
+            ),
+        ];
+        proof351_run(&cases, "PrimaryChromaticities InterColorProfile");
+    }
+
+    #[test]
+    fn proof364_png_exif_primary_chromaticities_intercolor_profile_placement() {
+        // The primaries and InterColorProfile state
+        // one image's red/green/blue primaries and
+        // colour model in that image's IFD, so a
+        // thumbnail (IFD1) or SubIFD image's pair
+        // answers likewise, while primaries in one
+        // IFD beside a profile in another state
+        // that other image's model and state as
+        // before; a thumbnail WhitePoint beside a
+        // GRAY profile states as before too.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |place: u8, profile: &[u8]| {
+            proof355_case(
+                place,
+                &[],
+                &[proof364_primaries(false), proof355_prof(profile)],
+            )
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[proof364_primaries(false), proof355_prof(&rgb)], &[]),
+                true,
+                "pin: IFD0 primaries RGB profile",
+            ),
+            (pair(1, &rgb), true, "pin: IFD1 primaries RGB profile"),
+            (pair(3, &rgb), true, "pin: SubIFD primaries RGB profile"),
+            (
+                proof355_case(1, &[proof364_primaries(false)], &[proof355_prof(&gray)]),
+                true,
+                "pin: IFD0 primaries beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&gray)], &[proof364_primaries(false)]),
+                true,
+                "pin: IFD1 primaries beside IFD0 GRAY profile",
+            ),
+            (
+                proof355_case(3, &[proof364_primaries(false)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 primaries beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[proof364_primaries(false), proof355_prof(&rgb)],
+                    &[proof355_prof(&gray)],
+                ),
+                true,
+                "pin: IFD0 primaries RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[], &[proof364_white(), proof355_prof(&gray)]),
+                true,
+                "pin: IFD1 WhitePoint GRAY profile",
+            ),
+            (pair(1, &gray), false, "IFD1 primaries GRAY profile"),
+            (pair(1, &cmyk), false, "IFD1 primaries CMYK profile"),
+            (pair(3, &gray), false, "SubIFD primaries GRAY profile"),
+            (pair(3, &cmyk), false, "SubIFD primaries CMYK profile"),
+        ];
+        proof351_run(&cases, "PrimaryChromaticities InterColorProfile placement");
+    }
+
+    fn proof365_transfer(count: usize) -> (u16, u16, Vec<u8>) {
+        (0x012D, 3, vec![0u8; 2 * count])
+    }
+
+    #[test]
+    fn proof365_png_exif_transfer_function_intercolor_profile() {
+        // TransferFunction states a transfer table
+        // per colour component: the 768-entry form
+        // states three 256-entry tables, one for
+        // each of the three colour components the
+        // sample-count gate above states, and
+        // InterColorProfile in the same IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside three stated tables the
+        // profile states neither GRAY, whose one
+        // component states one table, nor CMYK,
+        // whose four separations state four. The
+        // 256-entry form states one table, a
+        // grayscale curve or one shared by every
+        // component, so it states no profile space
+        // here; either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |count: usize, profile: &[u8]| {
+            proof355_case(0, &[proof365_transfer(count), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(768, &rgb), true, "pin: three tables RGB profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof365_transfer(768),
+                        proof355_prof(&rgb),
+                    ],
+                    &[],
+                ),
+                true,
+                "pin: YCbCr three tables RGB profile",
+            ),
+            (
+                proof355_case(0, &[proof365_transfer(768)], &[]),
+                true,
+                "pin: three tables alone",
+            ),
+            (pair(256, &gray), true, "pin: one table GRAY profile"),
+            (pair(256, &cmyk), true, "pin: one table CMYK profile"),
+            (pair(256, &rgb), true, "pin: one table RGB profile"),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no TransferFunction",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no TransferFunction",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no TransferFunction",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(768, &gray), false, "three tables GRAY profile"),
+            (pair(768, &cmyk), false, "three tables CMYK profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof365_transfer(768),
+                        proof355_prof(&gray),
+                    ],
+                    &[],
+                ),
+                false,
+                "YCbCr three tables GRAY profile",
+            ),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof365_transfer(768),
+                        proof355_prof(&cmyk),
+                    ],
+                    &[],
+                ),
+                false,
+                "YCbCr three tables CMYK profile",
+            ),
+        ];
+        proof351_run(&cases, "TransferFunction InterColorProfile");
+    }
+
+    #[test]
+    fn proof365_png_exif_transfer_function_intercolor_profile_placement() {
+        // The TransferFunction tables and
+        // InterColorProfile state one image's
+        // colour components and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while tables in one IFD beside a profile
+        // in another state that other image's
+        // model and state as before; a thumbnail
+        // one-table form beside a GRAY profile
+        // states as before too.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |place: u8, profile: &[u8]| {
+            proof355_case(
+                place,
+                &[],
+                &[proof365_transfer(768), proof355_prof(profile)],
+            )
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[proof365_transfer(768), proof355_prof(&rgb)], &[]),
+                true,
+                "pin: IFD0 three tables RGB profile",
+            ),
+            (pair(1, &rgb), true, "pin: IFD1 three tables RGB profile"),
+            (pair(3, &rgb), true, "pin: SubIFD three tables RGB profile"),
+            (
+                proof355_case(1, &[proof365_transfer(768)], &[proof355_prof(&gray)]),
+                true,
+                "pin: IFD0 three tables beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&gray)], &[proof365_transfer(768)]),
+                true,
+                "pin: IFD1 three tables beside IFD0 GRAY profile",
+            ),
+            (
+                proof355_case(3, &[proof365_transfer(768)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 three tables beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[proof365_transfer(768), proof355_prof(&rgb)],
+                    &[proof355_prof(&gray)],
+                ),
+                true,
+                "pin: IFD0 three tables RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[], &[proof365_transfer(256), proof355_prof(&gray)]),
+                true,
+                "pin: IFD1 one table GRAY profile",
+            ),
+            (pair(1, &gray), false, "IFD1 three tables GRAY profile"),
+            (pair(1, &cmyk), false, "IFD1 three tables CMYK profile"),
+            (pair(3, &gray), false, "SubIFD three tables GRAY profile"),
+            (pair(3, &cmyk), false, "SubIFD three tables CMYK profile"),
+        ];
+        proof351_run(&cases, "TransferFunction InterColorProfile placement");
     }
 }

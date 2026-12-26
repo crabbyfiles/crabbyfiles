@@ -17,7 +17,41 @@ impl Locale {
         if s.len() > 64 {
             return None;
         }
-        match s.trim().to_ascii_lowercase().split(['-', '_']).next()? {
+        // Exact locale shape: lang[-_]REGION[.codeset][@modifier].
+        // Padding or a garbage suffix is not a locale.
+        if s.trim() != s
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        {
+            return None;
+        }
+        let (main, modifier) = match s.split_once('@') {
+            Some((m, mo)) if !mo.is_empty() && mo.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                (m, Some(mo))
+            }
+            Some(_) => return None,
+            None => (s, None),
+        };
+        let _ = modifier;
+        let (main, codeset) = match main.split_once('.') {
+            Some((m, cs))
+                if !cs.is_empty() && cs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+            {
+                (m, Some(cs))
+            }
+            Some(_) => return None,
+            None => (main, None),
+        };
+        let _ = codeset;
+        let mut parts = main.split(['-', '_']);
+        let lang = parts.next()?;
+        if let Some(region) = parts.next() {
+            if region.len() < 2 || region.len() > 8 || parts.next().is_some() {
+                return None;
+            }
+        }
+        match lang.to_ascii_lowercase().as_str() {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -45,7 +79,7 @@ impl Locale {
         // through to a lower-precedence locale.
         for var in ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Some(v) = std::env::var_os(var) {
-                if v.is_empty() {
+                if v.to_str().is_some_and(|t| t.trim().is_empty()) {
                     continue;
                 }
                 return v.to_str().and_then(Locale::parse).unwrap_or(Locale::En);

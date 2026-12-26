@@ -17,7 +17,6 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     Io(io::Error),
@@ -25,6 +24,13 @@ pub enum Error {
     Invalid(String),
 }
 
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Debug must not bypass Display sanitization: callers
+        // routinely log `{:?}` of errors carrying peer/operator text.
+        write!(f, "{}", self)
+    }
+}
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -256,7 +262,7 @@ pub fn provider() -> CryptoProvider {
                         algorithm.public_key_alg_id().as_ref().to_vec(),
                         algorithm.signature_alg_id().as_ref().to_vec(),
                     );
-                    if sig_pair_allowed(*scheme, &pair.0, &pair.1)
+                    if sig_pair_allowed_mapping(*scheme, &pair.0, &pair.1)
                         && !algorithms.iter().any(|kept| {
                             kept.public_key_alg_id().as_ref() == pair.0
                                 && kept.signature_alg_id().as_ref() == pair.1
@@ -324,15 +330,36 @@ const ED25519_ID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
 /// parameters must be the canonical hash/MGF1/salt-length
 /// encoding for the scheme's hash.
 fn sig_pair_allowed(scheme: rustls::SignatureScheme, pub_id: &[u8], sig_id: &[u8]) -> bool {
+    sig_pair_allowed_inner(scheme, pub_id, sig_id, false)
+}
+/// Handshake `mapping` variant: ECDSA scheme binds curve+hash
+/// exactly (cross-curve is only legitimate for chain `all`).
+fn sig_pair_allowed_mapping(scheme: rustls::SignatureScheme, pub_id: &[u8], sig_id: &[u8]) -> bool {
+    sig_pair_allowed_inner(scheme, pub_id, sig_id, true)
+}
+fn sig_pair_allowed_inner(
+    scheme: rustls::SignatureScheme,
+    pub_id: &[u8],
+    sig_id: &[u8],
+    mapping: bool,
+) -> bool {
     use rustls::SignatureScheme::*;
     let rsa_pub = pub_id == RSA_PUB_ID || pub_id == RSA_PUB_ID_NO_NULL;
     let ec_pub = pub_id == EC_P256_PUB_ID || pub_id == EC_P384_PUB_ID;
     match scheme {
         ECDSA_NISTP256_SHA256 => {
-            ec_pub && sig_id == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+            (if mapping {
+                pub_id == EC_P256_PUB_ID
+            } else {
+                ec_pub
+            }) && sig_id == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
         }
         ECDSA_NISTP384_SHA384 => {
-            ec_pub && sig_id == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
+            (if mapping {
+                pub_id == EC_P384_PUB_ID
+            } else {
+                ec_pub
+            }) && sig_id == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
         }
         ED25519 => pub_id == ED25519_ID && sig_id == ED25519_ID,
         RSA_PKCS1_SHA256 | RSA_PKCS1_SHA384 | RSA_PKCS1_SHA512 => {
@@ -467,23 +494,33 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     // only to be discarded by a later cap.
     let examine = &pem[..pem_examine_len(pem, 8192)];
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_der: HashSet<Vec<u8>> = HashSet::new();
     let mut total_anchor_bytes = 0usize;
     for der in pem_blocks(examine, "CERTIFICATE") {
         if der.len() > 64 * 1024 {
             continue;
         }
-        match add_root(&mut roots, &mut seen, &mut total_anchor_bytes, der) {
-            RootAdd::Added => {
-                if added >= 512 {
-                    roots.roots.pop();
-                } else {
-                    added += 1;
-                }
-            }
-            RootAdd::Duplicate | RootAdd::Invalid => {}
+        if add_root(
+            &mut roots,
+            &mut seen,
+            &mut seen_der,
+            &mut total_anchor_bytes,
+            der,
+        ) == RootAdd::Added
+        {
+            added += 1;
         }
     }
-    (roots, added, markers.saturating_sub(added))
+    // Markerless residue (DER junk, stray text) is skipped
+    // material, not a clean bundle: count it once so a caller
+    // checking `skipped == 0` is not misled. Blank lines and
+    // `#` comments outside blocks are legitimate bundle text.
+    let junk = pem_has_residue(pem);
+    (
+        roots,
+        added,
+        markers.saturating_sub(added) + usize::from(junk),
+    )
 }
 
 /// Byte length of the prefix of `pem` ending just after the
@@ -528,6 +565,32 @@ fn pem_block_markers(pem: &[u8]) -> usize {
     count(b"-----BEGIN").max(count(b"-----END"))
 }
 
+fn pem_has_residue(pem: &[u8]) -> bool {
+    let mut in_block = false;
+    for line in pem.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let trimmed = {
+            let mut t = line;
+            while matches!(t.first(), Some(b' ' | b'\t')) {
+                t = &t[1..];
+            }
+            while matches!(t.last(), Some(b' ' | b'\t')) {
+                t = &t[..t.len() - 1];
+            }
+            t
+        };
+        if trimmed.starts_with(b"-----BEGIN") {
+            in_block = true;
+        } else if trimmed.starts_with(b"-----END") {
+            in_block = false;
+        } else if !in_block && !trimmed.is_empty() && !trimmed.starts_with(b"#") {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(PartialEq, Eq)]
 enum RootAdd {
     Added,
     /// Same subject/SPKI/name-constraints as an anchor already
@@ -548,9 +611,15 @@ enum RootAdd {
 fn add_root(
     roots: &mut RootCertStore,
     seen: &mut HashSet<Vec<u8>>,
+    seen_der: &mut HashSet<Vec<u8>>,
     total_anchor_bytes: &mut usize,
     der: Vec<u8>,
 ) -> RootAdd {
+    // Exact-DER dedupe before parse/classify: thousands of
+    // duplicate anchors must not each pay point validation.
+    if !seen_der.insert(der.clone()) {
+        return RootAdd::Duplicate;
+    }
     // Foundation parity gate + supported-SPKI policy: a cert
     // the shipped client rejects, or whose key type the
     // provider cannot verify with (P-521, DSA, Ed448, weak or
@@ -561,6 +630,15 @@ fn add_root(
         Err(_) => return RootAdd::Invalid,
     };
     if classify_spki(&parsed).is_none() {
+        return RootAdd::Invalid;
+    }
+    // A v3 non-CA cert (leaf) must not become an unconstrained
+    // issuer anchor; anchor conversion drops basicConstraints.
+    // v1/no-BC roots (is_ca None) stay admissible: inclusion in
+    // a trust store is their CA assertion. EKU/KU, when present,
+    // must permit server-auth chain signing, since conversion
+    // drops those restrictions too.
+    if parsed.is_ca == Some(false) || !anchor_extensions_ok(&parsed) {
         return RootAdd::Invalid;
     }
     if roots.add(CertificateDer::from(der)).is_err() {
@@ -580,6 +658,16 @@ fn add_root(
         roots.roots.pop();
         return RootAdd::Invalid;
     }
+    // Same DER-shape/SPKI check validate_roots enforces, so a
+    // producer never counts an anchor client_config then rejects
+    // (poison anchor making the whole store unusable).
+    if !der_tlvs_exact(subject, &[0x31])
+        || constraints.is_some_and(|c| !der_tlvs_exact(c, &[0xa0, 0xa1]))
+        || anchor_spki_parts(spki).is_none_or(|(alg, key)| classify_spki_parts(alg, key).is_none())
+    {
+        roots.roots.pop();
+        return RootAdd::Invalid;
+    }
     // Duplicate check before the total-size cap: a duplicate
     // of an anchor already present adds no trust-set bytes,
     // so it must report Duplicate (and, in the foundation
@@ -594,6 +682,10 @@ fn add_root(
         roots.roots.pop();
         return RootAdd::Duplicate;
     }
+    if roots.roots.len() > 512 {
+        roots.roots.pop();
+        return RootAdd::Invalid;
+    }
     if *total_anchor_bytes + anchor_bytes > 4 * 1024 * 1024 {
         roots.roots.pop();
         return RootAdd::Invalid;
@@ -601,6 +693,38 @@ fn add_root(
     seen.insert(key);
     *total_anchor_bytes += anchor_bytes;
     RootAdd::Added
+}
+
+/// EKU/KU gate for trust anchors (see add_root). Extension
+/// values are DER: EKU is SEQUENCE OF OID, KU is BIT STRING
+/// with keyCertSign at bit 5.
+fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
+    for (oid, _critical, value) in &cert.extensions {
+        match oid.as_str() {
+            "2.5.29.37" => {
+                // serverAuth or anyEKU OID encodings must appear.
+                let server_auth: &[u8] =
+                    &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+                let any_eku: &[u8] = &[0x06, 0x04, 0x2a, 0x03, 0x04, 0x00];
+                let has = |needle: &[u8]| value.windows(needle.len()).any(|w| w == needle);
+                if !has(server_auth) && !has(any_eku) {
+                    return false;
+                }
+            }
+            "2.5.29.15" => {
+                // BIT STRING: tag, len, unused-bits, bytes...
+                // keyCertSign is bit 5 of the first content byte.
+                let ok = value.len() >= 4
+                    && value[0] == 0x03
+                    && value.get(3).is_some_and(|b| b & 0x04 != 0);
+                if !ok {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Supported subject-public-key types, classified by the exact
@@ -1113,6 +1237,7 @@ fn roots_from_foundation_inner(store: &RootStore) -> (RootCertStore, usize, usiz
     let examined = total.min(16384);
     let mut truncated = total > examined;
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_der: HashSet<Vec<u8>> = HashSet::new();
     let mut total_anchor_bytes = 0usize;
     for cert in store.certificates().iter().take(examined) {
         if cert.raw.len() > 64 * 1024 {
@@ -1122,20 +1247,14 @@ fn roots_from_foundation_inner(store: &RootStore) -> (RootCertStore, usize, usiz
         match add_root(
             &mut roots,
             &mut seen,
+            &mut seen_der,
             &mut total_anchor_bytes,
             cert.raw.clone(),
         ) {
-            RootAdd::Added => {
-                if added >= 512 {
-                    // A unique anchor past the cap: the trust
-                    // set would be partial, say so.
-                    roots.roots.pop();
-                    truncated = true;
-                } else {
-                    added += 1;
-                }
-            }
+            RootAdd::Added => added += 1,
             RootAdd::Duplicate => {}
+            // Includes a unique anchor past the 512 cap: the
+            // trust set would be partial, say so.
             RootAdd::Invalid => truncated = true,
         }
     }
@@ -1203,9 +1322,9 @@ pub fn client_config_with_versions(
     // root store can only ever reject (or, worse, tempt a caller
     // into a no-verify fallback), and malformed ALPN ids would
     // produce a ClientHello no server can answer sensibly.
-    validate_roots(&roots)?;
     validate_versions(versions)?;
     validate_alpn(alpn)?;
+    validate_roots(&roots)?;
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(versions)?
         .with_root_certificates(roots)
@@ -1385,7 +1504,10 @@ pub fn server_config_from_pem(
     verify_key_matches_leaf(&parsed[0], &provider, &signing)?;
     let certified = rustls::sign::CertifiedKey {
         cert: certs,
-        key: signing,
+        // Wrap so choose_scheme can only ever pick an
+        // allowlisted scheme, even if a future key_provider
+        // offers SHA-1 for this key.
+        key: Arc::new(AllowlistedSigningKey(signing)),
         ocsp: None,
     };
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
@@ -1413,6 +1535,7 @@ pub fn server_config_from_pem(
     // as on the client: no secret extraction, no key logging,
     // no certificate compression.
     config.ignore_client_order = true;
+    config.time_provider = Arc::new(rustls::time_provider::DefaultTimeProvider);
     config.require_ems = true;
     config.enable_secret_extraction = false;
     config.key_log = Arc::new(rustls::NoKeyLog {});
@@ -1422,6 +1545,33 @@ pub fn server_config_from_pem(
     config.max_fragment_size = None;
     config.alpn_protocols = vec![b"http/1.1".to_vec(), b"echo".to_vec()];
     Ok(Arc::new(config))
+}
+
+/// Signing-key wrapper restricting scheme choice to the
+/// allowlist (see server_config_from_pem).
+#[derive(Debug)]
+struct AllowlistedSigningKey(Arc<dyn rustls::sign::SigningKey>);
+impl rustls::sign::SigningKey for AllowlistedSigningKey {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        let allowed: Vec<_> = offered
+            .iter()
+            .copied()
+            .filter(|scheme| ALLOWED_SIG_SCHEMES.contains(scheme))
+            .collect();
+        let signer = self.0.choose_scheme(&allowed)?;
+        // A signer claiming a scheme outside the intersection
+        // is refused, not trusted.
+        allowed.contains(&signer.scheme()).then_some(signer)
+    }
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.0.public_key()
+    }
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.0.algorithm()
+    }
 }
 
 /// A ticketer that never produces tickets (stateless
@@ -1660,15 +1810,48 @@ impl PrototypeTlsStream {
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::validate_op_timeout(timeout)?;
         self.inner.sock.set_read_timeout(timeout)?;
         self.read_timeout.set(timeout);
         Ok(())
     }
 
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::validate_op_timeout(timeout)?;
         self.inner.sock.set_write_timeout(timeout)?;
         self.write_timeout.set(timeout);
         Ok(())
+    }
+
+    fn validate_op_timeout(timeout: Option<Duration>) -> io::Result<()> {
+        // A finite timeout whose deadline overflows must not
+        // silently become "no deadline"; zero is invalid for
+        // socket timeouts. Previous value is preserved on error.
+        match timeout {
+            Some(t) if t.is_zero() || Instant::now().checked_add(t).is_none() => Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "tls timeout out of bounds"),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Effective flush deadline: the earlier of the operation
+    /// deadline and the write-timeout deadline, so a flush
+    /// inside read() honours both bounds overall.
+    fn flush_deadline(&self, op: Option<Instant>) -> Option<Instant> {
+        match (op, Self::op_deadline(self.write_timeout.get())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Move any queued KeyUpdate response into the sendable
+    /// buffer (rustls holds it separately; wants_write does
+    /// not report it) by nudging the writer with no plaintext.
+    fn nudge_queued(&mut self) {
+        if !self.write_closed {
+            let _ = self.inner.conn.writer().write(&[]);
+        }
     }
 
     fn op_deadline(timeout: Option<Duration>) -> Option<Instant> {
@@ -1750,10 +1933,11 @@ impl PrototypeTlsStream {
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(5))
             .unwrap_or_else(Instant::now);
-        let flush = self.flush_queued(Some(deadline));
-        let shut = self.inner.sock.shutdown(std::net::Shutdown::Write);
-        flush?;
-        shut?;
+        // Half-close only after every queued byte is flushed:
+        // FIN first would strand the queue and make the
+        // documented retry impossible.
+        self.flush_queued(Some(deadline))?;
+        self.inner.sock.shutdown(std::net::Shutdown::Write)?;
         self.shutdown_done = true;
         Ok(())
     }
@@ -1795,16 +1979,23 @@ impl PrototypeTlsStream {
             if let Some(err) = self.pending_read_error.take() {
                 return Err(err);
             }
-            steps += 1;
             if steps > 100_000 || non_plaintext_bytes > 2 * 1024 * 1024 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "tls peer sent too many non-plaintext records",
                 ));
             }
-            if self.inner.conn.wants_write() {
-                self.flush_queued(deadline)?;
-                continue;
+            if self.shutdown_done {
+                // Write side already FIN'd: queued protocol
+                // responses cannot be sent; keep reading the
+                // final response instead of failing BrokenPipe.
+            } else {
+                self.nudge_queued();
+                if self.inner.conn.wants_write() {
+                    steps += 1;
+                    self.flush_queued(self.flush_deadline(deadline))?;
+                    continue;
+                }
             }
             if !self.inner.conn.wants_read() {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -1825,6 +2016,7 @@ impl PrototypeTlsStream {
             self.inner.sock.set_read_timeout(slice)?;
             match self.inner.conn.read_tls(&mut self.inner.sock) {
                 Ok(n) => {
+                    steps += 1;
                     non_plaintext_bytes += n;
                 }
                 Err(e)
@@ -1850,7 +2042,7 @@ impl PrototypeTlsStream {
             if let Err(e) = self.inner.conn.process_new_packets() {
                 // Best-effort alert flush, then surface the
                 // error after any plaintext it arrived with.
-                let _ = self.flush_queued(deadline);
+                let _ = self.flush_queued(self.flush_deadline(deadline));
                 self.pending_read_error = Some(io::Error::new(io::ErrorKind::InvalidData, e));
             }
         }
@@ -1903,6 +2095,7 @@ impl Write for PrototypeTlsStream {
         if self.shutdown_done {
             return Ok(());
         }
+        self.nudge_queued();
         let deadline = Self::op_deadline(self.write_timeout.get());
         self.flush_queued(deadline)?;
         self.inner.sock.flush()?;
@@ -1940,7 +2133,10 @@ pub fn connect(host: &str, port: u16, config: Arc<ClientConfig>) -> Result<Proto
 /// private/loopback-range guard: named hosts may legitimately
 /// resolve to LAN/loopback (only non-unicast answers are
 /// refused), so callers needing SSRF policy must apply it
-/// above this layer.
+/// above this layer. As with [`connect_over`], the certificate
+/// verifier/ECH/version list inside a caller-built config are
+/// not inspectable: build it with [`client_config`] for the
+/// pinned verifier policy.
 pub fn connect_with_timeout(
     host: &str,
     port: u16,
@@ -2073,6 +2269,11 @@ fn handshake_over(
     config: Arc<ClientConfig>,
     deadline: Instant,
 ) -> Result<PrototypeTlsStream> {
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(
+            io::Error::new(io::ErrorKind::TimedOut, "tls handshake deadline exceeded").into(),
+        );
+    }
     validate_client_config(&config)?;
     // Clone-sanitize the behaviour-bearing fields validation
     // cannot trust (see connect_over docs): no client
@@ -2223,16 +2424,7 @@ fn handshake_over(
                 // Last-gasp alert flush, bounded by whatever
                 // deadline remains; the primary error is what
                 // surfaces.
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !remaining.is_zero()
-                    && stream
-                        .inner
-                        .sock
-                        .set_write_timeout(Some(remaining.min(Duration::from_millis(25))))
-                        .is_ok()
-                {
-                    let _ = stream.inner.conn.write_tls(&mut stream.inner.sock);
-                }
+                let _ = stream.flush_queued(Some(deadline));
                 return Err(Error::Rustls(e));
             }
         }
@@ -2258,6 +2450,7 @@ fn handshake_over(
     // peer must not wait for it while the caller waits
     // elsewhere, and flushing it later in the data phase
     // would happen after timeouts are cleared, unbounded.
+    stream.nudge_queued();
     stream.flush_queued(Some(deadline))?;
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(
@@ -2450,6 +2643,68 @@ fn validate_roots(roots: &RootCertStore) -> Result<()> {
     Ok(())
 }
 
+/// Provider behaviour identity: labels (suite/group/scheme
+/// IDs) do not prove implementations. A caller provider must
+/// be built from the canonical [`provider`] objects (subsets
+/// allowed): same secure-random, key provider, suite, kx
+/// group, and signature-algorithm trait objects by identity.
+/// A zero-filling RNG or always-Ok verifier under allowlisted
+/// labels is refused before any bytes are sent.
+fn provider_identity_ok(candidate: &CryptoProvider) -> bool {
+    fn data_ptr<T: ?Sized>(p: &T) -> *const () {
+        p as *const T as *const ()
+    }
+    let canonical = provider();
+    if data_ptr(candidate.secure_random) != data_ptr(canonical.secure_random)
+        || data_ptr(candidate.key_provider) != data_ptr(canonical.key_provider)
+    {
+        return false;
+    }
+    let suite_ptr = |suite: &SupportedCipherSuite| match suite {
+        SupportedCipherSuite::Tls13(inner) => *inner as *const _ as *const (),
+        SupportedCipherSuite::Tls12(inner) => *inner as *const _ as *const (),
+    };
+    let canonical_suites: Vec<*const ()> = canonical.cipher_suites.iter().map(suite_ptr).collect();
+    if !candidate
+        .cipher_suites
+        .iter()
+        .all(|suite| canonical_suites.contains(&suite_ptr(suite)))
+    {
+        return false;
+    }
+    let canonical_kx: Vec<*const ()> = canonical.kx_groups.iter().map(|g| data_ptr(*g)).collect();
+    if !candidate
+        .kx_groups
+        .iter()
+        .all(|group| canonical_kx.contains(&data_ptr(*group)))
+    {
+        return false;
+    }
+    let mut canonical_algs: Vec<*const ()> = canonical
+        .signature_verification_algorithms
+        .all
+        .iter()
+        .map(|a| data_ptr(*a))
+        .collect();
+    for (_, offered) in canonical.signature_verification_algorithms.mapping {
+        canonical_algs.extend(offered.iter().map(|a| data_ptr(*a)));
+    }
+    candidate
+        .signature_verification_algorithms
+        .all
+        .iter()
+        .all(|a| canonical_algs.contains(&data_ptr(*a)))
+        && candidate
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .all(|(_, offered)| {
+                offered
+                    .iter()
+                    .all(|a| canonical_algs.contains(&data_ptr(*a)))
+            })
+}
+
 /// Enforce the [`client_config`] policy on a caller-supplied
 /// config, for every field rustls exposes. See
 /// [`connect_over`] for what cannot be inspected.
@@ -2528,7 +2783,7 @@ fn validate_client_config(config: &ClientConfig) -> Result<()> {
         && algorithms.mapping.iter().all(|(scheme, offered)| {
             !offered.is_empty()
                 && offered.iter().all(|algorithm| {
-                    sig_pair_allowed(
+                    sig_pair_allowed_mapping(
                         *scheme,
                         algorithm.public_key_alg_id().as_ref(),
                         algorithm.signature_alg_id().as_ref(),
@@ -2554,19 +2809,18 @@ fn validate_client_config(config: &ClientConfig) -> Result<()> {
                     && prev.signature_alg_id().as_ref() == algorithm.signature_alg_id().as_ref()
             })
         });
-    let weakened = if !suites_ok {
+    // Note: the client-auth resolver is deliberately not
+    // interrogated here — invoking caller code for an answer
+    // that cannot be trusted is worse than useless when
+    // handshake_over clone-replaces it with NoClientCert.
+    let weakened = if !provider_identity_ok(provider) {
+        Some("crypto provider is not the pinned prototype provider")
+    } else if !suites_ok {
         Some("crypto provider cipher suites outside allowlist")
     } else if !kx_ok {
         Some("crypto provider key-exchange groups outside allowlist")
     } else if !sig_ok {
         Some("crypto provider signature schemes outside allowlist")
-    } else if config.client_auth_cert_resolver.has_certs()
-        || config.client_auth_cert_resolver.only_raw_public_keys()
-    {
-        // No client authentication: a resolver holding a
-        // certificate would present a client identity to any
-        // server that asks.
-        Some("client authentication resolver holds certificates")
     } else if !config.check_selected_alpn {
         Some("ALPN selection check disabled")
     } else if !config.enable_sni {
@@ -2586,11 +2840,11 @@ fn validate_client_config(config: &ClientConfig) -> Result<()> {
         Some("certificate compression cache enabled")
     } else if config.send_ticket_request.is_some() {
         Some("session ticket request enabled")
-    } else if config
-        .max_fragment_size
-        .is_some_and(|n| !(1024..=16 * 1024).contains(&n))
-    {
-        Some("max fragment size out of bounds")
+    } else if config.max_fragment_size.is_some() {
+        // client_config pins None; a caller fragment size adds
+        // a max-fragment-length extension the pinned policy
+        // excludes.
+        Some("max fragment size set")
     } else {
         None
     };
@@ -2748,11 +3002,43 @@ fn usable_addresses(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAdd
                 (mapped, compatible || scoped_mapped)
             }
         };
+        // Special-purpose ranges that are never legitimate TCP
+        // destinations for a named host (documentation,
+        // benchmarking, discard, reserved), plus scope-id
+        // misuse: scope only makes sense on link-local v6,
+        // which in turn requires it.
+        let special_v4 = |v4: std::net::Ipv4Addr| {
+            let o = v4.octets();
+            o[0] == 0
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
+        };
+        let scope_bad = match addr {
+            std::net::SocketAddr::V6(a) => {
+                let link_local = a.ip().is_unicast_link_local();
+                (a.scope_id() != 0 && !link_local) || (link_local && a.scope_id() == 0)
+            }
+            _ => false,
+        };
+        let special_v6 = match ip {
+            std::net::IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                    || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // discard
+                    || seg[0] == 0x2001 && seg[1] == 0x0002 // benchmarking
+            }
+            _ => false,
+        };
         let non_unicast = refuse
+            || scope_bad
+            || special_v6
             || ip.is_unspecified()
             || ip.is_multicast()
             || v4.is_some_and(|v4| {
-                v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.octets()[0] == 0
+                v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || special_v4(v4)
             });
         if non_unicast {
             continue;
@@ -2768,14 +3054,16 @@ fn usable_addresses(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAdd
         } else {
             &mut v6_out
         };
-        if !bucket.contains(&normalized) {
+        if bucket.len() < 64 && !bucket.contains(&normalized) {
             if !seen_any {
                 first_is_v6 = normalized.is_ipv6();
                 seen_any = true;
             }
             bucket.push(normalized);
         }
-        if v4_out.len() + v6_out.len() >= 64 {
+        // Per-family collection caps: one family's flood must
+        // not crowd the other out before interleaving.
+        if v4_out.len() >= 64 && v6_out.len() >= 64 {
             break;
         }
     }
@@ -2932,21 +3220,34 @@ mod tests {
         let der = pem_blocks(ca, "CERTIFICATE").remove(0);
         let mut roots = RootCertStore::empty();
         let mut seen = HashSet::new();
+        let mut seen_der = HashSet::new();
         let mut total = 0usize;
         assert!(matches!(
-            add_root(&mut roots, &mut seen, &mut total, der.clone()),
+            add_root(
+                &mut roots,
+                &mut seen,
+                &mut seen_der,
+                &mut total,
+                der.clone()
+            ),
             RootAdd::Added
         ));
         // Same DER again, and (by construction of the comparison)
         // a reissued cert with the same subject/SPKI, collapse
         // to the one anchor already present.
         assert!(matches!(
-            add_root(&mut roots, &mut seen, &mut total, der),
+            add_root(&mut roots, &mut seen, &mut seen_der, &mut total, der),
             RootAdd::Duplicate
         ));
         assert_eq!(roots.roots.len(), 1);
         assert!(matches!(
-            add_root(&mut roots, &mut seen, &mut total, vec![0x30, 0x00]),
+            add_root(
+                &mut roots,
+                &mut seen,
+                &mut seen_der,
+                &mut total,
+                vec![0x30, 0x00]
+            ),
             RootAdd::Invalid
         ));
         assert_eq!(roots.roots.len(), 1);
@@ -3051,10 +3352,10 @@ mod tests {
         // crowd the other out of the attempt cap.
         let mut input: Vec<SocketAddr> =
             (1..=20).map(|i| addr(&format!("10.0.0.{i}:443"))).collect();
-        input.push(addr("[2001:db8::1]:443"));
+        input.push(addr("[2001:4860::1]:443"));
         let out = usable_addresses(input);
         assert_eq!(out.len(), 16);
-        assert_eq!(out[1], addr("[2001:db8::1]:443"));
+        assert_eq!(out[1], addr("[2001:4860::1]:443"));
     }
 
     #[test]
@@ -3196,6 +3497,63 @@ mod tests {
         assert!(!shown.contains('\u{202e}'), "{shown}");
         let long = format!("{}", Error::Invalid("x".repeat(1000)));
         assert!(long.chars().count() < 400, "{}", long.chars().count());
+    }
+
+    #[test]
+    fn tls6_mapping_exact_curve_and_error_debug_sanitized() {
+        assert!(sig_pair_allowed(
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            EC_P384_PUB_ID,
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        ));
+        assert!(!sig_pair_allowed_mapping(
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            EC_P384_PUB_ID,
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        ));
+        let shown = format!("{:?}", Error::Invalid("bad\u{1b}[2Jname".into()));
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+    }
+
+    #[test]
+    fn tls6_roots_leaf_and_junk_refused() {
+        let leaf = include_bytes!("../tests/fixtures/ecdsa-leaf.pem");
+        let (_r, added, skipped) = roots_from_pem_bundle(leaf);
+        assert_eq!((added, skipped), (0, 1));
+        let ca = include_bytes!("../tests/fixtures/ca.pem");
+        let mut bundle = ca.to_vec();
+        bundle.extend_from_slice(b"trailing junk\n");
+        let (_r, added, skipped) = roots_from_pem_bundle(&bundle);
+        assert_eq!((added, skipped), (1, 1));
+        let (_r, added, skipped) = roots_from_pem_bundle(b"not a bundle");
+        assert_eq!((added, skipped), (0, 1));
+        let mut commented = b"# comment\n\n".to_vec();
+        commented.extend_from_slice(ca);
+        let (_r, added, skipped) = roots_from_pem_bundle(&commented);
+        assert_eq!((added, skipped), (1, 0));
+    }
+
+    #[test]
+    fn tls6_usable_addresses_special_ranges() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for bad in [
+            "192.0.2.1:443",
+            "198.51.100.1:443",
+            "203.0.113.1:443",
+            "198.18.0.1:443",
+            "240.0.0.1:443",
+            "[2001:db8::1]:443",
+            "[100::1]:443",
+            "[fe80::1]:443",
+        ] {
+            assert!(usable_addresses(vec![addr(bad)]).is_empty(), "{bad}");
+        }
+        assert_eq!(usable_addresses(vec![addr("8.8.8.8:443")]).len(), 1);
+        // 64 v4 answers do not crowd out a later v6 answer.
+        let mut input: Vec<SocketAddr> =
+            (1..=64).map(|i| addr(&format!("10.0.0.{i}:443"))).collect();
+        input.push(addr("[2001:4860::1]:443"));
+        assert!(usable_addresses(input).contains(&addr("[2001:4860::1]:443")));
     }
 
     #[test]

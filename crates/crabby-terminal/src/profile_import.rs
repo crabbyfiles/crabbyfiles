@@ -900,6 +900,161 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
 // Alacritty alacritty.toml / kitty kitty.conf
 // ------------------------------------------------------------------
 
+/// String spans in one logical TOML line (proof35):
+/// basic/literal and triple-quoted forms, so brackets,
+/// commas, braces and `#` inside a string are never
+/// structure. Returns the spans, the comment start
+/// (first `#` outside a string), and whether a string
+/// is unterminated (`Some(true)` triple-quoted, which
+/// may continue on the next line; `Some(false)`
+/// single-line, which may not).
+fn toml_string_spans(s: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>, Option<bool>) {
+    let bytes = s.as_bytes();
+    let mut spans = Vec::new();
+    let mut comments = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                // Comment runs to end of line; scanning
+                // resumes after it (multi-line arrays).
+                let end = s[i..].find('\n').map(|at| i + at).unwrap_or(bytes.len());
+                comments.push((i, end));
+                i = end;
+            }
+            q @ (b'"' | b'\'') => {
+                let triple = s[i..].starts_with(if q == b'"' { "\"\"\"" } else { "'''" });
+                if triple {
+                    let mut j = i + 3;
+                    let mut closed = None;
+                    while j < bytes.len() {
+                        if q == b'"' && bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == q {
+                            let run = bytes[j..].iter().take_while(|&&b| b == q).count();
+                            if run >= 3 {
+                                // A closing run of 4-5 quotes
+                                // carries 1-2 content quotes.
+                                closed = Some(j + run.min(5));
+                                break;
+                            }
+                            j += run;
+                            continue;
+                        }
+                        j += 1;
+                    }
+                    match closed {
+                        Some(end) => {
+                            spans.push((i, end));
+                            i = end;
+                        }
+                        None => {
+                            spans.push((i, bytes.len()));
+                            return (spans, comments, Some(true));
+                        }
+                    }
+                } else {
+                    let mut j = i + 1;
+                    let mut closed = None;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        if q == b'"' && bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == q {
+                            closed = Some(j + 1);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    match closed {
+                        Some(end) => {
+                            spans.push((i, end));
+                            i = end;
+                        }
+                        None => {
+                            spans.push((i, bytes.len()));
+                            return (spans, comments, Some(false));
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (spans, comments, None)
+}
+
+fn in_toml_spans(spans: &[(usize, usize)], at: usize) -> bool {
+    spans.iter().any(|&(start, end)| at >= start && at < end)
+}
+
+/// Whether a logical line continues on the next physical
+/// line (unterminated triple-quoted string or unclosed
+/// array bracket outside strings/comments), and whether
+/// it carries an unterminated single-line string
+/// (proof35: `[` in a string/comment ate following
+/// lines, and triple-quoted content was read as config).
+fn toml_line_state(s: &str) -> (bool, bool) {
+    let (spans, comments, unterminated) = toml_string_spans(s);
+    if unterminated == Some(false) {
+        return (false, true);
+    }
+    let mut depth = 0i32;
+    for (at, &b) in s.as_bytes().iter().enumerate() {
+        if in_toml_spans(&spans, at) || in_toml_spans(&comments, at) {
+            continue;
+        }
+        match b {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    (unterminated == Some(true) || depth > 0, false)
+}
+
+/// Parse a section / array-of-tables header (proof35):
+/// the closing bracket is found outside quoted
+/// segments (a quoted segment may contain `]`), a
+/// trailing comment is allowed, anything else is
+/// malformed rather than silently keeping the previous
+/// section. Returns the canonical segments and whether
+/// it is an array-of-tables header.
+fn parse_section_header(line: &str) -> Result<(Vec<String>, bool), ()> {
+    let array = line.starts_with("[[");
+    let start = if array { 2 } else { 1 };
+    let (spans, _, unterminated) = toml_string_spans(line);
+    if unterminated.is_some() {
+        return Err(());
+    }
+    let bytes = line.as_bytes();
+    let mut i = start;
+    let close = loop {
+        if i >= bytes.len() {
+            return Err(());
+        }
+        if !in_toml_spans(&spans, i) && bytes[i] == b']' {
+            if array {
+                if bytes.get(i + 1) == Some(&b']') {
+                    break i;
+                }
+            } else {
+                break i;
+            }
+        }
+        i += 1;
+    };
+    let rest = line[close + if array { 2 } else { 1 }..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return Err(());
+    }
+    let segments = toml_key_segments(line[start..close].trim()).ok_or(())?;
+    Ok((segments, array))
+}
+
 /// Import the single shell profile from an Alacritty config:
 /// `[shell] program/args` (or legacy `shell = { program = … }`),
 /// `working_directory`. Returns an empty report when no shell is
@@ -922,53 +1077,145 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut seen_cwd = false;
     let mut duplicate = false;
     let mut invalid = false;
+    let mut seen_keys: Vec<Vec<String>> = Vec::new();
+    let mut seen_sections: Vec<Vec<String>> = Vec::new();
+    let mut seen_array_sections: Vec<Vec<String>> = Vec::new();
+    let mut closed_tables: Vec<Vec<String>> = Vec::new();
+    let mut array_element = 0usize;
     let mut lines = toml.lines().peekable();
     while let Some(raw) = lines.next() {
-        // Join a multi-line array value (`args = [` ... `]`).
-        let mut owned;
-        let mut line = raw.trim();
-        // A comment mentioning an array does not start a
-        // multi-line join eating the next section (proof 19).
-        if !line.starts_with('#') && line.contains('[') && !line.contains(']') && line.contains('=')
-        {
-            owned = line.to_string();
-            for next in lines.by_ref() {
-                owned.push(' ');
-                owned.push_str(next.trim());
-                if next.contains(']') {
+        // Join a logical line spanning physical lines:
+        // a multi-line array value or a triple-quoted
+        // string (proof35). String/comment-aware, so a
+        // `[` inside a string or comment eats nothing
+        // and triple-quoted content is never read as
+        // config. Section headers never join.
+        let mut owned = raw.trim().to_string();
+        if !owned.starts_with('#') && !owned.starts_with('[') {
+            loop {
+                let (incomplete, _) = toml_line_state(&owned);
+                if !incomplete {
                     break;
                 }
+                match lines.next() {
+                    Some(next) => {
+                        owned.push('\n');
+                        owned.push_str(next);
+                    }
+                    None => {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: malformed unterminated value; refusing to import"
+                                .to_string(),
+                        );
+                        break;
+                    }
+                }
             }
-            line = &owned;
         }
-        let line = line;
+        let line = owned.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let (_, malformed_string) = toml_line_state(line);
+        if malformed_string {
+            invalid = true;
+            report
+                .skipped
+                .push("alacritty: malformed unterminated string; refusing to import".to_string());
+            continue;
+        }
         if line.starts_with('[') {
-            // Section header, optionally with a trailing
-            // comment (proof 19: `[shell] # mine` was not
-            // recognised and imported nothing silently).
-            if let Some(close) = line.find(']') {
-                let rest = line[close + 1..].trim();
-                if rest.is_empty() || rest.starts_with('#') {
-                    // Quoted section segments are the
-                    // same keys (proof34): ["terminal".shell]
-                    section = toml_key_segments(line[1..close].trim())
-                        .unwrap_or_else(|| vec![line[1..close].trim().to_string()]);
+            match parse_section_header(line) {
+                Ok((segments, array)) => {
+                    // Redefining a section, or opening a
+                    // table a dotted/inline key already
+                    // defined closed, is a TOML error
+                    // (proof35). Array-of-tables headers
+                    // may repeat; each element is its
+                    // own key space.
+                    let conflict = if array {
+                        seen_sections.contains(&segments)
+                            || closed_tables.contains(&segments)
+                            || seen_keys
+                                .iter()
+                                .any(|k| k.len() <= segments.len() && segments[..k.len()] == k[..])
+                    } else {
+                        seen_sections.contains(&segments)
+                            || seen_array_sections.contains(&segments)
+                            || closed_tables.contains(&segments)
+                            || seen_keys
+                                .iter()
+                                .any(|k| k.len() <= segments.len() && segments[..k.len()] == k[..])
+                    };
+                    if conflict {
+                        duplicate = true;
+                        report
+                            .skipped
+                            .push("alacritty: duplicate section; refusing to import".to_string());
+                        program = None;
+                        continue;
+                    }
+                    if array {
+                        seen_array_sections.push(segments.clone());
+                        array_element += 1;
+                        section = vec![format!("\u{0}array{array_element}")];
+                        section.extend(segments);
+                    } else {
+                        seen_sections.push(segments.clone());
+                        section = segments;
+                    }
+                    continue;
+                }
+                Err(()) => {
+                    invalid = true;
+                    report.skipped.push(
+                        "alacritty: malformed section header; refusing to import".to_string(),
+                    );
                     continue;
                 }
             }
         }
         let Some((key, value)) = split_key_value(line) else {
+            invalid = true;
+            report
+                .skipped
+                .push("alacritty: malformed line; refusing to import".to_string());
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
         // Canonical full key (proof34): quoted segments
         // are the same key as bare ones, so "program"
         // imports and a quoted duplicate refuses.
+        let Some(key_segments) = toml_key_segments(key) else {
+            invalid = true;
+            report
+                .skipped
+                .push("alacritty: malformed key; refusing to import".to_string());
+            continue;
+        };
         let mut full_key = section.clone();
-        full_key.extend(toml_key_segments(key).unwrap_or_else(|| vec![key.to_string()]));
+        full_key.extend(key_segments);
+        // Duplicate keys of any name refuse (proof35,
+        // top-level analogue of proof32's inline rule),
+        // as does extending a defined key. Dotted keys
+        // close their intermediate tables to later
+        // section headers.
+        if key_conflicts(&seen_keys, &full_key) {
+            duplicate = true;
+            report
+                .skipped
+                .push("alacritty: duplicate key; refusing to import".to_string());
+            program = None;
+            continue;
+        }
+        for depth in section.len() + 1..full_key.len() {
+            closed_tables.push(full_key[..depth].to_vec());
+        }
+        if value.starts_with('{') {
+            closed_tables.push(full_key.clone());
+        }
+        seen_keys.push(full_key.clone());
         // Duplicate keys are a TOML error, not last-wins: an
         // invalid duplicate must not erase a valid program,
         // nor a valid one launder an invalid first line.
@@ -1003,7 +1250,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
             // command than written (proof16 supplement).
             match slot {
                 "program" => {
-                    program = toml_string(value);
+                    program = toml_string(value).map(|s| s.trim().to_string());
                     if program.is_none() {
                         invalid = true;
                         report.skipped.push(
@@ -1023,7 +1270,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                     }
                 },
                 _ => {
-                    cwd = toml_string(value);
+                    cwd = toml_string(value).map(|s| s.trim().to_string());
                     if cwd.is_none() {
                         invalid = true;
                         report.skipped.push(
@@ -1058,7 +1305,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 // absent (proof 19).
                 match inline_value(value, "program") {
                     Ok(Some(p)) => {
-                        program = toml_string(&p);
+                        program = toml_string(&p).map(|s| s.trim().to_string());
                         if program.is_none() {
                             invalid = true;
                             report.skipped.push(
@@ -1099,7 +1346,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         }
     }
     match program {
-        Some(p) if !invalid => {
+        Some(p) if !invalid && !duplicate => {
             let mut command = vec![p];
             command.extend(args);
             report.profiles.push(ImportedProfile {
@@ -1211,15 +1458,41 @@ fn toml_string(value: &str) -> Option<String> {
     // single-quote scanner refused as "not a string".
     for (open, basic) in [("\"\"\"", true), ("'''", false)] {
         if let Some(rest) = v.strip_prefix(open) {
-            let close = rest.find(open)?;
-            let inner = &rest[..close];
-            let tail = rest[close + open.len()..].trim();
+            // Closing run of 3-5 quotes (proof35): 1-2
+            // quotes adjacent to the delimiter are
+            // content. Escaped quotes never close a
+            // basic triple.
+            let quote = open.as_bytes()[0];
+            let bytes = rest.as_bytes();
+            let mut at = 0usize;
+            let (inner, tail) = loop {
+                if at >= bytes.len() {
+                    return None;
+                }
+                if basic && bytes[at] == b'\\' {
+                    at += 2;
+                    continue;
+                }
+                if bytes[at] == quote {
+                    let run = bytes[at..].iter().take_while(|&&b| b == quote).count();
+                    if run >= 3 {
+                        let extra = (run - 3).min(2);
+                        break (&rest[..at + extra], rest[at + extra + 3..].trim());
+                    }
+                    at += run;
+                    continue;
+                }
+                at += 1;
+            };
             if !tail.is_empty() && !tail.starts_with('#') {
                 return None;
             }
             // A newline right after the opening delimiter
             // is trimmed by TOML.
-            let inner = inner.strip_prefix('\n').unwrap_or(inner);
+            let inner = inner
+                .strip_prefix("\r\n")
+                .or_else(|| inner.strip_prefix('\n'))
+                .unwrap_or(inner);
             if !basic {
                 if inner
                     .chars()
@@ -1232,10 +1505,20 @@ fn toml_string(value: &str) -> Option<String> {
             // Basic triple: same escape set as basic,
             // quotes may appear singly/doubly.
             let mut out = String::new();
-            let mut chars = inner.chars();
+            let mut chars = inner.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\\' {
                     match chars.next()? {
+                        // Line-ending backslash trims the
+                        // newline and leading whitespace.
+                        '\n' => {
+                            while chars
+                                .peek()
+                                .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                            {
+                                chars.next();
+                            }
+                        }
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
                         'b' => out.push('\u{8}'),
@@ -1325,31 +1608,34 @@ fn toml_string(value: &str) -> Option<String> {
 
 fn toml_string_array(value: &str) -> Option<Vec<String>> {
     let v = value.trim();
-    // Find the closing bracket outside strings; only a comment
-    // may follow it (`args = ["-l"] # login` used to import
-    // with the args silently emptied).
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
+    // Find the closing bracket outside strings; only a
+    // comment may follow it (`args = ["-l"] # login`
+    // used to import with the args silently emptied).
+    // Triple-quoted elements are one string (proof35):
+    // quote-toggling split inside `"""a"b,c"""`.
+    let (spans, comments, unterminated) = toml_string_spans(v);
+    if unterminated.is_some() {
+        return None;
+    }
     let mut close = None;
-    for (at, c) in v.char_indices() {
-        match quote {
-            Some(q) => {
-                if escaped {
-                    escaped = false;
-                } else if q == '"' && c == '\\' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                ']' => {
+    let mut depth = 0i32;
+    for (at, &b) in v.as_bytes().iter().enumerate() {
+        if in_toml_spans(&spans, at) || in_toml_spans(&comments, at) {
+            continue;
+        }
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
                     close = Some(at);
                     break;
                 }
-                _ => {}
-            },
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
     let close = close?;
@@ -1358,40 +1644,48 @@ fn toml_string_array(value: &str) -> Option<Vec<String>> {
         return None;
     }
     let inner = v.strip_prefix('[').map(|s| &s[..close - 1])?;
-    // Split on commas outside quotes (args rarely contain commas).
+    // Split on commas outside strings, tracking nested
+    // brackets so a nested array element refuses as a
+    // non-string rather than splitting apart.
+    let (inner_spans, comments, _) = toml_string_spans(inner);
+    // Blank comments (multi-line arrays may carry them)
+    // without moving offsets.
+    let mut blanked = inner.as_bytes().to_vec();
+    for (start, end) in comments {
+        for byte in &mut blanked[start..end] {
+            *byte = b' ';
+        }
+    }
+    let inner_owned = String::from_utf8(blanked).ok()?;
+    let inner = inner_owned.as_str();
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in inner.chars() {
-        match c {
-            '"' | '\'' if !escaped && quote.is_none_or(|q| q == c) => {
-                quote = if quote.is_some() { None } else { Some(c) };
-                cur.push(c);
-            }
-            '\\' if quote == Some('"') => {
-                escaped = !escaped;
-                cur.push(c);
-            }
-            ',' if quote.is_none() => {
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (at, &b) in inner.as_bytes().iter().enumerate() {
+        if in_toml_spans(&inner_spans, at) {
+            continue;
+        }
+        match b {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                let cur = &inner[start..at];
                 // An empty slot is malformed TOML, not a
-                // hole to skip (proof 19). A trailing comma
-                // leaves cur empty after the last element
-                // and stays legal.
+                // hole to skip (proof 19). A trailing
+                // comma leaves the last slot empty and
+                // stays legal.
                 if cur.trim().is_empty() {
                     return None;
                 }
-                out.push(toml_string(&cur)?);
-                cur.clear();
+                out.push(toml_string(cur.trim())?);
+                start = at + 1;
             }
-            c => {
-                escaped = false;
-                cur.push(c);
-            }
+            _ => {}
         }
     }
+    let cur = &inner[start..];
     if !cur.trim().is_empty() {
-        out.push(toml_string(&cur)?);
+        out.push(toml_string(cur.trim())?);
     }
     Some(out)
 }
@@ -1402,45 +1696,39 @@ fn toml_string_array(value: &str) -> Option<Vec<String>> {
 /// inside a string value, importing a command the table did
 /// not declare (proof round 9). Duplicate keys refuse.
 fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> {
-    // Find the matching closing brace quote/depth-aware
-    // (proof32): a trailing comment is valid TOML every
-    // other alacritty form accepts, but trailing garbage
+    // Find the matching closing brace string/depth-aware
+    // (proof32, triple-quoted strings proof35): a
+    // trailing comment is valid TOML every other
+    // alacritty form accepts, but trailing garbage
     // still refuses, and `#`/`}` inside a string value
     // is neither comment nor brace.
     let table = table.trim();
     if !table.starts_with('{') {
         return Err("malformed");
     }
+    let (spans, comments, unterminated) = toml_string_spans(table);
+    if unterminated.is_some() {
+        return Err("malformed");
+    }
     let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
     let mut close = None;
-    for (i, c) in table.char_indices() {
-        match quote {
-            Some(q) => {
-                if escaped {
-                    escaped = false;
-                } else if q == '"' && c == '\\' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
+    for (i, &b) in table.as_bytes().iter().enumerate() {
+        if in_toml_spans(&spans, i) || in_toml_spans(&comments, i) {
+            continue;
+        }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 && b == b'}' {
+                    close = Some(i);
+                    break;
+                }
+                if depth < 0 {
+                    return Err("malformed");
                 }
             }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 && c == '}' {
-                        close = Some(i);
-                        break;
-                    }
-                    if depth < 0 {
-                        return Err("malformed");
-                    }
-                }
-                _ => {}
-            },
+            _ => {}
         }
     }
     let close = close.ok_or("malformed")?;
@@ -1449,49 +1737,9 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
         return Err("malformed");
     }
     let inner = &table[1..close];
-    // Split entries on top-level commas (outside strings and
-    // nested arrays/tables).
-    let mut entries: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in inner.chars() {
-        match quote {
-            Some(q) => {
-                cur.push(c);
-                if escaped {
-                    escaped = false;
-                } else if q == '"' && c == '\\' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => {
-                    quote = Some(c);
-                    cur.push(c);
-                }
-                '[' | '{' => {
-                    depth += 1;
-                    cur.push(c);
-                }
-                ']' | '}' => {
-                    depth -= 1;
-                    cur.push(c);
-                }
-                ',' if depth == 0 => {
-                    entries.push(std::mem::take(&mut cur));
-                }
-                c => cur.push(c),
-            },
-        }
-    }
-    if quote.is_some() || depth != 0 {
-        return Err("malformed");
-    }
-    entries.push(cur);
+    // Split entries on top-level commas (outside strings
+    // and nested arrays/tables).
+    let entries = split_toml_top_level(inner).ok_or("malformed")?;
     let mut found: Option<String> = None;
     let mut seen_keys: Vec<Vec<String>> = Vec::new();
     for entry in entries {
@@ -1538,48 +1786,38 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
 /// Split on top-level commas (outside strings and nested
 /// arrays/tables). `None` on unbalanced quotes/depth.
 fn split_toml_top_level(inner: &str) -> Option<Vec<String>> {
-    let mut entries: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in inner.chars() {
-        match quote {
-            Some(q) => {
-                cur.push(c);
-                if escaped {
-                    escaped = false;
-                } else if q == '"' && c == '\\' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => {
-                    quote = Some(c);
-                    cur.push(c);
-                }
-                '[' | '{' => {
-                    depth += 1;
-                    cur.push(c);
-                }
-                ']' | '}' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return None;
-                    }
-                    cur.push(c);
-                }
-                ',' if depth == 0 => entries.push(std::mem::take(&mut cur)),
-                c => cur.push(c),
-            },
-        }
-    }
-    if quote.is_some() || depth != 0 {
+    // Span-aware (proof35): commas/brackets inside
+    // triple-quoted strings are content, not structure.
+    let (spans, comments, unterminated) = toml_string_spans(inner);
+    if unterminated.is_some() {
         return None;
     }
-    entries.push(cur);
+    let mut entries: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (at, &b) in inner.as_bytes().iter().enumerate() {
+        if in_toml_spans(&spans, at) || in_toml_spans(&comments, at) {
+            continue;
+        }
+        match b {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            b',' if depth == 0 => {
+                entries.push(inner[start..at].to_string());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    entries.push(inner[start..].to_string());
     Some(entries)
 }
 

@@ -267,6 +267,15 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
         if next < last {
             return crate::invalid(format!("{}: retry before failure", path.display()));
         }
+        // backup7: the writer never schedules beyond max backoff
+        // + jitter; a spliced far-future retry would suppress the
+        // job indefinitely.
+        if next - last > MAX_BACKOFF_SECS + 59 {
+            return crate::invalid(format!(
+                "{}: retry delay beyond maximum backoff; refusing spliced state",
+                path.display()
+            ));
+        }
     }
     Ok(state)
 }
@@ -974,6 +983,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
     let mut seen_sources: HashSet<String> = HashSet::new();
     let mut seen_excludes: HashSet<String> = HashSet::new();
     let mut seen_depends: HashSet<String> = HashSet::new();
+    let mut seen_signing_key = false;
     let finish = |jobs: &mut Vec<BackupJob>,
                   current: &mut Option<BackupJob>,
                   seen_destination: bool,
@@ -1010,6 +1020,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             seen_sources.clear();
             seen_excludes.clear();
             seen_depends.clear();
+            seen_signing_key = false;
             if value.is_empty() || value.contains(char::is_whitespace) {
                 return Err(err("job id must be one slug"));
             }
@@ -1103,6 +1114,13 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 job.excludes.push(value.to_string());
             }
             "signing-key-file" => {
+                // backup7: only the documented later-`none` clear
+                // may repeat this key; a second path silently
+                // overriding the first is spliced config.
+                if seen_signing_key && value != "none" {
+                    return Err(err("duplicate signing-key-file path"));
+                }
+                seen_signing_key = true;
                 job.signing_key_file = if value == "none" {
                     None
                 } else if value.is_empty() {
@@ -1328,6 +1346,11 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
         }
         if let Some(key) = &job.signing_key_file {
             let key = path_text("signing key", key)?;
+            if key == "none" {
+                return Err(BackupError::Invalid(
+                    "signing key path 'none' collides with the no-key sentinel; refusing to save a file that would reload without signing".into(),
+                ));
+            }
             out.push_str(&format!("signing-key-file {key}\n"));
         }
         let orch = &job.orchestration;
@@ -1339,6 +1362,12 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
                 out.push_str(&format!("depends {dep}\n"));
             }
             if let Some(group) = &orch.exclusive_group {
+                if group == "none" {
+                    return Err(BackupError::Invalid(
+                        "exclusive group 'none' collides with the no-group sentinel; refusing"
+                            .into(),
+                    ));
+                }
                 out.push_str(&format!("exclusive-group {group}\n"));
             }
             if orch.cpu_units != 1 {

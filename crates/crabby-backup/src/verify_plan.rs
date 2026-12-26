@@ -734,7 +734,7 @@ fn path_finding(path: &str) -> Option<FindingKind> {
 /// link's directory, escape the snapshot root?
 fn symlink_escapes(link_path: &str, target: &str) -> bool {
     let mut depth: i64 = link_path.matches('/').count() as i64;
-    for component in target.split('/') {
+    for component in target.split(['/', '\\']) {
         match component {
             "" | "." => {}
             ".." => {
@@ -1044,6 +1044,8 @@ pub fn plan_verification(
         }
         // Second pass: shadowing + hard-link primaries need the
         // full path set first.
+        let by_path: std::collections::HashMap<&str, &VerifyEntry> =
+            point.entries.iter().map(|e| (e.path.as_str(), e)).collect();
         for entry in &point.entries {
             if matches!(entry.kind, VerifyEntryKind::Symlink { .. })
                 && file_paths.contains(entry.path.as_str())
@@ -1064,6 +1066,48 @@ pub fn plan_verification(
                         idx,
                         FindingKind::HardlinkSelfReference,
                         format!("{:?} is its own hard-link primary", entry.path),
+                    );
+                } else if {
+                    // backup6: cycle or size/checksum mismatch
+                    // against the primary is severe (reuse the
+                    // missing-primary kind: primary not usable).
+                    let mut seen = std::collections::HashSet::new();
+                    let mut cur = entry.path.as_str();
+                    let mut bad = false;
+                    loop {
+                        if !seen.insert(cur) {
+                            bad = true;
+                            break;
+                        }
+                        match by_path.get(cur).and_then(|e| e.hardlink_of.as_deref()) {
+                            Some(next) => cur = next,
+                            None => break,
+                        }
+                        if seen.len() > point.entries.len() + 1 {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if let Some(p) = by_path.get(primary.as_str()) {
+                        if p.size != entry.size
+                            || (p.sha256_hex.is_some()
+                                && entry.sha256_hex.is_some()
+                                && p.sha256_hex != entry.sha256_hex)
+                        {
+                            bad = true;
+                        }
+                    }
+                    bad
+                } {
+                    push(
+                        &mut findings,
+                        &mut findings_total,
+                        idx,
+                        FindingKind::HardlinkPrimaryMissing,
+                        format!(
+                            "{:?} hard-link primary {:?} is cyclic or size/checksum-mismatched",
+                            entry.path, primary
+                        ),
                     );
                 } else if !file_paths.contains(primary.as_str()) {
                     push(
@@ -1299,10 +1343,21 @@ pub fn plan_verification(
 
     // Last verified: newest passed verification, not quarantined,
     // chain intact. This is the point prune must never take.
-    let last_verified_idx =
-        order.iter().rev().copied().find(|&i| {
-            points[i].last_verify_ok == Some(true) && !quarantined[i] && !chain_broken[i]
-        });
+    let last_verified_idx = order.iter().rev().copied().find(|&i| {
+        // backup6: future-dated/severe/manifest-broken points
+        // never become last-verified, quarantine policy or not.
+        points[i].last_verify_ok == Some(true)
+            && points[i].created_unix <= now_unix
+            && points[i].manifest_present
+            && points[i].manifest_digest_ok != Some(false)
+            && !severe[i]
+            // backup7: truncated findings may hide a severe one
+            // past the cap; such a point is never last-verified,
+            // quarantine policy or not.
+            && findings_total[i] <= MAX_FINDINGS_PER_POINT
+            && !quarantined[i]
+            && !chain_broken[i]
+    });
     let newest_idx = order.last().copied();
 
     // Prune protection: last verified + its ancestors, newest,

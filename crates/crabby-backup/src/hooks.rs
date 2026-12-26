@@ -47,10 +47,40 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
         return Err(format!("hooks {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    for marker in [
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "apikey=",
+        "apikey:",
+        "private key",
+        "bearer ",
+        "authorization:",
+        "--token",
+        "--password",
+        "--secret",
+        "--api-key",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
                 "hooks {what} carries {marker} material; refusing to store secrets"
+            ));
+        }
+    }
+    if let Some(pos) = lower.find("://") {
+        if lower[pos + 3..]
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .contains('@')
+        {
+            return Err(format!(
+                "{} {what} carries URL credentials; refusing to store secrets",
+                "record"
             ));
         }
     }
@@ -354,7 +384,7 @@ impl Hook {
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 7 {
             return Err(format!(
-                "hook spec {spec:?} wants id|phase|program|timeout|on-failure|enabled|env-names"
+                "hook spec wants id|phase|program|timeout|on-failure|enabled|env-names"
             ));
         }
         let hook = Hook {
@@ -799,7 +829,18 @@ fn sanitize_output(bytes: &[u8]) -> String {
     while out.ends_with('\n') {
         out.pop();
     }
-    out
+    // backup7: hook output is retained/rendered in reports; a
+    // secret-shaped line is masked whole rather than leaked.
+    out.lines()
+        .map(|line| {
+            if crate::looks_like_secret_material(line) {
+                "[redacted secret-shaped hook output]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn run_one_hook(
@@ -1049,6 +1090,16 @@ pub fn hooks_path(dir: &Path) -> PathBuf {
 }
 
 pub fn load_hooks(dir: &Path) -> Result<Option<HooksBook>, String> {
+    // backup7: parity with save_hooks — executable definitions
+    // must not load through a symlinked directory either.
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "hooks directory {} is not a real directory; refusing",
+                dir.display()
+            ));
+        }
+    }
     let path = hooks_path(dir);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,

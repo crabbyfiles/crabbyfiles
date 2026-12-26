@@ -963,7 +963,15 @@ pub fn assess_drill_outcome(
         }
     }
     match outcome.restored_files {
-        Some(n) if n >= outcome.expected_files => {}
+        // backup6: extras mean contamination/wrong target.
+        Some(n) if n > outcome.expected_files => {
+            failed = true;
+            reasons.push(format!(
+                "restored {n} files, more than the {} expected (extra data)",
+                outcome.expected_files
+            ));
+        }
+        Some(n) if n == outcome.expected_files => {}
         Some(n) => {
             failed = true;
             reasons.push(format!(
@@ -977,7 +985,14 @@ pub fn assess_drill_outcome(
         }
     }
     match outcome.restored_bytes {
-        Some(n) if n >= outcome.expected_bytes => {}
+        Some(n) if n > outcome.expected_bytes => {
+            failed = true;
+            reasons.push(format!(
+                "restored {n} bytes, more than the {} expected (extra data)",
+                outcome.expected_bytes
+            ));
+        }
+        Some(n) if n == outcome.expected_bytes => {}
         Some(n) => {
             failed = true;
             reasons.push(format!(
@@ -997,9 +1012,19 @@ pub fn assess_drill_outcome(
             outcome.sample_failed, outcome.sample_checked
         ));
     }
-    if u64::from(policy.sample_files) > 0 && outcome.sample_checked == 0 {
+    let required_sample = u64::from(policy.sample_files).min(outcome.expected_files);
+    if outcome.sample_checked < required_sample {
         inconclusive = true;
-        reasons.push("policy requires a spot-check sample and none was checked".into());
+        reasons.push(format!(
+            "spot-check sampled {} file(s), policy requires {required_sample}",
+            outcome.sample_checked
+        ));
+    }
+    if let Some(restored) = outcome.restored_files {
+        if outcome.sample_checked > restored {
+            failed = true;
+            reasons.push("sample_checked exceeds restored file count".into());
+        }
     }
     match (outcome.duration_secs, policy.max_drill_secs) {
         (Some(secs), Some(budget)) if secs > budget => {
@@ -1153,12 +1178,10 @@ impl DrillRecord {
         }
         if record.verdict == DrillOutcomeVerdict::Passed
             && (record.checksum_mismatches != Some(0)
-                || record
-                    .restored_files
-                    .is_none_or(|n| n < record.expected_files)
-                || record
-                    .restored_bytes
-                    .is_none_or(|n| n < record.expected_bytes)
+                // backup7: exact counts — extras fail assessment,
+                // so a passed record claiming extras is corrupt.
+                || record.restored_files != Some(record.expected_files)
+                || record.restored_bytes != Some(record.expected_bytes)
                 || record.sample_failed > 0
                 || (record.expected_files == 0 && record.expected_bytes == 0))
         {
@@ -1176,6 +1199,11 @@ pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> R
     use std::io::Write as _;
     if !valid_id(&record.point_id) {
         return Err("drill record has an invalid point id".into());
+    }
+    // backup7: append must not persist a record its own loader
+    // would drop as incoherent.
+    if DrillRecord::from_line(record.to_line().trim_end()).as_ref() != Some(record) {
+        return Err("drill record is incoherent; refusing to append".into());
     }
     // Refuse a symlinked job dir before creating anything:
     // create_dir_all through a symlink to a nonexistent

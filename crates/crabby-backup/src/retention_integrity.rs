@@ -278,6 +278,18 @@ pub fn discard_partial_snapshots(
     min_age_secs: u64,
 ) -> Result<DiscardPartialReport> {
     let _job_lock = JobLock::acquire_for_job(job, "discard-partial")?;
+    // backup7: snapshots/ itself must be a real directory; a
+    // symlinked snapshots/ would let discard delete partials in
+    // the target tree while lexical parent checks pass.
+    if fs::symlink_metadata(job.snapshots_dir())
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return crate::invalid(format!(
+            "snapshots directory {} is not a real directory; refusing to discard partials through it",
+            job.snapshots_dir().display()
+        ));
+    }
     let mut report = DiscardPartialReport::default();
     let (partials, truncated) = list_partial_snapshots_inner(job, false);
     report.truncated = truncated;
@@ -323,9 +335,12 @@ pub fn discard_partial_snapshots(
         }
         // Re-check immediately before removal: what was a real
         // directory at listing must still be one now.
-        if fs::symlink_metadata(&partial.dir)
+        if fs::symlink_metadata(job.snapshots_dir())
             .map(|m| m.file_type().is_symlink() || !m.is_dir())
             .unwrap_or(true)
+            || fs::symlink_metadata(&partial.dir)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
         {
             refuse(&mut report, "changed since listing; re-check");
             continue;
@@ -377,6 +392,8 @@ pub struct CatalogReport {
     /// The scan stopped at [`MAX_CATALOG_SCAN_ENTRIES`]; counts
     /// are a lower bound and the catalog is not called sound.
     pub truncated: bool,
+    /// `snapshots/` could not be scanned: NOT sound (backup6).
+    pub scan_error: Option<String>,
 }
 
 impl CatalogReport {
@@ -387,6 +404,7 @@ impl CatalogReport {
     /// and are reported separately via [`Self::has_partials`].
     pub fn is_sound(&self) -> bool {
         !self.truncated
+            && self.scan_error.is_none()
             && self.chain.is_sound()
             && self.unparseable.is_empty()
             && self.not_directories.is_empty()
@@ -426,28 +444,39 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
     let mut unparseable = Vec::new();
     let mut not_directories = Vec::new();
     let mut truncated = false;
-    if let Ok(entries) = fs::read_dir(job.snapshots_dir()) {
-        let mut examined = 0usize;
-        for entry in entries.flatten() {
-            examined += 1;
-            if examined > MAX_CATALOG_SCAN_ENTRIES {
-                truncated = true;
-                break;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let dir = entry.path();
-            if name.starts_with(".partial-") {
-                partials.push(name);
-                continue;
-            }
-            match fs::symlink_metadata(&dir) {
-                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
-                    if !listed.contains(&dir) {
-                        unparseable.push(name);
-                    }
+    let mut scan_error: Option<String> = None;
+    match fs::symlink_metadata(job.snapshots_dir()) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+        Ok(_) => scan_error = Some("snapshots entry is not a real directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => scan_error = Some(format!("snapshots folder unreadable: {e}")),
+    }
+    if scan_error.is_none() {
+        if let Ok(entries) = fs::read_dir(job.snapshots_dir()) {
+            let mut examined = 0usize;
+            for entry in entries.flatten() {
+                examined += 1;
+                if examined > MAX_CATALOG_SCAN_ENTRIES {
+                    truncated = true;
+                    break;
                 }
-                _ => not_directories.push(name),
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let dir = entry.path();
+                if name.starts_with(".partial-") {
+                    partials.push(name);
+                    continue;
+                }
+                match fs::symlink_metadata(&dir) {
+                    Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                        if !listed.contains(&dir) {
+                            unparseable.push(name);
+                        }
+                    }
+                    _ => not_directories.push(name),
+                }
             }
+        } else if fs::symlink_metadata(job.snapshots_dir()).is_ok() {
+            scan_error = Some("snapshots folder could not be listed".into());
         }
     }
     partials.sort();
@@ -460,6 +489,7 @@ pub fn catalog_consistency(job: &BackupJob) -> CatalogReport {
         unparseable,
         not_directories,
         truncated,
+        scan_error,
     }
 }
 

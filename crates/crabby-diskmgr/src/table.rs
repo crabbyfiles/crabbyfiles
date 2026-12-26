@@ -667,6 +667,13 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
             || mount_point.len() > 4096
             || !mount_ok
             || (f[2] != "swap" && mount_point == "none" && spec != "tmpfs")
+            || (f[2] == "swap" && mount_point != "none" && mount_point != "swap")
+            || spec.strip_prefix("UUID=").is_some_and(|u| {
+                u.is_empty()
+                    || u.len() > 64
+                    || !u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || spec.strip_prefix("LABEL=").is_some_and(|u| u.is_empty())
         {
             continue;
         }
@@ -823,11 +830,22 @@ impl DiskPrefs {
         // trim-repair of padded/CRLF/BOM keys or values.
         for line in text.split('\n').take(64) {
             if let Some((k, v)) = line.split_once('=') {
-                // First wins: appended rows cannot flip a pref.
+                // First *valid* wins: an invalid first value
+                // must not block a later valid one, and appended
+                // rows cannot flip an applied pref.
                 if seen.contains(&k) {
                     continue;
                 }
-                seen.push(k);
+                let valid = match k {
+                    "theme" => ["light", "dark", "glass"].contains(&v),
+                    "locale" => ["en", "fr", "de", "es"].contains(&v),
+                    "selected_disk" => crate::clean_device_name(v),
+                    "show_pseudo" => matches!(v, "true" | "false"),
+                    _ => false,
+                };
+                if valid {
+                    seen.push(k);
+                }
                 match k {
                     "theme" if ["light", "dark", "glass"].contains(&v) => p.theme = v.into(),
                     "locale" if ["en", "fr", "de", "es"].contains(&v) => p.locale = v.into(),

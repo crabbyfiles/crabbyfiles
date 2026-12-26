@@ -410,7 +410,8 @@ pub use verify_schedule::{
     VerifyDueState, VerifyHistory, VerifySchedule, VerifyTier, MAX_VERIFY_RECORDS,
 };
 pub use zone_tick::{
-    plan_zone_tick, run_zone_tick, ZoneDecision, ZoneTickEntry, ZoneTickPlan, ZoneTickReport,
+    plan_zone_tick, run_zone_tick, run_zone_tick_with_plan, ZoneDecision, ZoneTickEntry,
+    ZoneTickPlan, ZoneTickReport,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -544,6 +545,16 @@ pub fn unix_from_civil(year: i64, month: u32, day: u32, hour: u32, minute: u32) 
     if year > 600_000_000_000 {
         return u64::MAX;
     }
+    // backup7: hostile negative years panicked/wrapped in era
+    // arithmetic; pre-epoch dates saturate to 0. Fields clamp
+    // to their civil ranges instead of normalizing nonsense.
+    if year < 1970 {
+        return 0;
+    }
+    let month = month.clamp(1, 12);
+    let day = day.clamp(1, 31);
+    let hour = hour.min(23);
+    let minute = minute.min(59);
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -2002,8 +2013,57 @@ pub(crate) fn looks_like_secret_material(text: &str) -> bool {
         "bearer\t",
         "token=",
         "token:",
+        "--token",
+        "--password",
+        "--secret",
+        "--api-key",
+        "authorization:",
+        "apikey=",
+        "apikey:",
+        // backup7: common credential spellings the marker list missed.
+        "access_token",
+        "access-token",
+        "private-key",
+        "private_key",
+        "client_secret",
+        "x-api-key",
     ] {
         if lower.contains(marker) {
+            return true;
+        }
+    }
+    // URL userinfo: scheme://user:pass@host (backup6). Check
+    // every scheme occurrence, not just the first (backup7: a
+    // benign first URL must not mask a credentialed second).
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let authority = after.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        rest = after;
+    }
+    // backup7: JWT shape (three base64url segments, header
+    // segment starting eyJ) and AWS access-key ids.
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 3
+            && parts[0].starts_with("eyJ")
+            && parts.iter().all(|p| {
+                p.len() >= 8
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            return true;
+        }
+        if token.len() == 20
+            && (token.starts_with("AKIA") || token.starts_with("ASIA"))
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
             return true;
         }
     }
@@ -8379,7 +8439,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 a.render = Some(other["--render=".len()..].to_string());
             }
             other => {
-                return invalid(format!("unknown argument {other:?} (try --help)"));
+                // backup7: never echo the value — an unknown
+                // `--password=SECRET` must not land in stderr/logs.
+                let name = other.split('=').next().unwrap_or(other);
+                return invalid(format!("unknown argument {name:?} (try --help)"));
             }
         }
     }
@@ -9193,9 +9256,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         && a.add_job.is_none()
         && a.import_bundle.is_none()
         && a.envelope_open_snapshot.is_none()
+        // backup7: --restore-plan requires --destination; it was
+        // unreachable because parse refused the combination.
+        && a.restore_plan.is_none()
     {
         return invalid(
-            "--destination needs --add-job, --import-bundle or --envelope-open-snapshot",
+            "--destination needs --add-job, --import-bundle, --envelope-open-snapshot or --restore-plan",
         );
     }
     if !a.excludes.is_empty() && a.add_job.is_none() && !a.exclude_check {
@@ -14371,5 +14437,221 @@ mod backup5_tests {
             failures: 10,
         };
         assert!(rec.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod backup6_tests {
+    use super::*;
+
+    #[test]
+    fn secret_url_and_flag_shapes_refuse() {
+        assert!(looks_like_secret_material(
+            "https://alice:hunter2@example.invalid/backups"
+        ));
+        assert!(looks_like_secret_material("/usr/bin/tool --token hunter2"));
+        assert!(looks_like_secret_material("Authorization: Bearer abc"));
+        assert!(!looks_like_secret_material(
+            "https://example.invalid/backups"
+        ));
+        let mut target = crate::target_health::TargetHealth {
+            id: "nas".into(),
+            label: "NAS".into(),
+            kind: crate::target_health::TargetKind::Network,
+            location: "https://alice:hunter2@example.invalid/backups".into(),
+            capacity_bytes: None,
+            used_bytes: None,
+            last_success_unix: None,
+            last_check_unix: None,
+            reachability: crate::target_health::Reachability::Unknown,
+            stale_after_secs: 86_400,
+        };
+        assert!(target.validate().is_err());
+        target.location = "/mnt/nas".into();
+        assert!(target.validate().is_ok());
+    }
+
+    #[test]
+    fn transfer_window_overflow_refuses_not_panics() {
+        let w = crate::transfer_window::TransferWindow {
+            job_id: "docs".into(),
+            max_kib_per_sec: u64::MAX / 512,
+            metered_kib_per_sec: 0,
+            start_minute: 0,
+            end_minute: 0,
+            metered: crate::transfer_window::MeteredPolicy::Allow,
+            pause_on_battery: false,
+            updated_unix: 1,
+        };
+        assert!(w.assess(60, false, false, 1_000_000).is_err());
+    }
+
+    #[test]
+    fn drill_extras_and_undersample_do_not_pass() {
+        let policy = crate::drill::DrillPolicy {
+            sample_files: 25,
+            ..Default::default()
+        };
+        let mut outcome = crate::drill::DrillOutcome {
+            point_id: "snap-1".into(),
+            finished_unix: 100,
+            expected_files: 100,
+            restored_files: Some(101),
+            expected_bytes: 1000,
+            restored_bytes: Some(1000),
+            checksum_mismatches: Some(0),
+            sample_checked: 25,
+            sample_failed: 0,
+            duration_secs: Some(5),
+        };
+        let a = crate::drill::assess_drill_outcome(&outcome, &policy, 200).unwrap();
+        assert_eq!(a.verdict, crate::drill::DrillOutcomeVerdict::Failed);
+        outcome.restored_files = Some(100);
+        outcome.sample_checked = 1;
+        let a = crate::drill::assess_drill_outcome(&outcome, &policy, 200).unwrap();
+        assert_eq!(a.verdict, crate::drill::DrillOutcomeVerdict::Inconclusive);
+        assert!(a.next_due_unix.is_none());
+    }
+
+    #[test]
+    fn daemon_none_sentinel_refuses_serialize() {
+        let mut job = BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dest"));
+        job.signing_key_file = Some(PathBuf::from("none"));
+        assert!(crate::daemon::serialize_jobs_file(&[job.clone()]).is_err());
+        job.signing_key_file = None;
+        job.orchestration.exclusive_group = Some("none".into());
+        assert!(crate::daemon::serialize_jobs_file(&[job]).is_err());
+    }
+
+    #[test]
+    fn service_relative_paths_refuse_and_stop_appends() {
+        assert!(crate::service::plan_service(
+            crate::service::ServiceKind::SystemdUser,
+            Path::new("crabby-backup"),
+            Path::new("/home/u/jobs.txt"),
+            60,
+        )
+        .is_err());
+        let plan = crate::service::plan_service(
+            crate::service::ServiceKind::SystemdUser,
+            Path::new("/usr/bin/crabby-backup"),
+            Path::new("/home/u/a.tar.gz"),
+            60,
+        )
+        .unwrap();
+        let text = format!("{:?}", plan.files);
+        assert!(text.contains("a.tar.gz.stop"), "{text}");
+    }
+
+    #[test]
+    fn materialize_absolute_dotdot_refuses() {
+        assert!(crate::job_materialize::expand_path_label("/data/../etc", "source", None).is_err());
+        assert!(crate::job_materialize::expand_path_label("/srv/./backup", "dest", None).is_err());
+        assert!(crate::job_materialize::expand_path_label("/srv/backup", "dest", None).is_ok());
+    }
+
+    #[test]
+    fn agent_no_read_getters_empty() {
+        let job = BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dest"));
+        let api = crate::agent::AgentApi::new(
+            vec![job],
+            crate::agent::AgentPermissions {
+                can_read: false,
+                can_control: false,
+                ..Default::default()
+            },
+        );
+        assert!(api.jobs().is_empty());
+        assert!(api.audit().is_empty());
+        assert!(api.pending_restore_summary().is_none());
+    }
+
+    #[test]
+    fn future_point_never_last_verified() {
+        let mk = |id: &str, created: u64| crate::verify_plan::RestorePointMeta {
+            id: id.into(),
+            created_unix: created,
+            kind: crate::verify_plan::RestorePointKind::Full,
+            parent_id: None,
+            manifest_present: true,
+            manifest_digest_ok: Some(true),
+            entries: Vec::new(),
+            declared_file_count: None,
+            declared_total_bytes: None,
+            last_verified_unix: Some(created),
+            last_verify_ok: Some(true),
+            last_full_verified_unix: Some(created),
+            pinned: false,
+            locked: false,
+        };
+        let points = vec![mk("old", 100), mk("future", 10_000)];
+        let plan = crate::verify_plan::plan_verification(
+            &points,
+            &crate::verify_plan::VerifyPolicy::default(),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(plan.last_verified_id.as_deref(), Some("old"));
+    }
+}
+
+#[cfg(test)]
+mod backup7_tests {
+    use super::*;
+
+    #[test]
+    fn secret_shapes_jwt_aws_second_url() {
+        assert!(looks_like_secret_material(
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart"
+        ));
+        assert!(looks_like_secret_material("AKIAIOSFODNN7EXAMPLE"));
+        assert!(looks_like_secret_material(
+            "https://example.invalid/a https://alice:hunter2@example.invalid/b"
+        ));
+        assert!(looks_like_secret_material("access_token abc"));
+        assert!(!looks_like_secret_material("Home documents 2026"));
+    }
+
+    #[test]
+    fn unknown_flag_value_not_echoed_and_restore_plan_destination_parses() {
+        let err = parse_args(["--password=hunter2secret".to_string()].into_iter())
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2secret"), "{err}");
+        let args = parse_args(
+            [
+                "--restore-plan".to_string(),
+                "docs".to_string(),
+                "--destination".to_string(),
+                "/tmp/restore".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.restore_plan.as_deref(), Some("docs"));
+        assert_eq!(args.destination.as_deref(), Some("/tmp/restore"));
+    }
+
+    #[test]
+    fn unix_from_civil_hostile_fields_saturate() {
+        assert_eq!(unix_from_civil(i64::MIN, 1, 1, 0, 0), 0);
+        assert_eq!(unix_from_civil(1969, 12, 31, 23, 59), 0);
+        assert_eq!(unix_from_civil(1970, 1, 1, 0, 0), 0);
+        assert_eq!(
+            unix_from_civil(1970, 13, 99, 99, 99),
+            unix_from_civil(1970, 12, 31, 23, 59)
+        );
+    }
+
+    #[test]
+    fn daemon_signing_key_second_path_refuses_none_clears() {
+        let base = "job a\nsource /x\ndestination /y\nsigning-key-file /keys/seed.txt\n";
+        assert!(crate::daemon::parse_jobs_file(&format!(
+            "{base}signing-key-file /keys/other.txt\n"
+        ))
+        .is_err());
+        let jobs =
+            crate::daemon::parse_jobs_file(&format!("{base}signing-key-file none\n")).unwrap();
+        assert!(jobs[0].signing_key_file.is_none());
     }
 }

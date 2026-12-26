@@ -49,21 +49,42 @@
 //! lockout interval elapses: it clears when Kotlin presents a
 //! *different* PIN (rotation, detected by fingerprint), which
 //! also invalidates every live responder (PIN and token: the
-//! pair rotates together). A rotation candidate whose share is
+//! pair rotates together; old-secret initiators are displaced
+//! too, while a new-secret initiator started before the
+//! rotation commits survives it; explicit `nativeRotate`
+//! invalidates everything, and taken token verifies /
+//! initiator finishes are epoch-gated at delivery, rechecked
+//! after the Java output write). Kotlin contract:
+//! `nativeRotate` and secret presentation must be
+//! user-confirmed local actions, never peer-triggerable, and
+//! rotate/close must be serialized against in-flight calls
+//! and use of returned arrays — native code cannot retract a
+//! `ByteArray` already handed back. Taken states count
+//! against the registry caps until delivery, delivery
+//! refuses past the state-age deadline, and responder starts
+//! are rate-capped per minute as well as concurrency-capped. A rotation candidate whose share is
 //! malformed, or that is refused for capacity, does *not*
-//! commit the rotation — the old budget and responders stand.
-//! The PIN fingerprint is cleared once the budget is idle
-//! (no failures, exhaustion, in-flight, or pending attempts),
-//! so a deterministic hash of a 6-digit PIN is not retained
-//! indefinitely; re-adopting a fingerprint after an idle clear
-//! displaces nothing. Expiry
+//! commit the rotation — the old budget and responders stand,
+//! including under concurrent presentation races: the
+//! committing reserve is epoch-conditional, and concurrent
+//! rotation-candidate share validation is capped. Rotating
+//! back to a recently exhausted PIN does not recycle its
+//! budget (only explicit `nativeRotate` clears that memory),
+//! and a stale verify from an older generation (A→B→A
+//! included) neither delivers a PSK nor spends/clears the
+//! current budget. The PIN fingerprint is keyed per process
+//! and cleared once the budget is idle (no failures,
+//! exhaustion, in-flight, pending attempts, or live token
+//! responders), so it is not retained indefinitely;
+//! re-adopting a fingerprint after an idle clear displaces
+//! nothing. Expiry
 //! is lazy — pruned on every export, not by a timer — so Kotlin
 //! must still `close` states it abandons and wipe its own
 //! secret/PSK `ByteArray`s; Rust can only wipe the copies it
 //! owns.
 //!
 //! JNI plumbing: no `jni` crate (dependency policy: pure-Rust
-//! audited crates only, and this needs four functions). The
+//! audited crates only, and this needs seven functions). The
 //! `JNINativeInterface` vtable layout is a stable ABI; the indices
 //! used are ExceptionOccurred 15, ExceptionClear 17,
 //! DeleteLocalRef 23, GetArrayLength 171, NewByteArray 176,
@@ -114,6 +135,17 @@ struct Entry {
     /// generation neither blocks nor decrements the new
     /// generation's pending count (A→B→A included).
     pin_generation: u64,
+    /// Explicit-rotation epoch at reserve time. Presentation
+    /// rotation displaces responders only and must not kill
+    /// a new-secret initiator started before it commits, so
+    /// initiator finish is gated on this epoch (bumped only
+    /// by `nativeRotate`), not the PIN generation.
+    rotate_epoch: u64,
+    /// Initiators only: `(kind, keyed secret fingerprint)` so
+    /// presentation rotation can displace old-secret
+    /// initiators while a new-secret initiator started before
+    /// the rotation commits survives it.
+    secret_tag: Option<(u8, u64)>,
     /// `None` while the slot is reserved and the PAKE crypto
     /// is still running outside the lock. Boxed so registry
     /// moves copy a pointer, not inline secret scalars.
@@ -147,6 +179,34 @@ struct Registry {
     /// to. Only ever compared for equality; the PIN itself is
     /// not stored.
     pin_fingerprint: Option<u64>,
+    /// Rotation candidates currently validating their share
+    /// before reserving (crypto outside the lock). Capped so
+    /// a concurrent rotation-candidate flood cannot burn
+    /// unbounded PAKE arithmetic bypassing the slot caps.
+    rotation_precompute: u32,
+    rotate_epoch: u64,
+    /// Recently exhausted PIN fingerprints (ring): rotating
+    /// away and back must not recycle a fresh guessing
+    /// budget for the same PIN. Cleared only by explicit
+    /// `nativeRotate`, which asserts a genuine pair rotation.
+    exhausted_fingerprints: [Option<u64>; 16],
+    exhausted_next: usize,
+    /// Recently rotated-away PINs with nonzero failures:
+    /// rotating away and back restores the failure count
+    /// instead of recycling a fresh budget. Cleared only by
+    /// explicit `nativeRotate` (or a success on that PIN).
+    recent_failures: [(Option<u64>, u32); 8],
+    recent_next: usize,
+    /// Taken responder/initiator states not yet delivered:
+    /// they still hold secret material, so they count
+    /// against the caps and block fingerprint idle-clear
+    /// (a taken token verify must stay visible to rotation).
+    pending_responders: u32,
+    pending_initiators: u32,
+    /// Responder-start rate window (sequential crypto churn
+    /// bound; concurrency caps alone do not bound cycles).
+    responder_start_window: Option<std::time::Instant>,
+    responder_starts_in_window: u32,
 }
 
 impl Registry {
@@ -159,6 +219,16 @@ impl Registry {
             pin_generation: 0,
             pin_exhausted: false,
             pin_fingerprint: None,
+            rotation_precompute: 0,
+            rotate_epoch: 0,
+            exhausted_fingerprints: [None; 16],
+            exhausted_next: 0,
+            recent_failures: [(None, 0); 8],
+            recent_next: 0,
+            pending_responders: 0,
+            pending_initiators: 0,
+            responder_start_window: None,
+            responder_starts_in_window: 0,
         }
     }
     fn occupied(&self) -> usize {
@@ -180,10 +250,23 @@ impl Registry {
     /// holds the lock. Re-adoption after a clear is not
     /// rotation (see `reserve`).
     fn maybe_clear_pin_fingerprint_locked(&mut self) {
+        // Not while a token responder is live: clearing would
+        // make a later real PIN change mere adoption, and the
+        // old-token responder would survive it undisplaced.
+        // Retaining the (keyed) fingerprint lets that change
+        // be detected as rotation; re-presenting the same PIN
+        // is not rotation and the token still survives.
         if self.pin_failures == 0
             && !self.pin_exhausted
             && self.pin_pending == 0
+            && self.pending_responders == 0
+            && self.rotation_precompute == 0
             && self.pin_in_flight() == 0
+            && !self
+                .slots
+                .iter()
+                .flatten()
+                .any(|e| e.role == Role::Responder && !e.pin_responder)
         {
             self.pin_fingerprint = None;
         }
@@ -203,6 +286,46 @@ impl Registry {
         if self.pin_failures >= MAX_PIN_ATTEMPTS && !self.pin_exhausted {
             self.pin_exhausted = true;
             self.pin_locked_until = now.checked_add(PIN_LOCKOUT);
+            if let Some(fingerprint) = self.pin_fingerprint {
+                if !self.exhausted_fingerprints.contains(&Some(fingerprint)) {
+                    self.exhausted_fingerprints[self.exhausted_next] = Some(fingerprint);
+                    self.exhausted_next =
+                        (self.exhausted_next + 1) % self.exhausted_fingerprints.len();
+                }
+            }
+        }
+    }
+    /// Remember the outgoing generation's nonzero failures
+    /// at rotation, and restore (consuming) any remembered
+    /// count for the incoming PIN. Returns restored count.
+    fn rotate_failure_memory_locked(&mut self, incoming: Option<u64>) -> u32 {
+        if self.pin_failures > 0 && self.pin_fingerprint.is_some() {
+            let outgoing = self.pin_fingerprint;
+            if let Some(slot) = self
+                .recent_failures
+                .iter_mut()
+                .find(|(fp, _)| *fp == outgoing)
+            {
+                slot.1 = slot.1.max(self.pin_failures);
+            } else {
+                self.recent_failures[self.recent_next] = (outgoing, self.pin_failures);
+                self.recent_next = (self.recent_next + 1) % self.recent_failures.len();
+            }
+        }
+        let mut restored = 0;
+        for slot in self.recent_failures.iter_mut() {
+            if slot.0.is_some() && slot.0 == incoming {
+                restored = slot.1;
+                *slot = (None, 0);
+            }
+        }
+        restored
+    }
+    fn forget_recent_failures_locked(&mut self, fingerprint: Option<u64>) {
+        for slot in self.recent_failures.iter_mut() {
+            if slot.0.is_some() && slot.0 == fingerprint {
+                *slot = (None, 0);
+            }
         }
     }
 }
@@ -285,6 +408,7 @@ fn prune_locked(registry: &mut Registry, now: std::time::Instant) -> [Option<Ent
     let mut next = 0;
     let mut budget_spent = 0u32;
     let current_fingerprint = registry.pin_fingerprint;
+    let current_generation = registry.pin_generation;
     for slot in registry.slots.iter_mut() {
         let stale = matches!(
             slot,
@@ -298,7 +422,8 @@ fn prune_locked(registry: &mut Registry, now: std::time::Instant) -> [Option<Ent
                 Some(entry)
                     if entry.pin_responder && entry.state.is_some()
             ) && entry.as_ref().map(|e| e.pin_fingerprint)
-                == Some(current_fingerprint);
+                == Some(current_fingerprint)
+                && entry.as_ref().map(|e| e.pin_generation) == Some(current_generation);
             if spends_budget {
                 budget_spent = budget_spent.saturating_add(1);
             }
@@ -331,12 +456,26 @@ fn wipe_slot(slot: &mut Option<Entry>) {
     }
 }
 
+/// Drop removed entries, then volatile-wipe the stack array
+/// that held their moved copies (handle/fingerprint/pointer
+/// residue), like `wipe_slot` does for registry slots.
+fn drop_entries_wiped(mut entries: [Option<Entry>; MAX_STATES]) {
+    for slot in entries.iter_mut() {
+        drop(slot.take());
+    }
+    // `wipe_slot` zeroes each vacated slot's bytes and
+    // restores a valid `None`, layout-safely.
+    for slot in entries.iter_mut() {
+        wipe_slot(slot);
+    }
+}
+
 fn prune_expired_states() {
     let expired = {
         let mut registry = lock_states();
         prune_locked(&mut registry, std::time::Instant::now())
     };
-    drop(expired);
+    drop_entries_wiped(expired);
 }
 
 /// Wipe-on-drop wrapper: secret copies are cleared on every
@@ -361,7 +500,7 @@ impl std::ops::Deref for SecretVec {
 /// Redacted: secret bytes must never reach a log via `{:?}`.
 impl std::fmt::Debug for SecretVec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SecretVec(<{} bytes redacted>)", self.0.len())
+        write!(f, "SecretVec(<redacted>)")
     }
 }
 
@@ -379,6 +518,12 @@ impl Drop for SecretVec {
 
 #[cfg_attr(unix, allow(dead_code))] // non-Unix handle path only
 struct SecretString(String);
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretString(<redacted>)")
+    }
+}
 
 impl std::ops::Deref for SecretString {
     type Target = str;
@@ -415,12 +560,14 @@ fn lock_states() -> std::sync::MutexGuard<'static, Registry> {
                 let mut cleared: [Option<Entry>; MAX_STATES] = [const { None }; MAX_STATES];
                 let mut budget_spent = 0u32;
                 let current_fingerprint = guard.pin_fingerprint;
+                let current_generation = guard.pin_generation;
                 for (dst, slot) in cleared.iter_mut().zip(guard.slots.iter_mut()) {
                     *dst = slot.take();
                     if matches!(
                         dst,
                         Some(entry) if entry.pin_responder && entry.state.is_some()
                     ) && dst.as_ref().map(|e| e.pin_fingerprint) == Some(current_fingerprint)
+                        && dst.as_ref().map(|e| e.pin_generation) == Some(current_generation)
                     {
                         budget_spent = budget_spent.saturating_add(1);
                     }
@@ -429,10 +576,17 @@ fn lock_states() -> std::sync::MutexGuard<'static, Registry> {
                 for _ in 0..budget_spent {
                     guard.record_pin_failure_locked(now);
                 }
-                guard.maybe_clear_pin_fingerprint_locked();
+                // Invalidate taken states too: their delivery
+                // gates read the epochs, so bump both (old PIN
+                // records then read as stale generation and do
+                // not decrement the new pending count). The
+                // fingerprint is retained, not idle-cleared.
+                guard.pin_generation = guard.pin_generation.saturating_add(1);
+                guard.rotate_epoch = guard.rotate_epoch.saturating_add(1);
+                guard.pin_pending = 0;
                 STATES.clear_poison();
                 drop(guard);
-                drop(cleared);
+                drop_entries_wiped(cleared);
                 // Re-lock for the caller; states registered by
                 // other threads in the gap are new and valid.
             }
@@ -476,12 +630,35 @@ fn random_handle() -> Option<i64> {
 #[cfg(unix)]
 fn os_random(bytes: &mut [u8]) -> bool {
     use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     // Android/Linux/macOS: /dev/urandom never blocks after
     // boot and is readable from the app sandbox. No weak
-    // fallback: any failure fails the start closed.
-    let Ok(mut file) = std::fs::File::open("/dev/urandom") else {
+    // fallback: any failure fails the start closed. Opened
+    // O_NOFOLLOW and verified a character device, so a
+    // planted regular file/symlink at that path cannot feed
+    // predictable handle/fingerprint-key bytes.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    const O_NOFOLLOW: i32 = 0;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open("/dev/urandom")
+    else {
         return false;
     };
+    match file.metadata() {
+        Ok(meta) if meta.file_type().is_char_device() => {}
+        _ => return false,
+    }
     file.read_exact(bytes).is_ok()
 }
 
@@ -523,6 +700,27 @@ fn reserve_refused(
     let rotation = pin_responder
         && registry.pin_fingerprint.is_some()
         && pin_fingerprint != registry.pin_fingerprint;
+    // Exhausted/recent-failure memory applies to *every*
+    // PIN presentation, adoption after an idle clear
+    // included: otherwise exhaust A, rotate to B, succeed B
+    // (fingerprint idle-clears), re-present A would recycle
+    // a fresh budget the ring was meant to deny.
+    let remembered_failures = pin_fingerprint
+        .and_then(|fp| {
+            registry
+                .recent_failures
+                .iter()
+                .find(|(known, _)| *known == Some(fp))
+                .map(|(_, count)| *count)
+        })
+        .unwrap_or(0);
+    if pin_responder
+        && pin_fingerprint.is_some()
+        && (registry.exhausted_fingerprints.contains(&pin_fingerprint)
+            || remembered_failures >= MAX_PIN_ATTEMPTS)
+    {
+        return true;
+    }
     if pin_responder && !rotation {
         if registry.pin_exhausted {
             return true;
@@ -530,8 +728,14 @@ fn reserve_refused(
         if registry.pin_locked_until.is_some_and(|until| now < until) {
             return true;
         }
-        if registry
-            .pin_failures
+        // Adoption restores remembered failures at reserve;
+        // count them now so the cap is not overshot.
+        let effective_failures = if registry.pin_fingerprint.is_none() {
+            remembered_failures
+        } else {
+            registry.pin_failures
+        };
+        if effective_failures
             .saturating_add(registry.pin_in_flight())
             .saturating_add(registry.pin_pending)
             >= MAX_PIN_ATTEMPTS
@@ -540,18 +744,44 @@ fn reserve_refused(
         }
     }
     if pin_responder {
+        if rotation && registry.pin_generation == u64::MAX {
+            return true;
+        }
         // Rotation displaces every live responder before the
         // slot is taken, so they do not count against the
         // candidate: otherwise a token flood plus old-PIN
         // responders at the role/total cap would fast-path
         // refuse the very rotation that clears them.
+        // Old-secret initiators are displaced with the
+        // responders; a new-secret initiator (tag matches
+        // the incoming PIN) started before the rotation
+        // commits survives it. Taken (pending) states are
+        // never displaced and keep counting.
         let displaced = if rotation {
+            registry
+                .slots
+                .iter()
+                .flatten()
+                .filter(|entry| {
+                    entry.role == Role::Responder
+                        || entry.secret_tag != pin_fingerprint.map(|fp| (SECRET_KIND_PIN, fp))
+                })
+                .count()
+        } else {
+            0
+        };
+        let displaced_role = if role == Role::Responder && rotation {
             registry.responder_occupied()
         } else {
             0
         };
-        registry.occupied() - displaced >= MAX_STATES
-            || registry.role_occupied(role) - displaced >= MAX_ROLE_STATES
+        let pending = (registry.pending_responders + registry.pending_initiators) as usize;
+        let pending_role = match role {
+            Role::Responder => registry.pending_responders as usize,
+            Role::Initiator => registry.pending_initiators as usize,
+        };
+        registry.occupied() + pending - displaced >= MAX_STATES
+            || registry.role_occupied(role) + pending_role - displaced_role >= MAX_ROLE_STATES
     } else {
         // Preserve PIN slots: non-PIN starts stop short of the
         // total, and token responders stop short of the role
@@ -561,12 +791,51 @@ fn reserve_refused(
         } else {
             MAX_ROLE_STATES
         };
-        registry.occupied() >= MAX_STATES - MAX_PIN_ATTEMPTS as usize
-            || registry.role_occupied(role) >= role_cap
+        let pending = (registry.pending_responders + registry.pending_initiators) as usize;
+        let pending_role = match role {
+            Role::Responder => registry.pending_responders as usize,
+            Role::Initiator => registry.pending_initiators as usize,
+        };
+        registry.occupied() + pending >= MAX_STATES - MAX_PIN_ATTEMPTS as usize
+            || registry.role_occupied(role) + pending_role >= role_cap
     }
 }
 
 fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Option<i64> {
+    reserve_epoch(role, pin_responder, pin_fingerprint, None, false, None)
+}
+
+/// Reserve, optionally conditional on the PIN epoch
+/// `(generation, fingerprint)` still being current: a
+/// rotation candidate validated its share outside the lock,
+/// and if a rotation (explicit or presentation-detected)
+/// committed meanwhile, the stale candidate must not
+/// resurrect the rotated-away PIN or rotate the new
+/// generation back. The caller may retry as a fresh start.
+fn reserve_epoch(
+    role: Role,
+    pin_responder: bool,
+    pin_fingerprint: Option<u64>,
+    expected_epoch: Option<(u64, Option<u64>, u64)>,
+    strict_epoch: bool,
+    secret_tag: Option<(u8, u64)>,
+) -> Option<i64> {
+    // Epoch refusal: strict for prevalidated rotation
+    // candidates (any epoch change refuses). Non-strict for
+    // ordinary PIN starts, whose share is validated only
+    // after reserve: refuse only if the epoch changed *and*
+    // this reserve would now commit a rotation, so a
+    // malformed share can never commit rotation through a
+    // check-then-reserve race, while concurrent same-PIN
+    // starts and adoption races still proceed.
+    let epoch_refused = |registry: &Registry| {
+        expected_epoch.is_some_and(|epoch| {
+            (epoch.0, epoch.1) != (registry.pin_generation, registry.pin_fingerprint)
+                && (strict_epoch
+                    || (registry.pin_fingerprint.is_some()
+                        && pin_fingerprint != registry.pin_fingerprint))
+        })
+    };
     // Fast refusal without drawing a handle.
     {
         let (refused, expired) = {
@@ -574,11 +843,12 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
             let now = std::time::Instant::now();
             let expired = prune_locked(&mut registry, now);
             (
-                reserve_refused(&registry, role, pin_responder, pin_fingerprint, now),
+                epoch_refused(&registry)
+                    || reserve_refused(&registry, role, pin_responder, pin_fingerprint, now),
                 expired,
             )
         };
-        drop(expired);
+        drop_entries_wiped(expired);
         if refused {
             return None;
         }
@@ -612,14 +882,19 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
             // rotation side effect: a refused or colliding
             // candidate must not reset the budget or displace
             // live responders it never replaces.
-            let refused = reserve_refused(&registry, role, pin_responder, pin_fingerprint, now);
+            let refused = epoch_refused(&registry)
+                || reserve_refused(&registry, role, pin_responder, pin_fingerprint, now);
             let collision = registry
                 .slots
                 .iter()
                 .flatten()
                 .any(|entry| entry.handle == handle);
             let slot_available = registry.slots.iter().any(|s| s.is_none())
-                || (rotation && registry.responder_occupied() > 0);
+                || (rotation
+                    && registry.slots.iter().flatten().any(|entry| {
+                        entry.role == Role::Responder
+                            || entry.secret_tag != pin_fingerprint.map(|fp| (SECRET_KIND_PIN, fp))
+                    }));
             let mut displaced: [Option<Entry>; MAX_STATES] = [const { None }; MAX_STATES];
             let outcome = if refused || !slot_available {
                 Outcome::Refused
@@ -628,28 +903,43 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
             } else {
                 if rotation {
                     // The pair rotates together: displace every
-                    // live responder, PIN and token alike, so
-                    // an old-token responder cannot deliver a
-                    // PSK after rotation. This is the only
-                    // presentation path that clears exhaustion.
+                    // live responder, PIN and token alike, and
+                    // every old-secret initiator, so neither
+                    // can deliver a PSK after rotation. A
+                    // new-secret initiator survives. This is
+                    // the only presentation path that clears
+                    // exhaustion — and remembered failures for
+                    // the incoming PIN are restored, not reset.
                     let mut next = 0;
                     for slot in registry.slots.iter_mut() {
-                        if matches!(slot, Some(entry) if entry.role == Role::Responder) {
+                        let displace = matches!(
+                            slot,
+                            Some(entry)
+                                if entry.role == Role::Responder
+                                    || entry.secret_tag
+                                        != pin_fingerprint.map(|fp| (SECRET_KIND_PIN, fp))
+                        );
+                        if displace {
                             displaced[next] = slot.take();
                             next += 1;
                             wipe_slot(slot);
                         }
                     }
-                    registry.pin_failures = 0;
+                    registry.pin_failures = registry.rotate_failure_memory_locked(pin_fingerprint);
                     registry.pin_exhausted = false;
                     registry.pin_locked_until = None;
                     registry.pin_pending = 0;
-                    registry.pin_generation = registry.pin_generation.wrapping_add(1);
+                    registry.pin_generation = registry.pin_generation.saturating_add(1);
+                } else if pin_responder && registry.pin_fingerprint.is_none() {
+                    // Adoption after idle-clear restores any
+                    // remembered failures for this PIN.
+                    registry.pin_failures = registry.rotate_failure_memory_locked(pin_fingerprint);
                 }
                 if pin_responder {
                     registry.pin_fingerprint = pin_fingerprint;
                 }
                 let generation = registry.pin_generation;
+                let rotate_epoch = registry.rotate_epoch;
                 match registry.slots.iter_mut().find(|s| s.is_none()) {
                     Some(slot) => {
                         *slot = Some(Entry {
@@ -658,6 +948,8 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
                             pin_responder,
                             pin_fingerprint,
                             pin_generation: generation,
+                            rotate_epoch,
+                            secret_tag,
                             state: None,
                             created: now,
                         });
@@ -670,8 +962,8 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
             };
             (outcome, expired, displaced)
         };
-        drop(expired);
-        drop(displaced);
+        drop_entries_wiped(expired);
+        drop_entries_wiped(displaced);
         match outcome {
             Outcome::Reserved => return Some(handle),
             Outcome::Collision => continue,
@@ -681,11 +973,153 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
     None
 }
 
-/// Current PIN budget fingerprint, for deciding whether a
-/// responder start is a rotation candidate (whose share is
-/// validated before the rotation commits).
-fn current_pin_fingerprint() -> Option<u64> {
-    lock_states().pin_fingerprint
+/// Current PIN epoch `(generation, fingerprint)`, captured
+/// before rotation-candidate precompute so the reserve that
+/// commits the rotation can be made conditional on it.
+fn current_pin_epoch() -> (u64, Option<u64>, u64) {
+    let registry = lock_states();
+    (
+        registry.pin_generation,
+        registry.pin_fingerprint,
+        registry.rotate_epoch,
+    )
+}
+
+/// Reserve a prevalidated rotation candidate, retrying once
+/// non-strictly when a concurrent candidate presenting the
+/// *same* new PIN (or an idle-clear) committed first: the
+/// precomputed state is still valid for the now-current
+/// generation. An explicit `nativeRotate` in between
+/// (rotate_epoch changed) still refuses resurrection.
+fn reserve_rotation_candidate(
+    pin_fingerprint: Option<u64>,
+    epoch: (u64, Option<u64>, u64),
+) -> Option<i64> {
+    if let Some(handle) = reserve_epoch(
+        Role::Responder,
+        true,
+        pin_fingerprint,
+        Some(epoch),
+        true,
+        None,
+    ) {
+        return Some(handle);
+    }
+    let current = current_pin_epoch();
+    if current.2 == epoch.2 && (current.1 == pin_fingerprint || current.1.is_none()) {
+        return reserve_epoch(
+            Role::Responder,
+            true,
+            pin_fingerprint,
+            Some(current),
+            false,
+            None,
+        );
+    }
+    None
+}
+
+/// Pure refusal pre-check (prunes expiry, commits nothing):
+/// rotation candidates run it before share precompute so a
+/// refused candidate (exhausted ring, capacity) burns no
+/// PAKE arithmetic. The authoritative check re-runs at
+/// reserve.
+fn responder_start_refused(pin_responder: bool, pin_fingerprint: Option<u64>) -> bool {
+    let (refused, expired) = {
+        let mut registry = lock_states();
+        let now = std::time::Instant::now();
+        let expired = prune_locked(&mut registry, now);
+        (
+            reserve_refused(
+                &registry,
+                Role::Responder,
+                pin_responder,
+                pin_fingerprint,
+                now,
+            ),
+            expired,
+        )
+    };
+    drop_entries_wiped(expired);
+    refused
+}
+
+/// Sequential responder-start rate cap: concurrency caps do
+/// not bound start/close cycles, and a network peer that can
+/// trigger auto-response must not burn unbounded PAKE
+/// arithmetic. Generous for human pairing retries.
+const MAX_RESPONDER_STARTS_PER_MINUTE: u32 = 128;
+
+fn responder_start_rate_ok() -> bool {
+    let mut registry = lock_states();
+    let now = std::time::Instant::now();
+    match registry.responder_start_window {
+        Some(start)
+            if now.saturating_duration_since(start) < std::time::Duration::from_secs(60) =>
+        {
+            if registry.responder_starts_in_window >= MAX_RESPONDER_STARTS_PER_MINUTE {
+                return false;
+            }
+            registry.responder_starts_in_window += 1;
+            true
+        }
+        _ => {
+            registry.responder_start_window = Some(now);
+            registry.responder_starts_in_window = 1;
+            true
+        }
+    }
+}
+
+/// Whether `generation` is still the registry generation:
+/// delivery gate for taken states (token verify, initiator
+/// finish) whose outcome is not recorded through
+/// `record_pin_result`.
+fn generation_current(generation: u64) -> bool {
+    lock_states().pin_generation == generation
+}
+
+fn rotate_epoch_current(epoch: u64) -> bool {
+    lock_states().rotate_epoch == epoch
+}
+
+/// Whether a just-filled start entry is still registered:
+/// a concurrent rotation may have displaced it between fill
+/// and delivery, in which case its handle/reply must not be
+/// handed out (the reply would test a guess against a
+/// budget that has already reset).
+fn entry_registered(handle: i64) -> bool {
+    // Age-checked without pruning: an expired-but-undelivered
+    // start must be abandoned budget-free by the caller's
+    // guard, not charged by a prune here.
+    let now = std::time::Instant::now();
+    lock_states().slots.iter().flatten().any(|entry| {
+        entry.handle == handle
+            && entry.state.is_some()
+            && now.saturating_duration_since(entry.created) < MAX_STATE_AGE
+    })
+}
+
+/// Cap on concurrent rotation-candidate share validation.
+/// Released on drop, including unwind.
+struct RotationPrecomputeGuard;
+
+impl RotationPrecomputeGuard {
+    fn acquire() -> Option<RotationPrecomputeGuard> {
+        let mut registry = lock_states();
+        if registry.rotation_precompute >= MAX_PIN_ATTEMPTS {
+            return None;
+        }
+        registry.rotation_precompute = registry.rotation_precompute.saturating_add(1);
+        Some(RotationPrecomputeGuard)
+    }
+}
+
+impl Drop for RotationPrecomputeGuard {
+    fn drop(&mut self) {
+        let mut registry = lock_states();
+        registry.rotation_precompute = registry.rotation_precompute.saturating_sub(1);
+    }
 }
 
 /// Explicit rotation (`nativeRotate`): invalidate every live
@@ -704,12 +1138,17 @@ fn rotate_all() {
         registry.pin_failures = 0;
         registry.pin_locked_until = None;
         registry.pin_pending = 0;
-        registry.pin_generation = registry.pin_generation.wrapping_add(1);
+        registry.pin_generation = registry.pin_generation.saturating_add(1);
         registry.pin_exhausted = false;
         registry.pin_fingerprint = None;
+        registry.rotate_epoch = registry.rotate_epoch.saturating_add(1);
+        registry.exhausted_fingerprints = [None; 16];
+        registry.exhausted_next = 0;
+        registry.recent_failures = [(None, 0); 8];
+        registry.recent_next = 0;
         cleared
     };
-    drop(cleared);
+    drop_entries_wiped(cleared);
 }
 
 /// Fill a reserved slot with its live state. Fails if the
@@ -777,7 +1216,7 @@ fn fill_reserved(handle: i64, state: PakeState) -> bool {
             None => (false, expired, Some(boxed)),
         }
     };
-    drop(expired);
+    drop_entries_wiped(expired);
     drop(rejected);
     filled
 }
@@ -808,13 +1247,14 @@ fn remove_entry(handle: i64, count_pin_failure: bool) -> Option<Entry> {
                 Some(entry) if entry.pin_responder && entry.state.is_some()
             )
             && removed.as_ref().map(|e| e.pin_fingerprint) == Some(registry.pin_fingerprint)
+            && removed.as_ref().map(|e| e.pin_generation) == Some(registry.pin_generation)
         {
             registry.record_pin_failure_locked(now);
         }
         registry.maybe_clear_pin_fingerprint_locked();
         (removed, expired)
     };
-    drop(expired);
+    drop_entries_wiped(expired);
     removed
 }
 
@@ -836,7 +1276,7 @@ fn cancel_reservation(handle: i64) {
         registry.maybe_clear_pin_fingerprint_locked();
         (removed, expired)
     };
-    drop(expired);
+    drop_entries_wiped(expired);
     drop(removed);
 }
 
@@ -851,7 +1291,27 @@ fn close_state(handle: i64) -> bool {
 /// delivered to Kotlin: the peer never saw the reply, so no
 /// PIN budget is spent.
 fn abandon_undelivered(handle: i64) {
-    let _ = remove_entry(handle, false);
+    // Take the target *before* pruning: an undelivered reply
+    // that aged past expiry in the fill→delivery window must
+    // not spend PIN budget via the prune path — the peer
+    // never saw it. Other expired entries still prune (and
+    // charge) normally.
+    let (removed, expired) = {
+        let mut registry = lock_states();
+        let mut removed = None;
+        for slot in registry.slots.iter_mut() {
+            if matches!(slot, Some(entry) if entry.handle == handle) {
+                removed = slot.take();
+                wipe_slot(slot);
+                break;
+            }
+        }
+        let expired = prune_locked(&mut registry, std::time::Instant::now());
+        registry.maybe_clear_pin_fingerprint_locked();
+        (removed, expired)
+    };
+    drop_entries_wiped(expired);
+    drop(removed);
 }
 
 /// Take a live state only if it has the expected role: a
@@ -860,7 +1320,17 @@ fn abandon_undelivered(handle: i64) {
 /// finishable. Taking a PIN responder increments `pin_pending`
 /// under the same lock, so its budget slot stays occupied
 /// until `record_pin_result` completes the attempt.
-fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u64>, u64)> {
+#[derive(Clone, Copy)]
+struct TakenMeta {
+    pin_responder: bool,
+    fingerprint: Option<u64>,
+    generation: u64,
+    rotate_epoch: u64,
+    secret_tag: Option<(u8, u64)>,
+    created: std::time::Instant,
+}
+
+fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, TakenMeta)> {
     let (taken, expired) = {
         let mut registry = lock_states();
         let expired = prune_locked(&mut registry, std::time::Instant::now());
@@ -886,15 +1356,30 @@ fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u6
             if matches_role {
                 if let Some(entry) = slot.take() {
                     wipe_slot(slot);
-                    if entry.pin_responder {
+                    if entry.pin_responder && entry.pin_generation == registry.pin_generation {
                         registry.pin_pending = registry.pin_pending.saturating_add(1);
+                    }
+                    match role {
+                        Role::Responder => {
+                            registry.pending_responders =
+                                registry.pending_responders.saturating_add(1)
+                        }
+                        Role::Initiator => {
+                            registry.pending_initiators =
+                                registry.pending_initiators.saturating_add(1)
+                        }
                     }
                     taken = entry.state.map(|state| {
                         (
                             state,
-                            entry.pin_responder,
-                            entry.pin_fingerprint,
-                            entry.pin_generation,
+                            TakenMeta {
+                                pin_responder: entry.pin_responder,
+                                fingerprint: entry.pin_fingerprint,
+                                generation: entry.pin_generation,
+                                rotate_epoch: entry.rotate_epoch,
+                                secret_tag: entry.secret_tag,
+                                created: entry.created,
+                            },
                         )
                     });
                 }
@@ -903,7 +1388,7 @@ fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u6
         }
         (taken, expired)
     };
-    drop(expired);
+    drop_entries_wiped(expired);
     taken
 }
 
@@ -932,11 +1417,16 @@ fn take_boxed_wiped<T>(boxed: Box<T>) -> T {
     }
 }
 
-fn take_initiator(handle: i64) -> Option<PakeInitiator> {
+fn take_initiator(handle: i64) -> Option<(PakeInitiator, TakenMeta)> {
     match take_role(handle, Role::Initiator) {
-        Some((state, _, _, _)) => match take_boxed_wiped(state) {
-            PakeState::Initiator(state) => Some(state),
-            PakeState::Responder(_) => None,
+        Some((state, meta)) => match take_boxed_wiped(state) {
+            PakeState::Initiator(state) => Some((state, meta)),
+            PakeState::Responder(_) => {
+                // Unreachable after variant check; release the
+                // pending count rather than leak it.
+                drop(PendingGuard::new(Role::Initiator, meta, false));
+                None
+            }
         },
         None => None,
     }
@@ -944,18 +1434,16 @@ fn take_initiator(handle: i64) -> Option<PakeInitiator> {
 
 /// The responder stays boxed through `verify(&self)`: no
 /// move-out copy of its PSK/expected tag is made at all.
-fn take_responder(handle: i64) -> Option<(Box<PakeState>, bool, Option<u64>, u64)> {
+fn take_responder(handle: i64) -> Option<(Box<PakeState>, TakenMeta)> {
     match take_role(handle, Role::Responder) {
-        Some((state, pin_responder, fingerprint, generation)) => {
+        Some((state, meta)) => {
             if matches!(&*state, PakeState::Responder(_)) {
-                Some((state, pin_responder, fingerprint, generation))
+                Some((state, meta))
             } else {
                 // Unreachable after `take_role`'s variant
                 // check; charge the attempt rather than leak
                 // the pending count if it ever happens.
-                if pin_responder {
-                    record_pin_result(false, fingerprint, generation);
-                }
+                drop(PendingGuard::new(Role::Responder, meta, meta.pin_responder));
                 None
             }
         }
@@ -981,6 +1469,15 @@ fn record_pin_result(succeeded: bool, fingerprint: Option<u64>, generation: u64)
     // generation's pending slot.
     if generation == registry.pin_generation {
         registry.pin_pending = registry.pin_pending.saturating_sub(1);
+    } else {
+        // Stale generation: fingerprint equality alone must
+        // not resurrect it. After A→B→A the fingerprint
+        // matches again, but this verify was taken under the
+        // first A generation — its success must not deliver
+        // a PSK and its failure must not charge (or its
+        // success clear) the new A generation's budget.
+        registry.maybe_clear_pin_fingerprint_locked();
+        return false;
     }
     if fingerprint != registry.pin_fingerprint {
         registry.maybe_clear_pin_fingerprint_locked();
@@ -992,6 +1489,7 @@ fn record_pin_result(succeeded: bool, fingerprint: Option<u64>, generation: u64)
         }
         registry.pin_failures = 0;
         registry.pin_locked_until = None;
+        registry.forget_recent_failures_locked(fingerprint);
         registry.maybe_clear_pin_fingerprint_locked();
         return true;
     }
@@ -999,22 +1497,88 @@ fn record_pin_result(succeeded: bool, fingerprint: Option<u64>, generation: u64)
     false
 }
 
-/// Unwind guard for a taken PIN responder: if verify (or
-/// anything between take and record) panics in an unwind
-/// build, the attempt is charged as a failure instead of
-/// leaking the pending count forever. Disarmed once the
-/// outcome is recorded. In `panic=abort` release builds it
-/// never runs; it costs one branch there.
-struct PinPendingGuard {
+/// Guard for a taken state: releases its pending count on
+/// every exit (so taken states count against the caps and
+/// block fingerprint idle-clear until delivery), and — for a
+/// PIN responder whose outcome was not recorded — charges
+/// the attempt as a failure, including on unwind. In
+/// `panic=abort` release builds the unwind path never runs.
+struct PendingGuard {
+    role: Role,
     fingerprint: Option<u64>,
     generation: u64,
-    armed: bool,
+    record_failure: bool,
 }
 
-impl Drop for PinPendingGuard {
+impl PendingGuard {
+    fn new(role: Role, meta: TakenMeta, record_failure: bool) -> PendingGuard {
+        PendingGuard {
+            role,
+            fingerprint: meta.fingerprint,
+            generation: meta.generation,
+            record_failure,
+        }
+    }
+}
+
+impl Drop for PendingGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if self.record_failure {
             record_pin_result(false, self.fingerprint, self.generation);
+        }
+        let mut registry = lock_states();
+        match self.role {
+            Role::Responder => {
+                registry.pending_responders = registry.pending_responders.saturating_sub(1)
+            }
+            Role::Initiator => {
+                registry.pending_initiators = registry.pending_initiators.saturating_sub(1)
+            }
+        }
+        registry.maybe_clear_pin_fingerprint_locked();
+    }
+}
+
+/// Delivery gate rechecked after the Java output write: a
+/// rotation/close/expiry committing between the in-call gate
+/// and the write must not see the PSK/reply handed back.
+#[derive(Clone, Copy)]
+enum DeliveryGate {
+    Registered(i64),
+    Initiator(TakenMeta),
+    Responder(TakenMeta),
+}
+
+fn delivery_gate_current(gate: DeliveryGate) -> bool {
+    match gate {
+        DeliveryGate::Registered(handle) => entry_registered(handle),
+        DeliveryGate::Responder(meta) => {
+            meta.created.elapsed() < MAX_STATE_AGE && generation_current(meta.generation)
+        }
+        DeliveryGate::Initiator(meta) => {
+            if meta.created.elapsed() >= MAX_STATE_AGE || !rotate_epoch_current(meta.rotate_epoch) {
+                return false;
+            }
+            let (generation, fingerprint, _) = current_pin_epoch();
+            if generation == meta.generation {
+                // Adoption changed the PIN under a taken
+                // old-PIN initiator: refuse. Token initiators
+                // are unaffected by PIN adoption.
+                match meta.secret_tag {
+                    Some((kind, fp)) if kind == SECRET_KIND_PIN => {
+                        fingerprint.is_none() || fingerprint == Some(fp)
+                    }
+                    _ => true,
+                }
+            } else if generation == meta.generation.saturating_add(1) {
+                // New-secret initiator pre-started before the
+                // rotation committed: tag must match the
+                // incoming PIN. A→B→A (generation +2) and
+                // token initiators across rotation refuse.
+                matches!(meta.secret_tag, Some((kind, fp)) if kind == SECRET_KIND_PIN && fingerprint == Some(fp))
+            } else {
+                false
+            }
         }
     }
 }
@@ -1053,13 +1617,36 @@ fn secret_string(bytes: &[u8]) -> Option<(&str, u8)> {
             && hex
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            // Sparse/default-ish tokens refused: a generated
-            // 128-bit token has a zero top half with
-            // probability 2^-64, while an uninitialized or
-            // sequential Kotlin value (ct1_000...001) lands
-            // here — and token responders have no attempt
-            // budget, so a guessable token is fatal.
-            && hex.bytes().take(16).any(|b| b != b'0')
+            // Sparse/patterned tokens refused: a generated
+            // 128-bit token has ~30 nonzero nibbles and ~14
+            // distinct nibble values, so these floors reject
+            // a legitimate token with negligible probability,
+            // while uninitialized/sequential/repeating Kotlin
+            // values (ct1_000...001, ct1_111..., ct1_1212...)
+            // land here — and token responders have no
+            // attempt budget, so a guessable token is fatal.
+            && hex.bytes().filter(|b| *b != b'0').count() >= 16
+            // Short-period repetitions refused (period 8 is
+            // ~32 bits; the sequential test vector is period
+            // 16): a patterned-generator Kotlin bug must not
+            // mint a guessable token. A generated token is
+            // periodic with negligible probability.
+            && ![1usize, 2, 4, 8, 16].iter().any(|&period| {
+                hex.as_bytes()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == hex.as_bytes()[i % period])
+            })
+            && {
+                let mut seen = [false; 16];
+                for b in hex.bytes() {
+                    seen[match b {
+                        b'0'..=b'9' => b - b'0',
+                        _ => b - b'a' + 10,
+                    } as usize] = true;
+                }
+                seen.iter().filter(|v| **v).count() >= 8
+            }
     });
     if pin {
         Some((text, SECRET_KIND_PIN))
@@ -1075,30 +1662,71 @@ fn secret_string(bytes: &[u8]) -> Option<(&str, u8)> {
 /// (A 6-digit PIN has ~20 bits of entropy; this is a
 /// generation tag inside the process, not a credential hash,
 /// and is never exposed outside the registry.)
-fn pin_fingerprint(secret: &str) -> u64 {
+fn try_secret_fingerprint(secret: &str) -> Option<u64> {
     use std::hash::{Hash, Hasher};
+    // Per-process key: a retained fingerprint (failures /
+    // exhaustion keep it) must not be an offline brute-force
+    // oracle for the 6-digit PIN if it ever leaks. Equality
+    // within the process is all the registry needs. The key
+    // is cached only on success — an RNG failure fails the
+    // start closed and is retried next call, never latched
+    // as an unkeyed tag for the process lifetime.
+    static KEY: Mutex<Option<u64>> = Mutex::new(None);
+    let key = {
+        let mut slot = KEY.lock().unwrap_or_else(|e| e.into_inner());
+        match *slot {
+            Some(key) => key,
+            None => {
+                let mut bytes = [0u8; 8];
+                if !os_random(&mut bytes) {
+                    wipe(&mut bytes);
+                    return None;
+                }
+                let key = u64::from_be_bytes(bytes);
+                wipe(&mut bytes);
+                *slot = Some(key);
+                key
+            }
+        }
+    };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
     secret.hash(&mut hasher);
-    hasher.finish()
+    Some(hasher.finish())
+}
+
+#[cfg(test)]
+fn pin_fingerprint(secret: &str) -> u64 {
+    try_secret_fingerprint(secret).unwrap_or(0)
 }
 
 fn initiator_start(secret: &[u8]) -> Option<SecretVec> {
+    initiator_start_gated(secret).map(|(out, _gate)| out)
+}
+
+fn initiator_start_gated(secret: &[u8]) -> Option<(SecretVec, DeliveryGate)> {
     prune_expired_states();
     let (secret, kind) = secret_string(secret)?;
+    let tag = (kind, try_secret_fingerprint(secret)?);
     // Reserve before crypto: a full registry rejects without
     // burning group arithmetic.
-    let handle = reserve(Role::Initiator, false, None)?;
-    let started = PakeInitiator::start(secret);
-    let (state, payload) = match started {
-        // Kind byte checked too: a core regression must fail
-        // closed here, not register a mismatched state.
-        Ok(pair) if pair.1.len() == 33 && pair.1[0] == kind => pair,
-        _ => {
+    let handle = reserve_epoch(Role::Initiator, false, None, None, false, Some(tag))?;
+    let (state, payload) = match PakeInitiator::start(secret) {
+        Ok((state, payload)) => {
+            // Wrapped before the length/kind check so a
+            // mismatched reply is wiped, not dropped plain.
+            let payload = SecretVec(payload);
+            if payload.len() != 33 || payload[0] != kind {
+                cancel_reservation(handle);
+                return None;
+            }
+            (state, payload)
+        }
+        Err(_) => {
             cancel_reservation(handle);
             return None;
         }
     };
-    let payload = SecretVec(payload);
     if !fill_reserved(handle, PakeState::Initiator(state)) {
         return None;
     }
@@ -1111,19 +1739,37 @@ fn initiator_start(secret: &[u8]) -> Option<SecretVec> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&handle.to_be_bytes());
     out.extend_from_slice(&payload);
+    if !entry_registered(handle) {
+        // Displaced by a concurrent rotation between fill
+        // and delivery: do not hand out the handle/share.
+        return None;
+    }
     abandon.armed = false;
-    Some(SecretVec(out))
+    Some((SecretVec(out), DeliveryGate::Registered(handle)))
 }
 
 fn initiator_finish(handle: i64, payload: &[u8]) -> Option<SecretVec> {
+    initiator_finish_gated(handle, payload).map(|(out, _gate)| out)
+}
+
+fn initiator_finish_gated(handle: i64, payload: &[u8]) -> Option<(SecretVec, DeliveryGate)> {
     prune_expired_states();
     // Length first: a malformed payload must not consume the
     // live state (the peer may retry with the real reply).
     if payload.len() != 64 {
         return None;
     }
-    let state = take_initiator(handle)?;
+    let (state, meta) = take_initiator(handle)?;
+    let _pending = PendingGuard::new(Role::Initiator, meta, false);
     let (mut psk, mut c_a) = state.finish(payload).ok()?;
+    if !delivery_gate_current(DeliveryGate::Initiator(meta)) {
+        // Rotation committed while finish ran, or the state
+        // aged past its deadline: the old secret's PSK must
+        // not be delivered.
+        wipe(&mut psk);
+        wipe(&mut c_a);
+        return None;
+    }
     // Exact capacity: `psk.to_vec()` + extend would reallocate
     // and free an unwiped PSK copy.
     let mut out = Vec::with_capacity(64);
@@ -1131,10 +1777,14 @@ fn initiator_finish(handle: i64, payload: &[u8]) -> Option<SecretVec> {
     out.extend_from_slice(&c_a);
     wipe(&mut psk);
     wipe(&mut c_a);
-    Some(SecretVec(out))
+    Some((SecretVec(out), DeliveryGate::Initiator(meta)))
 }
 
 fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
+    responder_start_gated(secret, payload).map(|(out, _gate)| out)
+}
+
+fn responder_start_gated(secret: &[u8], payload: &[u8]) -> Option<(SecretVec, DeliveryGate)> {
     prune_expired_states();
     if payload.len() != 33 {
         return None;
@@ -1146,7 +1796,14 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
         return None;
     }
     let pin_responder = kind == SECRET_KIND_PIN;
-    let fingerprint = pin_responder.then(|| pin_fingerprint(secret));
+    let fingerprint = if pin_responder {
+        Some(try_secret_fingerprint(secret)?)
+    } else {
+        None
+    };
+    if !responder_start_rate_ok() {
+        return None;
+    }
     // Rotation candidate: validate the share *before*
     // reserving, because reserving commits the rotation
     // (budget reset + displacement). A malformed share must
@@ -1158,29 +1815,69 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
     // a constant local PIN takes the reserve-first path.
     // Same-generation and token starts reserve first, so a
     // full registry or exhausted budget burns no crypto.
-    let rotation_candidate = pin_responder
-        && current_pin_fingerprint().is_some_and(|current| Some(current) != fingerprint);
+    let epoch = current_pin_epoch();
+    let rotation_candidate =
+        pin_responder && epoch.1.is_some_and(|current| Some(current) != fingerprint);
+    // Cap concurrent precompute and tie the committing
+    // reserve to the epoch observed before crypto: if a
+    // rotation commits meanwhile, this stale candidate
+    // refuses instead of resurrecting the old PIN or
+    // rotating the new generation back (A→B→A included).
+    // Refused candidates (exhausted ring, capacity) burn no
+    // precompute crypto; the authoritative check re-runs at
+    // reserve.
+    if rotation_candidate && responder_start_refused(pin_responder, fingerprint) {
+        return None;
+    }
+    let _precompute_guard = if rotation_candidate {
+        Some(RotationPrecomputeGuard::acquire()?)
+    } else {
+        None
+    };
+    let precompute_started = std::time::Instant::now();
     let pre_started = if rotation_candidate {
         match PakeResponder::start(secret, payload) {
-            Ok(pair) if pair.1.len() == 64 => Some(pair),
-            _ => return None,
+            Ok((state, reply)) => {
+                let reply = SecretVec(reply);
+                if reply.len() != 64 || precompute_started.elapsed() >= MAX_STATE_AGE {
+                    return None;
+                }
+                Some((state, reply))
+            }
+            Err(_) => return None,
         }
     } else {
         None
     };
-    let handle = reserve(Role::Responder, pin_responder, fingerprint)?;
-    let started = match pre_started {
-        Some(pair) => Ok(pair),
-        None => PakeResponder::start(secret, payload),
+    let handle = if rotation_candidate {
+        reserve_rotation_candidate(fingerprint, epoch)?
+    } else {
+        reserve_epoch(
+            Role::Responder,
+            pin_responder,
+            fingerprint,
+            pin_responder.then_some(epoch),
+            false,
+            None,
+        )?
     };
-    let (state, reply) = match started {
-        Ok(pair) if pair.1.len() == 64 => pair,
-        _ => {
-            cancel_reservation(handle);
-            return None;
-        }
+    let (state, reply) = match pre_started {
+        Some(pair) => pair,
+        None => match PakeResponder::start(secret, payload) {
+            Ok((state, reply)) => {
+                let reply = SecretVec(reply);
+                if reply.len() != 64 {
+                    cancel_reservation(handle);
+                    return None;
+                }
+                (state, reply)
+            }
+            Err(_) => {
+                cancel_reservation(handle);
+                return None;
+            }
+        },
     };
-    let reply = SecretVec(reply);
     if !fill_reserved(handle, PakeState::Responder(state)) {
         return None;
     }
@@ -1191,19 +1888,25 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
     let mut out = Vec::with_capacity(8 + reply.len());
     out.extend_from_slice(&handle.to_be_bytes());
     out.extend_from_slice(&reply);
+    if !entry_registered(handle) {
+        return None;
+    }
     abandon.armed = false;
-    Some(SecretVec(out))
+    Some((SecretVec(out), DeliveryGate::Registered(handle)))
 }
 
 fn responder_verify(handle: i64, c_a: &[u8]) -> Option<SecretVec> {
+    responder_verify_gated(handle, c_a).map(|(out, _gate)| out)
+}
+
+fn responder_verify_gated(handle: i64, c_a: &[u8]) -> Option<(SecretVec, DeliveryGate)> {
     prune_expired_states();
     let mut c_a: [u8; 32] = c_a.try_into().ok()?;
-    let (state, pin_responder, fingerprint, generation) = take_responder(handle)?;
-    let mut pending_guard = PinPendingGuard {
-        fingerprint,
-        generation,
-        armed: pin_responder,
-    };
+    let (state, meta) = take_responder(handle)?;
+    let pin_responder = meta.pin_responder;
+    let fingerprint = meta.fingerprint;
+    let generation = meta.generation;
+    let mut pending_guard = PendingGuard::new(Role::Responder, meta, pin_responder);
     // Correct-length verify consumes the state exactly once,
     // success or failure: one guess per state, and PIN
     // outcomes complete the budget attempt atomically. The
@@ -1223,20 +1926,30 @@ fn responder_verify(handle: i64, c_a: &[u8]) -> Option<SecretVec> {
             out.extend_from_slice(&psk);
             wipe(&mut psk);
             let out = SecretVec(out);
-            let recorded = !pin_responder || record_pin_result(true, fingerprint, generation);
-            pending_guard.armed = false;
-            if !recorded {
-                // Exhausted or rotated-away generation: refuse
-                // delivery (out is wiped on drop).
+            // Token verifies record no budget, but rotation
+            // still invalidates them: a token verify taken
+            // before nativeRotate must not deliver after it.
+            let recorded = if pin_responder {
+                record_pin_result(true, fingerprint, generation)
+            } else {
+                generation_current(generation)
+            };
+            pending_guard.record_failure = false;
+            if !recorded || meta.created.elapsed() >= MAX_STATE_AGE {
+                // Exhausted, rotated-away, or past the state
+                // deadline: refuse delivery (out wiped on
+                // drop). An expired PIN success still records
+                // as success above — the guess was correct —
+                // but no PSK is handed out for a stale state.
                 return None;
             }
-            Some(out)
+            Some((out, DeliveryGate::Responder(meta)))
         }
         Err(_) => {
             if pin_responder {
                 record_pin_result(false, fingerprint, generation);
             }
-            pending_guard.armed = false;
+            pending_guard.record_failure = false;
             None
         }
     }
@@ -1406,10 +2119,28 @@ unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Opt
 /// Deleting the ref alone leaves the bytes in the unreachable
 /// heap array until GC.
 ///
+/// True when no exception is pending after clearing any that
+/// was: `clear_pending_exception` alone cannot distinguish
+/// "was pending, now cleared" from "still pending", so a
+/// second check decides. Fails closed when the exception
+/// cannot be cleared or ruled out.
+///
 /// # Safety
-/// `env`/`array` must come from the VM; no exception pending.
+/// `env` must be a valid JNI interface pointer from the VM.
+unsafe fn ensure_no_pending_exception(env: JNIEnv) -> bool {
+    !clear_pending_exception(env) || !clear_pending_exception(env)
+}
+
+/// # Safety
+/// `env`/`array` must come from the VM. Enforces the
+/// no-pending-exception precondition itself, like the
+/// read/write helpers: SetByteArrayRegion is not legal with
+/// an exception pending.
 unsafe fn zero_byte_array(env: JNIEnv, array: JByteArray, len: JSize) {
     static ZEROS: [u8; 72] = [0u8; 72];
+    if !ensure_no_pending_exception(env) {
+        return;
+    }
     let Some(set_region) = vtable_fn::<
         unsafe extern "system" fn(JNIEnv, JByteArray, JSize, JSize, *const u8),
     >(env, IDX_SET_BYTE_ARRAY_REGION) else {
@@ -1418,9 +2149,20 @@ unsafe fn zero_byte_array(env: JNIEnv, array: JByteArray, len: JSize) {
     let mut offset = 0;
     while offset < len {
         let chunk = (len - offset).min(ZEROS.len() as JSize);
-        set_region(env, array, offset, chunk, ZEROS.as_ptr());
-        if clear_pending_exception(env) {
-            return;
+        // One bounded retry per chunk: a throw that was
+        // cleared must not leave the rest of the secret
+        // residue unzeroed, and a persistently throwing VM
+        // must not spin here.
+        let mut attempts = 0;
+        loop {
+            set_region(env, array, offset, chunk, ZEROS.as_ptr());
+            if !clear_pending_exception(env) {
+                break;
+            }
+            attempts += 1;
+            if attempts >= 2 || !ensure_no_pending_exception(env) {
+                return;
+            }
         }
         offset += chunk;
     }
@@ -1507,7 +2249,7 @@ unsafe fn write_byte_array(env: JNIEnv, bytes: &[u8]) -> JByteArray {
 /// `env` must be a valid JNI interface pointer from the VM.
 unsafe fn jni_result(
     env: JNIEnv,
-    f: impl FnOnce() -> Option<(SecretVec, Option<i64>)>,
+    f: impl FnOnce() -> Option<(SecretVec, Option<i64>, Option<DeliveryGate>)>,
 ) -> JByteArray {
     // Everything, prologue included, is inside the unwind
     // guard (effective in unwind builds; release is abort, see
@@ -1531,14 +2273,28 @@ unsafe fn jni_result(
         if clear_pending_exception(env) {
             return None;
         }
-        let (bytes, abandon) = f()?;
+        let (bytes, abandon, gate) = f()?;
         // Abandon cleanup must run even if the write panics
         // (unwind builds), not only when it returns null.
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             write_byte_array(env, &bytes)
         }));
         match written {
-            Ok(array) if !array.is_null() => Some(array),
+            Ok(array) if !array.is_null() => {
+                // Recheck the delivery gate after the write:
+                // a rotation/close/expiry that committed
+                // during it must not see the PSK/reply handed
+                // back. Zero + delete the array instead.
+                if gate.is_some_and(|gate| !delivery_gate_current(gate)) {
+                    zero_byte_array(env, array, bytes.len() as JSize);
+                    delete_local_ref(env, array);
+                    if let Some(handle) = abandon {
+                        abandon_undelivered(handle);
+                    }
+                    return None;
+                }
+                Some(array)
+            }
             _ => {
                 if let Some(handle) = abandon {
                     abandon_undelivered(handle);
@@ -1558,14 +2314,18 @@ unsafe fn jni_result(
     }
 }
 
-/// Pair a start output with its embedded handle for abandon
-/// cleanup if the output write fails.
-fn with_abandon(out: SecretVec) -> (SecretVec, Option<i64>) {
+/// Pair a gated start output with its embedded handle for
+/// abandon cleanup if the output write or gate recheck
+/// fails.
+fn with_abandon(
+    gated: (SecretVec, DeliveryGate),
+) -> (SecretVec, Option<i64>, Option<DeliveryGate>) {
+    let (out, gate) = gated;
     let handle = out
         .get(..8)
         .and_then(|b| b.try_into().ok())
         .map(i64::from_be_bytes);
-    (out, handle)
+    (out, handle, Some(gate))
 }
 
 /// `NativePake.nativeInitiatorStart(secret: ByteArray): ByteArray?`
@@ -1580,7 +2340,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
 ) -> JByteArray {
     jni_result(env, || {
         let secret = read_byte_array(env, secret, 36)?;
-        initiator_start(&secret).map(with_abandon)
+        initiator_start_gated(&secret).map(with_abandon)
     })
 }
 
@@ -1597,7 +2357,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeInitiato
 ) -> JByteArray {
     jni_result(env, || {
         let payload = read_byte_array(env, payload, 64)?;
-        initiator_finish(handle, &payload).map(|out| (out, None))
+        initiator_finish_gated(handle, &payload).map(|(out, gate)| (out, None, Some(gate)))
     })
 }
 
@@ -1617,7 +2377,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
         // the secret copy must not linger in freed heap.
         let secret = read_byte_array(env, secret, 36)?;
         let payload = read_byte_array(env, payload, 33)?;
-        responder_start(&secret, &payload).map(with_abandon)
+        responder_start_gated(&secret, &payload).map(with_abandon)
     })
 }
 
@@ -1634,7 +2394,7 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeResponde
 ) -> JByteArray {
     jni_result(env, || {
         let c_a = read_byte_array(env, c_a, 32)?;
-        responder_verify(handle, &c_a).map(|out| (out, None))
+        responder_verify_gated(handle, &c_a).map(|(out, gate)| (out, None, Some(gate)))
     })
 }
 
@@ -1648,7 +2408,9 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_app_NativePake_nativeClose(
     _this: JObject,
     handle: JLong,
 ) {
-    // Close never throws into Kotlin either, and the state is
+    // Close does not throw into Kotlin with a working VM
+    // (a missing ExceptionClear slot can still leave a
+    // pending exception), and the state is
     // dropped (secrets wiped) even if exception plumbing is
     // unavailable: wiping takes priority over the contract, so
     // the state is closed first, in its own guard — a panic in
@@ -1731,6 +2493,10 @@ mod tests {
     static FAKE_THROW_SECOND_SET: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     static FAKE_SET_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Rotate once during the next SetByteArrayRegion (the
+    /// delivery-gate recheck must then withhold the output).
+    static FAKE_ROTATE_ON_SET: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     /// Contents of the last boxed array passed to
     /// DeleteLocalRef, so tests can assert it was zeroed.
     static FAKE_DELETED: Mutex<Option<Vec<u8>>> = Mutex::new(None);
@@ -1748,6 +2514,7 @@ mod tests {
             FAKE_THROW_LEN.store(false, SeqCst);
             FAKE_THROW_SECOND_SET.store(false, SeqCst);
             FAKE_SET_CALLS.store(0, SeqCst);
+            FAKE_ROTATE_ON_SET.store(false, SeqCst);
         }
     }
 
@@ -1771,6 +2538,15 @@ mod tests {
         registry.pin_pending = 0;
         registry.pin_exhausted = false;
         registry.pin_fingerprint = None;
+        registry.rotation_precompute = 0;
+        registry.exhausted_fingerprints = [None; 16];
+        registry.exhausted_next = 0;
+        registry.recent_failures = [(None, 0); 8];
+        registry.recent_next = 0;
+        registry.pending_responders = 0;
+        registry.pending_initiators = 0;
+        registry.responder_start_window = None;
+        registry.responder_starts_in_window = 0;
     }
 
     /// Backdate an entry past the TTL; false if the monotonic
@@ -1871,6 +2647,9 @@ mod tests {
             std::ptr::copy_nonoverlapping(buf, dst.as_mut_ptr().add(start as usize), half as usize);
             FAKE_PENDING.store(true, SeqCst);
             return;
+        }
+        if FAKE_ROTATE_ON_SET.swap(false, SeqCst) {
+            rotate_all();
         }
         std::ptr::copy_nonoverlapping(buf, dst.as_mut_ptr().add(start as usize), len as usize);
     }
@@ -2028,7 +2807,7 @@ mod tests {
                 Java_com_crabbyfiles_app_NativePake_nativeInitiatorStart(
                     env,
                     class,
-                    fake.array(b"ct1_0123456789abcdef0123456789abcdef"),
+                    fake.array(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b"),
                 )
             })
             .unwrap();
@@ -2088,7 +2867,7 @@ mod tests {
         // closed instead of growing without limit.
         let mut handles = Vec::new();
         for _ in 0..128 {
-            match initiator_start(b"ct1_0123456789abcdef0123456789abcdef") {
+            match initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b") {
                 Some(out) => handles.push(handle_of(&out)),
                 None => break,
             }
@@ -2120,8 +2899,8 @@ mod tests {
         // Handles are unguessable 60-bit capabilities, not a
         // sequence another caller can count through.
         assert_eq!(
-            handle_from_token("ct1_0123456789abcdef0123456789abcdef"),
-            Some(0x0123_4567_89ab_cdef)
+            handle_from_token("ct1_9f3ac41d07e5b2861d4f90a3c7e5126b"),
+            Some(0x1f3a_c41d_07e5_b286)
         );
         assert_eq!(
             handle_from_token("ct1_00000000000000000000000000000000"),
@@ -2250,8 +3029,8 @@ mod tests {
             responder_start(b"123456", &init[8..]).is_none(),
             "in-flight PIN attempts exhaust the budget"
         );
-        let token_init = initiator_start(b"ct1_0123456789abcdef0123456789abcdef").unwrap();
-        let token_resp = responder_start(b"ct1_0123456789abcdef0123456789abcdef", &token_init[8..])
+        let token_init = initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b").unwrap();
+        let token_resp = responder_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b", &token_init[8..])
             .expect("token responder unaffected by PIN budget");
         abandon_undelivered(handle_of(&token_resp));
         abandon_undelivered(handle_of(&token_init));
@@ -2552,7 +3331,7 @@ mod tests {
         abandon_undelivered(handle_of(&init));
         // All-zero token refused for both roles.
         assert!(initiator_start(b"ct1_00000000000000000000000000000000").is_none());
-        let init = initiator_start(b"ct1_0123456789abcdef0123456789abcdef").unwrap();
+        let init = initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b").unwrap();
         assert!(responder_start(b"ct1_00000000000000000000000000000000", &init[8..]).is_none());
         abandon_undelivered(handle_of(&init));
     }
@@ -2566,8 +3345,9 @@ mod tests {
         let init = initiator_start(b"123456").unwrap();
         let resp = responder_start(b"123456", &init[8..]).unwrap();
         lock_states().pin_failures = MAX_PIN_ATTEMPTS - 1;
-        let (_state, pin_responder, fingerprint, generation) =
-            take_responder(handle_of(&resp)).expect("take responder");
+        let (_state, meta) = take_responder(handle_of(&resp)).expect("take responder");
+        let (pin_responder, fingerprint, generation) =
+            (meta.pin_responder, meta.fingerprint, meta.generation);
         assert!(pin_responder);
         assert_eq!(lock_states().pin_pending, 1);
         assert!(
@@ -2671,9 +3451,9 @@ mod tests {
         cancel_reservation(rotated);
         // Live token responder displaced by PIN rotation.
         reset_pin_guard();
-        let token_init = initiator_start(b"ct1_0123456789abcdef0123456789abcdef").unwrap();
+        let token_init = initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b").unwrap();
         let token_resp =
-            responder_start(b"ct1_0123456789abcdef0123456789abcdef", &token_init[8..]).unwrap();
+            responder_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b", &token_init[8..]).unwrap();
         let init = initiator_start(b"123456").unwrap();
         let _pin_resp = responder_start(b"123456", &init[8..]).unwrap();
         let init2 = initiator_start(b"654321").unwrap();
@@ -2730,9 +3510,9 @@ mod tests {
             responder_start(b"654321", &init2[8..]).expect("new PIN not blocked by old pending");
         assert_eq!(lock_states().pin_pending, 0);
         // Old records neither spend nor decrement the new budget.
-        for (_state, pin, fingerprint, generation) in taken {
-            assert!(pin);
-            assert!(!record_pin_result(false, fingerprint, generation));
+        for (_state, meta) in taken {
+            assert!(meta.pin_responder);
+            assert!(!record_pin_result(false, meta.fingerprint, meta.generation));
         }
         assert_eq!(lock_states().pin_failures, 0);
         assert_eq!(lock_states().pin_pending, 0);
@@ -2747,6 +3527,197 @@ mod tests {
         }
         abandon_undelivered(handle_of(&init));
         abandon_undelivered(handle_of(&init2));
+    }
+
+    #[test]
+    fn nearby6_aba_old_generation_record_refused() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Verify taken under PIN A, then rotation A→B→A while
+        // it is in the take→record window. The fingerprint
+        // matches again, but the generation does not: the
+        // stale success must not deliver (record returns
+        // false, so responder_verify withholds the PSK) or
+        // clear the new budget, and the stale failure must
+        // not charge it.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let (_state, meta) = take_responder(handle_of(&resp)).expect("take old A");
+        let (pin, fingerprint, generation) =
+            (meta.pin_responder, meta.fingerprint, meta.generation);
+        assert!(pin);
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        let init_a2 = initiator_start(b"123456").unwrap();
+        let resp_a2 = responder_start(b"123456", &init_a2[8..]).expect("rotate back to A");
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("123456")),
+            "fingerprint matches again after A-B-A"
+        );
+        lock_states().pin_failures = 2;
+        assert!(
+            !record_pin_result(true, fingerprint, generation),
+            "stale A success refused after A-B-A"
+        );
+        assert_eq!(
+            lock_states().pin_failures,
+            2,
+            "stale success clears nothing"
+        );
+        assert!(
+            !record_pin_result(false, fingerprint, generation),
+            "stale A failure refused after A-B-A"
+        );
+        assert_eq!(
+            lock_states().pin_failures,
+            2,
+            "stale failure charges nothing"
+        );
+        assert_eq!(lock_states().pin_pending, 0, "new pending untouched");
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&resp_a2));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init_b));
+        abandon_undelivered(handle_of(&init_a2));
+        // Same via explicit rotate + re-adoption of the same PIN.
+        reset_pin_guard();
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let (_state, meta) = take_responder(handle_of(&resp)).expect("take before rotate");
+        let (fingerprint, generation) = (meta.fingerprint, meta.generation);
+        rotate_all();
+        let init2 = initiator_start(b"123456").unwrap();
+        let resp2 = responder_start(b"123456", &init2[8..]).expect("re-adopt A");
+        assert!(!record_pin_result(true, fingerprint, generation));
+        assert!(!record_pin_result(false, fingerprint, generation));
+        assert_eq!(lock_states().pin_failures, 0);
+        abandon_undelivered(handle_of(&resp2));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init2));
+    }
+
+    #[test]
+    fn nearby6_epoch_reserve_precompute_cap_and_displacement() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Stale rotation candidate: epoch captured under A,
+        // rotation to B commits first, conditional reserve
+        // for A refuses and B's budget/fingerprint stand.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let stale_epoch = current_pin_epoch();
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        assert!(
+            reserve_epoch(
+                Role::Responder,
+                true,
+                Some(pin_fingerprint("123456")),
+                Some(stale_epoch),
+                true,
+                None,
+            )
+            .is_none(),
+            "stale epoch candidate refused"
+        );
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("654321"))
+        );
+        // Presentation rotation displaces responders only;
+        // initiators survive it (a new-secret initiator may
+        // start before the rotation commits).
+        assert!(
+            !close_state(handle_of(&init)),
+            "old-secret initiator displaced by rotation"
+        );
+        assert!(!close_state(handle_of(&resp)), "old responder displaced");
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init_b));
+        // Precompute cap: MAX_PIN_ATTEMPTS concurrent, then
+        // refusal; a released slot can be re-acquired.
+        let mut guards = Vec::new();
+        for _ in 0..MAX_PIN_ATTEMPTS {
+            guards.push(RotationPrecomputeGuard::acquire().expect("precompute slot"));
+        }
+        assert!(RotationPrecomputeGuard::acquire().is_none());
+        guards.pop();
+        assert!(RotationPrecomputeGuard::acquire().is_some());
+        drop(guards);
+        assert_eq!(lock_states().rotation_precompute, 0);
+        // Patterned tokens refused both roles.
+        for token in [
+            &b"ct1_10000000000000000000000000000000"[..],
+            b"ct1_11111111111111111111111111111111",
+            b"ct1_12121212121212121212121212121212",
+            b"ct1_00000000000000010000000000000000",
+        ] {
+            assert!(initiator_start(token).is_none(), "patterned token refused");
+        }
+    }
+
+    #[test]
+    fn nearby6_exhausted_pin_not_recycled_and_token_retains_fingerprint() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Exhaust A, rotate to B, rotating back to A refuses
+        // instead of recycling a fresh guessing budget.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        lock_states().pin_failures = MAX_PIN_ATTEMPTS - 1;
+        assert!(responder_verify(handle_of(&resp), &[0u8; 32]).is_none());
+        assert!(lock_states().pin_exhausted);
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        let init_a = initiator_start(b"123456").unwrap();
+        assert!(
+            responder_start(b"123456", &init_a[8..]).is_none(),
+            "exhausted PIN not recycled by A-B-A"
+        );
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("654321")),
+            "refused recycle leaves B standing"
+        );
+        abandon_undelivered(handle_of(&init_a));
+        // Explicit rotate clears the exhausted memory.
+        rotate_all();
+        let init_a = initiator_start(b"123456").unwrap();
+        let resp_a = responder_start(b"123456", &init_a[8..]).expect("explicit rotate re-arms");
+        abandon_undelivered(handle_of(&resp_a));
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init_b));
+        abandon_undelivered(handle_of(&init_a));
+        // Token responder live during a successful PIN verify
+        // retains the fingerprint, so a later PIN change is
+        // rotation and displaces the old token.
+        reset_pin_guard();
+        let token_init = initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b").unwrap();
+        let token_resp =
+            responder_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b", &token_init[8..]).unwrap();
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let finished = initiator_finish(handle_of(&init), &resp[8..]).unwrap();
+        assert!(responder_verify(handle_of(&resp), &finished[32..]).is_some());
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("123456")),
+            "fingerprint retained while token live"
+        );
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("PIN change rotates");
+        assert!(
+            !close_state(handle_of(&token_resp)),
+            "old token displaced by detected rotation"
+        );
+        abandon_undelivered(handle_of(&token_init));
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init_b));
     }
 
     #[test]
@@ -2767,9 +3738,9 @@ mod tests {
         );
         // Re-adoption displaces nothing: a live token responder
         // survives the next PIN start.
-        let token_init = initiator_start(b"ct1_0123456789abcdef0123456789abcdef").unwrap();
+        let token_init = initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b").unwrap();
         let token_resp =
-            responder_start(b"ct1_0123456789abcdef0123456789abcdef", &token_init[8..]).unwrap();
+            responder_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b", &token_init[8..]).unwrap();
         let init = initiator_start(b"123456").unwrap();
         let resp = responder_start(b"123456", &init[8..]).unwrap();
         assert!(
@@ -2787,8 +3758,8 @@ mod tests {
         // Explicit rotate clears every state and the budget.
         lock_states().pin_exhausted = true;
         let init = initiator_start(b"123456").unwrap();
-        let resp = responder_start(b"ct1_0123456789abcdef0123456789abcdef", &{
-            let t = initiator_start(b"ct1_0123456789abcdef0123456789abcdef").unwrap();
+        let resp = responder_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b", &{
+            let t = initiator_start(b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b").unwrap();
             let payload: Vec<u8> = t[8..].to_vec();
             abandon_undelivered(handle_of(&t));
             payload
@@ -2850,14 +3821,11 @@ mod tests {
         // Pending guard charges on drop (unwind path).
         let init = initiator_start(b"123456").unwrap();
         let resp = responder_start(b"123456", &init[8..]).unwrap();
-        let (_state, pin, fingerprint, generation) = take_responder(handle_of(&resp)).unwrap();
-        assert!(pin);
+        let (_state, meta) = take_responder(handle_of(&resp)).unwrap();
+        assert!(meta.pin_responder);
         assert_eq!(lock_states().pin_pending, 1);
-        drop(PinPendingGuard {
-            fingerprint,
-            generation,
-            armed: true,
-        });
+        assert_eq!(lock_states().pending_responders, 1);
+        drop(PendingGuard::new(Role::Responder, meta, true));
         assert_eq!(lock_states().pin_pending, 0);
         assert_eq!(lock_states().pin_failures, 1);
         abandon_undelivered(handle_of(&init));
@@ -2872,6 +3840,217 @@ mod tests {
         assert!(!close_state(handle_of(&resp)));
         assert_eq!(lock_states().pin_failures, 0, "undelivered abandon free");
         abandon_undelivered(handle_of(&init));
+    }
+
+    #[test]
+    fn nearby7_exhausted_adoption_and_partial_failure_memory() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Exhaust A, rotate to B, succeed B (fingerprint
+        // idle-clears): re-presenting A is adoption, but the
+        // exhausted ring still refuses it.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        lock_states().pin_failures = MAX_PIN_ATTEMPTS - 1;
+        assert!(responder_verify(handle_of(&resp), &[0u8; 32]).is_none());
+        assert!(lock_states().pin_exhausted);
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        let finished = initiator_finish(handle_of(&init_b), &resp_b[8..]).unwrap();
+        assert!(responder_verify(handle_of(&resp_b), &finished[32..]).is_some());
+        assert_eq!(lock_states().pin_fingerprint, None, "idle-cleared");
+        let init_a = initiator_start(b"123456").unwrap();
+        assert!(
+            responder_start(b"123456", &init_a[8..]).is_none(),
+            "exhausted PIN refused on adoption, not only rotation"
+        );
+        abandon_undelivered(handle_of(&init_a));
+        abandon_undelivered(handle_of(&init));
+        // Partial failures recycle neither: 4 failures on A,
+        // rotate to B, back to A restores the count.
+        reset_pin_guard();
+        let init = initiator_start(b"123456").unwrap();
+        for _ in 0..MAX_PIN_ATTEMPTS - 1 {
+            let resp = responder_start(b"123456", &init[8..]).unwrap();
+            assert!(close_state(handle_of(&resp)));
+        }
+        assert_eq!(lock_states().pin_failures, MAX_PIN_ATTEMPTS - 1);
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        abandon_undelivered(handle_of(&resp_b));
+        let init_a = initiator_start(b"123456").unwrap();
+        let resp_a = responder_start(b"123456", &init_a[8..]).expect("rotate back to A");
+        assert_eq!(
+            lock_states().pin_failures,
+            MAX_PIN_ATTEMPTS - 1,
+            "remembered failures restored"
+        );
+        assert!(close_state(handle_of(&resp_a)));
+        assert!(lock_states().pin_exhausted, "one more failure exhausts");
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init_b));
+        abandon_undelivered(handle_of(&init_a));
+    }
+
+    #[test]
+    fn nearby7_taken_token_old_initiator_and_candidate_retry() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Taken token verify stays visible: fingerprint does
+        // not idle-clear under it, PIN change is rotation,
+        // and its delivery gate refuses.
+        let token = b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b";
+        let token_init = initiator_start(token).unwrap();
+        let token_resp = responder_start(token, &token_init[8..]).unwrap();
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let finished = initiator_finish(handle_of(&init), &resp[8..]).unwrap();
+        assert!(responder_verify(handle_of(&resp), &finished[32..]).is_some());
+        let (_state, meta) = take_responder(handle_of(&token_resp)).expect("take token");
+        prune_expired_states();
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("123456")),
+            "taken token blocks idle-clear"
+        );
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("PIN change rotates");
+        assert!(
+            !delivery_gate_current(DeliveryGate::Responder(meta)),
+            "taken old-token verify withheld after rotation"
+        );
+        drop(PendingGuard::new(Role::Responder, meta, false));
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&token_init));
+        abandon_undelivered(handle_of(&init_b));
+        // Old-secret initiator displaced; new-secret initiator
+        // pre-started before rotation still finishes.
+        reset_pin_guard();
+        let init_a = initiator_start(b"123456").unwrap();
+        let resp_a = responder_start(b"123456", &init_a[8..]).unwrap();
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        assert!(
+            initiator_finish(handle_of(&init_a), &resp_a[8..]).is_none(),
+            "old-PIN initiator displaced"
+        );
+        assert!(
+            initiator_finish(handle_of(&init_b), &resp_b[8..]).is_some(),
+            "new-PIN pre-started initiator finishes"
+        );
+        abandon_undelivered(handle_of(&resp_b));
+        // Duplicate rotation candidate retry: epoch captured
+        // under A, B commits first, same-B candidate admitted;
+        // spanning explicit rotate still refuses.
+        reset_pin_guard();
+        let init = initiator_start(b"123456").unwrap();
+        let _resp = responder_start(b"123456", &init[8..]).unwrap();
+        let stale_epoch = current_pin_epoch();
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        let retry = reserve_rotation_candidate(Some(pin_fingerprint("654321")), stale_epoch)
+            .expect("duplicate same-PIN candidate admitted");
+        cancel_reservation(retry);
+        rotate_all();
+        assert!(
+            reserve_rotation_candidate(Some(pin_fingerprint("654321")), stale_epoch).is_none(),
+            "candidate spanning nativeRotate refused"
+        );
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init_b));
+    }
+
+    #[test]
+    fn nearby7_periodic_token_rate_pending_and_gate_recheck() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        for token in [
+            &b"ct1_12345678123456781234567812345678"[..],
+            b"ct1_0123456789abcdef0123456789abcdef",
+            b"ct1_9f3ac41d9f3ac41d9f3ac41d9f3ac41d",
+        ] {
+            assert!(initiator_start(token).is_none(), "periodic token refused");
+        }
+        assert_eq!(
+            format!("{:?}", SecretVec(vec![1, 2, 3])),
+            "SecretVec(<redacted>)"
+        );
+        // Sequential responder-start rate cap.
+        let init = initiator_start(b"123456").unwrap();
+        {
+            let mut registry = lock_states();
+            registry.responder_start_window = Some(std::time::Instant::now());
+            registry.responder_starts_in_window = MAX_RESPONDER_STARTS_PER_MINUTE;
+        }
+        assert!(
+            responder_start(b"123456", &init[8..]).is_none(),
+            "responder start rate capped"
+        );
+        reset_pin_guard();
+        // Taken states count against the caps.
+        lock_states().pending_responders = MAX_STATES as u32;
+        assert!(reserve(Role::Responder, false, None).is_none());
+        reset_pin_guard();
+        abandon_undelivered(handle_of(&init));
+        // Expired just-filled entry is not registered, and
+        // abandoning it spends no budget.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        if age_entry(handle_of(&resp)) {
+            assert!(!entry_registered(handle_of(&resp)));
+            abandon_undelivered(handle_of(&resp));
+            assert_eq!(lock_states().pin_failures, 0);
+        } else {
+            abandon_undelivered(handle_of(&resp));
+        }
+        abandon_undelivered(handle_of(&init));
+        // Rotation during the Java output write: finish
+        // returns null and the written array is zeroed.
+        reset_pin_guard();
+        let mut fake = FakeEnv::new();
+        let class = std::ptr::null_mut();
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        *FAKE_DELETED.lock().unwrap() = None;
+        FAKE_ROTATE_ON_SET.store(true, SeqCst);
+        let env = fake.env();
+        assert!(fake
+            .take(unsafe {
+                Java_com_crabbyfiles_app_NativePake_nativeInitiatorFinish(
+                    env,
+                    class,
+                    handle_of(&init),
+                    fake.array(&resp[8..]),
+                )
+            })
+            .is_none());
+        let deleted = FAKE_DELETED
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("gate-failed array deleted");
+        assert_eq!(deleted.len(), 64);
+        assert!(deleted.iter().all(|b| *b == 0), "PSK array zeroed");
+        // Poison recovery invalidates a taken token verify.
+        reset_pin_guard();
+        let token = b"ct1_9f3ac41d07e5b2861d4f90a3c7e5126b";
+        let token_init = initiator_start(token).unwrap();
+        let token_resp = responder_start(token, &token_init[8..]).unwrap();
+        let (_state, meta) = take_responder(handle_of(&token_resp)).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = lock_states();
+            panic!("simulated registry panic");
+        });
+        assert!(
+            !delivery_gate_current(DeliveryGate::Responder(meta)),
+            "poison invalidates taken verify"
+        );
+        drop(PendingGuard::new(Role::Responder, meta, false));
+        abandon_undelivered(handle_of(&token_init));
     }
 
     #[test]

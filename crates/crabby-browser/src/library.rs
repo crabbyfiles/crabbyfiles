@@ -1094,7 +1094,22 @@ pub fn sanitize_filename(name: &str) -> String {
         return "download".to_string();
     }
     // Windows reserved device stems cannot be created there.
-    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    // Windows strips trailing spaces/dots from the stem and
+    // treats superscript digits as digits for device names,
+    // so `CON .txt` and `COM\u{b9}.txt` name devices too.
+    let stem: String = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
     let mut name = if matches!(
         stem.as_str(),
         "CON"
@@ -1123,6 +1138,7 @@ pub fn sanitize_filename(name: &str) -> String {
             | "LPT0"
             | "CONIN$"
             | "CONOUT$"
+            | "CLOCK$"
     ) {
         format!("_{trimmed}")
     } else {
@@ -1766,6 +1782,9 @@ mod tests {
         // Filename spoofing / reserved / flag names.
         assert_eq!(sanitize_filename("-rf.txt"), "rf.txt");
         assert_eq!(sanitize_filename("CONIN$.txt"), "_CONIN$.txt");
+        assert_eq!(sanitize_filename("CLOCK$.txt"), "_CLOCK$.txt");
+        assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize_filename("COM\u{b9}.txt"), "_COM\u{b9}.txt");
         assert!(!sanitize_filename("report\u{202e}fdp.exe").contains('\u{202e}'));
         assert_eq!(sanitize_filename("name.txt. ."), "name.txt");
     }

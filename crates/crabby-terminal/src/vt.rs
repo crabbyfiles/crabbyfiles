@@ -449,15 +449,26 @@ impl Sequence {
             SequenceKind::Charset => {
                 self.private_marker.is_none()
                     && fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
+                    // Span floor (proof35): no honest
+                    // designation is shorter than ESC +
+                    // intermediates + final (DEL padding
+                    // only lengthens it), so RIS/DECID
+                    // relabelled Charset with a forged
+                    // selector cannot downgrade.
+                    && self.end - self.start >= inter.len() + 2
                     && classify_escape(inter, fin.unwrap_or(0)) == SequenceKind::Charset
             }
             SequenceKind::EscapeOther => {
                 fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
-                    // Plain CSI y is DECTST-ambiguous
-                    // (params unrecorded); an intermediate
-                    // or marker makes it a different
+                    // CSI y with no intermediates is
+                    // DECTST-ambiguous (params unrecorded)
+                    // whatever the marker: classification
+                    // ignores the marker, so `CSI ?2y` is
+                    // HostCommand and its relabel must not
+                    // risk Stateful (proof35). An
+                    // intermediate makes it a different
                     // function (proof34: `CSI . y`).
-                    && !(fin == Some(b'y') && inter.is_empty() && self.private_marker.is_none())
+                    && !(fin == Some(b'y') && inter.is_empty())
                     && classify_csi(self.private_marker, &[], inter, fin.unwrap_or(0))
                         == SequenceKind::EscapeOther
                     // A private marker proves CSI, so the

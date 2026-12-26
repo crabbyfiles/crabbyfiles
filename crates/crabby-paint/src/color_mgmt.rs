@@ -540,8 +540,23 @@ fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
                         }
                     }
                     _ => {
-                        // Matrix: 12 s15Fixed16 values.
+                        // Matrix: 12 s15Fixed16 values (3x3 +
+                        // offsets). A real transform
+                        // (proof35): the 3x3 is not all zero
+                        // (that collapses every colour to the
+                        // offset point) and entries are
+                        // bounded — colour matrices live near
+                        // unity, not at 100x.
                         if off + 48 > element.len() {
+                            return false;
+                        }
+                        let values: Vec<i32> = (0..12)
+                            .filter_map(|k| u32_at(off + k * 4).map(|v| v as i32))
+                            .collect();
+                        if values.len() != 12
+                            || values[..9].iter().all(|&v| v == 0)
+                            || values.iter().any(|&v| v.abs() > 8 << 16)
+                        {
                             return false;
                         }
                         off + 48
@@ -552,7 +567,13 @@ fn icc_element_ok(element: &[u8], device_channels: usize) -> bool {
                 }
                 extents.push((off, end));
             }
+            // The element holds exactly its declared
+            // sub-elements (proof35): every byte outside
+            // the header and the extents is zero padding,
+            // not unclaimed junk a reader must guess at.
             !extents.is_empty()
+                && (32..element.len())
+                    .all(|at| element[at] == 0 || extents.iter().any(|&(a, b)| at >= a && at < b))
         }
         b"ncl2" => {
             // Vendor flag, colour count, 32-byte prefix
@@ -1417,6 +1438,224 @@ fn jpeg_progressive_complete(sof_ids: &[u8], dc_done: &[u8], ac_mask: &[(u8, u64
         })
 }
 
+/// XMP packet well-formedness (proof35): the APP1 packet
+/// is one XML document whose root is xmpmeta or RDF.
+/// Bounded tokenizer: no DOCTYPE (the entity-expansion
+/// surface), only the five predefined entities and valid
+/// character references, quoted non-duplicate attributes,
+/// matched tags, depth/element caps. A namespace header
+/// over garbage is not metadata a reader could use.
+fn xmp_packet_ok(packet: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(packet) else {
+        return false;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
+    // Entity/character references in a text or attribute
+    // run: predefined names or a valid scalar only.
+    let refs_ok = |run: &str| -> bool {
+        let mut rest = run;
+        while let Some(at) = rest.find('&') {
+            let Some(end) = rest[at..].find(';') else {
+                return false;
+            };
+            let name = &rest[at + 1..at + end];
+            let ok = match name {
+                "amp" | "lt" | "gt" | "quot" | "apos" => true,
+                _ => {
+                    let scalar = if let Some(hex) = name.strip_prefix("#x") {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else if let Some(dec) = name.strip_prefix('#') {
+                        dec.parse::<u32>().ok()
+                    } else {
+                        None
+                    };
+                    scalar
+                        .and_then(char::from_u32)
+                        .is_some_and(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                }
+            };
+            if !ok {
+                return false;
+            }
+            rest = &rest[at + end + 1..];
+        }
+        true
+    };
+    let name_ok = |name: &str| -> bool {
+        let mut chars = name.chars();
+        chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            && !name.starts_with(':')
+            && !name.ends_with(':')
+            && name.matches(':').count() <= 1
+    };
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut root_seen = false;
+    let mut elements = 0usize;
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            let end = text[at..].find('<').map_or(bytes.len(), |i| at + i);
+            let run = &text[at..end];
+            if run.contains("]]>") || !refs_ok(run) {
+                return false;
+            }
+            // Character data lives inside the root only.
+            if stack.is_empty() && !run.trim().is_empty() {
+                return false;
+            }
+            at = end;
+            continue;
+        }
+        let rest = &text[at..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                return false;
+            };
+            if comment[..end].contains("--") {
+                return false;
+            }
+            at += 4 + end + 3;
+            continue;
+        }
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            if stack.is_empty() {
+                return false;
+            }
+            let Some(end) = cdata.find("]]>") else {
+                return false;
+            };
+            at += 9 + end + 3;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            // DOCTYPE and friends: refused, not expanded.
+            return false;
+        }
+        if let Some(pi) = rest.strip_prefix("<?") {
+            let Some(end) = pi.find("?>") else {
+                return false;
+            };
+            let target = pi[..end].split_whitespace().next().unwrap_or("");
+            if !name_ok(target) || target.eq_ignore_ascii_case("xml") && at != 0 {
+                return false;
+            }
+            at += 2 + end + 2;
+            continue;
+        }
+        // A start, empty-element or end tag: find its '>'
+        // honouring quoted attribute values.
+        let mut i = at + 1;
+        let mut quote = 0u8;
+        while i < bytes.len() {
+            match (quote, bytes[i]) {
+                (0, b'"' | b'\'') => quote = bytes[i],
+                (q, b) if b == q => quote = 0,
+                (0, b'>') => break,
+                (0, b'<') => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        if i >= bytes.len() || quote != 0 {
+            return false;
+        }
+        let tag = &text[at + 1..i];
+        at = i + 1;
+        if let Some(name) = tag.strip_prefix('/') {
+            let name = name.trim_end();
+            if !name_ok(name) || stack.pop() != Some(name) {
+                return false;
+            }
+            continue;
+        }
+        let (tag, self_closing) = match tag.strip_suffix('/') {
+            Some(stripped) => (stripped, true),
+            None => (tag, false),
+        };
+        let mut parts = tag.splitn(2, |c: char| c.is_whitespace());
+        let name = parts.next().unwrap_or("");
+        if !name_ok(name) {
+            return false;
+        }
+        // Attributes: name = "value" pairs, no duplicates,
+        // no raw '<' (already excluded) or bare '&'.
+        let mut attrs: Vec<&str> = Vec::new();
+        let mut rest = parts.next().unwrap_or("").trim_start();
+        while !rest.is_empty() {
+            let Some(eq) = rest.find('=') else {
+                return false;
+            };
+            let attr = rest[..eq].trim_end();
+            if !name_ok(attr) || attrs.contains(&attr) {
+                return false;
+            }
+            attrs.push(attr);
+            rest = rest[eq + 1..].trim_start();
+            let Some(&q) = rest.as_bytes().first() else {
+                return false;
+            };
+            if q != b'"' && q != b'\'' {
+                return false;
+            }
+            let Some(end) = rest[1..].find(q as char) else {
+                return false;
+            };
+            if rest[1..1 + end].contains('<') || !refs_ok(&rest[1..1 + end]) {
+                return false;
+            }
+            rest = rest[1 + end + 1..].trim_start();
+        }
+        elements += 1;
+        if elements > 4096 || stack.len() >= 64 {
+            return false;
+        }
+        if stack.is_empty() {
+            if root_seen {
+                return false; // a second root
+            }
+            root_seen = true;
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if local != "xmpmeta" && local != "RDF" {
+                return false;
+            }
+        }
+        if !self_closing {
+            stack.push(name);
+        }
+    }
+    root_seen && stack.is_empty()
+}
+
+/// Extended-XMP completeness (proof35): chunks sharing
+/// one GUID/full-length must tile the extended packet
+/// exactly — a partial extension is not metadata.
+fn validate_extended_xmp(chunks: &Option<(Vec<u8>, u32, Vec<(u32, u32)>)>) -> Result<(), String> {
+    let Some((_, full, ranges)) = chunks else {
+        return Ok(());
+    };
+    let mut sorted = ranges.clone();
+    sorted.sort_unstable();
+    let mut at = 0u32;
+    for (offset, len) in sorted {
+        if offset != at {
+            return Err("JPEG extended XMP chunks do not tile the packet".into());
+        }
+        at += len;
+    }
+    if at != *full {
+        return Err("JPEG extended XMP packet is incomplete".into());
+    }
+    Ok(())
+}
+
 /// APP2 ICC completeness + payload (proof34): the set
 /// must be whole, and reassembled by sequence number it
 /// must be a profile `parse_icc` accepts — a complete
@@ -1466,6 +1705,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     let mut seen_dnl = false;
     let mut sof_ids: Vec<u8> = Vec::new();
     let mut seen_jfif = false;
+    let mut jfif_thumbnail = false;
     let mut seen_jfxx = false;
     // Progressive multi-scan state (proof31): scans seen,
     // initial DC components, initial AC coefficient masks,
@@ -1496,6 +1736,9 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
     // chunks seen). The reassembled payload must be a
     // profile parse_icc accepts.
     let mut icc_chunks: Option<(u8, Vec<(u8, Vec<u8>)>)> = None;
+    // Extended-XMP state (proof35): (GUID, full length,
+    // (offset, length) chunks) tiling one packet.
+    let mut extended_xmp: Option<(Vec<u8>, u32, Vec<(u32, u32)>)> = None;
     let mut at = 2usize;
     loop {
         if segments.len() >= MAX_METADATA_ITEMS {
@@ -1517,6 +1760,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                 return Err("trailing bytes after JPEG EOI".into());
             }
             validate_jpeg_icc(&icc_chunks)?;
+            validate_extended_xmp(&extended_xmp)?;
             if seen_sof
                 && sof_marker == 0xC2
                 && !jpeg_progressive_complete(&sof_ids, &dc_done, &ac_mask)
@@ -1737,6 +1981,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     return Err("JPEG SOS segment has no preceding frame".into());
                 }
                 validate_jpeg_icc(&icc_chunks)?;
+                validate_extended_xmp(&extended_xmp)?;
                 let components = payload[0] as usize;
                 // Sequential: one scan, every component.
                 // Progressive (proof31): many scans, each a
@@ -1880,6 +2125,13 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     if !seen_jfif || seen_jfxx {
                         return Err("JPEG JFXX header does not follow JFIF once".into());
                     }
+                    // One thumbnail (proof35): a JFIF header
+                    // already carrying thumbnail pixels and a
+                    // JFXX thumbnail leave readers disagreeing
+                    // which thumbnail is the thumbnail.
+                    if jfif_thumbnail {
+                        return Err("JPEG has both JFIF and JFXX thumbnails".into());
+                    }
                     seen_jfxx = true;
                     let thumb_ok = match payload.get(5) {
                         Some(0x10) => {
@@ -1916,11 +2168,16 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     if payload.len() < 14 {
                         return Err("JPEG JFIF header is truncated".into());
                     }
-                    let (major, units) = (payload[5], payload[7]);
+                    let (major, minor, units) = (payload[5], payload[6], payload[7]);
                     let x_density = u16::from_be_bytes([payload[8], payload[9]]);
                     let y_density = u16::from_be_bytes([payload[10], payload[11]]);
                     let thumb = payload[12] as usize * payload[13] as usize * 3;
+                    // JFIF versions are 1.0, 1.1 and 1.2; a
+                    // thumbnail has both dimensions or
+                    // neither (proof35).
                     if major != 1
+                        || minor > 2
+                        || (payload[12] == 0) != (payload[13] == 0)
                         || units > 2
                         || x_density == 0
                         || y_density == 0
@@ -1928,6 +2185,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     {
                         return Err("JPEG JFIF header is inconsistent".into());
                     }
+                    jfif_thumbnail = payload[12] > 0;
                 } else {
                     return Err("JPEG APP0 segment is not a JFIF/JFXX header".into());
                 }
@@ -1947,9 +2205,58 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                         return Err("JPEG has more than one XMP APP1 segment".into());
                     }
                     seen_xmp_app1 = true;
-                    if packet.is_empty() {
-                        return Err("JPEG XMP APP1 segment has no packet".into());
+                    // The packet is a well-formed XML
+                    // document with an xmpmeta/RDF root
+                    // (proof35), not arbitrary bytes behind
+                    // a namespace header.
+                    if !xmp_packet_ok(packet) {
+                        return Err("JPEG XMP APP1 packet is not well-formed XMP".into());
                     }
+                } else if let Some(rest) =
+                    payload.strip_prefix(b"http://ns.adobe.com/xmp/extension/\0")
+                {
+                    // Extended XMP (proof35): 32-hex GUID,
+                    // full packet length, chunk offset, then
+                    // data; it extends a main packet that
+                    // precedes it, and the chunks tile the
+                    // extended packet (checked at SOS/EOI).
+                    if !seen_xmp_app1 {
+                        return Err("JPEG extended XMP has no main XMP packet".into());
+                    }
+                    if rest.len() < 41 {
+                        return Err("JPEG extended XMP chunk is truncated".into());
+                    }
+                    let (guid, tail) = rest.split_at(32);
+                    if !guid.iter().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("JPEG extended XMP GUID is not 32 hex chars".into());
+                    }
+                    let full = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+                    let offset = u32::from_be_bytes([tail[4], tail[5], tail[6], tail[7]]);
+                    let data = &tail[8..];
+                    if full == 0
+                        || data.is_empty()
+                        || offset >= full
+                        || offset as u64 + data.len() as u64 > full as u64
+                    {
+                        return Err("JPEG extended XMP chunk is inconsistent".into());
+                    }
+                    match &mut extended_xmp {
+                        None => {
+                            extended_xmp =
+                                Some((guid.to_vec(), full, vec![(offset, data.len() as u32)]))
+                        }
+                        Some((seen_guid, seen_full, ranges)) => {
+                            if seen_guid != guid || *seen_full != full {
+                                return Err("JPEG extended XMP chunks disagree".into());
+                            }
+                            ranges.push((offset, data.len() as u32));
+                        }
+                    }
+                } else {
+                    // APP1 is Exif/XMP/extended-XMP; an
+                    // anonymous payload is a block no reader
+                    // can dispatch on (proof35).
+                    return Err("JPEG APP1 segment is not Exif/XMP".into());
                 }
             }
             0xE2 => {
@@ -1983,6 +2290,12 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                             seen.push((seq, rest[2..].to_vec()));
                         }
                     }
+                } else if !payload.starts_with(b"MP Extension\0") && !payload.starts_with(b"FPXR\0")
+                {
+                    // APP2 is ICC_PROFILE, MP Extension or
+                    // FlashPix; anonymous payloads are not
+                    // certified (proof35).
+                    return Err("JPEG APP2 segment is not a known APP2 block".into());
                 }
             }
             0xEE => {
@@ -1994,6 +2307,26 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                     if payload.len() != 12 || payload[5..7] != [0, 100] || payload[11] > 2 {
                         return Err("JPEG Adobe APP14 header is inconsistent".into());
                     }
+                } else {
+                    // APP14 is the Adobe transform block; an
+                    // anonymous payload mislabels nothing a
+                    // reader could apply (proof35).
+                    return Err("JPEG APP14 segment is not an Adobe header".into());
+                }
+            }
+            0xFE => {
+                // COM carries a text comment (proof35):
+                // non-empty UTF-8 without controls (tab and
+                // newlines aside), not binary behind a
+                // comment marker.
+                let text = std::str::from_utf8(payload).unwrap_or("");
+                if payload.is_empty()
+                    || text.is_empty()
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                {
+                    return Err("JPEG COM segment is not text".into());
                 }
             }
             _ => {}
@@ -2090,6 +2423,7 @@ pub fn list_jpeg_segments(bytes: &[u8]) -> Result<Vec<JpegSegment>, String> {
                             return Err("trailing bytes after JPEG EOI".into());
                         }
                         validate_jpeg_icc(&icc_chunks)?;
+                        validate_extended_xmp(&extended_xmp)?;
                         // EOI certifies a complete frame: a
                         // progressive file missing DC or AC
                         // coverage is truncated, not done
@@ -3704,8 +4038,9 @@ mod tests {
         b.extend(1u16.to_be_bytes());
         b.extend(1u16.to_be_bytes());
         b.extend([0, 0]);
-        b.extend([0xFF, 0xE1, 0, 8]); // APP1 len 8
-        b.extend([0u8; 6]);
+        // XMP APP1 (proof35: anonymous APP1 refuses).
+        b.extend([0xFF, 0xE1, 0, 43]);
+        b.extend(b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>");
         b.extend_from_slice(&jpeg_test_tables());
         // SOF0: 8-bit 16x16, 3 components (proof30: a
         // scan needs its frame).

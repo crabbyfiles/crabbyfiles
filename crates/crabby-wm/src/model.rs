@@ -90,10 +90,21 @@ impl Geo {
     /// Split vertically: left gets `ratio_milli`/1000 of the width,
     /// minus half the gap on each side of the seam.
     pub fn split_vertical(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
-        let gap = gap.clamp(0, 4096);
+        // wm7: gap past the width pushed the right half wholly
+        // outside a tiny rect.
+        let gap = gap.clamp(0, self.w.max(0).min(4096));
         let left_w = ((self.w.max(0) as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
-        let left = Geo::new(self.x, self.y, (left_w - gap / 2).max(1), self.h.max(1));
-        let right_x = self.x.saturating_add(left_w).saturating_add(gap - gap / 2);
+        let left = Geo::new(
+            self.x,
+            self.y,
+            (left_w - gap / 2).clamp(1, self.w.max(1)),
+            self.h.max(1),
+        );
+        let right_x = self
+            .x
+            .saturating_add(left_w)
+            .saturating_add(gap - gap / 2)
+            .clamp(self.x, self.right().saturating_sub(1).max(self.x));
         let right = Geo::new(
             right_x,
             self.y,
@@ -103,10 +114,19 @@ impl Geo {
         (left, right)
     }
     pub fn split_horizontal(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
-        let gap = gap.clamp(0, 4096);
+        let gap = gap.clamp(0, self.h.max(0).min(4096));
         let top_h = ((self.h.max(0) as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
-        let top = Geo::new(self.x, self.y, self.w.max(1), (top_h - gap / 2).max(1));
-        let bot_y = self.y.saturating_add(top_h).saturating_add(gap - gap / 2);
+        let top = Geo::new(
+            self.x,
+            self.y,
+            self.w.max(1),
+            (top_h - gap / 2).clamp(1, self.h.max(1)),
+        );
+        let bot_y = self
+            .y
+            .saturating_add(top_h)
+            .saturating_add(gap - gap / 2)
+            .clamp(self.y, self.bottom().saturating_sub(1).max(self.y));
         let bottom = Geo::new(
             self.x,
             bot_y,
@@ -325,6 +345,9 @@ fn split_column(area: Geo, n: usize, gap: i32) -> Vec<Geo> {
 
 /// Default floating placement: centred-ish cascade by index.
 pub fn cascade_rect(area: Geo, index: usize, w: i32, h: i32) -> Geo {
+    // wm7: forged extreme/negative area saturated the origin
+    // or yielded a rect outside the area.
+    let area = area.sanitized();
     let step = 36i64;
     let w = w.max(1);
     let h = h.max(1);
@@ -786,6 +809,11 @@ impl Wm {
         self.windows.iter().find(|w| w.id == id)
     }
     pub fn window_mut(&mut self, id: u64) -> Option<&mut Window> {
+        // wm6: public accessor must not bypass duplicate-id
+        // guards by mutating the first twin.
+        if self.ambiguous_window(id) {
+            return None;
+        }
         self.windows.iter_mut().find(|w| w.id == id)
     }
     /// True when `id` names more than one window (forged/
@@ -832,6 +860,9 @@ impl Wm {
     pub fn is_visible(&self, w: &Window) -> bool {
         if w.state == WindowState::Minimized {
             return false;
+        }
+        if self.ambiguous_monitor(w.monitor) {
+            return false; // wm7: twins may show different workspaces
         }
         match self.monitor(w.monitor) {
             Some(m) => w.sticky || m.workspace == w.workspace,
@@ -1282,6 +1313,16 @@ impl Wm {
         if self.windows.len() >= MAX_WINDOWS {
             return Err(format!("window limit ({MAX_WINDOWS}) reached"));
         }
+        if self.ambiguous_workspace(workspace) {
+            return Err(format!(
+                "ambiguous duplicate workspace id {workspace}; refusing"
+            ));
+        }
+        if self.ambiguous_monitor(monitor) {
+            return Err(format!(
+                "ambiguous duplicate monitor id {monitor}; refusing"
+            ));
+        }
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
@@ -1357,6 +1398,8 @@ impl Wm {
             .filter(|f| **f)
             .count();
         if ext.id == 0
+            || self.ambiguous_workspace(ext.workspace)
+            || self.ambiguous_monitor(ext.monitor)
             || self.workspace(ext.workspace).is_none()
             || self.monitor(ext.monitor).is_none()
             || state_flags > 1
@@ -1520,6 +1563,13 @@ impl Wm {
         if self.ambiguous_window(id) {
             return Err(format!("ambiguous duplicate window id {id}; refusing"));
         }
+        // Remy #1321: duplicated target id must refuse, not
+        // land on the first twin's layout/home.
+        if self.ambiguous_workspace(workspace) {
+            return Err(format!(
+                "ambiguous duplicate workspace id {workspace}; refusing"
+            ));
+        }
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
@@ -1549,6 +1599,11 @@ impl Wm {
         if self.ambiguous_window(id) {
             return Err(format!("ambiguous duplicate window id {id}; refusing"));
         }
+        if self.ambiguous_monitor(monitor) {
+            return Err(format!(
+                "ambiguous duplicate monitor id {monitor}; refusing"
+            ));
+        }
         let target = self
             .monitor(monitor)
             .cloned()
@@ -1557,11 +1612,25 @@ impl Wm {
         // monitor shows; if that workspace does not exist
         // the move would strand it invisibly. Refuse before
         // mutating anything.
+        if self.ambiguous_workspace(target.workspace) {
+            return Err(format!(
+                "monitor {monitor} shows ambiguous duplicate workspace {}; refusing",
+                target.workspace
+            ));
+        }
         if self.workspace(target.workspace).is_none() {
             return Err(format!(
                 "monitor {monitor} shows missing workspace {}",
                 target.workspace
             ));
+        }
+        if let Some(w) = self.window(id) {
+            if self.ambiguous_monitor(w.monitor) {
+                return Err(format!(
+                    "ambiguous duplicate source monitor id {}; refusing",
+                    w.monitor
+                ));
+            }
         }
         let (old_ws, from_area) = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
@@ -1611,6 +1680,9 @@ impl Wm {
     /// tiled count) instead of being silently dropped. A
     /// missing or Floating-layout workspace places 0.
     pub fn retile(&mut self, workspace: u64) -> usize {
+        if self.ambiguous_workspace(workspace) {
+            return 0;
+        }
         let Some(layout) = self.workspace(workspace).map(|w| w.layout) else {
             return 0;
         };
@@ -1622,6 +1694,8 @@ impl Wm {
             if w.workspace == workspace
                 && w.placement == Placement::Tiled
                 && w.state == WindowState::Normal
+                && !self.ambiguous_window(w.id)
+                && !self.ambiguous_monitor(w.monitor)
             {
                 by_monitor.entry(w.monitor).or_default().push(w.id);
             }
@@ -1658,6 +1732,18 @@ impl Wm {
     pub fn set_floating(&mut self, id: u64, floating: bool) -> Result<(), String> {
         if self.ambiguous_window(id) {
             return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
+        // wm7: floating clamps into the monitor work area; a
+        // duplicated monitor id must not pick the first twin.
+        if floating {
+            if let Some(w) = self.window(id) {
+                if self.ambiguous_monitor(w.monitor) {
+                    return Err(format!(
+                        "ambiguous duplicate monitor id {}; refusing",
+                        w.monitor
+                    ));
+                }
+            }
         }
         let ws = {
             let w = self
@@ -1718,6 +1804,12 @@ impl Wm {
                     w.state
                 ));
             }
+            if self.ambiguous_monitor(w.monitor) {
+                return Err(format!(
+                    "ambiguous duplicate monitor id {}; refusing",
+                    w.monitor
+                ));
+            }
             self.monitor(w.monitor)
                 .map(|m| m.work_area)
                 .ok_or("window has no monitor")?
@@ -1754,6 +1846,11 @@ impl Wm {
         workspace: u64,
         layout: SnapLayout,
     ) -> Result<usize, String> {
+        if self.ambiguous_workspace(workspace) {
+            return Err(format!(
+                "ambiguous duplicate workspace id {workspace}; refusing"
+            ));
+        }
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
@@ -1784,7 +1881,16 @@ impl Wm {
         // window later in MRU errored after earlier windows
         // were already snapped — partial apply + Err.
         for id in &ids {
+            if self.ambiguous_window(*id) {
+                return Err(format!("ambiguous duplicate window id {id}; refusing"));
+            }
             let w = self.window(*id).ok_or_else(|| format!("no window {id}"))?;
+            if self.ambiguous_monitor(w.monitor) {
+                return Err(format!(
+                    "ambiguous duplicate monitor id {}; refusing",
+                    w.monitor
+                ));
+            }
             if matches!(w.state, WindowState::Minimized | WindowState::Fullscreen) {
                 return Err(format!(
                     "window {id} is {:?}; restore it before snapping",
@@ -1813,6 +1919,12 @@ impl Wm {
         let gap = self.layout_cfg.gap;
         let (ws, area, full) = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
+            if self.ambiguous_monitor(w.monitor) {
+                return Err(format!(
+                    "ambiguous duplicate monitor id {}; refusing",
+                    w.monitor
+                ));
+            }
             let mon = self.monitor(w.monitor).ok_or("window has no monitor")?;
             (w.workspace, mon.work_area, mon.rect)
         };
@@ -1925,9 +2037,10 @@ impl Wm {
         // Callers that mean "go there" switch workspace first
         // (Alt-Tab commit, shell adapter focus). A minimized
         // window on the shown workspace still restores below.
-        let shown = self
-            .monitor(w.monitor)
-            .is_some_and(|m| w.sticky || m.workspace == w.workspace);
+        let shown = !self.ambiguous_monitor(w.monitor)
+            && self
+                .monitor(w.monitor)
+                .is_some_and(|m| w.sticky || m.workspace == w.workspace);
         if !shown {
             return false;
         }
@@ -2059,8 +2172,9 @@ impl Wm {
             }
         }
         let (_, id) = best?;
-        self.focus(id);
-        Some(id)
+        // wm7: focus can refuse (duplicate id/monitor); do not
+        // report a focus that never happened.
+        self.focus(id).then_some(id)
     }
 
     /// If focus points at a closed or hidden (non-minimized)
@@ -2150,6 +2264,14 @@ impl Wm {
         // reporting success. Sticky windows only need their
         // monitor.
         if self.monitor(monitor).is_none() || (!sticky && self.workspace(workspace).is_none()) {
+            return None;
+        }
+        // wm7: prevalidate ambiguity before switching workspace;
+        // a refused focus must not leave a side effect behind.
+        if self.ambiguous_window(id)
+            || self.ambiguous_monitor(monitor)
+            || (!sticky && self.ambiguous_workspace(workspace))
+        {
             return None;
         }
         if !sticky {
@@ -3447,5 +3569,87 @@ mod wm5_tests {
         wm.set_state(id, WindowState::Minimized).unwrap();
         wm.set_state(id, WindowState::Normal).unwrap();
         assert_eq!(wm.window(id).unwrap().rect, popped);
+    }
+}
+
+#[cfg(test)]
+mod wm6_tests {
+    use super::*;
+    #[test]
+    fn wm6_move_duplicated_target_refuses() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let ws = wm.workspaces[1].id;
+        let dup = wm.workspaces[1].clone();
+        wm.workspaces.push(dup);
+        assert!(wm.move_window_to_workspace(id, ws).is_err());
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let mon = wm.monitors[0].id;
+        let dup = wm.monitors[0].clone();
+        wm.monitors.push(dup);
+        assert!(wm.move_window_to_monitor(id, mon).is_err());
+        // window_mut refuses duplicated window
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let dup = wm.windows[0].clone();
+        wm.windows.push(dup);
+        assert!(wm.window_mut(id).is_none());
+        assert_eq!(
+            wm.retile(wm.workspaces[0].id),
+            wm.retile(wm.workspaces[0].id)
+        );
+    }
+}
+
+#[cfg(test)]
+mod wm7_tests {
+    use super::*;
+    #[test]
+    fn wm7_duplicate_monitor_refused_and_geometry_contained() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let mon = wm.windows[0].monitor;
+        let dup = wm.monitors.iter().find(|m| m.id == mon).unwrap().clone();
+        wm.monitors.push(dup);
+        assert!(wm.snap(id, SnapZone::LeftHalf).is_err());
+        assert!(wm.set_state(id, WindowState::Maximized).is_err());
+        assert!(wm.set_floating(id, true).is_err());
+        assert!(!wm.focus(id));
+        let w = wm.window(id).unwrap().clone();
+        assert!(!wm.is_visible(&w));
+        // Alt-Tab commit to a duplicated window must not switch
+        // workspace as a side effect of a refused focus.
+        let mut wm = demo_wm();
+        let target = wm.windows.iter().find(|w| !w.sticky).unwrap().clone();
+        let before = wm
+            .monitors
+            .iter()
+            .find(|m| m.id == target.monitor)
+            .unwrap()
+            .workspace;
+        wm.windows.push(target.clone());
+        let session = AltTabSession {
+            order: vec![target.id],
+            index: 0,
+        };
+        assert_eq!(wm.alt_tab_commit(&session), None);
+        assert_eq!(
+            wm.monitors
+                .iter()
+                .find(|m| m.id == target.monitor)
+                .unwrap()
+                .workspace,
+            before
+        );
+        // Split/cascade stay inside tiny/extreme areas.
+        let (l, r) = Geo::new(0, 0, 10, 10).split_vertical(500, 4096);
+        assert!(l.x >= 0 && r.right() <= 10, "{l:?} {r:?}");
+        let (t, b) = Geo::new(0, 0, 10, 10).split_horizontal(500, 4096);
+        assert!(t.y >= 0 && b.bottom() <= 10, "{t:?} {b:?}");
+        let c = cascade_rect(Geo::new(i32::MAX, 0, 1920, 1080), 3, 880, 560);
+        assert!(c.x <= 1_001_920 && c.w <= 1920, "{c:?}");
+        let c = cascade_rect(Geo::new(0, 0, -100, -100), 0, 880, 560);
+        assert!(c.w >= 1 && c.h >= 1 && c.x.abs() <= 1_000_000, "{c:?}");
     }
 }

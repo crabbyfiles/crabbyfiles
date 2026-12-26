@@ -1085,7 +1085,17 @@ fn seal_impl(
         return Err(result.unwrap_err());
     }
     Ok(SealReport {
-        info: inspect_envelope(dst)?,
+        info: EnvelopeInfo {
+            key_id: hex(&key_id),
+            created_unix,
+            chunk_size: CHUNK_SIZE,
+            plaintext_len,
+            plaintext_sha256: hex(&plaintext_sha256),
+            metadata: metadata.clone(),
+            has_recovery_slot: recovery_key_text.is_some()
+                || matches!(recovery, RecoveryChoice::Existing(_)),
+            password_iterations: iterations,
+        },
         recovery_key: recovery_key_text,
     })
 }
@@ -1355,7 +1365,10 @@ fn rewrite_header(
     _lock: &EnvelopeLock,
 ) -> Result<EnvelopeInfo> {
     let identity = envelope_identity(path)?;
-    if identity.0 != header.core {
+    // backup6: bind slots too — a shrunk/grown header since the
+    // caller read it would misalign the payload copy.
+    let caller_slots: Vec<[u8; SLOT_LEN]> = header.slots.iter().map(|slot| slot.encode()).collect();
+    if identity.0 != header.core || identity.1 != caller_slots {
         return invalid(
             "envelope changed since its header was read; refusing to rewrite a stale header",
         );
@@ -1383,7 +1396,22 @@ fn rewrite_header(
         let _ = fs::remove_file(&tmp);
         return Err(result.unwrap_err());
     }
-    inspect_envelope(path)
+    // Info from known header+slots: a post-commit inspect
+    // failure must not lose a generated recovery key.
+    Ok(EnvelopeInfo {
+        key_id: hex(&header.key_id),
+        created_unix: header.created_unix,
+        chunk_size: header.chunk_size,
+        plaintext_len: header.plaintext_len,
+        plaintext_sha256: hex(&header.plaintext_sha256),
+        metadata: header.metadata.clone(),
+        has_recovery_slot: slots.iter().any(|s| s.kind == SLOT_RECOVERY),
+        password_iterations: slots
+            .iter()
+            .find(|s| s.kind == SLOT_PASSWORD)
+            .map(|s| s.iterations)
+            .unwrap_or(0),
+    })
 }
 
 fn rotate_password_impl(
@@ -1507,12 +1535,40 @@ pub fn reseal_envelope(
     generate_new_recovery: bool,
 ) -> Result<SealReport> {
     check_password(new_password)?;
+    // backup7: reseal after compromise must not retain the old
+    // password while claiming old credentials stop working.
+    if let Credential::Password(old) = old_credential {
+        if old == new_password {
+            return invalid("new password must differ from the old password when resealing");
+        }
+    }
     if keep_recovery_key.is_some() && generate_new_recovery {
         return invalid("choose either keeping the recovery key or generating a new one");
     }
     let _lock = EnvelopeLock::acquire(path)?;
     let identity = envelope_identity(path)?;
     let info = inspect_envelope(path)?;
+    // backup6: "keep recovery key" must be the existing key.
+    if let Some(text) = keep_recovery_key {
+        // backup7: keeping a recovery key requires an existing
+        // slot; otherwise this silently adds a new credential.
+        if !info.has_recovery_slot {
+            return invalid(
+                "envelope has no recovery slot to keep; generate a new recovery key instead",
+            );
+        }
+        if info.has_recovery_slot {
+            let mut f = fs::File::open(path)?;
+            let header = read_header(&mut f)?;
+            drop(f);
+            let mut dek = unwrap_dek(&header, Credential::RecoveryKey(text)).map_err(|_| {
+                BackupError::Invalid(
+                    "supplied recovery key does not open the existing envelope; refusing to reseal under a different key".into(),
+                )
+            })?;
+            dek.fill(0);
+        }
+    }
     let parent = dst_parent(path).to_path_buf();
     let (plain_tmp, plain_file) = create_private_temp(&parent, "crabby-env-plain")?;
     drop(plain_file);

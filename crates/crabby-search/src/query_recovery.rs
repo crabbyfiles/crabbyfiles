@@ -961,6 +961,13 @@ pub fn diagnose_query(raw: &str) -> Vec<QueryDiagnostic> {
             ),
         );
     }
+    if truncated {
+        // A fix built from the bounded prefix would delete
+        // the unseen tail when applied.
+        for d in &mut out {
+            d.fix = None;
+        }
+    }
     out
 }
 
@@ -1113,6 +1120,9 @@ fn is_plain(term: &Term) -> bool {
 /// from the original, and de-duplicated; at most
 /// [`MAX_RELAXATIONS`] are returned, least-widening first.
 pub fn plan_relaxations(raw: &str) -> Vec<Relaxation> {
+    if raw.chars().count() > MAX_DIAGNOSE_CHARS {
+        return Vec::new();
+    }
     let bounded: String = raw.chars().take(MAX_DIAGNOSE_CHARS).collect();
     let raw_terms = split_terms(&bounded);
     if raw_terms.is_empty() {

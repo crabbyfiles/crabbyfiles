@@ -678,6 +678,20 @@ fn read_membership(shared_store: &Path) -> Result<Option<Vec<(String, PathBuf)>>
     if members.is_empty() || members.len() > MAX_SHARED_JOBS {
         return invalid("shared store membership record names no (or too many) jobs; refusing");
     }
+    // backup7: duplicate ids/folders collapse in the BTreeMap
+    // completeness comparison, letting GC omit a recorded job
+    // folder and delete its chunks. Refuse them outright.
+    {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        for (id, dir) in &members {
+            if !ids.insert(id) || !dirs.insert(dir) {
+                return invalid(
+                    "shared store membership record has duplicate job ids/folders; refusing",
+                );
+            }
+        }
+    }
     let mut sorted = members.clone();
     sorted.sort();
     sorted.dedup();
@@ -755,10 +769,10 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
             // GC/migration (backup5). Refuse; dotfiles that are
             // not directories are still ignored.
             let dir = entry.path();
-            if fs::symlink_metadata(&dir)
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
-            {
+            // backup7: a hidden symlink to a directory is also an
+            // unlisted snapshot shape (symlink_metadata is_dir is
+            // false for the link itself).
+            if fs::metadata(&dir).map(|m| m.is_dir()).unwrap_or(false) {
                 return invalid(format!(
                     "hidden snapshot directory {} in {}; refusing GC/migration around an unlisted snapshot",
                     dir.display(),
@@ -788,6 +802,29 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
     Ok(out)
 }
 
+/// Canonical form resolving the longest existing prefix, so
+/// path aliases (`/alias -> /data`) cannot hide containment.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match existing.file_name() {
+            Some(name) => {
+                rest.push(name.to_os_string());
+                existing.pop();
+            }
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
 fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
     if jobs.len() < 2 {
         return invalid("shared store needs at least two jobs");
@@ -805,7 +842,7 @@ fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
             return invalid(format!("duplicate job id {:?}", job.id));
         }
         let dir = job.job_dir();
-        if !dirs.insert(dir.clone()) {
+        if !dirs.insert(canonical_prefix(&dir)) {
             return invalid(format!("jobs share the folder {}", dir.display()));
         }
         match fs::symlink_metadata(&dir) {
@@ -817,7 +854,9 @@ fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
                 ))
             }
         }
-        if shared_store.starts_with(&dir) || dir.starts_with(shared_store) {
+        let canon_store = canonical_prefix(shared_store);
+        let canon_dir = canonical_prefix(&dir);
+        if canon_store.starts_with(&canon_dir) || canon_dir.starts_with(&canon_store) {
             return invalid(format!(
                 "shared store {} must not be inside, or contain, job folder {}",
                 shared_store.display(),

@@ -158,6 +158,14 @@ pub(crate) fn unique_user_label(
     idx: usize,
     max_chars: usize,
 ) -> String {
+    // Bounded work (lock7): only the shown set (first
+    // MAX_TREE_USERS+1) plus the selected row can collide
+    // visibly; scanning/re-sanitising a forged 100k-row
+    // list per label froze tree construction. Base labels
+    // are computed once into a set.
+    let Some(_) = users.get(idx) else {
+        return format!("User {}", idx.saturating_add(1));
+    };
     let base_of = |i: usize| {
         let label = sanitize_display_text(&users[i].display_name, max_chars);
         if label.trim().is_empty() {
@@ -166,20 +174,18 @@ pub(crate) fn unique_user_label(
             label
         }
     };
-    let Some(_) = users.get(idx) else {
-        return format!("User {}", idx.saturating_add(1));
-    };
     let base = base_of(idx);
-    let collides = |candidate: &str| {
-        users
-            .iter()
-            .enumerate()
-            .any(|(i, _)| i != idx && base_of(i) == candidate)
-    };
-    if !collides(&base) {
+    let shown = users.len().min(MAX_TREE_USERS + 1);
+    let mut other_bases = std::collections::HashSet::new();
+    for i in (0..shown).chain(std::iter::once(idx)) {
+        if i != idx {
+            other_bases.insert(base_of(i));
+        }
+    }
+    if !other_bases.contains(&base) {
         return base;
     }
-    for n in 1..=users.len() + 1 {
+    for n in 1..=other_bases.len() + 1 {
         let suffix = if n == 1 {
             format!(" (User {})", idx + 1)
         } else {
@@ -187,7 +193,7 @@ pub(crate) fn unique_user_label(
         };
         let keep = max_chars.saturating_sub(suffix.chars().count());
         let candidate = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
-        if !collides(&candidate) {
+        if !other_bases.contains(&candidate) {
             return candidate;
         }
     }
@@ -202,8 +208,22 @@ pub(crate) fn unique_user_label(
 fn label_skeleton(label: &str) -> String {
     label
         .chars()
-        .filter(|c| !matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'))
+        .filter(|c| {
+            !matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        })
         .map(|c| match c {
+            // Fullwidth + math alphanumeric (lock7):
+            // \u{ff21}lice / \u{1d400}lice are Alice visually.
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{1d400}'..='\u{1d6a5}' => {
+                let i = (c as u32 - 0x1d400) % 52;
+                if i < 26 {
+                    char::from_u32('A' as u32 + i).unwrap_or(c)
+                } else {
+                    char::from_u32('a' as u32 + i - 26).unwrap_or(c)
+                }
+            }
             'а' | 'А' | 'α' | 'Α' => 'a',
             'е' | 'Е' | 'ε' | 'Ε' => 'e',
             'о' | 'О' | 'ο' | 'Ο' => 'o',

@@ -158,12 +158,27 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
     // id -> index (first occurrence wins; later ones are duplicates)
     let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, snap) in snapshots.iter().enumerate() {
-        if by_id.insert(snap.id.as_str(), i).is_some() {
+        // backup7: first occurrence wins as documented; insert
+        // overwrote the index so parent checks used the later copy.
+        if by_id.contains_key(snap.id.as_str()) {
             issue(
                 &mut report,
                 &snap.id,
                 ChainIssueKind::DuplicateId,
                 format!("snapshot id {:?} appears more than once", snap.id),
+            );
+        } else {
+            by_id.insert(snap.id.as_str(), i);
+        }
+        if snap.id != snap.manifest.snapshot_id {
+            issue(
+                &mut report,
+                &snap.id,
+                ChainIssueKind::DirNameMismatch,
+                format!(
+                    "snapshot id {:?} holds manifest for {:?}",
+                    snap.id, snap.manifest.snapshot_id
+                ),
             );
         }
         if let Some(job) = expected_job_id {
@@ -194,6 +209,16 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
     for (i, snap) in snapshots.iter().enumerate() {
         match &snap.manifest.parent_id {
             None => {
+                // backup7: a parent digest with no parent id is
+                // spliced evidence, not a clean first snapshot.
+                if snap.manifest.parent_manifest_sha256.is_some() {
+                    issue(
+                        &mut report,
+                        &snap.id,
+                        ChainIssueKind::ParentDigestMismatch,
+                        "parent digest recorded without a parent id".into(),
+                    );
+                }
                 if i > 0 {
                     issue(
                         &mut report,

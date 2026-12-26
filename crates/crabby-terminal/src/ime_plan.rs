@@ -264,30 +264,49 @@ impl Preedit {
     }
 
     pub fn char_count(&self) -> usize {
-        self.text.chars().count()
+        // Forged preedit (proof35): fields are public,
+        // so counts cap at the producer domain instead
+        // of scanning a hostile string whole.
+        self.text.chars().take(MAX_PREEDIT_CHARS).count()
     }
 
     /// Cell width of the whole preedit (CJK = 2, combining = 0).
     pub fn cell_width(&self) -> usize {
-        str_width(&self.text, Ambiguous::Narrow)
+        let capped: String = self.text.chars().take(MAX_PREEDIT_CHARS).collect();
+        str_width(&capped, Ambiguous::Narrow)
     }
 
     /// Cell column of the cursor within the preedit.
     pub fn cursor_cells(&self) -> usize {
-        let prefix: String = self.text.chars().take(self.cursor).collect();
+        let prefix: String = self
+            .text
+            .chars()
+            .take(self.cursor.min(MAX_PREEDIT_CHARS))
+            .collect();
         str_width(&prefix, Ambiguous::Narrow)
     }
 
     pub fn focused_segment(&self) -> Option<Segment> {
-        self.segments.iter().copied().find(|s| s.focused)
+        self.segments
+            .iter()
+            .take(MAX_SEGMENTS)
+            .copied()
+            .find(|s| s.focused)
     }
 
     /// Text of one segment, if in range.
     pub fn segment_text(&self, index: usize) -> Option<String> {
+        if index >= MAX_SEGMENTS {
+            return None;
+        }
         let seg = self.segments.get(index)?;
         // Forged segment (public fields) with start > end
-        // must not underflow.
-        let len = seg.end.checked_sub(seg.start)?;
+        // must not underflow; forged spans cap at the
+        // producer domain (proof35).
+        let len = seg.end.checked_sub(seg.start)?.min(MAX_PREEDIT_CHARS);
+        if seg.start > MAX_PREEDIT_CHARS {
+            return None;
+        }
         Some(self.text.chars().skip(seg.start).take(len).collect())
     }
 }
@@ -369,24 +388,30 @@ impl CandidateList {
         self.page_size.clamp(1, max)
     }
 
+    /// Forged lists past the producer cap page/select
+    /// inside the capped domain (proof35).
+    fn eff_len(&self) -> usize {
+        self.items.len().min(MAX_CANDIDATES)
+    }
+
     fn eff_selected(&self) -> usize {
-        if self.items.is_empty() {
+        if self.eff_len() == 0 {
             0
         } else {
-            self.selected.min(self.items.len() - 1)
+            self.selected.min(self.eff_len() - 1)
         }
     }
 
     pub fn page_count(&self) -> usize {
-        if self.items.is_empty() {
+        if self.eff_len() == 0 {
             0
         } else {
-            self.items.len().div_ceil(self.eff_page_size())
+            self.eff_len().div_ceil(self.eff_page_size())
         }
     }
 
     pub fn page(&self) -> usize {
-        if self.items.is_empty() {
+        if self.eff_len() == 0 {
             0
         } else {
             self.eff_selected() / self.eff_page_size()
@@ -453,16 +478,16 @@ impl CandidateList {
             return None;
         }
         let idx = self.page() * self.eff_page_size() + slot;
-        (idx < self.items.len()).then_some(idx)
+        (idx < self.eff_len()).then_some(idx)
     }
 
     /// Move selection by `delta`, wrapping at both ends (the
     /// behaviour every major IME uses for arrow/space cycling).
     pub fn move_selection(&mut self, delta: i64) {
-        if self.items.is_empty() {
+        if self.eff_len() == 0 {
             return;
         }
-        let n = self.items.len() as i64;
+        let n = self.eff_len() as i64;
         let cur = self.eff_selected() as i64;
         // Reduce the delta first: cur + i64::MAX overflows.
         self.selected = (cur + delta.rem_euclid(n)).rem_euclid(n) as usize;
@@ -471,7 +496,7 @@ impl CandidateList {
     /// Page forward/backward, clamping at the ends and keeping
     /// the selection slot where possible.
     pub fn move_page(&mut self, delta: i64) {
-        if self.items.is_empty() {
+        if self.eff_len() == 0 {
             return;
         }
         let pages = self.page_count() as i64;
@@ -480,7 +505,7 @@ impl CandidateList {
             .saturating_add(delta)
             .clamp(0, pages - 1);
         let idx = page as usize * self.eff_page_size() + slot;
-        self.selected = idx.min(self.items.len() - 1);
+        self.selected = idx.min(self.eff_len() - 1);
     }
 
     pub fn selected_text(&self) -> Option<&str> {
@@ -970,7 +995,10 @@ pub enum KeyDecision {
 pub fn summary(session: &ImeSession) -> String {
     let preedit_chars = session.preedit().map(|p| p.char_count()).unwrap_or(0);
     let segments = session.preedit().map(|p| p.segments.len()).unwrap_or(0);
-    let candidates = session.candidates().map(|c| c.items.len()).unwrap_or(0);
+    let candidates = session
+        .candidates()
+        .map(|c| c.items.len().min(MAX_CANDIDATES))
+        .unwrap_or(0);
     format!(
         "ime: composing={}, preedit {preedit_chars} char(s) in {segments} segment(s), \
          {candidates} candidate(s), {} commit(s), {} cancel(s), {} refused update(s)",

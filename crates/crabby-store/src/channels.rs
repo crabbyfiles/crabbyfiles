@@ -397,9 +397,14 @@ impl VersionHistory {
         // Re-recording the same version updates its entry in
         // place: repeated same-version installs must not evict
         // genuine known-good rollback targets from the bound.
-        if let Some(existing) = self.entries.iter_mut().find(|r| r.version == version) {
-            existing.installed_at_unix = installed_at_unix;
-            existing.known_good = existing.known_good || known_good;
+        if let Some(existing) = self.entries.iter().position(|r| r.version == version) {
+            // Move to newest position: position encodes
+            // recency, so a re-recorded rollback target is
+            // the most recent one, not its first sighting.
+            let mut record = self.entries.remove(existing);
+            record.installed_at_unix = installed_at_unix;
+            record.known_good = record.known_good || known_good;
+            self.entries.push(record);
             return;
         }
         self.entries.push(HistoryRecord {
@@ -420,10 +425,15 @@ impl VersionHistory {
     /// Most recent known-good version strictly older than `current`
     /// — the natural rollback target.
     pub fn last_known_good_before(&self, current: &Version) -> Option<&HistoryRecord> {
+        // Most recent by timestamp (position breaks ties
+        // toward the later record), never position alone:
+        // a hand-built/decoded history may be out of order.
         self.entries
             .iter()
-            .rev()
-            .find(|r| r.known_good && r.version < *current)
+            .enumerate()
+            .filter(|(_, r)| r.known_good && r.version < *current)
+            .max_by_key(|(i, r)| (r.installed_at_unix, *i))
+            .map(|(_, r)| r)
     }
 
     /// Line format `version|installed_at_unix|known_good(0/1)`,
@@ -442,13 +452,19 @@ impl VersionHistory {
     }
 
     pub fn decode(text: &str) -> Result<VersionHistory, String> {
-        if text.lines().count() > 256 {
+        // Writer grammar: at most the 64 records record()
+        // keeps, LF-terminated, no blank lines, no
+        // duplicate versions.
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err("history: missing final newline".into());
+        }
+        if text.lines().count() > 64 {
             return Err("history: too many records".into());
         }
         let mut entries = Vec::new();
         for (i, line) in text.lines().enumerate() {
             if line.is_empty() {
-                continue;
+                return Err(format!("history line {}: blank line", i + 1));
             }
             let parts: Vec<&str> = line.split('|').collect();
             if parts.len() != 3 {
@@ -477,6 +493,9 @@ impl VersionHistory {
                 "1" => true,
                 _ => return Err(format!("history line {}: bad known-good flag", i + 1)),
             };
+            if entries.iter().any(|r: &HistoryRecord| r.version == version) {
+                return Err(format!("history line {}: duplicate version", i + 1));
+            }
             entries.push(HistoryRecord {
                 version,
                 installed_at_unix,

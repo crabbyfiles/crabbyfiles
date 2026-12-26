@@ -210,7 +210,17 @@ impl DeveloperVerificationBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        self.record_entry_inner(spec, false)
+    }
+
+    fn record_entry_inner(&mut self, spec: &str, historical: bool) -> Result<String, String> {
         let entry = VerificationCheck::parse_spec(spec)?;
+        if !historical && !matches!(entry.state.as_str(), "missing" | "submitted") {
+            return Err(format!(
+                "verification check {} is new; record it missing/submitted first (refusing born-{})",
+                entry.check, entry.state
+            ));
+        }
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!(
                 "already {MAX_ENTRIES} developer_verification entries; refusing"
@@ -223,8 +233,12 @@ impl DeveloperVerificationBook {
             ));
         }
         let line = entry.line();
-        self.entries.push(entry);
-        self.validate()?;
+        // Validate the candidate book before committing so a
+        // refusal leaves no residue.
+        let mut candidate = self.clone();
+        candidate.entries.push(entry);
+        candidate.validate()?;
+        *self = candidate;
         Ok(line)
     }
     /// Header: developer-verification as-of day.
@@ -242,7 +256,7 @@ impl DeveloperVerificationBook {
         }
         if !entries.is_empty() {
             for part in entries.split(';') {
-                book.record_entry(part)?;
+                book.record_entry_inner(part, true)?;
             }
         }
         book.validate()?;
@@ -506,7 +520,7 @@ impl DeveloperVerificationBook {
                 let book = book
                     .as_mut()
                     .ok_or("developer_verification entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_inner(&unesc(rest)?, true)?;
             } else {
                 return Err(format!(
                     "developer_verification file has an unknown record {line:?}"

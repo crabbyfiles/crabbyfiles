@@ -622,25 +622,18 @@ impl AgentApi {
         self.require_read()?;
         // Index first (capped): per-window linear lookups over
         // a forged model would be quadratic.
-        let ws_names: std::collections::HashMap<u64, String> = self
-            .wm
-            .workspaces
-            .iter()
-            .take(8192)
-            .map(|ws| {
-                (
-                    ws.id,
-                    sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS),
-                )
-            })
-            .collect();
-        let mon_ws: std::collections::HashMap<u64, u64> = self
-            .wm
-            .monitors
-            .iter()
-            .take(8192)
-            .map(|m| (m.id, m.workspace))
-            .collect();
+        // First-wins to match model lookups (wm6); collect()
+        // was last-wins and could describe the other twin.
+        let mut ws_names: std::collections::HashMap<u64, String> = Default::default();
+        for ws in self.wm.workspaces.iter().take(8192) {
+            ws_names
+                .entry(ws.id)
+                .or_insert_with(|| sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS));
+        }
+        let mut mon_ws: std::collections::HashMap<u64, u64> = Default::default();
+        for m in self.wm.monitors.iter().take(8192) {
+            mon_ws.entry(m.id).or_insert(m.workspace);
+        }
         Ok(self
             .wm
             .windows
@@ -674,13 +667,10 @@ impl AgentApi {
         for w in self.wm.windows.iter().take(8192) {
             *counts.entry(w.workspace).or_default() += 1;
         }
-        let shown: std::collections::HashMap<u64, u64> = self
-            .wm
-            .monitors
-            .iter()
-            .take(8192)
-            .map(|m| (m.workspace, m.id))
-            .collect();
+        let mut shown: std::collections::HashMap<u64, u64> = Default::default();
+        for m in self.wm.monitors.iter().take(8192) {
+            shown.entry(m.workspace).or_insert(m.id);
+        }
         Ok(self
             .wm
             .workspaces
@@ -1173,6 +1163,25 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not close windows (deny by default)".into());
+        }
+        if self
+            .wm
+            .windows
+            .iter()
+            .filter(|w| w.id == id)
+            .take(2)
+            .count()
+            > 1
+        {
+            let reason = format!("ambiguous duplicate window id {id}; refusing");
+            self.log(
+                now,
+                "request_close",
+                reason.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
         }
         let Some(win) = self.wm.window(id) else {
             self.log(

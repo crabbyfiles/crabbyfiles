@@ -916,3 +916,30 @@ mod auth6_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod auth7_tests {
+    use super::*;
+
+    #[test]
+    fn auth7_overflow_output_not_claimable_and_sender_only_hides_title() {
+        let mut m =
+            session_lock::SessionLockMachine::new(session_lock::LockBackend::ExtSessionLock);
+        assert!(m.request_lock(0..64));
+        for o in 0..64 {
+            assert!(m.mark_output_covered(o));
+        }
+        m.on_compositor_locked();
+        assert!(m.is_locked_claimable());
+        m.on_output_added(64);
+        for o in 0..64 {
+            m.mark_output_covered(o);
+        }
+        assert!(!m.all_outputs_covered());
+        assert!(!m.is_locked_claimable());
+        assert_eq!(
+            lock_policy::PreviewMode::ShowSenderOnly.notification_privacy(),
+            NotificationPrivacy::HideAll
+        );
+    }
+}

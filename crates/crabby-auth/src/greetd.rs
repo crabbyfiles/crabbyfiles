@@ -214,7 +214,7 @@ pub enum GreetdErrorKind {
     Unknown(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum GreetdResponse {
     Success,
     Error {
@@ -243,6 +243,26 @@ impl fmt::Debug for AuthAnswer {
             AuthAnswer::None => write!(f, "AuthAnswer::None"),
             AuthAnswer::Visible(_) => write!(f, "AuthAnswer::Visible(<redacted>)"),
             AuthAnswer::Secret(s) => write!(f, "AuthAnswer::Secret({s:?})"),
+        }
+    }
+}
+
+impl fmt::Debug for GreetdResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Success => write!(f, "GreetdResponse::Success"),
+            Self::Error { kind, .. } => {
+                write!(
+                    f,
+                    "GreetdResponse::Error {{ kind: {kind:?}, description: <redacted> }}"
+                )
+            }
+            Self::AuthMessage { kind, .. } => {
+                write!(
+                    f,
+                    "GreetdResponse::AuthMessage {{ kind: {kind:?}, message: <redacted> }}"
+                )
+            }
         }
     }
 }
@@ -308,20 +328,27 @@ fn json_escape_into(out: &mut String, s: &str) {
 }
 
 fn validate_username(username: &str) -> Result<()> {
-    if username.is_empty()
-        || username.len() > MAX_USERNAME
-        || username.starts_with('-')
-        || username.bytes().all(|b| b == b'.')
-        || username.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || crate::is_format_spoof(c)
-                || matches!(c, ':' | '/' | '\\')
-        })
-    {
-        return Err(GreetdError::Invalid(
-            "username must be 1..=256 bytes without whitespace, control/format, ':' or '/'".into(),
-        ));
+    let part_ok = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 64
+            && part
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !part.contains("..")
+            && !part.ends_with(['.', '_', '-'])
+    };
+    let ok = username.len() <= MAX_USERNAME
+        && username.is_ascii()
+        && match username.split_once('@') {
+            Some((user, domain)) => !domain.contains('@') && part_ok(user) && part_ok(domain),
+            None => part_ok(username),
+        };
+    if !ok {
+        return Err(GreetdError::Invalid("username shape invalid".into()));
     }
     Ok(())
 }
@@ -637,7 +664,23 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "WINDOWID"
                     | "COLORTERM"
             );
+        let allowed = key == "TERM"
+            || key == "LANG"
+            || key == "LANGUAGE"
+            || key == "XDG_SESSION_TYPE"
+            || (key.starts_with("LC_")
+                && key.len() > 3
+                && key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+        let locale_value_ok = !allowed
+            || key == "XDG_SESSION_TYPE"
+            || (!value.is_empty()
+                && value.len() <= 128
+                && value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
+                }));
         if !key_ok
+            || !allowed
+            || !locale_value_ok
             || (loader_var && key != "XDG_SESSION_TYPE")
             || (key == "XDG_SESSION_TYPE"
                 && !matches!(value, "wayland" | "x11" | "tty" | "mir" | "unspecified"))
@@ -951,6 +994,7 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
         let value =
             get(name).ok_or_else(|| GreetdError::Protocol(format!("response missing {name}")))?;
         if value.len() > MAX_MESSAGE_LEN
+            || value.matches('\n').count() > 8
             || value.chars().all(|c| matches!(c, ' ' | '\n' | '\t'))
             || value
                 .chars()
@@ -996,10 +1040,28 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
                 .ok_or_else(|| {
                     GreetdError::Protocol("auth_message with unknown auth_message_type".into())
                 })?;
-            Ok(GreetdResponse::AuthMessage {
-                kind,
-                message: peer_text("auth_message")?,
-            })
+            let message = peer_text("auth_message")?;
+            let lower = message.to_ascii_lowercase();
+            let has_word = |words: &[&str]| {
+                lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| words.contains(&w))
+            };
+            let secret_terms =
+                has_word(&["password", "passphrase", "pin", "otp", "secret", "token"])
+                    || lower.contains("one-time")
+                    || lower.contains("one time");
+            let user_terms = has_word(&["username"])
+                || lower.contains("user name")
+                || lower.contains("login name");
+            if (kind == AuthMessageKind::Visible && secret_terms)
+                || (kind == AuthMessageKind::Secret && user_terms)
+            {
+                return Err(GreetdError::Protocol(
+                    "auth prompt kind does not match prompt text".into(),
+                ));
+            }
+            Ok(GreetdResponse::AuthMessage { kind, message })
         }
         Some(_) => Err(GreetdError::Protocol("unknown response type".into())),
         None => Err(GreetdError::Protocol("response without type".into())),
@@ -1029,7 +1091,7 @@ pub enum ConversationState {
 }
 
 /// What the greeter UI should do after a response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConversationEvent {
     /// Show this PAM prompt/message and collect an answer
     /// (or acknowledge, for info/error).
@@ -1052,10 +1114,34 @@ pub enum ConversationEvent {
     Cancelled,
 }
 
+impl fmt::Debug for ConversationEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prompt { kind, .. } => {
+                write!(
+                    f,
+                    "ConversationEvent::Prompt {{ kind: {kind:?}, message: <redacted> }}"
+                )
+            }
+            Self::Authenticated => write!(f, "ConversationEvent::Authenticated"),
+            Self::Started => write!(f, "ConversationEvent::Started"),
+            Self::AuthFailed { .. } => {
+                write!(
+                    f,
+                    "ConversationEvent::AuthFailed {{ description: <redacted> }}"
+                )
+            }
+            Self::Failed { .. } => {
+                write!(f, "ConversationEvent::Failed {{ description: <redacted> }}")
+            }
+            Self::Cancelled => write!(f, "ConversationEvent::Cancelled"),
+        }
+    }
+}
+
 /// Pure conversation guard: validates every transition before a
 /// byte is sent, so UI bugs cannot send `start_session` before
 /// PAM success or answer a secret prompt visibly.
-#[derive(Debug)]
 pub struct GreetdConversation {
     state: ConversationState,
     prompts: usize,
@@ -1076,6 +1162,18 @@ pub struct GreetdConversation {
 /// Auth failures allowed per connection before `begin`
 /// refuses further attempts.
 pub const MAX_FAILED_ATTEMPTS: usize = 10;
+
+impl fmt::Debug for GreetdConversation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GreetdConversation")
+            .field("state", &self.state)
+            .field("prompts", &self.prompts)
+            .field("secret_prompts", &self.secret_prompts)
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("failed_attempts", &self.failed_attempts)
+            .finish()
+    }
+}
 
 impl Default for GreetdConversation {
     fn default() -> Self {
@@ -2502,5 +2600,38 @@ mod auth6_tests {
             };
             assert!(err.contains("clean absolute"), "{path}: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod auth7_tests {
+    use super::*;
+
+    #[test]
+    fn auth7_env_allowlist_username_and_prompt_kind() {
+        let cmd = vec!["/usr/bin/crabby-shell".to_string()];
+        for env in [
+            "EXINIT=!id",
+            "MAKEFILES=/tmp/evil.mk",
+            "GITHUB_TOKEN=x",
+            "SASL_PATH=/tmp/p",
+        ] {
+            assert!(validate_start(&cmd, &[env.to_string()]).is_err(), "{env}");
+        }
+        assert!(validate_start(&cmd, &["LC_TIME=C".into(), "TERM=xterm".into()]).is_ok());
+        for user in ["+@admins", ".root", "root.", "a..b", "user@@evil", "user@"] {
+            assert!(validate_username(user).is_err(), "{user}");
+        }
+        assert!(validate_username("first.last@domain").is_ok());
+        let visible_pw =
+            br#"{"type":"auth_message","auth_message_type":"visible","auth_message":"Password:"}"#;
+        assert!(decode_response(visible_pw).is_err());
+        let secret_user =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Username:"}"#;
+        assert!(decode_response(secret_user).is_err());
+        let secret_pw =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
+        let resp = decode_response(secret_pw).unwrap();
+        assert!(!format!("{resp:?}").contains("Password"));
     }
 }
