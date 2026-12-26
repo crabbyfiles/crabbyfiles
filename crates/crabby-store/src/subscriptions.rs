@@ -247,7 +247,17 @@ impl SubscriptionsBook {
         })
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        self.record_entry_inner(spec, false)
+    }
+
+    fn record_entry_inner(&mut self, spec: &str, historical: bool) -> Result<String, String> {
         let entry = Subscription::parse_spec(spec)?;
+        if !historical && !matches!(entry.state.as_str(), "trial" | "active") {
+            return Err(format!(
+                "subscription {:?} plan {:?} is new; record it trial/active first (refusing born-{})",
+                entry.app_id, entry.plan, entry.state
+            ));
+        }
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} subscriptions; refusing"));
         }
@@ -268,7 +278,7 @@ impl SubscriptionsBook {
         let mut book = SubscriptionsBook::default();
         if !entries.is_empty() {
             for part in entries.split(';') {
-                book.record_entry(part)?;
+                book.record_entry_inner(part, true)?;
             }
         }
         book.validate()?;
@@ -522,7 +532,7 @@ impl SubscriptionsBook {
                 let book = book
                     .as_mut()
                     .ok_or("subscription entry before the book record")?;
-                book.record_entry(&unesc(rest)?)?;
+                book.record_entry_inner(&unesc(rest)?, true)?;
             } else {
                 return Err(format!("subscription file has an unknown record {line:?}"));
             }

@@ -103,6 +103,17 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 /// screen or stderr: control/bidi/format-spoof characters
 /// from passwd/desktop files or a PAM message must not spoof
 /// the greeter, and no string is echoed unbounded.
+/// Prefix retained PAM info/error notices to the status
+/// that follows them (login7): acknowledging a notice to
+/// greetd must not erase it before a frame is drawn.
+fn with_notices(notices: &[String], status: String) -> String {
+    if notices.is_empty() {
+        status
+    } else {
+        format!("{} {status}", notices.join(" "))
+    }
+}
+
 fn clean(text: &str, max_chars: usize) -> String {
     sanitize_display_text(text, max_chars)
 }
@@ -240,6 +251,13 @@ struct PendingAuth {
 /// field: a field is taken from `desired` only when it
 /// changed since `baseline`; otherwise the on-disk value
 /// (possibly externally edited) wins.
+fn pick<T: PartialEq + Clone>(baseline: T, on_disk: T, desired: T) -> T {
+    if desired != baseline {
+        desired
+    } else {
+        on_disk
+    }
+}
 fn merge_prefs(
     baseline: &GreeterPrefs,
     on_disk: &GreeterPrefs,
@@ -266,10 +284,44 @@ fn merge_prefs(
         } else {
             on_disk.keyboard_code.clone()
         },
-        accessibility: if desired.accessibility != baseline.accessibility {
-            desired.accessibility
-        } else {
-            on_disk.accessibility
+        // Per-toggle merge (login6): toggling one must not
+        // clobber an external change to another.
+        accessibility: AccessibilitySettings {
+            large_text: pick(
+                baseline.accessibility.large_text,
+                on_disk.accessibility.large_text,
+                desired.accessibility.large_text,
+            ),
+            high_contrast: pick(
+                baseline.accessibility.high_contrast,
+                on_disk.accessibility.high_contrast,
+                desired.accessibility.high_contrast,
+            ),
+            reduce_motion: pick(
+                baseline.accessibility.reduce_motion,
+                on_disk.accessibility.reduce_motion,
+                desired.accessibility.reduce_motion,
+            ),
+            announcements: pick(
+                baseline.accessibility.announcements,
+                on_disk.accessibility.announcements,
+                desired.accessibility.announcements,
+            ),
+            screen_reader: pick(
+                baseline.accessibility.screen_reader,
+                on_disk.accessibility.screen_reader,
+                desired.accessibility.screen_reader,
+            ),
+            on_screen_keyboard: pick(
+                baseline.accessibility.on_screen_keyboard,
+                on_disk.accessibility.on_screen_keyboard,
+                desired.accessibility.on_screen_keyboard,
+            ),
+            magnifier: pick(
+                baseline.accessibility.magnifier,
+                on_disk.accessibility.magnifier,
+                desired.accessibility.magnifier,
+            ),
         },
     }
 }
@@ -660,6 +712,10 @@ impl App {
             .last_submit
             .is_some_and(|t| now_i.duration_since(t) < Duration::from_millis(400))
         {
+            // Honest feedback, entry kept (login6, Remy):
+            // a silently swallowed Enter reads as a hang.
+            self.status = "Please wait a moment before signing in again.".into();
+            self.controller.announcement = self.status.clone();
             return;
         }
         self.last_submit = Some(now_i);
@@ -1130,6 +1186,7 @@ impl App {
 
     fn handle_greetd_step(&mut self, step: GreetdStep) {
         let mut step = step;
+        let mut notices: Vec<String> = Vec::new();
         // Info/error prompts are shown, then acknowledged; loop
         // (bounded by the conversation prompt cap) to the next
         // real prompt or outcome.
@@ -1149,7 +1206,14 @@ impl App {
                     self.controller.announcement = message.clone();
                     match kind {
                         AuthMessageKind::Info | AuthMessageKind::Error => {
-                            self.status = format!("greetd/PAM: {message}");
+                            // Retain, don't just set status:
+                            // the loop continues synchronously
+                            // and the next step would overwrite
+                            // it before any frame (login7).
+                            if notices.len() < 4 && !message.is_empty() {
+                                notices.push(format!("greetd/PAM: {message}"));
+                            }
+                            self.status = notices.join(" ");
                             let Some(session) = &mut self.greetd_session else {
                                 return;
                             };
@@ -1173,13 +1237,23 @@ impl App {
                                     .unwrap_or_else(Instant::now),
                             );
                             self.controller.entry_clear();
-                            self.status = if kind == AuthMessageKind::Secret {
-                                "greetd/PAM secret prompt: type your answer and press Sign in."
-                                    .into()
-                            } else {
-                                "greetd/PAM visible prompt: type your answer and press Sign in."
-                                    .into()
-                            };
+                            if !notices.is_empty() {
+                                self.controller.announcement =
+                                    format!("{} {message}", notices.join(" "));
+                            }
+                            self.status = with_notices(
+                                &notices,
+                                if kind == AuthMessageKind::Secret {
+                                    "greetd/PAM secret prompt: type your answer and press Sign in."
+                                        .into()
+                                } else {
+                                    // Plain exposure warning
+                                    // (login7): visible means
+                                    // shown on screen.
+                                    "greetd/PAM visible prompt: your answer will be shown on screen as you type. Press Sign in when done."
+                                        .into()
+                                },
+                            );
                             return;
                         }
                     }
@@ -1196,7 +1270,7 @@ impl App {
                         self.cancel_greetd("family limits at session start");
                         self.controller.entry_clear();
                         self.prompt = None;
-                        self.status = format!("Family limits: {reason}");
+                        self.status = with_notices(&notices, format!("Family limits: {reason}"));
                         self.controller.announcement = reason.into();
                         return;
                     }
@@ -1221,9 +1295,11 @@ impl App {
                     };
                     if !binding_ok {
                         self.cancel_greetd("selection changed during authentication");
-                        self.status =
+                        self.status = with_notices(
+                            &notices,
                             "Selection changed during authentication; conversation cancelled."
-                                .into();
+                                .into(),
+                        );
                         return;
                     }
                     let auth_uid = self.pending_auth.as_ref().map(|p| p.uid);
@@ -1237,8 +1313,10 @@ impl App {
                         Ok(cmd) => cmd,
                         Err(e) => {
                             self.cancel_greetd("session Exec refused after authentication");
-                            self.status =
-                                format!("Authenticated, but session refused: {}", clean(&e, 200));
+                            self.status = with_notices(
+                                &notices,
+                                format!("Authenticated, but session refused: {}", clean(&e, 200)),
+                            );
                             return;
                         }
                     };
@@ -1289,19 +1367,22 @@ impl App {
                     self.prompt = None;
                     self.prompt_deadline = None;
                     self.controller.entry_clear();
-                    self.status = if lockout_secs > 0 {
-                        format!(
-                            "Authentication failed ({failures} failures). Try again in {}.",
-                            format_countdown(lockout_secs)
-                        )
-                    } else if description.is_empty() {
-                        format!("Authentication failed ({failures} failures). Try again.")
-                    } else {
-                        format!(
-                            "{} ({failures} failures). Try again.",
-                            clean(&description, 200)
-                        )
-                    };
+                    self.status = with_notices(
+                        &notices,
+                        if lockout_secs > 0 {
+                            format!(
+                                "Authentication failed ({failures} failures). Try again in {}.",
+                                format_countdown(lockout_secs)
+                            )
+                        } else if description.is_empty() {
+                            format!("Authentication failed ({failures} failures). Try again.")
+                        } else {
+                            format!(
+                                "{} ({failures} failures). Try again.",
+                                clean(&description, 200)
+                            )
+                        },
+                    );
                     self.controller.announcement = "Authentication failed.".into();
                     return;
                 }
@@ -3820,7 +3901,15 @@ fn main() {
                     if !app.enter_down {
                         app.enter_down = true;
                         if app.power.phase != PowerPhase::Idle {
-                            app.activate("power-confirm");
+                            // Planned dialog: Enter is OK, not a
+                            // false expiry (login6).
+                            app.activate(
+                                if matches!(app.power.phase, PowerPhase::PlannedNotExecuted(_)) {
+                                    "power-ok"
+                                } else {
+                                    "power-confirm"
+                                },
+                            );
                         } else if app.controller.phase == GreeterPhase::Greeter {
                             app.submit();
                         }
@@ -4039,6 +4128,12 @@ mod args_tests {
             std::env::temp_dir().join(format!("crabby-login-prefs-main-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("login-prefs.txt");
         let mut prefs = GreeterPrefs::default();
         prefs.last_user = Some("ghost-user".into());
@@ -4198,6 +4293,12 @@ mod proof15_tests {
             std::env::temp_dir().join(format!("crabby-login-proof15-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("login-prefs.txt");
         GreeterPrefs::default().save_to(&path).unwrap();
         let mut app = App::new(
@@ -4295,6 +4396,12 @@ mod proof18_tests {
             std::env::temp_dir().join(format!("crabby-login-proof18-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &dir,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let path = dir.join("login-prefs.txt");
         prefs.save_to(&path).unwrap();
         let app = App::new(
@@ -4547,6 +4654,12 @@ mod login3_tests {
             std::env::temp_dir().join(format!("crabby-login-login3-render-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &base,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         let dest = base.join("a/b/out.png");
         write_render_png(dest.to_str().unwrap(), b"png-bytes").unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
@@ -4629,5 +4742,52 @@ mod login5_tests {
             );
         }
         assert!(check_path_value("CRABBY_LOGIN_RENDER", "out.png").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod login6_tests {
+    use super::*;
+    #[test]
+    fn login6_debounce_feedback_and_merge_per_toggle() {
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            crabby_login::time::OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        app.push_text("secret1");
+        app.last_submit = Some(Instant::now());
+        app.submit();
+        assert!(app.status.contains("wait"), "{}", app.status);
+        assert_eq!(app.controller.entry.len(), 7, "debounce consumed entry");
+        let baseline = GreeterPrefs::default();
+        let mut on_disk = baseline.clone();
+        on_disk.accessibility.magnifier = true;
+        let mut desired = baseline.clone();
+        desired.accessibility.large_text = true;
+        let merged = merge_prefs(&baseline, &on_disk, &desired);
+        assert!(merged.accessibility.large_text && merged.accessibility.magnifier);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    #[test]
+    fn login7_notices_retained_in_status() {
+        assert_eq!(
+            with_notices(
+                &["greetd/PAM: password expired".to_string()],
+                "prompt".into()
+            ),
+            "greetd/PAM: password expired prompt"
+        );
+        assert_eq!(with_notices(&[], "prompt".into()), "prompt");
     }
 }

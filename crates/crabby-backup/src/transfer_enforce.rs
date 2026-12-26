@@ -97,7 +97,7 @@ impl TransferWindow {
         if !out.allowed {
             out.eta_seconds = None;
         } else if bytes > 0 && out.effective_kib_per_sec > 0 {
-            out.eta_seconds = Some(bytes.div_ceil(out.effective_kib_per_sec * 1024));
+            out.eta_seconds = Some(bytes.div_ceil(out.effective_kib_per_sec.saturating_mul(1024)));
         }
         Ok(out)
     }

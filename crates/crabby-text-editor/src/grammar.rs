@@ -747,6 +747,39 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
                 ),
             );
         }
+        // Existential "there is/are" in the unambiguous
+        // shapes (proof35): a plural quantifier or
+        // demonstrative after "is", a singular article,
+        // numeral or demonstrative after "are". "There are
+        // a lot of people" is correct (agreement with the
+        // following noun), so "a" is not in the are-set;
+        // mass nouns after "is" are not flagged.
+        if w == "there" && matches!(n, "is" | "are") {
+            if let Some(third) = words
+                .get(idx + 2)
+                .filter(|third| adjacent(scanned, next, third))
+            {
+                let t = third.lower.as_str();
+                let fix = match (n, t) {
+                    ("is", "many" | "several" | "few" | "both" | "these" | "those") => Some("are"),
+                    ("are", "an" | "one" | "this" | "that") => Some("is"),
+                    _ => None,
+                };
+                if let Some(fix) = fix {
+                    push(
+                        &mut report,
+                        finding(
+                            GrammarRule::PronounVerbAgreement,
+                            GrammarSeverity::Error,
+                            next,
+                            next.end,
+                            format!("\"there {n} {t}\" should be \"there {fix} {t}\""),
+                            Some(fix.to_string()),
+                        ),
+                    );
+                }
+            }
+        }
         // Homophones in unambiguous contexts.
         let homophone: Option<(&str, String)> = match (w, n) {
             ("its", "a" | "an" | "the" | "not" | "very" | "going" | "been" | "time") => {

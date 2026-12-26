@@ -236,7 +236,18 @@ pub struct EditorialBook {
 
 impl EditorialBook {
     pub fn record(&mut self, collection: Collection) -> Result<String, String> {
+        self.record_inner(collection, false)
+    }
+
+    fn record_inner(&mut self, collection: Collection, historical: bool) -> Result<String, String> {
         collection.validate()?;
+        if !historical && collection.state != CollectionState::Draft {
+            return Err(format!(
+                "collection {:?} is new; record it draft first (refusing born-{})",
+                collection.id,
+                collection.state.key()
+            ));
+        }
         if self
             .collections
             .iter()
@@ -404,11 +415,12 @@ impl EditorialBook {
 
     pub fn demo() -> EditorialBook {
         let mut book = EditorialBook::default();
-        let _ = book.record(
+        let _ = book.record_inner(
             Collection::parse_spec(
                 "staff-picks|Staff picks|Crabby editors|Small tools the editors reach for every day.|com.example.photo-editor,com.example.field-notes|yes|published",
             )
             .expect("demo collection is valid"),
+            true,
         );
         let _ = book.record(
             Collection::parse_spec(
@@ -460,19 +472,24 @@ impl EditorialBook {
                     app_ids.push(unesc(app_id)?);
                 }
             }
-            book.record(Collection {
-                id: unesc(parts[0])?,
-                title: unesc(parts[1])?,
-                curator: unesc(parts[2])?,
-                blurb: unesc(parts[3])?,
-                app_ids,
-                featured: match parts[5] {
-                    "yes" => true,
-                    "no" => false,
-                    other => return Err(format!("editorial featured flag {other:?} is malformed")),
+            book.record_inner(
+                Collection {
+                    id: unesc(parts[0])?,
+                    title: unesc(parts[1])?,
+                    curator: unesc(parts[2])?,
+                    blurb: unesc(parts[3])?,
+                    app_ids,
+                    featured: match parts[5] {
+                        "yes" => true,
+                        "no" => false,
+                        other => {
+                            return Err(format!("editorial featured flag {other:?} is malformed"))
+                        }
+                    },
+                    state: CollectionState::parse(parts[6])?,
                 },
-                state: CollectionState::parse(parts[6])?,
-            })?;
+                true,
+            )?;
         }
         Ok(book)
     }

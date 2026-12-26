@@ -196,10 +196,14 @@ pub struct AccessNode {
 impl AccessNode {
     /// Full announcement a screen reader would speak.
     pub fn announcement(&self) -> String {
-        let mut out = format!("{}, {}, {}", self.label, self.role.label(), self.value);
-        if !self.detail.is_empty() {
+        // wm6: pub fields may be forged; sanitise on emit.
+        let label = sanitize_display_text(&self.label, 128);
+        let value = sanitize_display_text(&self.value, 128);
+        let detail = sanitize_display_text(&self.detail, 256);
+        let mut out = format!("{label}, {}, {value}", self.role.label());
+        if !detail.is_empty() {
             out.push_str(". ");
-            out.push_str(&self.detail);
+            out.push_str(&detail);
         }
         if !self.enabled {
             out.push_str(". Unavailable");
@@ -267,11 +271,13 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
     let monitors = &wm.monitors[..wm.monitors.len().min(MAX_SHELL_SCAN)];
     let workspaces = &wm.workspaces[..wm.workspaces.len().min(MAX_SHELL_SCAN)];
     let windows = &wm.windows[..wm.windows.len().min(MAX_SHELL_SCAN)];
-    let ws_index: std::collections::HashMap<u64, usize> = workspaces
-        .iter()
-        .enumerate()
-        .map(|(i, ws)| (ws.id, i))
-        .collect();
+    // wm7: first record wins for duplicate ids, matching the
+    // model/agent views (collect() kept the last twin, so the
+    // tree could display a different record than verbs act on).
+    let mut ws_index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (i, ws) in workspaces.iter().enumerate() {
+        ws_index.entry(ws.id).or_insert(i);
+    }
     let mut ws_counts: std::collections::HashMap<u64, (usize, usize)> =
         std::collections::HashMap::new();
     for w in windows {
@@ -384,8 +390,11 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
     // Both inputs are capped before the walk and lookups go
     // through an index, so this is linear in the cap, never
     // quadratic in a forged model.
-    let win_by_id: std::collections::HashMap<u64, &crate::model::Window> =
-        windows.iter().map(|w| (w.id, w)).collect();
+    let mut win_by_id: std::collections::HashMap<u64, &crate::model::Window> =
+        std::collections::HashMap::new();
+    for w in windows {
+        win_by_id.entry(w.id).or_insert(w);
+    }
     let mut order: Vec<u64> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     for id in wm.mru[..wm.mru.len().min(MAX_SHELL_SCAN)]
@@ -479,8 +488,11 @@ pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
     let mut emitted = 0usize;
     // Cap both inputs before building; lookups via index.
     let windows = &wm.windows[..wm.windows.len().min(MAX_SHELL_SCAN)];
-    let win_by_id: std::collections::HashMap<u64, &crate::model::Window> =
-        windows.iter().map(|w| (w.id, w)).collect();
+    let mut win_by_id: std::collections::HashMap<u64, &crate::model::Window> =
+        std::collections::HashMap::new();
+    for w in windows {
+        win_by_id.entry(w.id).or_insert(w);
+    }
     let order = &session.order[..session.order.len().min(MAX_SHELL_SCAN)];
     for (i, id) in order.iter().enumerate() {
         let Some(w) = win_by_id.get(id).copied() else {

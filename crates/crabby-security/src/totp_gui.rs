@@ -262,21 +262,33 @@ impl TotpEntryForm {
     }
 
     pub fn set_focus(&mut self, field: TotpFormField) {
-        self.expire_secrets(crate::now_unix());
+        self.set_focus_at(field, crate::now_unix())
+    }
+
+    pub fn set_focus_at(&mut self, field: TotpFormField, now: u64) {
+        self.expire_secrets(now);
         if self.fields().contains(&field) {
             self.focus = field;
         }
     }
 
     pub fn focus_next(&mut self) {
-        self.expire_secrets(crate::now_unix());
+        self.focus_next_at(crate::now_unix())
+    }
+
+    pub fn focus_next_at(&mut self, now: u64) {
+        self.expire_secrets(now);
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + 1) % fields.len()];
     }
 
     pub fn focus_prev(&mut self) {
-        self.expire_secrets(crate::now_unix());
+        self.focus_prev_at(crate::now_unix())
+    }
+
+    pub fn focus_prev_at(&mut self, now: u64) {
+        self.expire_secrets(now);
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + fields.len() - 1) % fields.len()];
@@ -287,7 +299,10 @@ impl TotpEntryForm {
     /// field (non-digit in id/code, control character or the
     /// length bound in the password).
     pub fn push_char(&mut self, c: char) -> bool {
-        let now = crate::now_unix();
+        self.push_char_at(c, crate::now_unix())
+    }
+
+    pub fn push_char_at(&mut self, c: char, now: u64) -> bool {
         self.expire_secrets(now);
         let accepted = match self.focus {
             TotpFormField::EntryId => {
@@ -325,7 +340,10 @@ impl TotpEntryForm {
     }
 
     pub fn backspace(&mut self) {
-        let now = crate::now_unix();
+        self.backspace_at(crate::now_unix())
+    }
+
+    pub fn backspace_at(&mut self, now: u64) {
         self.expire_secrets(now);
         match self.focus {
             TotpFormField::EntryId => {
@@ -402,12 +420,10 @@ impl TotpEntryForm {
     /// and cleared on every outcome, before this returns.
     pub fn submit(&mut self, state_dir: Option<&Path>, now_unix: u64) -> TotpFormMessage {
         // Never submit a stale typed secret if no tick fired.
-        // Only a stamp at/before `now_unix` can be judged idle
-        // here; a future stamp is left for the tick's
-        // fail-closed expiry.
-        if matches!(self.secret_typed_unix, Some(last) if last <= now_unix) {
-            self.expire_secrets(now_unix);
-        }
+        // A future stamp (clock rolled back after typing)
+        // fails closed here too, exactly as the tick does —
+        // submit must not be the one path that uses it.
+        self.expire_secrets(now_unix);
         let message = self.submit_inner(state_dir, now_unix);
         self.clear_secrets();
         // Land focus where the retry starts: the id when it did
@@ -494,19 +510,22 @@ mod tests {
 
     fn type_text(form: &mut TotpEntryForm, text: &str) {
         for c in text.chars() {
-            assert!(form.push_char(c), "refused {c:?}");
+            assert!(form.push_char_at(c, NOW), "refused {c:?}");
         }
     }
 
     fn fill(form: &mut TotpEntryForm, entry_id: &str, password: &str, code: &str) {
-        form.set_focus(TotpFormField::EntryId);
+        // Typing stamps the real clock; fixtures submit at NOW,
+        // so re-stamp after typing below.
+        form.set_focus_at(TotpFormField::EntryId, NOW);
         type_text(form, entry_id);
-        form.set_focus(TotpFormField::Password);
+        form.set_focus_at(TotpFormField::Password, NOW);
         type_text(form, password);
         if form.mode() == TotpFormMode::Verify {
-            form.set_focus(TotpFormField::Code);
+            form.set_focus_at(TotpFormField::Code, NOW);
             type_text(form, code);
         }
+        form.secret_typed_unix = Some(NOW);
     }
 
     fn vault_with_totp_entry(dir: &Path) -> u64 {
@@ -529,21 +548,21 @@ mod tests {
     fn typing_routes_by_field_and_secrets_stay_masked() {
         let mut form = TotpEntryForm::new(TotpFormMode::Verify);
         // Entry id and code take digits only, bounded.
-        assert!(form.push_char('7'));
-        assert!(!form.push_char('a'));
-        assert!(!form.push_char('-'));
-        form.focus_next();
+        assert!(form.push_char_at('7', NOW));
+        assert!(!form.push_char_at('a', NOW));
+        assert!(!form.push_char_at('-', NOW));
+        form.focus_next_at(NOW);
         assert_eq!(form.focus(), TotpFormField::Password);
         type_text(&mut form, "p@ss word");
-        assert!(!form.push_char('\n'));
-        assert!(!form.push_char('\0'));
-        form.focus_next();
+        assert!(!form.push_char_at('\n', NOW));
+        assert!(!form.push_char_at('\0', NOW));
+        form.focus_next_at(NOW);
         assert_eq!(form.focus(), TotpFormField::Code);
         type_text(&mut form, "12345678");
-        assert!(!form.push_char('9'), "code is capped at 8 digits");
-        form.focus_next();
+        assert!(!form.push_char_at('9', NOW), "code is capped at 8 digits");
+        form.focus_next_at(NOW);
         assert_eq!(form.focus(), TotpFormField::EntryId);
-        form.focus_prev();
+        form.focus_prev_at(NOW);
         assert_eq!(form.focus(), TotpFormField::Code);
         // Masked display and Debug never echo the secrets.
         assert_eq!(form.masked_password(), "*********");
@@ -552,10 +571,10 @@ mod tests {
         assert!(!debug.contains("p@ss"), "{debug}");
         assert!(!debug.contains("12345678"), "{debug}");
         // Backspace edits the focused field.
-        form.backspace();
+        form.backspace_at(NOW);
         assert_eq!(form.masked_code(), "*******");
-        form.set_focus(TotpFormField::Password);
-        form.backspace();
+        form.set_focus_at(TotpFormField::Password, NOW);
+        form.backspace_at(NOW);
         assert_eq!(form.masked_password(), "********");
     }
 
@@ -650,15 +669,15 @@ mod security3_tests {
 
     fn filled() -> TotpEntryForm {
         let mut form = TotpEntryForm::new(TotpFormMode::Verify);
-        form.set_focus(TotpFormField::EntryId);
-        assert!(form.push_char('7'));
-        form.set_focus(TotpFormField::Password);
+        form.set_focus_at(TotpFormField::EntryId, NOW);
+        assert!(form.push_char_at('7', NOW));
+        form.set_focus_at(TotpFormField::Password, NOW);
         for c in "master password".chars() {
-            assert!(form.push_char(c));
+            assert!(form.push_char_at(c, NOW));
         }
-        form.set_focus(TotpFormField::Code);
+        form.set_focus_at(TotpFormField::Code, NOW);
         for c in "123456".chars() {
-            assert!(form.push_char(c));
+            assert!(form.push_char_at(c, NOW));
         }
         form
     }
@@ -688,7 +707,7 @@ mod security3_tests {
         let mut form = filled();
         form.secret_typed_unix = Some(crate::now_unix().saturating_sub(SECRET_EXPIRY_SECS + 1));
         form.focus = TotpFormField::Password;
-        assert!(form.push_char('x'));
+        assert!(form.push_char_at('x', NOW));
         assert_eq!(form.masked_password(), "*");
         assert!(form.code_is_empty());
     }
@@ -696,7 +715,7 @@ mod security3_tests {
     #[test]
     fn code_backspace_and_clear() {
         let mut form = filled();
-        form.backspace();
+        form.backspace_at(NOW);
         assert_eq!(form.masked_code(), "*****");
         form.clear_secrets();
         assert!(form.password_is_empty() && form.code_is_empty());
@@ -714,5 +733,25 @@ mod security5_tests {
         s.push('é');
         backspace_wiping(&mut s);
         assert!(s.is_empty(), "{s:?}");
+    }
+}
+
+#[cfg(test)]
+mod security7_tests {
+    use super::*;
+    #[test]
+    fn future_stamped_secret_not_submitted() {
+        let mut form = TotpEntryForm::new(TotpFormMode::Verify);
+        form.set_focus_at(TotpFormField::EntryId, 1_700_000_010);
+        assert!(form.push_char_at('7', 1_700_000_010));
+        form.set_focus_at(TotpFormField::Password, 1_700_000_010);
+        for c in "master password".chars() {
+            assert!(form.push_char_at(c, 1_700_000_010));
+        }
+        form.secret_typed_unix = Some(1_700_003_610);
+        assert_eq!(
+            form.submit(None, 1_700_000_010),
+            TotpFormMessage::PasswordRequired
+        );
     }
 }

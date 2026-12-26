@@ -106,7 +106,7 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
                 m.is_file() && m.nlink() == 1 && session_file_trusted(dir, m.mode(), m.uid())
             }
             FdTrust::Passwd { owner } => {
-                m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o022 == 0
+                m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o7022 == 0
             }
         };
         if !trusted {
@@ -500,7 +500,7 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         if gid == 0 || username == "root" {
             continue;
         }
-        // Locked (`!`/`!$6$...`) and passwordless (empty) rows
+        // Locked (`!`-prefixed) and passwordless (empty) rows
         // are not sign-in targets a greeter may offer as ready
         // (proof14); control/format/space in the field is not
         // passwd shape.
@@ -1148,7 +1148,7 @@ fn desktop_session_is_hidden(content: &str) -> bool {
 /// per-user dirs) group-writable by the owner's own group
 /// (umask 002) is ordinary and allowed.
 fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
-    if mode & 0o002 != 0 {
+    if mode & 0o7002 != 0 {
         return false;
     }
     // Judged on the canonical/normalised dir, never the
@@ -1157,7 +1157,13 @@ fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
     if is_system_path(dir) {
         return uid == 0 && mode & 0o020 == 0;
     }
-    true
+    // Non-system dirs get owner trust too (login7): a
+    // foreign-owned session file chooses the command run
+    // after someone else logs in, wherever the directory
+    // lives. Root or the greeter euid only; own-group
+    // writable (umask 002/007) stays ordinary, world-
+    // writable never does (checked above).
+    uid == 0 || uid == euid()
 }
 
 /// Trust for a session directory itself. A system session
@@ -1170,18 +1176,26 @@ fn session_dir_trusted(spelled_dir: &Path, canonical_dir: &Path) -> bool {
     // Spelled OR canonical system scope: a system session
     // dir symlinked outside /usr keeps system rules, or the
     // link target's looser ownership chooses the command.
-    if !is_system_path(spelled_dir) && !is_system_path(canonical_dir) {
-        return true;
-    }
+    let system = is_system_path(spelled_dir) || is_system_path(canonical_dir);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // Non-system dirs: root/euid-owned, not world-
+        // writable (login7), same reasoning as files.
         std::fs::metadata(canonical_dir)
-            .map(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+            .map(|m| {
+                m.is_dir()
+                    && if system {
+                        m.uid() == 0 && m.mode() & 0o022 == 0
+                    } else {
+                        (m.uid() == 0 || m.uid() == euid()) && m.mode() & 0o002 == 0
+                    }
+            })
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
+        let _ = system;
         canonical_dir.is_dir()
     }
 }
@@ -1545,9 +1559,8 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
     }
 
     #[test]
-    fn hash_bearing_passwd_row_refused() {
-        let users =
-            parse_passwd("alice:$6$rounds=5000$salt$hash:1000:1000:Alice:/home/alice:/bin/bash\n");
+    fn non_x_passwd_field_refused() {
+        let users = parse_passwd("alice:legacy-not-x:1000:1000:Alice:/home/alice:/bin/bash\n");
         assert!(users.is_empty());
     }
 
@@ -1877,11 +1890,17 @@ mod proof3_tests {
         ));
         assert!(!session_file_trusted(Path::new("/etc/xsessions"), 0o666, 0));
         // Per-user/test dirs: own-group writable (umask 002)
-        // is ordinary; world-writable never is.
+        // is ordinary; world-writable never is. Foreign-
+        // owned is refused wherever the dir lives (login7).
         assert!(session_file_trusted(
             Path::new("/tmp/sessions"),
             0o664,
-            1000
+            euid()
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/tmp/sessions"),
+            0o644,
+            euid().wrapping_add(4242)
         ));
         assert!(!session_file_trusted(
             Path::new("/tmp/sessions"),
@@ -2138,7 +2157,7 @@ mod proof57_tests {
         let content = "\
 good:x:1000:1000:Good:/home/good:/bin/bash
 locked:!:1001:1001:Locked:/home/locked:/bin/bash
-lockedhash:!$6$abc:1002:1002:LH:/home/lh:/bin/bash
+lockedhash:!legacy:1002:1002:LH:/home/lh:/bin/bash
 nopass::1003:1003:NP:/home/np:/bin/bash
 dotdot:x:1004:1004:DD:/home/../etc:/bin/bash
 dblslash:x:1005:1005:DS://home/ds:/bin/bash

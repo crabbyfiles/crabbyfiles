@@ -2263,7 +2263,7 @@ fn assess_component(
 /// Order rename-like move actions so no step lands on a pending
 /// source; cycles and case/normalization-only renames stage
 /// through a temp name (same ordering as the batch planner).
-fn ordered_move_actions(
+pub(crate) fn ordered_move_actions(
     moves: Vec<(PathBuf, PathBuf)>,
     probe: &dyn Fn(&Path) -> Existence,
 ) -> Vec<RecoveryAction> {

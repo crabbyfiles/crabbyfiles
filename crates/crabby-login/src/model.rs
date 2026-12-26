@@ -321,7 +321,10 @@ impl PowerMenu {
     /// confirmation is already up is ignored, so a stray
     /// second request cannot switch the pending action.
     pub fn request(&mut self, action: PowerAction) {
-        if matches!(self.phase, PowerPhase::Confirming(_)) {
+        if matches!(
+            self.phase,
+            PowerPhase::Confirming(_) | PowerPhase::PlannedNotExecuted(_)
+        ) {
             return;
         }
         self.phase = PowerPhase::Confirming(action);
@@ -337,7 +340,11 @@ impl PowerMenu {
     /// confirmation may be replaced, so a dead dialog cannot
     /// trap the menu.
     pub fn request_at(&mut self, action: PowerAction, now_unix: i64) {
-        if matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix) {
+        // Only a live, still-accurately-presented dialog is
+        // protected from replacement (login7): expired,
+        // deadline-less and other-sessions-invalidated
+        // confirmations are dead and must not trap the menu.
+        if self.confirmation_pending(now_unix) {
             return;
         }
         // A confirmed-but-unconsumed plan must not be
@@ -385,7 +392,11 @@ impl PowerMenu {
     /// not confirmable, so snapshot/diagnostics/tree must
     /// not report it as pending or modal (proof17).
     pub(crate) fn confirmation_pending(&self, now_unix: i64) -> bool {
-        matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix)
+        matches!(self.phase, PowerPhase::Confirming(_))
+            && !self.confirmation_expired(now_unix)
+            && self
+                .other_sessions_at_request
+                .is_some_and(|seen| self.other_sessions <= seen)
     }
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
@@ -405,7 +416,8 @@ impl PowerMenu {
         if matches!(self.phase, PowerPhase::Confirming(_))
             && self
                 .other_sessions_at_request
-                .is_some_and(|seen| self.other_sessions > seen)
+                .map(|seen| self.other_sessions > seen)
+                .unwrap_or(true)
         {
             self.cancel();
             return None;
@@ -444,7 +456,7 @@ impl PowerMenu {
             PowerPhase::Confirming(a)
                 if a.destructive()
                     && self.other_sessions > 0
-                    && !self.confirmation_expired(now_unix) =>
+                    && self.confirmation_pending(now_unix) =>
             {
                 Some(format!(
                     "{} other user session(s) are signed in. A real greeter would warn \
@@ -461,7 +473,11 @@ impl PowerMenu {
     /// — this path cannot tell — so callers with a clock
     /// must prefer `warning_at`.
     pub fn warning(&self) -> Option<String> {
-        if self.confirm_deadline_unix.is_none() {
+        if self.confirm_deadline_unix.is_none()
+            || self
+                .other_sessions_at_request
+                .is_none_or(|seen| self.other_sessions > seen)
+        {
             return None;
         }
         match self.phase {
@@ -602,7 +618,7 @@ impl LocalePicker {
         {
             return p;
         }
-        if lang == "C" || lang == "POSIX" {
+        if matches!(lang, "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
             return p;
         }
         let (rest, modifier) = match lang.split_once('@') {
@@ -631,8 +647,13 @@ impl LocalePicker {
         let base_ok = match base.split_once('_') {
             Some((language, territory)) => {
                 language_ok(language)
-                    && territory.len() == 2
-                    && territory.bytes().all(|b| b.is_ascii_uppercase())
+                    && ((territory.len() == 2
+                        && territory.bytes().all(|b| b.is_ascii_uppercase()))
+                        // UN M.49 numeric territories (login7):
+                        // es_419 is Latin-American Spanish, not
+                        // a junk suffix to fall back to US.
+                        || (territory.len() == 3
+                            && territory.bytes().all(|b| b.is_ascii_digit())))
             }
             None => language_ok(base),
         };
@@ -656,7 +677,19 @@ impl LocalePicker {
             p.keyboard = keyboard_for_locale_code(LOCALES[i].code);
             return p;
         }
-        // Bare language: first locale with that language.
+        // Unknown territory falls back to language (login6):
+        // de_AT/es_MX/fr_CA are German/Spanish/French, not US.
+        {
+            let language = base.split('_').next().unwrap_or(base);
+            if let Some(i) = LOCALES
+                .iter()
+                .position(|l| l.code.split('_').next() == Some(language))
+            {
+                p.locale = i;
+                p.keyboard = keyboard_for_locale_code(LOCALES[i].code);
+                return p;
+            }
+        }
         if !base.contains('_') {
             if let Some(i) = LOCALES
                 .iter()
@@ -1138,6 +1171,13 @@ impl GreeterController {
         self.phase = GreeterPhase::Greeter;
         self.secure_entry = Some(SecureEntry::new());
     }
+    /// True when a credential is resident in either the
+    /// length mirror or the secure buffer (login7): a
+    /// desynced pair must never announce "empty" while a
+    /// secret sits in the secure buffer.
+    pub fn entry_present(&self) -> bool {
+        !self.entry.is_empty() || self.secure_entry.as_ref().is_some_and(|s| !s.is_empty())
+    }
     pub fn secure_entry_enabled(&self) -> bool {
         self.secure_entry.is_some()
     }
@@ -1308,6 +1348,13 @@ impl GreeterController {
             self.entry_clear();
             return false;
         }
+        // Non-empty unbound entry was seeded outside
+        // entry_push (login6): never retroactively bind it
+        // to the current target; wipe and refuse.
+        if !self.entry.is_empty() && self.entry_binding.is_none() {
+            self.entry_clear();
+            return false;
+        }
         // Entry only at the greeter with a user selected
         // (proof24), mirroring crabby-lock.
         if self.phase != GreeterPhase::Greeter || self.current_user().is_none() {
@@ -1334,7 +1381,7 @@ impl GreeterController {
             }
             None => self.entry.push(c),
         };
-        if accepted && (was_empty || self.entry_binding.is_none()) {
+        if accepted && was_empty {
             self.entry_binding = self.current_binding();
         }
         accepted
@@ -1377,6 +1424,16 @@ impl GreeterController {
     /// recorded) — `note_auth_failure_known` distinguishes
     /// that case explicitly. The typed entry is wiped either
     /// way: an answered credential never stays in the field.
+    /// Auth outcome only for a unique, eligible, non-sample
+    /// identity (login6): duplicate/sample/ineligible rows
+    /// must not mint or reset lockout state.
+    fn auth_outcome_identity_ok(&self, username: &str) -> bool {
+        let mut matches = self.users.iter().filter(|u| u.username == username);
+        match (matches.next(), matches.next()) {
+            (Some(u), None) => !u.sample && valid_identity(&u.username) && signin_eligible_user(u),
+            _ => false,
+        }
+    }
     pub fn note_auth_failure(&mut self, username: &str, now_unix: i64) -> (u32, i64) {
         self.note_auth_failure_known(username, now_unix)
             .unwrap_or((0, 0))
@@ -1390,7 +1447,7 @@ impl GreeterController {
         }
         // Only known users get lockout state: arbitrary typed
         // usernames must not grow this vec without bound.
-        if !self.users.iter().any(|u| u.username == username) {
+        if !self.auth_outcome_identity_ok(username) {
             return None;
         }
         let policy = self.policy;
@@ -1409,7 +1466,7 @@ impl GreeterController {
         if self.readout_oversized() {
             return false;
         }
-        if !self.users.iter().any(|u| u.username == username) {
+        if !self.auth_outcome_identity_ok(username) {
             return false;
         }
         self.lockout_mut(username).record_success();
@@ -1555,7 +1612,12 @@ impl GreeterController {
         // entry; wipe it rather than leave a secret waiting
         // (login5). Reinstalling the identical gate on the
         // periodic refresh must not wipe typing.
-        if self.family_gate != gate || self.family_gate_error.is_some() {
+        // Offset-only change can flip the verdict too
+        // (login7): same gate, new civil day/hour.
+        if self.family_gate != gate
+            || self.family_gate_error.is_some()
+            || valid_family_offset(offset_min) != self.family_offset_min
+        {
             self.entry_clear();
         }
         self.family_gate = gate;
@@ -1570,7 +1632,10 @@ impl GreeterController {
     /// so the block is not scoped to one account. The offset
     /// is validated exactly as in `set_family_gate`.
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
-        if self.family_gate_error != error || self.family_gate.is_some() {
+        if self.family_gate_error != error
+            || self.family_gate.is_some()
+            || valid_family_offset(offset_min) != self.family_offset_min
+        {
             self.entry_clear();
         }
         self.family_gate = None;
@@ -1742,10 +1807,13 @@ impl GreeterController {
         if let Some(u) = self.current_user() {
             // Duplicate display names are indistinguishable
             // targets (login5): name the username too then.
+            let announced = crate::shell::sanitize_display_text(&u.display_name, 64);
             let dup_label = self
                 .users
                 .iter()
-                .filter(|other| other.display_name == u.display_name)
+                .filter(|other| {
+                    crate::shell::sanitize_display_text(&other.display_name, 64) == announced
+                })
                 .take(2)
                 .count()
                 > 1;
@@ -1779,10 +1847,14 @@ impl GreeterController {
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
+            let announced = crate::shell::sanitize_display_text(&s.name, 64);
             let dup_label = self
                 .sessions
                 .iter()
-                .filter(|other| other.name == s.name && other.kind == s.kind)
+                .filter(|other| {
+                    crate::shell::sanitize_display_text(&other.name, 64) == announced
+                        && other.kind == s.kind
+                })
                 .take(2)
                 .count()
                 > 1;
@@ -1812,7 +1884,10 @@ impl GreeterController {
         if self.lockouts.len() >= 512 && !self.lockouts.iter().any(|(id, _)| id == username) {
             let known: std::collections::HashSet<&str> =
                 self.users.iter().map(|u| u.username.as_str()).collect();
-            self.lockouts.retain(|(id, _)| known.contains(id.as_str()));
+            // Churn must not erase active throttling (login6):
+            // only zero-failure entries for departed users go.
+            self.lockouts
+                .retain(|(id, s)| known.contains(id.as_str()) || s.consecutive_failures() > 0);
             while self.lockouts.len() >= 512 {
                 // Never evict an entry with failures/lockout
                 // (login5): a success for a new user must not
@@ -2754,6 +2829,7 @@ mod hostile_submit_tests {
             0,
             "unknown usernames must not grow lockout state"
         );
+        c.users[0].sample = false;
         let (failures, _) = c.note_auth_failure("roshan", 100);
         assert_eq!(failures, 1);
     }
@@ -2876,6 +2952,7 @@ mod proof70_tests {
         let mut c =
             GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
         c.policy.free_attempts = u32::MAX;
+        c.users[0].sample = false;
         c.note_auth_failure("roshan", 1_000);
         match c.feedback(1_000) {
             EntryFeedback::WrongEntry {
@@ -2970,6 +3047,7 @@ mod proof7_tests {
         let mut c =
             GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
         c.policy.free_attempts = u32::MAX;
+        c.users[0].sample = false;
         let user = c.current_user().unwrap().username.clone();
         c.note_auth_failure(&user, 1_000);
         match c.feedback(1_000) {
@@ -3611,5 +3689,112 @@ mod login5_tests {
         c.users.truncate(512);
         let _ = c.lockout_mut("newuser");
         assert_eq!(c.lockout_state("alice").consecutive_failures(), 1);
+    }
+}
+
+#[cfg(test)]
+mod login6_tests {
+    use super::*;
+    #[test]
+    fn login6_unbound_entry_never_retroactively_bound() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        c.selected_user = 1;
+        assert!(!c.entry_push('x'));
+        assert!(c.entry.is_empty());
+    }
+    #[test]
+    fn login6_power_forged_and_planned_guards() {
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 100);
+        p.other_sessions_at_request = None;
+        p.other_sessions = 9;
+        assert!(!p.confirmation_pending(101));
+        assert_eq!(p.confirm_at(101), None);
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 100);
+        assert!(p.confirm_at(101).is_some());
+        p.request(PowerAction::Sleep);
+        assert_eq!(
+            p.phase,
+            PowerPhase::PlannedNotExecuted(PowerAction::ShutDown)
+        );
+    }
+    #[test]
+    fn login6_locale_territory_fallback() {
+        assert_eq!(
+            LocalePicker::from_lang("de_AT.UTF-8").locale().code,
+            "de_DE.UTF-8"
+        );
+        assert_eq!(
+            LocalePicker::from_lang("es_MX.UTF-8").locale().code,
+            "es_ES.UTF-8"
+        );
+        assert_eq!(
+            LocalePicker::from_lang("fr_CA.UTF-8").locale().code,
+            "fr_FR.UTF-8"
+        );
+    }
+    #[test]
+    fn login6_note_auth_identity_gate_and_churn() {
+        let mut users = sample_users();
+        users[0].sample = false;
+        users.push(users[0].clone());
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        assert_eq!(c.note_auth_failure_known("roshan", 100), None, "duplicate");
+        c.users.pop();
+        assert!(c.note_auth_failure_known("roshan", 100).is_some());
+        c.users[0].sample = true;
+        assert_eq!(c.note_auth_failure_known("roshan", 100), None, "sample");
+        // Churn: active lockout for departed user survives cap pressure.
+        c.users[0].sample = false;
+        for i in 0..511 {
+            let mut st = LockoutState::default();
+            st.record_failure(&c.policy, 100);
+            c.lockouts.push((format!("gone{i}"), st));
+        }
+        let _ = c.lockout_mut("roshan");
+        assert!(c.lockout_state("gone0").consecutive_failures() > 0);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    #[test]
+    fn login7_numeric_territory_locale() {
+        let p = LocalePicker::from_lang("es_419.UTF-8");
+        assert_eq!(p.locale().code, "es_ES.UTF-8");
+        assert_eq!(p.keyboard().code, "es");
+    }
+    #[test]
+    fn login7_power_warning_and_replace_after_sessions_rise() {
+        let mut p = PowerMenu::default();
+        p.other_sessions = 1;
+        p.request_at(PowerAction::ShutDown, 100);
+        assert!(p.warning_at(101).is_some());
+        p.other_sessions = 2;
+        assert!(!p.confirmation_pending(101));
+        assert_eq!(p.warning_at(101), None);
+        assert_eq!(p.warning(), None);
+        // Dead dialog is replaceable, not a trap.
+        p.request_at(PowerAction::Restart, 102);
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::Restart));
+        assert!(p.confirmation_pending(103));
+    }
+    #[test]
+    fn login7_family_offset_only_change_wipes_entry() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.set_family_gate(None, 0);
+        assert!(c.entry_push('x'));
+        c.set_family_gate(None, 60);
+        assert!(c.entry.is_empty(), "offset-only change left entry sitting");
+        assert!(c.entry_push('y'));
+        c.set_family_gate_load_error(None, 120);
+        assert!(c.entry.is_empty());
     }
 }
