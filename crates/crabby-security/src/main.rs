@@ -34,7 +34,8 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, stroke,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -3147,7 +3148,12 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    Rect::new(w / 2.0 - 280.0, h / 2.0 - 150.0, 560.0, 300.0)
+    Rect::new(
+        w / 2.0 - dialog::STANDARD.width / 2.0,
+        h / 2.0 - dialog::STANDARD.height / 2.0,
+        dialog::STANDARD.width,
+        dialog::STANDARD.height,
+    )
 }
 fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
     buttons_for(dialog_rect(w, h))
@@ -3164,10 +3170,15 @@ fn buttons_for(d: Rect) -> (Rect, Rect) {
 /// verify the code), a message line, and the buttons.
 fn totp_dialog_rect(mode: totp_gui::TotpFormMode, w: f32, h: f32) -> Rect {
     let height = match mode {
-        totp_gui::TotpFormMode::Enroll => 396.0,
-        totp_gui::TotpFormMode::Verify => 474.0,
+        totp_gui::TotpFormMode::Enroll => dialog::FORM.height,
+        totp_gui::TotpFormMode::Verify => dialog::TOTP_VERIFY.height,
     };
-    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+    Rect::new(
+        w / 2.0 - dialog::FORM.width / 2.0,
+        h / 2.0 - height / 2.0,
+        dialog::FORM.width,
+        height,
+    )
 }
 
 fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::TotpFormField, Rect)> {
@@ -3199,14 +3210,24 @@ fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::Tot
 /// summaries above the add-entry fields.
 fn vault_dialog_rect(form: &vault_gui::VaultForm, w: f32, h: f32) -> Rect {
     if form.is_unlocked() {
-        let height = 664.0_f32.min(h - 32.0);
-        return Rect::new(w / 2.0 - 300.0, h / 2.0 - height / 2.0, 600.0, height);
+        let height = dialog::VAULT.height.min(h - dialog::EDGE_MARGIN_TIGHT);
+        return Rect::new(
+            w / 2.0 - dialog::VAULT.width / 2.0,
+            h / 2.0 - height / 2.0,
+            dialog::VAULT.width,
+            height,
+        );
     }
     let height = match form.mode() {
-        vault_gui::VaultFormMode::Create => 396.0,
-        vault_gui::VaultFormMode::Unlock => 318.0,
+        vault_gui::VaultFormMode::Create => dialog::FORM.height,
+        vault_gui::VaultFormMode::Unlock => dialog::VAULT_UNLOCK.height,
     };
-    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+    Rect::new(
+        w / 2.0 - dialog::FORM.width / 2.0,
+        h / 2.0 - height / 2.0,
+        dialog::FORM.width,
+        height,
+    )
 }
 
 fn vault_field_rects(
@@ -6008,5 +6029,25 @@ mod breakpoint_token_tests {
         // adoption; nominal logical pixels.
         assert_eq!(breakpoint::MIN_W, 1000.0);
         assert_eq!(breakpoint::MIN_H, 720.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::STANDARD.width, 560.0);
+        assert_eq!(dialog::STANDARD.height, 300.0);
+        assert_eq!(dialog::FORM.height, 396.0);
+        assert_eq!(dialog::TOTP_VERIFY.height, 474.0);
+        assert_eq!(dialog::VAULT.width, 600.0);
+        assert_eq!(dialog::VAULT.height, 664.0);
+        assert_eq!(dialog::VAULT_UNLOCK.height, 318.0);
+        assert_eq!(dialog::EDGE_MARGIN_TIGHT, 32.0);
     }
 }
