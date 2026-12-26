@@ -407,7 +407,7 @@ impl Volume {
 /// Read the live system: `/proc/mounts` + statvfs per visible
 /// volume. Empty (not guessed) where `/proc/mounts` is absent.
 pub fn sample_volumes(include_tmpfs: bool) -> Vec<Volume> {
-    let Ok(text) = std::fs::read_to_string("/proc/mounts") else {
+    let Some(text) = crate::read_text_capped(Path::new("/proc/mounts"), 4 * 1024 * 1024) else {
         return Vec::new();
     };
     visible_volumes(&parse_proc_mounts(&text), include_tmpfs)

@@ -2060,8 +2060,7 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 fn read_trim(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
+    crate::read_text_capped(path, 4 * 1024)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -2075,14 +2074,14 @@ fn read_u64(path: &Path) -> Option<u64> {
 /// never a panic and never an invented value. Read-only; this function
 /// changes nothing on the system.
 pub fn snapshot() -> NetworkSnapshot {
-    let dev_counters = std::fs::read_to_string("/proc/net/dev")
+    let dev_counters = crate::read_text_capped(Path::new("/proc/net/dev"), 4 * 1024 * 1024)
         .map(|t| parse_proc_net_dev(&t))
         .unwrap_or_default();
-    let wireless = std::fs::read_to_string("/proc/net/wireless")
+    let wireless = crate::read_text_capped(Path::new("/proc/net/wireless"), 4 * 1024 * 1024)
         .map(|t| parse_proc_net_wireless(&t))
         .unwrap_or_default();
     let mut ipv6_by_iface: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
+    if let Some(text) = crate::read_text_capped(Path::new("/proc/net/if_inet6"), 4 * 1024 * 1024) {
         for (iface, addr) in parse_if_inet6(&text) {
             ipv6_by_iface.entry(iface).or_default().push(addr);
         }
@@ -2169,9 +2168,10 @@ pub fn snapshot() -> NetworkSnapshot {
             acc
         });
 
-    let (dns_servers, search_domains) = std::fs::read_to_string("/etc/resolv.conf")
-        .map(|t| parse_resolv_conf(&t))
-        .unwrap_or_default();
+    let (dns_servers, search_domains) =
+        crate::read_text_capped(Path::new("/etc/resolv.conf"), 64 * 1024)
+            .map(|t| parse_resolv_conf(&t))
+            .unwrap_or_default();
 
     let mut rfkill = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/rfkill") {
@@ -2211,13 +2211,14 @@ pub fn snapshot() -> NetworkSnapshot {
 
     let ip_forward = read_trim(Path::new("/proc/sys/net/ipv4/ip_forward")).map(|v| v == "1");
     NetworkSnapshot {
-        default_gateway_v4: std::fs::read_to_string("/proc/net/route")
-            .ok()
+        default_gateway_v4: crate::read_text_capped(Path::new("/proc/net/route"), 4 * 1024 * 1024)
             .and_then(|t| parse_default_gateway_v4(&t)),
-        default_gateway_v6: std::fs::read_to_string("/proc/net/ipv6_route")
-            .ok()
-            .and_then(|t| parse_default_gateway_v6(&t)),
-        local_ipv4: std::fs::read_to_string("/proc/net/fib_trie")
+        default_gateway_v6: crate::read_text_capped(
+            Path::new("/proc/net/ipv6_route"),
+            4 * 1024 * 1024,
+        )
+        .and_then(|t| parse_default_gateway_v6(&t)),
+        local_ipv4: crate::read_text_capped(Path::new("/proc/net/fib_trie"), 16 * 1024 * 1024)
             .map(|t| parse_fib_trie_local_ipv4(&t))
             .unwrap_or_default(),
         ipv6_disabled: read_trim(Path::new("/proc/sys/net/ipv6/conf/all/disable_ipv6"))

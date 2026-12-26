@@ -1000,28 +1000,16 @@ impl SearchHistory {
         // settings journal): MAX_HISTORY short queries fit in
         // a few KiB; a planted oversized file or FIFO at the
         // history path reads as empty instead of being
-        // slurped or blocking startup.
-        use std::io::Read;
+        // slurped or blocking startup. Enforcement is the
+        // single non-blocking regular-only open inside
+        // `read_text_capped` plus its capped read — never a
+        // metadata-then-open pair a swap or a growing file
+        // can slip past.
         const MAX_HISTORY_BYTES: u64 = 256 * 1024;
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_file() && m.len() <= MAX_HISTORY_BYTES => {}
-            _ => return SearchHistory::default(),
+        match crate::read_text_capped(path, MAX_HISTORY_BYTES) {
+            Some(text) => SearchHistory::parse(&text),
+            None => SearchHistory::default(),
         }
-        let Ok(mut f) = std::fs::File::open(path) else {
-            return SearchHistory::default();
-        };
-        let mut buf = Vec::new();
-        if f.by_ref()
-            .take(MAX_HISTORY_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || buf.len() as u64 > MAX_HISTORY_BYTES
-        {
-            return SearchHistory::default();
-        }
-        String::from_utf8(buf)
-            .map(|t| SearchHistory::parse(&t))
-            .unwrap_or_default()
     }
     /// Atomic save: unique create-new temp beside the target,
     /// fsync, rename (0600 on Unix). A crash mid-save leaves the
@@ -1633,6 +1621,25 @@ mod tests {
         for kind in ResultKind::ALL {
             assert_eq!(ResultKind::from_id(kind.id()), Some(kind));
         }
+    }
+
+    #[test]
+    fn history_load_refuses_oversize_and_non_regular() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-search-history-hostile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = history_path(&dir);
+        // Oversize history reads as empty, never slurped.
+        std::fs::write(&path, "q\n".repeat(200_000)).unwrap();
+        assert!(SearchHistory::load(&path).entries().is_empty());
+        // A directory at the history path reads as empty.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(SearchHistory::load(&path).entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

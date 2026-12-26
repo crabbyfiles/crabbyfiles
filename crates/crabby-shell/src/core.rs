@@ -625,20 +625,87 @@ pub fn open_regular_nonblocking(
 /// the non-blocking regular-only open means a FIFO at the
 /// path cannot hang startup either.
 pub(crate) fn read_text_bounded(path: &Path, max_bytes: u64) -> String {
+    read_bytes_bounded(path, max_bytes, true)
+        .and_then(|buf| String::from_utf8(buf).ok())
+        .unwrap_or_default()
+}
+
+/// Bounded bytes twin of [`read_text_bounded`] for callers
+/// that hash or lossy-decode content: single non-blocking
+/// regular-only open (optionally refusing a final symlink),
+/// `take(cap + 1)` enforcement, `None` on missing /
+/// non-regular / oversize / read failure.
+pub(crate) fn read_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+    follow_symlinks: bool,
+) -> Option<Vec<u8>> {
     use std::io::Read;
-    let Ok(mut f) = open_regular_nonblocking(path, true) else {
-        return String::new();
-    };
+    let mut f = open_regular_nonblocking(path, follow_symlinks).ok()?;
     let mut buf = Vec::new();
     if f.by_ref()
-        .take(max_bytes + 1)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .is_err()
         || buf.len() as u64 > max_bytes
     {
-        return String::new();
+        return None;
     }
-    String::from_utf8(buf).unwrap_or_default()
+    Some(buf)
+}
+
+/// Why a no-follow bounded scoped read refused, so callers
+/// keep their own error vocabulary.
+pub(crate) enum BoundedReadError {
+    Symlink,
+    NotRegularOrOversize,
+    Io(std::io::Error),
+}
+
+/// Scoped state read: missing reads as `Ok(None)`; a final
+/// symlink, a non-regular file, or content over `cap` is
+/// refused. Enforcement is the single non-blocking
+/// no-follow open plus `take(cap + 1)` — never a
+/// metadata-then-read pair a swap or a growing file can
+/// slip past, and a planted FIFO refuses promptly instead
+/// of hanging the open. The symlink check below only
+/// classifies an already-refused open for the caller's
+/// error wording; it never authorizes a read.
+pub(crate) fn read_text_no_follow_bounded(
+    path: &Path,
+    cap: u64,
+) -> Result<Option<String>, BoundedReadError> {
+    use std::io::Read;
+    let mut file = match open_regular_nonblocking(path, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            if std::fs::symlink_metadata(path)
+                .map(|md| md.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(BoundedReadError::Symlink);
+            }
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                return Err(BoundedReadError::NotRegularOrOversize);
+            }
+            return Err(BoundedReadError::Io(e));
+        }
+    };
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() as u64 > cap {
+        return Err(BoundedReadError::NotRegularOrOversize);
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        BoundedReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ))
+    })
 }
 
 fn read_persisted_bounded(path: &Path) -> String {
@@ -3943,6 +4010,74 @@ mod tests {
                 assert!(open_regular_nonblocking(&fifo, false).is_err());
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_follow_bounded_read_refuses_planted_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-core-nofollow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.txt");
+        std::fs::write(&file, "hello").unwrap();
+        assert_eq!(
+            read_text_no_follow_bounded(&file, 16).ok().flatten(),
+            Some("hello".to_string())
+        );
+        // Missing is Ok(None), not an error.
+        assert!(matches!(
+            read_text_no_follow_bounded(&dir.join("absent.txt"), 16),
+            Ok(None)
+        ));
+        // Oversize and directory refuse in the shared class.
+        assert!(matches!(
+            read_text_no_follow_bounded(&file, 4),
+            Err(BoundedReadError::NotRegularOrOversize)
+        ));
+        assert!(matches!(
+            read_text_no_follow_bounded(&dir, 16),
+            Err(BoundedReadError::NotRegularOrOversize)
+        ));
+        // Invalid UTF-8 keeps the read-failed vocabulary class.
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            read_text_no_follow_bounded(&bad, 16),
+            Err(BoundedReadError::Io(_))
+        ));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(matches!(
+                read_text_no_follow_bounded(&link, 16),
+                Err(BoundedReadError::Symlink)
+            ));
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                // Refuses promptly; a blocking open would hang.
+                assert!(matches!(
+                    read_text_no_follow_bounded(&fifo, 16),
+                    Err(BoundedReadError::NotRegularOrOversize)
+                ));
+            }
+        }
+        // Streaming hash matches the whole-buffer hash.
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (hash, total) = crate::host_exec::hash_hex_reader(std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(hash, crate::host_exec::hash_hex(&data));
+        assert_eq!(total, data.len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

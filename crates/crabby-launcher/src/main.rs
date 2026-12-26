@@ -24,8 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -52,8 +52,8 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
-const TASKBAR_H: f32 = 50.0;
-const DETAIL_H: f32 = 66.0;
+const TASKBAR_H: f32 = panel_size::TASKBAR_H;
+const DETAIL_H: f32 = panel_size::DETAIL_STRIP_H;
 
 // ---------- shared design tokens (no local palette fork) ----------
 // Every surface/ink/accent resolves from the shared
@@ -213,7 +213,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1100.0 {
+    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
@@ -882,7 +882,7 @@ fn draw_clipped(
 ) {
     let app_pal = app_palette(app.kind);
     let pal = launcher_pal(app.kind, app.accent);
-    if w < 720.0 || h < 520.0 {
+    if w < breakpoint::COMPACT_W || h < breakpoint::COMPACT_H {
         app.hits.clear();
         app.visible.clear();
         let mut p = Painter::new(fb);
@@ -1174,7 +1174,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             false,
         );
         app.hits.push(r, section.id());
-        cy += 44.0;
+        cy += row_pitch::SECTION;
     }
     text.draw(p, "SOURCES", 28.0, foot_base, 11.5, white_a);
     for (i, (label, source)) in sources.iter().enumerate() {
@@ -1305,7 +1305,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
-    let card = Rect::new(cx - 300.0, cy + 90.0, 600.0, 220.0);
+    let card = Rect::new(
+        cx - panel_size::STATE_W / 2.0,
+        cy + 90.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     p.shadow(
         card,
         radius_token(18.0),
@@ -1380,7 +1385,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
     );
-    let card = Rect::new(w / 2.0 - 280.0, h / 2.0 - 130.0, 560.0, 260.0);
+    let card = Rect::new(
+        w / 2.0 - dialog::LAUNCH.width / 2.0,
+        h / 2.0 - dialog::LAUNCH.height / 2.0,
+        dialog::LAUNCH.width,
+        dialog::LAUNCH.height,
+    );
     p.shadow(
         card,
         radius_token(18.0),
@@ -1805,7 +1815,8 @@ fn draw_grid(
         94.0
     };
     let rows = ((h + gap) / target_h).floor().max(1.0) as usize;
-    let tile_h = ((h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(72.0, 112.0);
+    let tile_h = ((h - gap * (rows as f32 - 1.0)) / rows as f32)
+        .clamp(panel_size::TILE_H_MIN, panel_size::TILE_H_MAX);
     let mut shown = 0;
     for (i, entry) in entries.iter().enumerate() {
         let col = i % cols;
@@ -2054,7 +2065,7 @@ fn draw_windows_home(
     for (i, entry) in recent.iter().enumerate() {
         let r = Rect::new(
             x + 12.0,
-            rec_y + 12.0 + i as f32 * 48.0,
+            rec_y + 12.0 + i as f32 * row_pitch::APP,
             left_w - 24.0,
             46.0,
         );
@@ -2062,7 +2073,7 @@ fn draw_windows_home(
             break;
         }
         draw_row(app, text, p, entry, r, pal, true);
-        rows_bottom = r.y() + 48.0;
+        rows_bottom = r.y() + row_pitch::APP;
     }
     // Fill the rest of the panel with discovered (non-suite)
     // apps instead of leaving it blank when few apps qualify
@@ -2083,7 +2094,7 @@ fn draw_windows_home(
         for (i, entry) in discovered.iter().enumerate() {
             let r = Rect::new(
                 x + 12.0,
-                disc_y + 12.0 + i as f32 * 48.0,
+                disc_y + 12.0 + i as f32 * row_pitch::APP,
                 left_w - 24.0,
                 46.0,
             );
@@ -2101,7 +2112,7 @@ fn draw_windows_home(
     chrome::card(p, rpanel, pal, glass);
     chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
     let all: Vec<AppEntry> = app.derived().all.clone();
-    let row_h = 35.0;
+    let row_h = row_pitch::ALL_APPS;
     let max_rows = ((h - 96.0) / row_h).floor().max(1.0) as usize;
     for (i, entry) in all.iter().take(max_rows).enumerate() {
         let r = Rect::new(
@@ -2206,7 +2217,7 @@ fn draw_linux_sidebar(
             false,
         );
         app.hits.push(r, section.id());
-        cy += 38.0;
+        cy += row_pitch::SECTION_COMPACT;
     }
 }
 
@@ -2272,7 +2283,7 @@ fn draw_crabby_home(
     glass: bool,
 ) {
     // Hero band: big crab mark, suite counts.
-    let hero = Rect::new(x, y, w, 84.0);
+    let hero = Rect::new(x, y, w, panel_size::HERO_H_SM);
     p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
     p.border(
         hero,
@@ -3560,5 +3571,69 @@ mod content_token_tests {
         // exact nominal cap this app used before adoption;
         // density does not scale a readability measure.
         assert_eq!(content::STANDARD, 1720.0);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use super::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
+        assert_eq!(breakpoint::COMPACT_H, 520.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::LAUNCH.width, 560.0);
+        assert_eq!(dialog::LAUNCH.height, 260.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::DETAIL_STRIP_H, 66.0);
+        assert_eq!(panel_size::TASKBAR_H, 50.0);
+        assert_eq!(panel_size::HERO_H_SM, 84.0);
+        assert_eq!(panel_size::TILE_H_MIN, 72.0);
+        assert_eq!(panel_size::TILE_H_MAX, 112.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::APP, 48.0);
+        assert_eq!(row_pitch::ALL_APPS, 35.0);
+        assert_eq!(row_pitch::SECTION, 44.0);
+        assert_eq!(row_pitch::SECTION_COMPACT, 38.0);
     }
 }

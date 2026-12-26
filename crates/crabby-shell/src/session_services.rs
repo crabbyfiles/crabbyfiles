@@ -686,10 +686,11 @@ impl SessionServices {
                             // is rewritten, not deduped against.
                             && self.last_family_gate_rendered.as_deref().is_some_and(
                                 |rendered| {
-                                    std::fs::read_to_string(
-                                        crate::family_gate::family_gate_file(&roots),
+                                    crate::read_text_capped(
+                                        &crate::family_gate::family_gate_file(&roots),
+                                        1024 * 1024,
                                     )
-                                    .is_ok_and(|on_disk| on_disk == rendered)
+                                    .is_some_and(|on_disk| on_disk == rendered)
                                 },
                             ) =>
                     {

@@ -203,32 +203,13 @@ impl TzDatabase {
             }
             Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // O_NOFOLLOW|O_NONBLOCK, values platform-specific
-            // (Linux vs macOS/BSD), mirroring the bounded reads in
-            // settings_applet_backends.
-            #[cfg(target_os = "linux")]
-            const FLAGS: i32 = 0o400000 | 0o4000;
-            #[cfg(not(target_os = "linux"))]
-            const FLAGS: i32 = 0x0100 | 0x0004;
-            opts.custom_flags(FLAGS);
-        }
-        let mut file = opts
-            .open(path)
+        // Shared no-follow non-blocking regular-only open:
+        // a swap after the stat above cannot redirect or
+        // stall the read. The stat keeps the steady-state
+        // wording; a swapped-in non-regular file reads
+        // "could not open".
+        let mut file = crate::core::open_regular_nonblocking(path, false)
             .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-        let md = file
-            .metadata()
-            .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
-        if !md.is_file() {
-            return Err(format!(
-                "{} is not a regular file; refusing",
-                path.display()
-            ));
-        }
         let mut bytes = Vec::new();
         file.by_ref()
             .take(MAX_TZIF_BYTES + 1)

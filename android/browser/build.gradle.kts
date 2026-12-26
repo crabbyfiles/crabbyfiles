@@ -24,6 +24,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             // Release signing is Roshan-held (keystore never in repo).
             // F-Droid builds from source and signs with its own key;
             // direct APKs are signed locally with the release key.
@@ -43,3 +47,23 @@ android {
 // HttpURLConnection for fetch, Rust (JNI) for parsing. No WebView.
 dependencies {
 }
+
+// The Rust engine .so must exist before packaging: a fresh
+// assembleDebug without build-rust.sh must fail loudly instead of
+// silently shipping an engineless APK (F-Droid path included).
+val checkRustEngine by tasks.registering {
+    description = "Fail if the Rust engine .so is missing for any ABI."
+    doLast {
+        listOf("arm64-v8a", "x86_64").forEach { abi ->
+            val so = file("src/main/jniLibs/$abi/libcrabby_browser_jni.so")
+            if (!so.isFile || so.length() == 0L) {
+                throw GradleException(
+                    "Rust engine missing: ${so.path}. Run " +
+                        "android/browser/build-rust.sh first (needs " +
+                        "ANDROID_NDK_HOME and the Android Rust targets)."
+                )
+            }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(checkRustEngine) }

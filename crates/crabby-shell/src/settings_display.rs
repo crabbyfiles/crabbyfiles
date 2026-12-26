@@ -2198,12 +2198,14 @@ pub fn read_drm_monitors(drm_root: &Path) -> Vec<MonitorInfo> {
         let Some(connector) = connector_name_from_sysfs(entry) else {
             continue;
         };
-        let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        let status =
+            crate::read_text_capped(&path.join("status"), 4 * 1024).unwrap_or_default();
         let connected = status.trim() == "connected";
-        let modes = std::fs::read_to_string(path.join("modes"))
+        let modes = crate::read_text_capped(&path.join("modes"), 256 * 1024)
             .map(|t| parse_drm_modes(&t))
             .unwrap_or_default();
-        let edid = std::fs::read(path.join("edid")).unwrap_or_default();
+        let edid =
+            crate::core::read_bytes_bounded(&path.join("edid"), 64 * 1024, true).unwrap_or_default();
         monitors.push(MonitorInfo {
             id: MonitorId::new(&connector),
             connector: ConnectorKind::from_connector_name(&connector),
@@ -2253,8 +2255,7 @@ pub fn read_backlights(root: &Path) -> Vec<BacklightReading> {
     paths.sort();
     for path in paths {
         let read_num = |name: &str| -> Option<u32> {
-            std::fs::read_to_string(path.join(name))
-                .ok()?
+            crate::read_text_capped(&path.join(name), 4 * 1024)?
                 .trim()
                 .parse()
                 .ok()

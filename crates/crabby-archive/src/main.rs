@@ -154,17 +154,9 @@ impl DrawCtx {
     }
 }
 
-/// WCAG contrast ratio between two opaque colors.
-#[cfg(test)]
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
-    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+    suite::density_scaled(52.0, 56.0, crabby_suite_ui::density_metrics().title_h)
 }
 /// Density-scaled (was const 48.0 at 100%).
 fn cmd_h() -> f32 {
@@ -174,7 +166,7 @@ fn cmd_h() -> f32 {
 }
 /// Density-scaled (was const 30.0 at 100%).
 fn status_h() -> f32 {
-    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(30.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 /// Effective layout scale: UI scale and text scale compose in
 /// `text()`, so spacing derived from it tracks both sliders.
@@ -211,7 +203,7 @@ fn render_dimensions_for(logical: (u32, u32), ui_scale_pct: u16) -> (u32, u32, f
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn row_h() -> f32 {
-    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    suite::density_scaled(34.0, 40.0, crabby_suite_ui::density_metrics().row_h)
 }
 
 // Text rendering uses the shared `crabby_suite_ui::Text`
@@ -299,6 +291,7 @@ struct App {
 impl App {
     fn new(theme: Theme) -> Self {
         let a11y = SuiteA11y::load();
+        let reduced_motion = a11y.reduced_motion();
         // Accessibility settings (high contrast, reduced
         // transparency) resolve through SuiteA11y, not beside it.
         let theme = a11y.theme(theme.kind);
@@ -346,7 +339,7 @@ impl App {
             return_focus: None,
             pending_focus: None,
             accent: theme::load_accent(),
-            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
+            hover_fades: HoverFades::new(reduced_motion),
         }
     }
     fn persist_prefs(&mut self) {
@@ -3349,38 +3342,38 @@ mod gui_wiring_tests {
                 // reads (Glass alphas composited over canvas).
                 let chrome = d.surface_chrome_bottom.blend_over(d.surface_canvas_bottom);
                 assert!(
-                    contrast_ratio(Color::WHITE, chrome) >= 4.5,
+                    Color::WHITE.contrast_ratio(chrome) >= 4.5,
                     "{kind:?} chrome"
                 );
                 let sidebar = d.surface_sidebar.blend_over(d.surface_canvas_bottom);
                 assert!(
-                    contrast_ratio(Color::WHITE, sidebar) >= 4.5,
+                    Color::WHITE.contrast_ratio(sidebar) >= 4.5,
                     "{kind:?} sidebar"
                 );
                 assert!(
-                    contrast_ratio(d.on_accent, d.accent_fill) >= 4.5,
+                    d.on_accent.contrast_ratio(d.accent_fill) >= 4.5,
                     "{kind:?} {accent:?} accent"
                 );
                 // Entry-table/dialog surface is opaque in every
                 // theme (Glass rule) and carries ink/muted/teal.
                 assert_eq!(d.surface_dialog.a, 255, "{kind:?} dialog opaque");
                 assert!(
-                    contrast_ratio(d.ink, d.surface_dialog) >= 7.0,
+                    d.ink.contrast_ratio(d.surface_dialog) >= 7.0,
                     "{kind:?} ink"
                 );
                 assert!(
-                    contrast_ratio(d.muted, d.surface_dialog) >= 4.5,
+                    d.muted.contrast_ratio(d.surface_dialog) >= 4.5,
                     "{kind:?} muted"
                 );
                 assert!(
-                    contrast_ratio(d.accent_ink, d.surface_dialog) >= 4.5,
+                    d.accent_ink.contrast_ratio(d.surface_dialog) >= 4.5,
                     "{kind:?} accent_ink"
                 );
                 // Resting pill/key surfaces carry ink (the
                 // shared bridge key_op gap, repaired in theme).
-                assert!(contrast_ratio(d.ink, d.surface_key) >= 4.5, "{kind:?} key");
+                assert!(d.ink.contrast_ratio(d.surface_key) >= 4.5, "{kind:?} key");
                 assert!(
-                    contrast_ratio(d.ink, d.surface_key_op) >= 4.5,
+                    d.ink.contrast_ratio(d.surface_key_op) >= 4.5,
                     "{kind:?} key_op"
                 );
             }

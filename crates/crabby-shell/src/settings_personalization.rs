@@ -2041,13 +2041,17 @@ fn detect_system_preference(os: OsKind) -> (Option<SystemPreference>, String) {
         OsKind::Linux => {
             if let Some(home) = env_nonempty("HOME") {
                 let gtk = format!("{}/.config/gtk-3.0/settings.ini", home.trim_end_matches('/'));
-                if let Ok(text) = std::fs::read_to_string(&gtk) {
+                if let Some(text) =
+                    crate::read_text_capped(std::path::Path::new(&gtk), 1024 * 1024)
+                {
                     if let Some(p) = parse_gtk_prefer_dark(&text) {
                         return (Some(p), "GTK settings.ini".into());
                     }
                 }
                 let kde = format!("{}/.config/kdeglobals", home.trim_end_matches('/'));
-                if let Ok(text) = std::fs::read_to_string(&kde) {
+                if let Some(text) =
+                    crate::read_text_capped(std::path::Path::new(&kde), 1024 * 1024)
+                {
                     if let Some(p) = parse_kde_color_scheme(&text) {
                         return (Some(p), "KDE kdeglobals".into());
                     }

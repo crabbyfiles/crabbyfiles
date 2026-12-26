@@ -225,14 +225,6 @@ fn pdf_palette(kind: ThemeKind) -> PdfPalette {
     }
 }
 
-/// WCAG contrast ratio between two opaque colors.
-#[cfg(test)]
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
 /// Card corner radius from density tokens, clamped to the
 /// unified 10-14px card language.
 fn card_radius() -> f32 {
@@ -249,7 +241,7 @@ fn toolbar_h() -> f32 {
 }
 /// Density-scaled (was const 28.0 at 100%).
 fn status_h() -> f32 {
-    28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(28.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 const SIDEBAR_W: f32 = 254.0;
 
@@ -8626,17 +8618,17 @@ mod gui_wiring_tests {
             let pp = pdf_palette(kind);
             // Chrome is dark teal-navy in every theme.
             assert!(
-                contrast_ratio(pp.chrome_ink, pp.chrome_bottom) >= 7.0,
+                pp.chrome_ink.contrast_ratio(pp.chrome_bottom) >= 7.0,
                 "{kind:?} chrome ink"
             );
             assert!(
-                contrast_ratio(pp.chrome_muted, pp.chrome_bottom) >= 4.5,
+                pp.chrome_muted.contrast_ratio(pp.chrome_bottom) >= 4.5,
                 "{kind:?} chrome muted {}",
-                contrast_ratio(pp.chrome_muted, pp.chrome_bottom)
+                pp.chrome_muted.contrast_ratio(pp.chrome_bottom)
             );
             // Coral primary carries its on-accent ink (AA).
             assert!(
-                contrast_ratio(pp.on_accent, pp.accent) >= 4.5,
+                pp.on_accent.contrast_ratio(pp.accent) >= 4.5,
                 "{kind:?} accent"
             );
             // Teal secondary reads on the canvas (large/graphic).
@@ -8646,9 +8638,9 @@ mod gui_wiring_tests {
                 pp.canvas
             };
             assert!(
-                contrast_ratio(pp.teal, canvas) >= 3.0,
+                pp.teal.contrast_ratio(canvas) >= 3.0,
                 "{kind:?} teal {}",
-                contrast_ratio(pp.teal, canvas)
+                pp.teal.contrast_ratio(canvas)
             );
             // Sidebar ink/muted on the solid card.
             let card = if kind == ThemeKind::Glass {
@@ -8656,11 +8648,11 @@ mod gui_wiring_tests {
             } else {
                 pp.card_solid
             };
-            assert!(contrast_ratio(pp.ink, card) >= 7.0, "{kind:?} ink");
+            assert!(pp.ink.contrast_ratio(card) >= 7.0, "{kind:?} ink");
             assert!(
-                contrast_ratio(pp.muted, card) >= 4.5,
+                pp.muted.contrast_ratio(card) >= 4.5,
                 "{kind:?} muted {}",
-                contrast_ratio(pp.muted, card)
+                pp.muted.contrast_ratio(card)
             );
         }
     }

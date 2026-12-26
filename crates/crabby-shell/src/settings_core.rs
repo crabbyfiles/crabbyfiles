@@ -1111,7 +1111,11 @@ impl SettingsNavHistory {
     /// huge file is never slurped whole).
     pub fn load_from(path: &std::path::Path) -> SettingsNavHistory {
         use std::io::Read;
-        let Ok(file) = std::fs::File::open(path) else {
+        // Non-blocking regular-only open, prefix read kept:
+        // a FIFO at the nav path refuses promptly instead
+        // of hanging startup; an oversized file still
+        // yields its bounded head rows.
+        let Ok(file) = crate::core::open_regular_nonblocking(path, true) else {
             return SettingsNavHistory::new();
         };
         let mut text = String::new();

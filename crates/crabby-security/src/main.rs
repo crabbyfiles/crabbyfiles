@@ -34,7 +34,8 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1425,13 +1426,10 @@ struct Layout {
 /// navy sidebar is fixed. Laptop widths use the full frame.
 fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 248.0, h);
-    let nav = [
-        Rect::new(16.0, 132.0, 216.0, 46.0),
-        Rect::new(16.0, 184.0, 216.0, 46.0),
-        Rect::new(16.0, 236.0, 216.0, 46.0),
-        Rect::new(16.0, 288.0, 216.0, 46.0),
-        Rect::new(16.0, 340.0, 216.0, 46.0),
-    ];
+    let mut nav = [Rect::ZERO; 5];
+    for (i, r) in nav.iter_mut().enumerate() {
+        *r = Rect::new(16.0, 132.0 + i as f32 * row_pitch::NAV_TALL, 216.0, 46.0);
+    }
     let avail = (w - 248.0 - 48.0).max(320.0);
     let cw = avail.min(content::STANDARD);
     let cx = 248.0 + 24.0 + (avail - cw) / 2.0;
@@ -2119,8 +2117,8 @@ fn activate_a11y(app: &mut App, id: &str, w: f32, h: f32) {
 /// Minimum window size the layout supports. Below it, draw a
 /// warning and ignore clicks instead of rendering overlapping
 /// controls that can be mis-clicked.
-const MIN_WINDOW_W: f32 = 1000.0;
-const MIN_WINDOW_H: f32 = 720.0;
+const MIN_WINDOW_W: f32 = breakpoint::MIN_W;
+const MIN_WINDOW_H: f32 = breakpoint::MIN_H;
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     draw_clipped(app, text, fb, w, h, scale, None)
@@ -2406,7 +2404,12 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
-    let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
+    let card = Rect::new(
+        l.content.center().x - panel_size::STATE_W / 2.0,
+        220.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     panel(app, p, card, radius_token(18.0));
     icon_shield(
         p,
@@ -2480,7 +2483,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let c = l.content;
     let score = app.report.score;
-    let top = Rect::new(c.x(), 84.0, c.width(), 150.0);
+    let top = Rect::new(c.x(), 84.0, c.width(), panel_size::SCORE_CARD_H);
     panel(app, p, top, t.radius_lg);
     let ring_color = if score.at_risk > 0 {
         sem(t.kind).2
@@ -2564,7 +2567,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     for (i, rec) in recs.iter().take(3).enumerate() {
-        let y = top.y() + 58.0 + i as f32 * 30.0;
+        let y = top.y() + 58.0 + i as f32 * row_pitch::RECOMMENDATION;
         let col = if rec.priority == 0 {
             sem(t.kind).2
         } else if rec.priority == 1 {
@@ -2595,7 +2598,8 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // full list always fits above the status_bar (14 checks on Linux).
     let list_y = top.bottom() + 16.0;
     let available = (l.status_bar.y() - 12.0 - list_y - 8.0).max(120.0);
-    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 88.0);
+    let row_h = (available / app.report.checks.len().max(1) as f32)
+        .clamp(row_pitch::CHECK_MIN, row_pitch::CHECK_MAX);
     let compact = row_h < 52.0;
     let list = Rect::new(
         c.x(),
@@ -2676,7 +2680,7 @@ struct ScanLayout {
 }
 fn scan_layout(l: &Layout) -> ScanLayout {
     let c = l.content;
-    let y = 84.0 + 132.0 + 16.0;
+    let y = 84.0 + panel_size::ENGINE_CARD_H + 16.0;
     ScanLayout {
         hash_btn: Rect::new(c.x() + 20.0, y + 118.0, 196.0, 40.0),
         scan_btn: Rect::new(c.x() + 228.0, y + 118.0, 216.0, 40.0),
@@ -2689,7 +2693,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let c = l.content;
     let sl = scan_layout(l);
 
-    let engine_card = Rect::new(c.x(), 84.0, c.width(), 132.0);
+    let engine_card = Rect::new(c.x(), 84.0, c.width(), panel_size::ENGINE_CARD_H);
     panel(app, p, engine_card, t.radius_lg);
     icon_category(
         p,
@@ -2874,7 +2878,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     } else {
         for (i, e) in app.quarantine.entries.iter().take(4).enumerate() {
-            let y = q.y() + 68.0 + i as f32 * 30.0;
+            let y = q.y() + 68.0 + i as f32 * row_pitch::QUARANTINE;
             icon_status(t.kind, p, q.x() + 32.0, y - 5.0, Status::Attention);
             text.draw(
                 p,
@@ -2903,7 +2907,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn privacy_row(l: &Layout, i: usize) -> Rect {
     Rect::new(
         l.content.x(),
-        84.0 + i as f32 * 76.0,
+        84.0 + i as f32 * row_pitch::PRIVACY,
         l.content.width(),
         68.0,
     )
@@ -2963,7 +2967,12 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 fn agent_scope_row(l: &Layout, i: usize) -> Rect {
-    Rect::new(l.content.x(), 212.0 + i as f32 * 58.0, 470.0, 50.0)
+    Rect::new(
+        l.content.x(),
+        212.0 + i as f32 * row_pitch::AGENT_SCOPE,
+        470.0,
+        50.0,
+    )
 }
 
 fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -3056,7 +3065,12 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     // Audit viewer.
     let ax = c.x() + 486.0;
-    let audit = Rect::new(ax, 212.0, c.right() - ax, 58.0 * 7.0 - 8.0);
+    let audit = Rect::new(
+        ax,
+        212.0,
+        c.right() - ax,
+        row_pitch::AGENT_SCOPE * 7.0 - 8.0,
+    );
     panel(app, p, audit, t.radius_md);
     let valid = app.audit_chain_valid();
     pill(
@@ -3087,7 +3101,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     for (i, e) in entries.iter().enumerate() {
-        let y = audit.y() + 66.0 + i as f32 * 50.0;
+        let y = audit.y() + 66.0 + i as f32 * row_pitch::AUDIT;
         if i > 0 {
             p.line(
                 Point::new(audit.x() + 16.0, y - 18.0),
@@ -3147,7 +3161,12 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    Rect::new(w / 2.0 - 280.0, h / 2.0 - 150.0, 560.0, 300.0)
+    Rect::new(
+        w / 2.0 - dialog::STANDARD.width / 2.0,
+        h / 2.0 - dialog::STANDARD.height / 2.0,
+        dialog::STANDARD.width,
+        dialog::STANDARD.height,
+    )
 }
 fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
     buttons_for(dialog_rect(w, h))
@@ -3164,10 +3183,15 @@ fn buttons_for(d: Rect) -> (Rect, Rect) {
 /// verify the code), a message line, and the buttons.
 fn totp_dialog_rect(mode: totp_gui::TotpFormMode, w: f32, h: f32) -> Rect {
     let height = match mode {
-        totp_gui::TotpFormMode::Enroll => 396.0,
-        totp_gui::TotpFormMode::Verify => 474.0,
+        totp_gui::TotpFormMode::Enroll => dialog::FORM.height,
+        totp_gui::TotpFormMode::Verify => dialog::TOTP_VERIFY.height,
     };
-    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+    Rect::new(
+        w / 2.0 - dialog::FORM.width / 2.0,
+        h / 2.0 - height / 2.0,
+        dialog::FORM.width,
+        height,
+    )
 }
 
 fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::TotpFormField, Rect)> {
@@ -3199,14 +3223,24 @@ fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::Tot
 /// summaries above the add-entry fields.
 fn vault_dialog_rect(form: &vault_gui::VaultForm, w: f32, h: f32) -> Rect {
     if form.is_unlocked() {
-        let height = 664.0_f32.min(h - 32.0);
-        return Rect::new(w / 2.0 - 300.0, h / 2.0 - height / 2.0, 600.0, height);
+        let height = dialog::VAULT.height.min(h - dialog::EDGE_MARGIN_TIGHT);
+        return Rect::new(
+            w / 2.0 - dialog::VAULT.width / 2.0,
+            h / 2.0 - height / 2.0,
+            dialog::VAULT.width,
+            height,
+        );
     }
     let height = match form.mode() {
-        vault_gui::VaultFormMode::Create => 396.0,
-        vault_gui::VaultFormMode::Unlock => 318.0,
+        vault_gui::VaultFormMode::Create => dialog::FORM.height,
+        vault_gui::VaultFormMode::Unlock => dialog::VAULT_UNLOCK.height,
     };
-    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+    Rect::new(
+        w / 2.0 - dialog::FORM.width / 2.0,
+        h / 2.0 - height / 2.0,
+        dialog::FORM.width,
+        height,
+    )
 }
 
 fn vault_field_rects(
@@ -3274,7 +3308,7 @@ fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect
                 entry.id,
                 Rect::new(
                     d.x() + 20.0,
-                    d.y() + 140.0 + i as f32 * 26.0,
+                    d.y() + 140.0 + i as f32 * row_pitch::VAULT_ENTRY,
                     d.width() - 40.0,
                     24.0,
                 ),
@@ -3340,11 +3374,11 @@ struct VaultLayout {
 
 fn vault_layout(l: &Layout) -> VaultLayout {
     let c = l.content;
-    let vault_card = Rect::new(c.x(), 84.0, c.width(), 196.0);
+    let vault_card = Rect::new(c.x(), 84.0, c.width(), panel_size::VAULT_CARD_H);
     let half = (c.width() - 16.0) / 2.0;
-    let totp_card = Rect::new(c.x(), 296.0, half, 232.0);
-    let passkey_card = Rect::new(c.x() + half + 16.0, 296.0, half, 232.0);
-    let generator_card = Rect::new(c.x(), 544.0, c.width(), 168.0);
+    let totp_card = Rect::new(c.x(), 296.0, half, panel_size::TOTP_CARD_H);
+    let passkey_card = Rect::new(c.x() + half + 16.0, 296.0, half, panel_size::TOTP_CARD_H);
+    let generator_card = Rect::new(c.x(), 544.0, c.width(), panel_size::GENERATOR_CARD_H);
     VaultLayout {
         create_btn: Rect::new(
             vault_card.x() + 24.0,
@@ -5994,5 +6028,79 @@ mod content_token_tests {
         // exact nominal cap this app used before adoption;
         // density does not scale a readability measure.
         assert_eq!(content::STANDARD, 1720.0);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use super::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::MIN_W, 1000.0);
+        assert_eq!(breakpoint::MIN_H, 720.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::STANDARD.width, 560.0);
+        assert_eq!(dialog::STANDARD.height, 300.0);
+        assert_eq!(dialog::FORM.height, 396.0);
+        assert_eq!(dialog::TOTP_VERIFY.height, 474.0);
+        assert_eq!(dialog::VAULT.width, 600.0);
+        assert_eq!(dialog::VAULT.height, 664.0);
+        assert_eq!(dialog::VAULT_UNLOCK.height, 318.0);
+        assert_eq!(dialog::EDGE_MARGIN_TIGHT, 32.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::SCORE_CARD_H, 150.0);
+        assert_eq!(panel_size::ENGINE_CARD_H, 132.0);
+        assert_eq!(panel_size::VAULT_CARD_H, 196.0);
+        assert_eq!(panel_size::TOTP_CARD_H, 232.0);
+        assert_eq!(panel_size::GENERATOR_CARD_H, 168.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV_TALL, 52.0);
+        assert_eq!(row_pitch::RECOMMENDATION, 30.0);
+        assert_eq!(row_pitch::QUARANTINE, 30.0);
+        assert_eq!(row_pitch::PRIVACY, 76.0);
+        assert_eq!(row_pitch::AGENT_SCOPE, 58.0);
+        assert_eq!(row_pitch::AUDIT, 50.0);
+        assert_eq!(row_pitch::CHECK_MIN, 30.0);
+        assert_eq!(row_pitch::CHECK_MAX, 88.0);
+        assert_eq!(row_pitch::VAULT_ENTRY, 26.0);
     }
 }

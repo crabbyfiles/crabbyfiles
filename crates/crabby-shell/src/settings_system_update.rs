@@ -262,8 +262,7 @@ pub fn format_uptime(secs: u64) -> String {
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
+    crate::read_text_capped(std::path::Path::new(path), 1024 * 1024)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -271,13 +270,16 @@ fn read_trimmed(path: &str) -> Option<String> {
 /// Read the real system. Every field degrades to `None`/"unknown"
 /// on non-Linux or in containers; nothing is invented.
 pub fn read_device_specs() -> DeviceSpecs {
-    let os = std::fs::read_to_string("/etc/os-release")
+    let os = crate::read_text_capped(std::path::Path::new("/etc/os-release"), 64 * 1024)
         .map(|t| parse_os_release(&t))
         .unwrap_or_default();
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let (mem_total_kb, mem_avail_kb) = std::fs::read_to_string("/proc/meminfo")
-        .map(|t| parse_meminfo(&t))
-        .unwrap_or((0, 0));
+    let cpuinfo =
+        crate::read_text_capped(std::path::Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)
+            .unwrap_or_default();
+    let (mem_total_kb, mem_avail_kb) =
+        crate::read_text_capped(std::path::Path::new("/proc/meminfo"), 256 * 1024)
+            .map(|t| parse_meminfo(&t))
+            .unwrap_or((0, 0));
     let cores = parse_cpu_cores(&cpuinfo);
     DeviceSpecs {
         hostname: read_trimmed("/proc/sys/kernel/hostname")
@@ -304,9 +306,10 @@ pub fn read_device_specs() -> DeviceSpecs {
         vendor: read_trimmed("/sys/devices/virtual/dmi/id/sys_vendor"),
         product: read_trimmed("/sys/devices/virtual/dmi/id/product_name"),
         bios_version: read_trimmed("/sys/devices/virtual/dmi/id/bios_version"),
-        uptime_secs: std::fs::read_to_string("/proc/uptime")
-            .map(|t| parse_uptime_secs(&t))
-            .unwrap_or(0),
+        uptime_secs:
+            crate::read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
+                .map(|t| parse_uptime_secs(&t))
+                .unwrap_or(0),
     }
 }
 
@@ -992,7 +995,10 @@ pub fn parse_tcp_listening(text: &str, port: u16) -> bool {
 pub fn port_listening(port: u16) -> bool {
     ["/proc/net/tcp", "/proc/net/tcp6"]
         .iter()
-        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| parse_tcp_listening(&t, port)))
+        .any(|p| {
+            crate::read_text_capped(std::path::Path::new(*p), 16 * 1024 * 1024)
+                .is_some_and(|t| parse_tcp_listening(&t, port))
+        })
 }
 
 // ---------- Clipboard ----------

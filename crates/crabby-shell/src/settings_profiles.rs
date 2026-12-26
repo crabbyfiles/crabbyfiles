@@ -74,22 +74,10 @@ fn unesc(s: &str) -> String {
 /// Bounded regular-file read: a planted FIFO must not
 /// block load and an oversized file must not be slurped.
 fn read_bounded_text(path: &Path) -> Option<String> {
-    use std::io::Read;
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() && m.len() <= MAX_BYTES => {}
-        _ => return None,
-    }
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    if f.by_ref()
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() as u64 > MAX_BYTES
-    {
-        return None;
-    }
+    // Single non-blocking regular-only open: a metadata-
+    // then-open pair lets a swap to a FIFO block load.
+    let buf = crate::core::read_bytes_bounded(path, MAX_BYTES, true)?;
     String::from_utf8(buf).ok()
 }
 

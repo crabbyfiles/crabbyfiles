@@ -592,7 +592,7 @@ pub struct Backlight {
 fn read_u64(path: &Path) -> Option<u64> {
     // Canonical sysfs decimal only (proof19): signed or
     // leading-zero spellings are not a reading.
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::read_text_capped(path, 4 * 1024)?;
     let text = text.strip_suffix('\n').unwrap_or(&text);
     if text.is_empty()
         || !text.bytes().all(|b| b.is_ascii_digit())
@@ -947,7 +947,7 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
     let mut ac_conflict = false;
     for name in names {
         let dir = root.join(&name);
-        let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
+        let kind = crate::read_text_capped(&dir.join("type"), 4 * 1024).unwrap_or_default();
         match kind.trim() {
             "Battery" if detail.is_none() => {
                 let ratio = |full: &str, design: &str| -> Option<u8> {
@@ -961,9 +961,8 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
                     (pct <= 100).then_some(pct as u8)
                 };
                 detail = Some(BatteryDetail {
-                    name: std::fs::read_to_string(dir.join("model_name"))
+                    name: crate::read_text_capped(&dir.join("model_name"), 4 * 1024)
                         .map(|m| m.trim().to_string())
-                        .ok()
                         .filter(|m| !m.is_empty())
                         .unwrap_or_else(|| name.clone()),
                     // Capacity past 100 is unknown, not
@@ -971,9 +970,8 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
                     pct: read_u64(&dir.join("capacity"))
                         .filter(|v| *v <= 100)
                         .map(|v| v as u8),
-                    status: std::fs::read_to_string(dir.join("status"))
+                    status: crate::read_text_capped(&dir.join("status"), 4 * 1024)
                         .map(|s| s.trim().to_string())
-                        .ok()
                         .filter(|s| {
                             matches!(
                                 s.as_str(),

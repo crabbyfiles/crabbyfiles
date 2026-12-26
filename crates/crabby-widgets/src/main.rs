@@ -40,7 +40,9 @@
 //! labelled unavailable elsewhere; times use a fixed UTC
 //! offset (no DST database).
 
-use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    parse_render_size, theme_segment_rects, write_render_png, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{app_palette, chrome};
 mod view;
 
@@ -105,22 +107,6 @@ fn board_area(w: f32, h: f32) -> Rect {
     let (x, width) = content_column(w);
     let y = HEADER_H + COMMAND_H;
     Rect::new(x, y, width, (h - y - STATUS_RESERVE).max(0.0))
-}
-
-/// Light/Dark/Glass segmented geometry: flush segments in
-/// one pill track at the header's right edge. Pure in `w`
-/// so tests exercise the real rects; segment width shrinks
-/// on narrow windows so the track never leaves the header.
-fn theme_segment_rects(w: f32) -> [Rect; 3] {
-    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
-    let track_w = seg_w * 3.0 + 6.0;
-    let x = (w - BOARD_PAD - track_w).max(0.0);
-    let y = (HEADER_H - 36.0) / 2.0;
-    [
-        Rect::new(x + 3.0, y, seg_w, 36.0),
-        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
-        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
-    ]
 }
 
 /// Edit/Add command-pill rects in the row under the header,
@@ -1154,7 +1140,7 @@ fn draw_header(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
         9.5,
         Color::WHITE,
     );
-    let segs = theme_segment_rects(w);
+    let segs = theme_segment_rects(w, HEADER_H, BOARD_PAD);
     let title_x = tile.right() + 12.0;
     let title_max = (segs[0].x() - title_x - 18.0).max(0.0);
     text.draw_bold(
@@ -2085,61 +2071,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     Ok(a)
 }
 
-fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
-            ));
-        }
-    }
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
-        }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
-                }
-            }
-            Err(_) => break,
-        }
-        cur = dir.parent();
-    }
-    Ok(())
-}
-
-fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
-    let dest = std::path::Path::new(path);
-    check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
-        }
-    }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
-}
-
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
     args.map(|a| {
         a.into_string()
@@ -2668,7 +2599,7 @@ mod tests {
             (1280.0, 800.0),
             (1366.0, 768.0),
         ] {
-            let segs = theme_segment_rects(w);
+            let segs = theme_segment_rects(w, HEADER_H, BOARD_PAD);
             assert!(segs[0].x() >= 0.0 && segs[2].right() <= w, "{w}x{h}");
             assert!(segs[0].right() <= segs[1].x() && segs[1].right() <= segs[2].x());
             let pills = command_pill_rects(w);

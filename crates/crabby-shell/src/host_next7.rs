@@ -75,26 +75,20 @@ fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(md) => {
-            if md.file_type().is_symlink() || !md.is_file() {
-                return Err(format!(
-                    "scoped read refused: {} is not a plain file",
-                    path.display()
-                ));
-            }
-            if md.len() > cap as u64 {
-                return Err(format!(
-                    "scoped read refused: {} exceeds {cap} byte cap",
-                    path.display()
-                ));
-            }
-            std::fs::read_to_string(path)
-                .map(Some)
-                .map_err(|e| format!("could not read {}: {e}", path.display()))
+    // Single-open bounded enforcement in core; vocabulary here.
+    // Oversize and non-regular share one refusal class there,
+    // so both keep the plain-file wording (the cap is still
+    // named in the message).
+    crate::core::read_text_no_follow_bounded(path, cap as u64).map_err(|e| match e {
+        crate::core::BoundedReadError::Symlink
+        | crate::core::BoundedReadError::NotRegularOrOversize => format!(
+            "scoped read refused: {} is not a plain file within {cap} byte cap",
+            path.display()
+        ),
+        crate::core::BoundedReadError::Io(e) => {
+            format!("could not read {}: {e}", path.display())
         }
-        Err(_) => Ok(None),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -1251,9 +1245,14 @@ pub fn ipp_finish_roundtrip() -> Result<(usize, usize), String> {
         .write_all(&request)
         .map_err(|e| format!("fake ipp write failed: {e}"))?;
     let mut response = Vec::new();
-    stream
+    // Bounded while reading: the canned reply is tens of
+    // bytes; anything past the cap is refused below.
+    std::io::Read::take(&mut stream, 64 * 1024 + 1)
         .read_to_end(&mut response)
         .map_err(|e| format!("fake ipp read failed: {e}"))?;
+    if response.len() > 64 * 1024 {
+        return Err("fake ipp response over cap".into());
+    }
     let received = server
         .join()
         .map_err(|_| "fake ipp server panicked".to_string())?

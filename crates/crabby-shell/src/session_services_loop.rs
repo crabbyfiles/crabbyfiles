@@ -105,7 +105,6 @@ use crate::session_services::{SessionServices, SessionTickReport, TickInput};
 use crate::session_services_status::{publish_status, SessionServicesState, SessionServicesStatus};
 use crate::tz_database::TzDatabase;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -535,21 +534,15 @@ impl InputProbe for SysfsProbe {
 /// symlink in place of an attribute is refused rather than
 /// followed or blocked on — and a value longer than
 /// [`MAX_ATTRIBUTE_BYTES`], or not UTF-8, reads as absent.
+/// Enforcement is one atomic non-blocking `O_NOFOLLOW`
+/// regular-only open plus the capped read inside
+/// `read_text_no_follow_bounded`, never a
+/// symlink-metadata-then-open pair a swap can slip past.
 /// Never panics on hostile fixtures.
 fn read_attribute(path: &Path) -> Option<String> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ATTRIBUTE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_ATTRIBUTE_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    crate::core::read_text_no_follow_bounded(path, MAX_ATTRIBUTE_BYTES)
+        .ok()
+        .flatten()
 }
 
 /// Whether a power-supply sysfs tree says the machine is on

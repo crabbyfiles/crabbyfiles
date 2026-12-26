@@ -3147,8 +3147,8 @@ pub fn read_linux_sound(proc_asound: &Path, sys_sound: &Path, path_env: &str) ->
         tools: detect_audio_tools(path_env),
         ..SoundSnapshot::default()
     };
-    match std::fs::read_to_string(proc_asound.join("cards")) {
-        Ok(text) => {
+    match crate::read_text_capped(&proc_asound.join("cards"), 4 * 1024 * 1024) {
+        Some(text) => {
             snapshot.cards = parse_asound_cards(&text);
             if snapshot.cards.is_empty() {
                 snapshot
@@ -3156,12 +3156,12 @@ pub fn read_linux_sound(proc_asound: &Path, sys_sound: &Path, path_env: &str) ->
                     .push("no sound cards listed in /proc/asound/cards".to_string());
             }
         }
-        Err(_) => snapshot.unavailable_reasons.push(
+        None => snapshot.unavailable_reasons.push(
             "/proc/asound/cards is not readable (no ALSA, container, or non-Linux host)"
                 .to_string(),
         ),
     }
-    if let Ok(text) = std::fs::read_to_string(proc_asound.join("pcm")) {
+    if let Some(text) = crate::read_text_capped(&proc_asound.join("pcm"), 4 * 1024 * 1024) {
         snapshot.pcm_devices = parse_asound_pcm(&text);
     }
     match std::fs::read_dir(sys_sound) {

@@ -9,7 +9,7 @@
 //!   crabby-calculator --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER / _STORE.
 //! Screenshot QA: CRABBY_CALCULATOR_RENDER_SIZE=2560x1440 sizes
-//! the headless frame (1000x720..3840x2160),
+//! the headless frame (640x480..5120x2880),
 //! CRABBY_CALCULATOR_RENDER_STATE=<state> seeds a named surface
 //! (standard|scientific|units|programmer|graphing|date-stats|
 //! error|empty-history|graph-empty|stats-empty|multi-arg|
@@ -38,7 +38,7 @@
 //! the expression / graph / unit / dataset fields. Not yet
 //! verified with a real screen reader.
 
-use crabby_suite_ui::chrome::{self as suite, Btn, Hits, Pal, Text};
+use crabby_suite_ui::chrome::{self as suite, parse_render_size, Btn, Hits, Pal, Text};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y};
 
 mod chrome;
@@ -1781,19 +1781,6 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
     true
 }
 
-/// `CRABBY_CALCULATOR_RENDER_SIZE` grammar: canonical
-/// `WxH`, 1000x720..3840x2160 (screenshot QA sizes sit
-/// inside; hostile values refuse instead of allocating).
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    if w.is_empty() || h.is_empty() || w.starts_with('0') || h.starts_with('0') {
-        return None;
-    }
-    let w: u32 = w.parse().ok()?;
-    let h: u32 = h.parse().ok()?;
-    ((1000..=3840).contains(&w) && (720..=2160).contains(&h)).then_some((w, h))
-}
-
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -1887,7 +1874,7 @@ fn main() {
                 Some(sz) => sz,
                 None => {
                     eprintln!(
-                        "crabby-calculator: CRABBY_CALCULATOR_RENDER_SIZE must be WxH within 1000x720..3840x2160"
+                        "crabby-calculator: CRABBY_CALCULATOR_RENDER_SIZE must be WxH within 640x480..5120x2880"
                     );
                     std::process::exit(2);
                 }
@@ -2635,18 +2622,28 @@ mod gui_wiring_tests {
 
     #[test]
     fn render_size_grammar_is_bounded() {
+        // Shared chrome::parse_render_size: 640x480..5120x2880,
+        // wider than the old local 1000x720..3840x2160.
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_render_size("1440x900"), Some((1440, 900)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        // Previously rejected by the narrower local bounds.
+        assert_eq!(parse_render_size("800x600"), Some((800, 600)));
+        assert_eq!(parse_render_size("3841x2161"), Some((3841, 2161)));
         for bad in [
             "2560",
             "2560X1440",
             "02560x1440",
+            // Canonical form only: the old local parse
+            // accepted a leading '+'.
+            "+2560x1440",
             "2560x",
             "x1440",
-            "999x1440",
-            "3841x1440",
-            "2560x719",
-            "2560x2161",
+            "639x1440",
+            "5121x1440",
+            "2560x479",
+            "2560x2881",
             "2560x1440x1",
             "-2560x1440",
             "99999999999999999999x1440",

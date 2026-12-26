@@ -19,14 +19,26 @@ object NativeEngine {
 
     fun normalize(input: String): String? =
         if (!available) null
-        else nativeNormalize(input.toByteArray(Charsets.UTF_8))?.toString(Charsets.UTF_8)
+        else try {
+            nativeNormalize(input.toByteArray(Charsets.UTF_8))?.toString(Charsets.UTF_8)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
 
     /** Returns title + "\n" + body + "\n\u0001LINKS\u0001\n" + "text\thref\n"* */
     fun reader(url: String, html: String): String? =
         if (!available) null
-        else nativeReader("$url\n$html".toByteArray(Charsets.UTF_8))?.toString(Charsets.UTF_8)
+        else try {
+            nativeReader("$url\n$html".toByteArray(Charsets.UTF_8))?.toString(Charsets.UTF_8)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
 
     fun version(): String =
         if (!available) "Rust engine unavailable (native library missing)"
-        else nativeVersion()?.toString(Charsets.UTF_8) ?: "Rust engine unavailable"
+        else try {
+            nativeVersion()?.toString(Charsets.UTF_8) ?: "Rust engine unavailable"
+        } catch (_: UnsatisfiedLinkError) {
+            "Rust engine unavailable (native library missing)"
+        }
 }

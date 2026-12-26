@@ -77,11 +77,11 @@ mod design;
 
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
-    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+    suite::density_scaled(52.0, 56.0, crabby_suite_ui::density_metrics().title_h)
 }
 /// Density-scaled (was const 30.0 at 100%).
 fn status_h() -> f32 {
-    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(30.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 const SIDEBAR_W: f32 = 230.0;
 const LIST_W: f32 = 338.0;
@@ -91,7 +91,7 @@ fn control_h() -> f32 {
 }
 /// Density-scaled sidebar/nav row height (34px at 100%).
 fn nav_row_h() -> f32 {
-    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    suite::density_scaled(34.0, 40.0, crabby_suite_ui::density_metrics().row_h)
 }
 /// Density-scaled note-card height (104px at 100%): grows with
 /// text scale so title/excerpt/meta never overlap.
@@ -247,7 +247,7 @@ fn palette_from(kind: ThemeKind, pal: suite::Pal) -> Pal {
             teal_soft: pal.accent_soft,
             shadow: pal.shadow,
             on_accent: pal.on_accent,
-            active_pill: design::active_pill(pal.accent),
+            active_pill: suite::active_pill(pal.accent),
         };
     }
     let app = crabby_suite_ui::app_palette(kind);
@@ -278,7 +278,7 @@ fn palette_from(kind: ThemeKind, pal: suite::Pal) -> Pal {
         teal_soft: app.teal_soft,
         shadow: app.shadow,
         on_accent: app.on_accent,
-        active_pill: design::active_pill(app.accent),
+        active_pill: suite::active_pill(app.accent),
     }
 }
 
@@ -7015,7 +7015,7 @@ fn main() {
     {
         app.apply_render_state(std::env::var("CRABBY_NOTES_RENDER_STATE").ok().as_deref());
         let (w, h) = match std::env::var("CRABBY_NOTES_RENDER_SIZE") {
-            Ok(v) => match design::parse_render_size(&v) {
+            Ok(v) => match suite::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
                     eprintln!("invalid CRABBY_NOTES_RENDER_SIZE {v:?} (want WxH)");

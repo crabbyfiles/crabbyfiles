@@ -342,8 +342,8 @@ pub fn inotify_watch_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, St
 }
 
 pub fn inotify_watch_counts(state_dir: &Path) -> Vec<String> {
-    match std::fs::read_to_string(state_dir.join(INOTIFY_STATE_FILE)) {
-        Ok(text) if text.starts_with("inotify-watch v1") => vec![format!(
+    match crate::read_text_capped(&state_dir.join(INOTIFY_STATE_FILE), 1024 * 1024) {
+        Some(text) if text.starts_with("inotify-watch v1") => vec![format!(
             "inotify-counts:{} (counts only)",
             text.lines().skip(1).collect::<Vec<_>>().join(" ")
         )],
@@ -1738,7 +1738,9 @@ pub fn ipp_localhost_roundtrip() -> Result<(u16, usize, usize), String> {
         .and_then(|_| stream.write_all(&request_body))
         .map_err(|e| format!("ipp localhost write: {e}"))?;
     let mut raw = Vec::new();
-    stream
+    // Cap enforced while reading, not after slurping: a
+    // runaway loopback reply must not be read whole first.
+    std::io::Read::take(&mut stream, 1024 * 1024 + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("ipp localhost read: {e}"))?;
     if raw.len() > 1024 * 1024 {
@@ -2435,8 +2437,9 @@ pub fn kiosk_gate_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, Strin
             "crabby.kiosk-demo=assigned\ncrabby.files=allowed\ncrabby.terminal=blocked\n",
         )?;
     }
-    let text = std::fs::read_to_string(&registry_path)
-        .map_err(|e| format!("kiosk registry read failed: {e}"))?;
+    let text = crate::read_text_capped(&registry_path, 1024 * 1024).ok_or_else(|| {
+        "kiosk registry read failed: missing, non-regular, or oversize".to_string()
+    })?;
     let registry = KioskRegistry::from_text(&text);
     let mut decisions = Vec::new();
     for app in [

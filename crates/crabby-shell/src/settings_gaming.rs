@@ -3162,8 +3162,8 @@ pub fn enforce_fps_limit_with(
             Vec::new(),
         );
     }
-    match std::fs::read_to_string(&path) {
-        Ok(back) if back == text => ExecOutcome::new(
+    match crate::read_text_capped(&path, 1024 * 1024) {
+        Some(back) if back == text => ExecOutcome::new(
             ExecStatus::Applied,
             match cap {
                 Some(fps) => format!(

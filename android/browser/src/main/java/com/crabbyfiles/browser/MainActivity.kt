@@ -22,6 +22,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import kotlin.concurrent.thread
 
@@ -41,6 +42,11 @@ class MainActivity : Activity() {
 
     private val tabs = mutableListOf(Tab(HOME))
     private var current = 0
+
+    // Incremented on every navigation/tab switch/home; a fetch
+    // completion whose generation is stale is dropped, so a slow
+    // page can never overwrite a newer one or pollute history.
+    @Volatile private var loadGeneration = 0
     private val backStack = mutableListOf<String>()
     private val forwardStack = mutableListOf<String>()
 
@@ -166,20 +172,92 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
-        val incoming = intentUrl(intent)
-        if (incoming != null) navigate(incoming, pushHistory = false)
-        else showHome()
+        if (!handleIntent(intent, pushHistory = false)) showHome()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intentUrl(intent)?.let { navigate(it, pushHistory = true) }
+        handleIntent(intent, pushHistory = true)
     }
 
-    private fun intentUrl(intent: Intent?): String? = when (intent?.action) {
-        Intent.ACTION_VIEW -> intent.dataString
-        Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-        else -> null
+    /**
+     * Other apps must not drive fetches silently: a VIEW intent to
+     * a private/LAN address or cleartext http asks first, and
+     * shared non-URL text asks before it becomes a search query
+     * (private shared text must not leak to a search engine).
+     * Returns true if the intent was consumed.
+     */
+    private fun handleIntent(intent: Intent?, pushHistory: Boolean): Boolean {
+        when (intent?.action) {
+            Intent.ACTION_VIEW -> {
+                val url = intent.dataString?.trim().orEmpty()
+                if (url.isEmpty()) return false
+                val parsed = try { URL(url) } catch (_: Exception) { null }
+                if (parsed == null || !isHttpScheme(parsed.protocol)) {
+                    showMessage("Unsupported link", "Only http and https links can be opened.")
+                    return true
+                }
+                if (parsed.protocol == "http" || isPrivateHost(parsed.host)) {
+                    confirmOpen(url, pushHistory)
+                } else {
+                    navigate(url, pushHistory, allowPrivate = false)
+                }
+                return true
+            }
+            Intent.ACTION_SEND -> {
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (text.isEmpty()) return false
+                val normalized = NativeEngine.normalize(text)
+                val isUrl = normalized != null && normalized != text &&
+                    (normalized.startsWith("https://") || normalized.startsWith("http://")) &&
+                    !text.contains(' ') && text.contains('.')
+                val explicitUrl = text.startsWith("https://", true) ||
+                    text.startsWith("http://", true)
+                if (explicitUrl || isUrl) {
+                    val target = normalized ?: text
+                    val parsed = try { URL(target) } catch (_: Exception) { null }
+                    if (parsed != null &&
+                        (parsed.protocol == "http" || isPrivateHost(parsed.host))
+                    ) {
+                        confirmOpen(target, pushHistory)
+                    } else {
+                        navigate(target, pushHistory, allowPrivate = false)
+                    }
+                } else {
+                    // Non-URL shared text: confirm before searching.
+                    AlertDialog.Builder(this)
+                        .setTitle("Search the web?")
+                        .setMessage(
+                            "Shared text will be sent to DuckDuckGo as a search:\n\n" +
+                                text.take(300)
+                        )
+                        .setPositiveButton("Search") { _, _ ->
+                            navigate(text, pushHistory, allowPrivate = false)
+                        }
+                        .setNegativeButton("Cancel") { _, _ -> }
+                        .show()
+                }
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    private fun confirmOpen(url: String, pushHistory: Boolean) {
+        val parsed = try { URL(url) } catch (_: Exception) { null }
+        val why = when {
+            parsed != null && isPrivateHost(parsed.host) ->
+                "This link points at a private/local network address."
+            else -> "This link uses unencrypted http."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Open link from another app?")
+            .setMessage("$why\n\n$url")
+            .setPositiveButton("Open") { _, _ ->
+                navigate(url, pushHistory, allowPrivate = true)
+            }
+            .setNegativeButton("Cancel") { _, _ -> }
+            .show()
     }
 
     @Deprecated("Deprecated in Java")
@@ -216,6 +294,8 @@ class MainActivity : Activity() {
     }
 
     private fun showHome() {
+        loadGeneration++
+        progress.visibility = View.GONE
         tabs[current] = Tab(HOME, "Home")
         omnibox.setText("")
         content.removeAllViews()
@@ -226,12 +306,12 @@ class MainActivity : Activity() {
                 "page layout are coming — they are not here yet, and this app will not " +
                 "pretend otherwise."
         ))
-        val bookmarks = prefs().getStringSet(KEY_BOOKMARKS, emptySet())!!.sorted()
+        val bookmarks = (prefs().getStringSet(KEY_BOOKMARKS, emptySet()) ?: emptySet()).sorted()
         if (bookmarks.isNotEmpty()) {
             content.addView(heading("Bookmarks", 20f))
             bookmarks.forEach { url -> content.addView(linkRow(url, url)) }
         }
-        val history = prefs().getString(KEY_HISTORY, "")!!.split("\n").filter { it.isNotBlank() }
+        val history = (prefs().getString(KEY_HISTORY, "") ?: "").split("\n").filter { it.isNotBlank() }
         if (history.isNotEmpty()) {
             content.addView(heading("Recent", 20f))
             history.take(10).forEach { url -> content.addView(linkRow(url, url)) }
@@ -247,8 +327,16 @@ class MainActivity : Activity() {
         scroll.scrollTo(0, 0)
     }
 
-    private fun showReader(title: String, body: String, links: List<Pair<String, String>>) {
+    private fun showReader(
+        title: String,
+        body: String,
+        links: List<Pair<String, String>>,
+        insecure: Boolean = false
+    ) {
         content.removeAllViews()
+        if (insecure) {
+            content.addView(bodyText("⚠ Not secure — this page was loaded over http."))
+        }
         content.addView(heading(title, 26f))
         body.split("\n\n").filter { it.isNotBlank() }.forEach { block ->
             when {
@@ -267,17 +355,45 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------ navigation
 
-    private fun navigate(input: String, pushHistory: Boolean) {
+    private fun navigate(
+        input: String,
+        pushHistory: Boolean,
+        allowPrivate: Boolean = true
+    ) {
         val raw = input.trim()
-        if (raw.isEmpty() || raw == HOME) {
+        if (raw.isEmpty() || raw.equals(HOME, ignoreCase = true)) {
             if (pushHistory) pushBack()
             showHome()
             return
         }
-        val url = NativeEngine.normalize(raw) ?: raw
+        val url = NativeEngine.normalize(raw)
+        if (url.isNullOrEmpty()) {
+            // Engine refused (unsupported scheme) or is missing:
+            // never fall back to fetching the raw input.
+            showMessage(
+                "Cannot open",
+                if (NativeEngine.available) {
+                    "Only http and https addresses can be opened."
+                } else {
+                    "The Rust engine library did not load, so addresses " +
+                        "cannot be checked. This build is incomplete."
+                }
+            )
+            return
+        }
+        if (url == HOME) {
+            if (pushHistory) pushBack()
+            showHome()
+            return
+        }
+        val parsed = try { URL(url) } catch (_: Exception) { null }
+        if (parsed == null || !isHttpScheme(parsed.protocol)) {
+            showMessage("Cannot open", "Only http and https addresses can be opened.")
+            return
+        }
         if (pushHistory) pushBack()
         forwardStack.clear()
-        load(url)
+        load(url, allowPrivate)
     }
 
     private fun pushBack() {
@@ -297,18 +413,25 @@ class MainActivity : Activity() {
         load(next)
     }
 
-    private fun load(url: String) {
+    private fun load(url: String, allowPrivate: Boolean = true) {
+        val generation = ++loadGeneration
+        val tabIndex = current
         tabs[current].url = url
         omnibox.setText(url)
         progress.visibility = View.VISIBLE
         showMessage("Loading…", url)
         thread(name = "crabby-fetch") {
-            val result = fetch(url)
+            val result = fetch(url, allowPrivate)
             runOnUiThread {
+                // Drop stale completions: a newer navigation, tab
+                // switch, home, or a finishing activity owns the UI.
+                if (generation != loadGeneration || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
                 progress.visibility = View.GONE
                 when (result) {
                     is FetchResult.Ok -> {
-                        tabs[current].url = result.finalUrl
+                        tabs[tabIndex].url = result.finalUrl
                         omnibox.setText(result.finalUrl)
                         recordHistory(result.finalUrl)
                         val extracted = NativeEngine.reader(result.finalUrl, result.html)
@@ -326,7 +449,7 @@ class MainActivity : Activity() {
                             val links = (parts.getOrNull(1) ?: "")
                                 .lines().filter { it.contains('\t') }
                                 .map { it.substringBefore('\t') to it.substringAfter('\t') }
-                            tabs[current].title = title
+                            tabs[tabIndex].title = title
                             if (body.isBlank()) {
                                 showMessage(
                                     title,
@@ -334,7 +457,10 @@ class MainActivity : Activity() {
                                         "It likely needs JavaScript, which is not on " +
                                         "Android yet."
                                 )
-                            } else showReader(title, body, links)
+                            } else showReader(
+                                title, body, links,
+                                insecure = result.finalUrl.startsWith("http://")
+                            )
                         }
                     }
                     is FetchResult.Err -> showMessage("Could not load page", result.message)
@@ -348,33 +474,146 @@ class MainActivity : Activity() {
         data class Err(val message: String) : FetchResult()
     }
 
-    /** Bounded fetch: 2 MiB cap, 15 s timeouts, http/https only. */
-    private fun fetch(url: String): FetchResult {
+    private fun isHttpScheme(scheme: String?): Boolean =
+        scheme.equals("http", true) || scheme.equals("https", true)
+
+    /**
+     * Private/local host check: localhost, *.local, and IP literals
+     * in loopback/private/link-local/CGNAT/ULA ranges. Hostnames
+     * are additionally resolved in [fetch] before connecting when
+     * private targets are not allowed (DNS-rebinding TOCTOU is a
+     * known residual: the platform resolver runs again at connect).
+     */
+    private fun isPrivateHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase()?.removeSurrounding("[", "]").orEmpty()
+        if (h.isEmpty() || h == "localhost" || h.endsWith(".localhost") ||
+            h.endsWith(".local")
+        ) return true
+        // IPv4 literal?
+        val parts = h.split(".")
+        if (parts.size == 4 && parts.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+            val o = parts.map { it.toIntOrNull() ?: return true }
+            if (o.any { it > 255 }) return true
+            return o[0] == 0 || o[0] == 10 || o[0] == 127 ||
+                (o[0] == 172 && o[1] in 16..31) ||
+                (o[0] == 192 && o[1] == 168) ||
+                (o[0] == 169 && o[1] == 254) ||
+                (o[0] == 100 && o[1] in 64..127) ||
+                (o[0] == 192 && o[1] == 0) ||
+                o[0] >= 224
+        }
+        // IPv6 literal?
+        if (h.contains(':')) {
+            val addr = h.substringBefore('%')
+            return addr == "::1" || addr == "::" ||
+                addr.startsWith("fe8") || addr.startsWith("fe9") ||
+                addr.startsWith("fea") || addr.startsWith("feb") ||
+                addr.startsWith("fc") || addr.startsWith("fd") ||
+                addr.startsWith("ff") ||
+                addr.startsWith("::ffff:127.") || addr.startsWith("::ffff:10.") ||
+                addr.startsWith("::ffff:192.168.") || addr.startsWith("::ffff:172.")
+        }
+        return false
+    }
+
+    private fun resolvesPrivate(host: String): Boolean = try {
+        InetAddress.getAllByName(host).any { addr ->
+            addr.isLoopbackAddress || addr.isSiteLocalAddress ||
+                addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
+                addr.isMulticastAddress || isPrivateHost(addr.hostAddress)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * Bounded fetch: http/https allowlist on the initial URL and
+     * every redirect hop, 2 MiB cap, 30 s total deadline (not just
+     * per-read), <=6 requests. Redirect policy: public -> private
+     * is blocked, https -> http downgrade is blocked (type the
+     * http address manually to accept cleartext, with the
+     * not-secure banner). [allowPrivate] is true only for
+     * user-typed/confirmed navigation.
+     */
+    private fun fetch(url: String, allowPrivate: Boolean): FetchResult {
         var currentUrl = url
-        repeat(6) {
+        val deadlineNanos = System.nanoTime() + TOTAL_DEADLINE_MS * 1_000_000L
+        fun remainingMs(): Long =
+            ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0)
+        repeat(6) { hop ->
+            val parsed = try {
+                URL(currentUrl)
+            } catch (e: Exception) {
+                return FetchResult.Err("Bad address: ${e.message}")
+            }
+            if (!isHttpScheme(parsed.protocol)) {
+                return FetchResult.Err("Blocked non-http(s) address: ${parsed.protocol}")
+            }
+            val privateTarget = isPrivateHost(parsed.host) ||
+                (!allowPrivate && resolvesPrivate(parsed.host))
+            if (privateTarget && !allowPrivate) {
+                return FetchResult.Err(
+                    "Blocked: ${parsed.host} is a private/local address. " +
+                        "Type the address yourself if you meant to open it."
+                )
+            }
+            if (remainingMs() <= 0) return FetchResult.Err("Timed out loading page.")
             val conn = try {
-                URL(currentUrl).openConnection() as HttpURLConnection
+                parsed.openConnection() as HttpURLConnection
             } catch (e: Exception) {
                 return FetchResult.Err("Bad address: ${e.message}")
             }
             try {
-                conn.connectTimeout = 15_000
-                conn.readTimeout = 15_000
+                val timeout = minOf(PER_READ_TIMEOUT_MS, remainingMs()).toInt()
+                    .coerceAtLeast(1)
+                conn.connectTimeout = timeout
+                conn.readTimeout = timeout
                 conn.instanceFollowRedirects = false
                 conn.setRequestProperty("User-Agent", "CrabbyBrowser/0.1 (Android; own Rust engine)")
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
                 val code = conn.responseCode
-                if (code in 300..399) {
+                if (code in intArrayOf(301, 302, 303, 307, 308)) {
                     val loc = conn.getHeaderField("Location")
                         ?: return FetchResult.Err("Redirect without a destination (HTTP $code).")
-                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    val next = try {
+                        URL(parsed, loc)
+                    } catch (_: Exception) {
+                        return FetchResult.Err("Redirect to a bad address.")
+                    }
+                    if (!isHttpScheme(next.protocol)) {
+                        return FetchResult.Err(
+                            "Blocked redirect to non-http(s) address: ${next.protocol}"
+                        )
+                    }
+                    if (parsed.protocol == "https" && next.protocol == "http") {
+                        return FetchResult.Err(
+                            "Blocked https-to-http downgrade redirect. " +
+                                "Type the http address yourself to accept cleartext."
+                        )
+                    }
+                    if (!isPrivateHost(parsed.host) && isPrivateHost(next.host)) {
+                        return FetchResult.Err(
+                            "Blocked redirect from a public page to a " +
+                                "private/local address (${next.host})."
+                        )
+                    }
+                    currentUrl = next.toString()
                     return@repeat
                 }
                 if (code !in 200..299) return FetchResult.Err("HTTP $code from $currentUrl")
+                val type = conn.contentType?.substringBefore(';')?.trim()?.lowercase()
+                if (type != null && type.isNotEmpty() &&
+                    type !in setOf("text/html", "application/xhtml+xml", "text/plain")
+                ) {
+                    return FetchResult.Err("Unsupported content type: $type")
+                }
                 val bytes = conn.inputStream.use { input ->
                     val buf = ByteArray(MAX_FETCH_BYTES + 1)
                     var total = 0
                     while (total <= MAX_FETCH_BYTES) {
+                        if (remainingMs() <= 0) {
+                            return FetchResult.Err("Timed out loading page.")
+                        }
                         val n = input.read(buf, total, buf.size - total)
                         if (n < 0) break
                         total += n
@@ -444,6 +683,10 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> if (tabs[current].url != HOME) load(tabs[current].url)
                     1 -> {
+                        if (!tabs[current].url.startsWith("http")) {
+                            Toast.makeText(this, "Nothing to share yet", Toast.LENGTH_SHORT).show()
+                            return@setItems
+                        }
                         val send = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_TEXT, tabs[current].url)
@@ -451,6 +694,10 @@ class MainActivity : Activity() {
                         startActivity(Intent.createChooser(send, "Share page"))
                     }
                     2 -> try {
+                        if (!tabs[current].url.startsWith("http")) {
+                            Toast.makeText(this, "Nothing to open yet", Toast.LENGTH_SHORT).show()
+                            return@setItems
+                        }
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tabs[current].url)))
                     } catch (_: Exception) {
                         Toast.makeText(this, "No other browser found", Toast.LENGTH_SHORT).show()
@@ -473,7 +720,7 @@ class MainActivity : Activity() {
     private fun toggleBookmark() {
         val url = tabs[current].url
         if (url == HOME) return
-        val set = prefs().getStringSet(KEY_BOOKMARKS, emptySet())!!.toMutableSet()
+        val set = (prefs().getStringSet(KEY_BOOKMARKS, emptySet()) ?: emptySet()).toMutableSet()
         val added = if (set.contains(url)) {
             set.remove(url); false
         } else {
@@ -488,7 +735,7 @@ class MainActivity : Activity() {
     }
 
     private fun recordHistory(url: String) {
-        val old = prefs().getString(KEY_HISTORY, "")!!.split("\n").filter { it.isNotBlank() }
+        val old = (prefs().getString(KEY_HISTORY, "") ?: "").split("\n").filter { it.isNotBlank() }
         val next = (listOf(url) + old.filter { it != url }).take(100)
         prefs().edit().putString(KEY_HISTORY, next.joinToString("\n")).apply()
     }
@@ -498,5 +745,7 @@ class MainActivity : Activity() {
         private const val KEY_BOOKMARKS = "bookmarks"
         private const val KEY_HISTORY = "history"
         private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
+        private const val PER_READ_TIMEOUT_MS = 15_000L
+        private const val TOTAL_DEADLINE_MS = 30_000L
     }
 }

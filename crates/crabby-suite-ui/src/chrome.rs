@@ -43,6 +43,16 @@ pub fn status_h() -> f32 {
     crate::density::metrics().status_h
 }
 
+/// App measure scaled by density: `value` is the app's
+/// height at 100% density, `canonical` the shared metric's
+/// 100% value, `metric` its current density-resolved value.
+/// Preserves the exact `(value / canonical) * metric`
+/// arithmetic apps spelled locally (status/title/row
+/// heights in archive, notes, store, pdf, task-manager).
+pub fn density_scaled(value: f32, canonical: f32, metric: f32) -> f32 {
+    value / canonical * metric
+}
+
 /// Typography scale (`type.*` tokens, logical px): `DISPLAY` =
 /// `type.display`, `TITLE` = `type.title`, `SUBTITLE` =
 /// `type.subtitle`, `HEADING` = `type.heading`, `BODY` =
@@ -2579,6 +2589,100 @@ pub fn draw_dialog(
     d
 }
 
+/// Coral active-pill fill deepened until white text meets
+/// AA, for any accent the shared palette hands us.
+/// (Previously byte-identical copies in calendar, notes,
+/// quicksettings, store and task-manager design modules.)
+pub fn active_pill(accent: Color) -> Color {
+    let mut c = Color::rgb(accent.r, accent.g, accent.b);
+    for _ in 0..40 {
+        if Color::WHITE.contrast_ratio(c) >= 4.5 {
+            break;
+        }
+        c = c.lerp(Color::BLACK, 0.08);
+    }
+    c
+}
+
+/// Symlink-safe headless-render destination checks + write:
+/// refuses symlinked/non-regular destinations and symlinked
+/// parents (macOS /tmp|/var|/etc -> /private exempt).
+/// (Previously byte-identical copies in installer,
+/// quicksettings and widgets.)
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// Light/Dark/Glass segmented geometry: flush segments in
+/// one pill track at the header's right edge. Pure in `w`
+/// so tests exercise the real rects; segment width shrinks
+/// on narrow windows so the track never leaves the header.
+/// (Previously byte-equivalent copies in installer and
+/// widgets; archive/media/notes/pdf keep their scaled or
+/// gapped local geometries.)
+pub fn theme_segment_rects(w: f32, header_h: f32, right_pad: f32) -> [Rect; 3] {
+    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
+    let track_w = seg_w * 3.0 + 6.0;
+    let x = (w - right_pad - track_w).max(0.0);
+    let y = (header_h - 36.0) / 2.0;
+    [
+        Rect::new(x + 3.0, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
+    ]
+}
+
 /// Strict `WxH` render-size parse shared by every app's
 /// headless screenshot harness: decimal digits only, no
 /// leading zeros, width 640..=5120, height 480..=2880.
@@ -2675,6 +2779,68 @@ impl DamagePresenter {
 mod tests {
     use super::*;
     use render::Framebuffer;
+
+    #[test]
+    fn density_scaled_preserves_local_arithmetic() {
+        // (value / canonical) * metric, bit-exact vs the
+        // local spellings it replaces.
+        assert_eq!(density_scaled(30.0, 32.0, 32.0), 30.0);
+        assert_eq!(
+            density_scaled(52.0, 56.0, 63.0).to_bits(),
+            (52.0f32 / 56.0 * 63.0).to_bits()
+        );
+        assert_eq!(
+            density_scaled(34.0, 40.0, 44.0).to_bits(),
+            (34.0f32 / 40.0 * 44.0).to_bits()
+        );
+    }
+
+    #[test]
+    fn active_pill_aa_any_accent() {
+        for a in [
+            Color::rgb(255, 255, 0),
+            Color::WHITE,
+            Color::rgb(240, 100, 35),
+            Color::rgb(0, 200, 255),
+        ] {
+            assert!(Color::WHITE.contrast_ratio(active_pill(a)) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn render_destination_refuses_symlink_and_writes_regular() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-render-dest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.png");
+        write_render_png(target.to_str().unwrap(), b"png").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"png");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.png");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_render_png(link.to_str().unwrap(), b"x").is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"png");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_segment_rects_pin_installer_widgets_geometry() {
+        // Wide: 62px segments, track 192, right pad 16.
+        let r = theme_segment_rects(1280.0, 56.0, 16.0);
+        assert_eq!(
+            (r[0].x(), r[0].y(), r[0].width(), r[0].height()),
+            (1075.0, 10.0, 62.0, 36.0)
+        );
+        assert_eq!(r[1].x(), 1137.0);
+        assert_eq!(r[2].right(), 1261.0);
+        // Narrow: 52px segments; clamped at left edge.
+        let n = theme_segment_rects(800.0, 56.0, 16.0);
+        assert_eq!((n[0].x(), n[0].width(), n[2].right()), (625.0, 52.0, 781.0));
+        assert_eq!(theme_segment_rects(100.0, 56.0, 16.0)[0].x(), 3.0);
+    }
 
     #[test]
     fn parse_render_size_strict_bounds() {

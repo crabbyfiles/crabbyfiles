@@ -14,9 +14,13 @@ priority). Kotlin shell, pure-Rust engine, no WebView.
 - **Features in this slice:** omnibox (URL or search), tabs,
   back/forward, bookmarks, history (on-device only), share,
   open http/https links and shared text from other apps,
-  bounded fetch (2 MiB cap, redirect limit, timeouts).
+  bounded fetch (2 MiB cap, redirect limit, total deadline,
+  http/https allowlist, public-to-private redirect and
+  https-to-http downgrade blocked, intent/shared-text
+  confirmation for LAN/cleartext/search).
 - **Privacy:** no telemetry, no account, no phone-home.
-  Permissions: INTERNET + ACCESS_NETWORK_STATE only.
+  Permissions: INTERNET only. History/bookmarks are excluded
+  from Android backup.
 
 ## Build
 

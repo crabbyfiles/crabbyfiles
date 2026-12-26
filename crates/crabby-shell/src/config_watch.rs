@@ -112,24 +112,13 @@ fn snapshot(path: &Path) -> Snapshot {
         fingerprint: Fingerprint::Unreadable,
         bytes: None,
     };
-    // O_NONBLOCK + fstat regular-file check: a FIFO or
-    // device planted at the settings path must refuse
-    // promptly, never block the shell loop on open/read
-    // (a symlink to /dev/zero would otherwise be read in
-    // full every poll). Symlinks to regular files (dotfile
-    // setups) still work.
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o4000; // O_NONBLOCK
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0004;
-        options.custom_flags(flags);
-    }
-    let mut file = match options.open(path) {
+    // Non-blocking regular-only open (shared core helper):
+    // a FIFO or device planted at the settings path must
+    // refuse promptly, never block the shell loop on
+    // open/read (a symlink to /dev/zero would otherwise be
+    // read in full every poll). Symlinks to regular files
+    // (dotfile setups) still work.
+    let mut file = match crate::core::open_regular_nonblocking(path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Snapshot {

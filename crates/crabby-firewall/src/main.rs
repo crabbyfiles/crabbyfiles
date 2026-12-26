@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -231,7 +231,7 @@ struct ViewCache {
 }
 /// Density-scaled (was const 36.0 at 100%).
 fn row_h() -> f32 {
-    36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::RULE)
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -1174,7 +1174,11 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1500.0 { 236.0 } else { 204.0 };
+    let sidebar_w = if w >= breakpoint::SIDEBAR_WIDE_W {
+        236.0
+    } else {
+        204.0
+    };
     let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let sidebar_btns = [
         Rect::new(16.0, 132.0, sidebar_w - 32.0, 40.0),
@@ -1195,9 +1199,9 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(tx + 124.0, 24.0, 62.0, 36.0),
     ];
     let accent_btn = Rect::new(tx - 8.0 - 36.0, 24.0, 36.0, 36.0);
-    let hero = Rect::new(content.x(), 86.0, content.width(), 132.0);
+    let hero = Rect::new(content.x(), 86.0, content.width(), panel_size::HERO_H);
     let card_y = hero.bottom() + 16.0;
-    let card_h = 118.0;
+    let card_h = panel_size::PROFILE_CARD_H;
     let card_w = (content.width() - 16.0) / 2.0;
     let cards = [
         Rect::new(content.x(), card_y, card_w, card_h),
@@ -1281,8 +1285,13 @@ fn visible_count(l: &Layout) -> usize {
 
 /// Dialog geometry (opaque modal, centered).
 fn dialog_rect(w: f32, h: f32, tall: bool) -> Rect {
-    let dw = 560.0_f32.min(w - 48.0);
-    let dh = (if tall { 560.0f32 } else { 340.0f32 }).min(h - 48.0);
+    let dw = dialog::CONFIRM_TALL.width.min(w - dialog::EDGE_MARGIN);
+    let dh = (if tall {
+        dialog::FORM_TALL.height
+    } else {
+        dialog::CONFIRM_TALL.height
+    })
+    .min(h - dialog::EDGE_MARGIN);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -4018,5 +4027,62 @@ mod content_token_tests {
         // exact nominal cap this app used before adoption;
         // density does not scale a readability measure.
         assert_eq!(content::STANDARD, 1720.0);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use super::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_WIDE_W, 1500.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::CONFIRM_TALL.width, 560.0);
+        assert_eq!(dialog::CONFIRM_TALL.height, 340.0);
+        assert_eq!(dialog::FORM_TALL.height, 560.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::HERO_H, 132.0);
+        assert_eq!(panel_size::PROFILE_CARD_H, 118.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::RULE, 36.0);
     }
 }

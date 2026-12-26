@@ -294,38 +294,13 @@ impl PinStore {
 /// all read as empty (defaults), never an unbounded slurp of a
 /// planted file at shell startup.
 fn read_bounded_text(path: &Path) -> String {
-    use std::io::Read;
     const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
-    // O_NONBLOCK + regular-file check (proof20): a FIFO
-    // planted at the store path must refuse promptly, never
-    // hang shell startup on open (mirrors config_watch).
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o4000; // O_NONBLOCK
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0004;
-        options.custom_flags(flags);
-    }
-    let Ok(mut f) = options.open(path) else {
-        return String::new();
-    };
-    if !f.metadata().is_ok_and(|m| m.is_file()) {
-        return String::new();
-    }
-    let mut buf = Vec::new();
-    if f.by_ref()
-        .take(MAX_PERSISTED_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() as u64 > MAX_PERSISTED_BYTES
-    {
-        return String::new();
-    }
-    String::from_utf8(buf).unwrap_or_default()
+    // Shared non-blocking regular-only bounded read
+    // (proof20): a FIFO planted at the store path must
+    // refuse promptly, never hang shell startup on open.
+    crate::core::read_bytes_bounded(path, MAX_PERSISTED_BYTES, true)
+        .and_then(|buf| String::from_utf8(buf).ok())
+        .unwrap_or_default()
 }
 
 pub fn pins_path(data_dir: &Path) -> PathBuf {

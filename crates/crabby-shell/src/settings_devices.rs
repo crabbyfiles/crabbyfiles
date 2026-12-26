@@ -1180,8 +1180,7 @@ pub fn classify_usb(class: Option<u8>, product_name: &str) -> DeviceKind {
 }
 
 fn read_trim(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
+    crate::read_text_capped(path, 4 * 1024)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }

@@ -78,7 +78,7 @@
 //! object beyond the named canvas; not yet verified with a
 //! real screen reader.
 
-use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{self as suite, parse_render_size};
 
 mod chrome;
 mod command_bar;
@@ -5082,7 +5082,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
                 let v = value(&mut it, "--size")?;
                 a.size =
                     Some(parse_render_size(&v).ok_or_else(|| {
-                        format!("bad --size {v:?} (want WxH, 640x480..5120x3200)")
+                        format!("bad --size {v:?} (want WxH, 640x480..5120x2880)")
                     })?);
             }
             "--accent" => {
@@ -5169,31 +5169,32 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
     Ok(a)
 }
 
-/// Canonical `WxH` render size: decimal, no leading zeros
-/// or padding, bounded so a typo cannot allocate a gigapixel
-/// framebuffer. Screenshot QA sizes (2560x1440 desktop,
-/// 1440x900 laptop) sit well inside the range.
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    let dim = |d: &str| -> Option<u32> {
-        if d.is_empty()
-            || !d.bytes().all(|b| b.is_ascii_digit())
-            || (d.len() > 1 && d.starts_with('0'))
-        {
-            return None;
-        }
-        d.parse().ok()
-    };
-    let (w, h) = (dim(w)?, dim(h)?);
-    ((640..=5120).contains(&w) && (480..=3200).contains(&h)).then_some((w, h))
-}
-
 #[cfg(test)]
 mod parse_args_tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), String::new())
+    }
+
+    #[test]
+    fn render_size_uses_shared_bounds() {
+        // Shared chrome::parse_render_size: 640x480..5120x2880.
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        for bad in [
+            "639x480",
+            "5121x480",
+            "640x479",
+            "640x2881",
+            // Height narrows from the old local 3200 cap.
+            "2560x3200",
+            "2560X1440",
+            "02560x1440",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -5632,6 +5633,11 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
+    // Shared density/scale/text settings drive chrome
+    // layout (current_density readers); publish once at
+    // startup like the sibling apps, so a standalone Paint
+    // launch does not fall back to default/stale density.
+    crabby_suite_ui::load_and_publish_density();
     let mut app = App::new(kind, demo);
     if let Some(accent) = args.accent {
         app.accent = accent;

@@ -88,6 +88,27 @@ pub fn hash_hex(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// Streaming twin of [`hash_hex`]: same FNV-1a result and
+/// byte count without slurping a whole (possibly huge or
+/// growing) file into memory first.
+pub fn hash_hex_reader<R: std::io::Read>(mut reader: R) -> std::io::Result<(String, u64)> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        for b in &chunk[..n] {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok((format!("{h:016x}"), total))
+}
+
 /// Confirm token bound to a plan hash: executing requires
 /// presenting the token for the exact plan that was shown.
 pub fn confirm_token(plan_hash: &str) -> String {
@@ -660,9 +681,10 @@ fn redact(text: &str) -> String {
 
 fn probe_file(id: &'static str, path: &str, pick: fn(&str) -> String) -> ProbeOutcome {
     let start = Instant::now();
-    let (status, detail) = match std::fs::read_to_string(path) {
-        Ok(text) => ("available", redact(&pick(&text))),
-        Err(_) => ("unavailable", format!("{path} not readable; unavailable")),
+    // Probe paths are small /proc files; cap well above them.
+    let (status, detail) = match crate::read_text_capped(Path::new(path), 256 * 1024) {
+        Some(text) => ("available", redact(&pick(&text))),
+        None => ("unavailable", format!("{path} not readable; unavailable")),
     };
     ProbeOutcome {
         id,
@@ -1571,7 +1593,19 @@ pub fn record_grant(
     );
     check_token(&plan_hash, token, "capability grant record")?;
     let ledger = state_dir.join(GRANT_LEDGER_FILE);
-    let existing = std::fs::read_to_string(&ledger).unwrap_or_default();
+    // Present-but-unreadable/oversize must not fall back to
+    // empty and be overwritten, wiping recorded grants; only
+    // a missing ledger starts empty.
+    let Some(existing) = crate::read_text_capped(&ledger, 1024 * 1024).or_else(|| {
+        std::fs::symlink_metadata(&ledger)
+            .is_err()
+            .then(String::new)
+    }) else {
+        return Err(
+            "grant refused: grant ledger unreadable or oversize; refusing to overwrite it"
+                .to_string(),
+        );
+    };
     let mut text = existing;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -1609,7 +1643,8 @@ pub fn grant_token(verify: &ExtensionVerify, capability: &str, grant: bool) -> S
 }
 
 pub fn ledger_rows(state_dir: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(state_dir.join(GRANT_LEDGER_FILE)).unwrap_or_default();
+    let text =
+        crate::read_text_capped(&state_dir.join(GRANT_LEDGER_FILE), 1024 * 1024).unwrap_or_default();
     let entries: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let grants = entries.iter().filter(|l| l.contains("|grant|")).count();
     let revokes = entries.iter().filter(|l| l.contains("|revoke|")).count();
@@ -2019,7 +2054,7 @@ pub fn session_power_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
                 let (mut battery, mut mains, mut ups, mut other) = (0, 0, 0, 0);
                 for entry in entries.filter_map(|e| e.ok()) {
                     let kind =
-                        std::fs::read_to_string(entry.path().join("type")).unwrap_or_default();
+                        crate::read_text_capped(&entry.path().join("type"), 4 * 1024).unwrap_or_default();
                     match kind.trim() {
                         "Battery" => battery += 1,
                         "Mains" => mains += 1,
@@ -2049,8 +2084,8 @@ pub fn session_power_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
         ("sysfs:mem-sleep", "/sys/power/mem_sleep", "mem_sleep modes"),
     ] {
         let start = Instant::now();
-        let (status, detail) = match std::fs::read_to_string(path) {
-            Ok(text) => {
+        let (status, detail) = match crate::read_text_capped(Path::new(path), 4 * 1024) {
+            Some(text) => {
                 let tokens: Vec<&str> = text
                     .split_whitespace()
                     .map(|t| t.trim_matches(|c| c == '[' || c == ']'))
@@ -2073,7 +2108,7 @@ pub fn session_power_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
                     ),
                 )
             }
-            Err(_) => ("unavailable", format!("{path} not readable; unavailable")),
+            None => ("unavailable", format!("{path} not readable; unavailable")),
         };
         out.push(ProbeOutcome {
             id,
@@ -2364,7 +2399,8 @@ pub fn seed_demo_corpus(state_dir: &Path) -> Result<Vec<String>, String> {
 }
 
 fn previous_index(state_dir: &Path) -> Vec<(String, String)> {
-    let text = std::fs::read_to_string(state_dir.join(INDEX_FILE)).unwrap_or_default();
+    let text =
+        crate::read_text_capped(&state_dir.join(INDEX_FILE), 16 * 1024 * 1024).unwrap_or_default();
     text.lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .filter_map(|l| {
@@ -2455,12 +2491,15 @@ pub fn build_index(state_dir: &Path, root: &Path, now: i64) -> Result<IndexBuild
             let mut tokens: Vec<String> = Vec::new();
             index_tokens(&name, &mut tokens);
             let hash = if INDEX_TEXT_EXTS.contains(&ext.as_str()) && md.len() <= INDEX_CONTENT_CAP {
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
+                // No-follow: symlinks in the walk are counted
+                // and never followed; the cap is enforced on
+                // the opened handle, not the earlier metadata.
+                match crate::core::read_bytes_bounded(&path, INDEX_CONTENT_CAP, false) {
+                    Some(bytes) => {
                         index_tokens(&String::from_utf8_lossy(&bytes), &mut tokens);
                         hash_hex(&bytes)
                     }
-                    Err(_) => {
+                    None => {
                         build.name_only += 1;
                         hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes())
                     }
@@ -2530,10 +2569,12 @@ pub fn query_index(state_dir: &Path, term: &str, counts_only: bool) -> Result<Ve
             "indexer query refused: term must be 2-64 letters/digits/-/_/. characters".into(),
         );
     }
-    let text = std::fs::read_to_string(state_dir.join(INDEX_FILE)).map_err(|_| {
-        "indexer query refused: no index in the scoped state dir; run hostexec indexer build first"
-            .to_string()
-    })?;
+    let text = crate::read_text_capped(&state_dir.join(INDEX_FILE), 16 * 1024 * 1024).ok_or_else(
+        || {
+            "indexer query refused: no index in the scoped state dir; run hostexec indexer build first"
+                .to_string()
+        },
+    )?;
     let start = Instant::now();
     let mut matches: Vec<String> = Vec::new();
     let mut indexed = 0usize;
@@ -2577,7 +2618,8 @@ pub fn query_index(state_dir: &Path, term: &str, counts_only: bool) -> Result<Ve
 
 /// Index header counts for the search-provider panel/agent.
 pub fn index_counts(state_dir: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(state_dir.join(INDEX_FILE)).unwrap_or_default();
+    let text =
+        crate::read_text_capped(&state_dir.join(INDEX_FILE), 16 * 1024 * 1024).unwrap_or_default();
     let header = text.lines().next().unwrap_or("");
     if header.starts_with("# crabby-index") {
         let indexed = text
@@ -2643,7 +2685,18 @@ pub fn candidate_model_run(state_dir: &Path, now: i64) -> Result<Vec<String>, St
     let state_dir = scoped_dir(state_dir)?;
     ensure_dir(&state_dir)?;
     let path = state_dir.join("ime_candidate_state.txt");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    // Present-but-unreadable/oversize refuses rather than
+    // resetting the counters and overwriting the state.
+    let Some(existing) = crate::read_text_capped(&path, 64 * 1024).or_else(|| {
+        std::fs::symlink_metadata(&path)
+            .is_err()
+            .then(String::new)
+    }) else {
+        return Err(
+            "state refused: counter state unreadable or oversize; refusing to overwrite it"
+                .to_string(),
+        );
+    };
     let counter = |key: &str| -> u64 {
         existing
             .lines()
@@ -2810,7 +2863,7 @@ pub fn compositor_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
                         cards += 1;
                     } else if name.contains('-') {
                         connectors += 1;
-                        match std::fs::read_to_string(entry.path().join("status"))
+                        match crate::read_text_capped(&entry.path().join("status"), 4 * 1024)
                             .unwrap_or_default()
                             .trim()
                         {
@@ -2905,7 +2958,18 @@ pub fn kiosk_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> {
     // session leg and admin authentication, which do not
     // exist here.
     let path = state_dir.join("kiosk_exit_state.txt");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    // Present-but-unreadable/oversize refuses rather than
+    // resetting the counters and overwriting the state.
+    let Some(existing) = crate::read_text_capped(&path, 64 * 1024).or_else(|| {
+        std::fs::symlink_metadata(&path)
+            .is_err()
+            .then(String::new)
+    }) else {
+        return Err(
+            "state refused: counter state unreadable or oversize; refusing to overwrite it"
+                .to_string(),
+        );
+    };
     let counter = |key: &str| -> u64 {
         existing
             .lines()
@@ -2976,7 +3040,8 @@ pub fn sandbox_decision(
 }
 
 fn granted_capabilities(state_dir: &Path, ext_id: &str, verify_hash: &str) -> Vec<String> {
-    let text = std::fs::read_to_string(state_dir.join(GRANT_LEDGER_FILE)).unwrap_or_default();
+    let text =
+        crate::read_text_capped(&state_dir.join(GRANT_LEDGER_FILE), 1024 * 1024).unwrap_or_default();
     let mut granted: Vec<String> = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split('|').collect();
@@ -3058,7 +3123,18 @@ pub fn sandbox_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> 
         ));
     }
     let log_path = state_dir.join("extension_sandbox_attempts.txt");
-    let existing = std::fs::read_to_string(&log_path).unwrap_or_default();
+    // Present-but-unreadable/oversize must not fall back to
+    // empty and be overwritten, wiping the attempts log.
+    let Some(existing) = crate::read_text_capped(&log_path, 1024 * 1024).or_else(|| {
+        std::fs::symlink_metadata(&log_path)
+            .is_err()
+            .then(String::new)
+    }) else {
+        return Err(
+            "sandbox refused: attempts log unreadable or oversize; refusing to overwrite it"
+                .to_string(),
+        );
+    };
     let mut lines: Vec<&str> = existing.lines().collect();
     if lines.len() > 400 {
         lines.drain(..lines.len() - 400);
@@ -3384,6 +3460,30 @@ mod tests {
         let mut samples = vec![10u128, 20, 30, 40, 100];
         assert_eq!(percentile(&mut samples, 50), 30);
         assert_eq!(percentile(&mut samples, 95), 40);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_ledger_oversize_refuses_and_preserves_file() {
+        let dir = temp_dir("ext-oversize");
+        let ext = dir.join("extensions/demo");
+        seed_demo_extension(&ext).unwrap();
+        let verify = verify_extension(&ext).unwrap();
+        let ledger = dir.join(GRANT_LEDGER_FILE);
+        let planted = "x".repeat(1024 * 1024 + 1);
+        std::fs::write(&ledger, &planted).unwrap();
+        let err = record_grant(
+            &dir,
+            &verify,
+            "panel",
+            true,
+            &grant_token(&verify, "panel", true),
+            400,
+        )
+        .unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        // The planted ledger is untouched, not wiped to empty.
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), planted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

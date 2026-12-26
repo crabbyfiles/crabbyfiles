@@ -567,8 +567,8 @@ pub fn recursive_watch_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, 
 }
 
 pub fn recursive_watch_counts(state_dir: &Path) -> Vec<String> {
-    match std::fs::read_to_string(state_dir.join(RECURSIVE_STATE_FILE)) {
-        Ok(text) if text.starts_with("recursive-watch v1") => vec![format!(
+    match crate::read_text_capped(&state_dir.join(RECURSIVE_STATE_FILE), 1024 * 1024) {
+        Some(text) if text.starts_with("recursive-watch v1") => vec![format!(
             "recursive-counts:{} (counts only)",
             text.lines().skip(1).collect::<Vec<_>>().join(" ")
         )],
@@ -3161,7 +3161,8 @@ pub fn ipp_attrs_roundtrip() -> Result<(IppParsedAttrs, IppParsedAttrs), String>
             .and_then(|_| stream.write_all(&request_body))
             .map_err(|e| format!("ipp localhost write: {e}"))?;
         let mut raw = Vec::new();
-        stream
+        // Cap enforced while reading, not after slurping.
+        std::io::Read::take(&mut stream, 1024 * 1024 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| format!("ipp localhost read: {e}"))?;
         if raw.len() > 1024 * 1024 {
@@ -4174,8 +4175,9 @@ pub fn kiosk_ime_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String
             "crabby.kiosk-demo=assigned\ncrabby.files=allowed\ncrabby.terminal=blocked\n",
         )?;
     }
-    let text = std::fs::read_to_string(&registry_path)
-        .map_err(|e| format!("kiosk registry read failed: {e}"))?;
+    let text = crate::read_text_capped(&registry_path, 1024 * 1024).ok_or_else(|| {
+        "kiosk registry read failed: missing, non-regular, or oversize".to_string()
+    })?;
     let registry = host_next2::KioskRegistry::from_text(&text);
     let allowed_plan = kiosk_launch_plan(
         &registry,

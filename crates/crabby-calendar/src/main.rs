@@ -136,7 +136,7 @@ fn design_from(kind: ThemeKind, pal: suite::Pal) -> CalendarDesign {
             ink: pal.ink,
             muted: pal.muted,
             line: pal.border,
-            active_pill: design::active_pill(pal.accent),
+            active_pill: suite::active_pill(pal.accent),
             on_accent: pal.on_accent,
             teal: pal.info,
             teal_soft: pal.accent_soft,
@@ -158,7 +158,7 @@ fn design_from(kind: ThemeKind, pal: suite::Pal) -> CalendarDesign {
         ink: app.ink,
         muted: app.muted,
         line: app.line,
-        active_pill: design::active_pill(app.accent),
+        active_pill: suite::active_pill(app.accent),
         on_accent: app.on_accent,
         teal: app.teal,
         teal_soft: app.teal_soft,
@@ -12234,7 +12234,7 @@ fn render_state_is(app: &App, state: &str) -> bool {
 fn render_png(app: &mut App, text: &Text, path: &str) {
     // Bounded screenshot QA size (strict WxH, fail closed).
     let (w, h) = match std::env::var("CRABBY_CAL_RENDER_SIZE") {
-        Ok(v) => match design::parse_render_size(&v) {
+        Ok(v) => match suite::parse_render_size(&v) {
             Some(size) => size,
             None => {
                 eprintln!("crabby-calendar: invalid CRABBY_CAL_RENDER_SIZE {v:?} (want WxH)");

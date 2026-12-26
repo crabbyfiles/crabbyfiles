@@ -104,22 +104,6 @@ pub(crate) fn active_pill(accent: Color) -> Color {
     c
 }
 
-/// Strict `WxH` render-QA size: digits only, clamped,
-/// `None` on anything malformed (fail closed).
-pub(crate) fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once(['x', 'X'])?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let w: u32 = w.parse().ok()?;
-    let h: u32 = h.parse().ok()?;
-    Some((w.clamp(640, 5120), h.clamp(480, 2880)))
-}
-
 /// Derived shell tokens for one (kind, accent, density)
 /// combination. Cheap to copy; derivation is cached.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -474,12 +458,32 @@ mod tests {
     }
 
     #[test]
-    fn render_size_strict_and_clamped() {
+    fn render_size_strict_not_clamped() {
+        // Shared chrome::parse_render_size: 640x480..5120x2880,
+        // strict — the old local copy clamped out-of-range
+        // sizes and accepted an uppercase 'X'.
+        use crabby_suite_ui::chrome::parse_render_size;
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_render_size("1440x900"), Some((1440, 900)));
-        assert_eq!(parse_render_size("10x10"), Some((640, 480)));
-        assert_eq!(parse_render_size("99999x99999"), Some((5120, 2880)));
-        for bad in ["", "1920", "x1080", "-5x10", "aXb"] {
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for bad in [
+            "",
+            "1920",
+            "x1080",
+            "-5x10",
+            "aXb",
+            // Formerly clamped into range, now refused.
+            "10x10",
+            "99999x99999",
+            "639x480",
+            "5121x2880",
+            "640x479",
+            "640x2881",
+            // Formerly accepted: uppercase 'X', leading zeros.
+            "2560X1440",
+            "0640x0480",
+        ] {
             assert_eq!(parse_render_size(bad), None, "{bad:?}");
         }
     }

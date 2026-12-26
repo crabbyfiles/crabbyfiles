@@ -42,8 +42,21 @@ pub fn normalize_url(input: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if s.starts_with("https://") || s.starts_with("http://") || s.starts_with("about:") {
-        return s.to_string();
+    // Scheme check is case-insensitive; only http/https (and the
+    // shell's about:home) pass. Any other explicit scheme
+    // (file:, javascript:, data:, ftp:, ...) is refused with an
+    // empty result so the shell shows an error instead of
+    // fetching or searching it.
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let scheme_len = s.find("://").unwrap_or(0);
+        return format!("{}{}", &lower[..scheme_len], &s[scheme_len..]);
+    }
+    if lower == "about:home" {
+        return "about:home".to_string();
+    }
+    if has_explicit_scheme(s) {
+        return String::new();
     }
     let hostish =
         !s.contains(char::is_whitespace) && (s.contains('.') || s.starts_with("localhost"));
@@ -63,13 +76,66 @@ pub fn normalize_url(input: &str) -> String {
     format!("https://duckduckgo.com/html/?q={q}")
 }
 
+/// True for `scheme:...` where scheme is a valid URI scheme and
+/// the colon comes before any `/`, `?` or `#` (so `example.com:8080`
+/// host:port and `example.com/path` are not schemes).
+fn has_explicit_scheme(s: &str) -> bool {
+    let mut chars = s.char_indices();
+    match chars.next() {
+        Some((_, c)) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    for (i, c) in chars {
+        if c == ':' {
+            // host:port (digits after colon, dot before) is not a scheme.
+            let before = &s[..i];
+            let after = &s[i + 1..];
+            if before.contains('.') && after.chars().next().is_some_and(|d| d.is_ascii_digit()) {
+                return false;
+            }
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Strip control characters (including the reader protocol's
+/// `\u{1}`/`\t`/`\n` delimiters) so page-controlled title, link
+/// text or href can never inject fake protocol rows.
+fn sanitize(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate(cleaned.trim(), max_chars)
+}
+
+/// Href variant: whitespace/control removed outright (a URL
+/// containing them is malformed, not space-padded).
+fn sanitize_href(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    truncate(&cleaned, 2048)
+}
+
 fn resolve_href(base: &str, href: &str) -> Option<String> {
     let h = href.trim();
-    if h.is_empty() || h.starts_with('#') || h.starts_with("javascript:") {
+    if h.is_empty() || h.starts_with('#') {
         return None;
     }
-    if h.starts_with("https://") || h.starts_with("http://") {
-        return Some(h.to_string());
+    let lower = h.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let scheme_len = h.find("://").unwrap_or(0);
+        return Some(format!("{}{}", &lower[..scheme_len], &h[scheme_len..]));
+    }
+    if has_explicit_scheme(h) {
+        // javascript:, data:, file:, mailto:, ... never become links.
+        return None;
     }
     // Origin of base: scheme://authority
     let scheme_end = base.find("://")?;
@@ -81,11 +147,54 @@ fn resolve_href(base: &str, href: &str) -> Option<String> {
         return Some(format!("{scheme}://{stripped}"));
     }
     if h.starts_with('/') {
-        return Some(format!("{origin}{h}"));
+        return Some(format!("{origin}{}", remove_dot_segments(h)));
     }
-    // Relative to the base's directory.
-    let dir_end = base.rfind('/').map(|i| i + 1).unwrap_or(base.len());
-    Some(format!("{}{}", &base[..dir_end], h))
+    if let Some(query) = h.strip_prefix('?') {
+        // Query-only reference: same path, new query.
+        let path = base.split(['?', '#']).next().unwrap_or(base);
+        return Some(format!("{path}?{query}"));
+    }
+    // Relative to the base's directory, with ./ and ../ resolved.
+    let base_path = base.split(['?', '#']).next().unwrap_or(base);
+    let dir_end = base_path
+        .rfind('/')
+        .map(|i| i + 1)
+        .unwrap_or(base_path.len());
+    let merged = format!("{}{}", &base_path[..dir_end], h);
+    // Keep origin intact; normalize only the path portion.
+    let path_start = origin.len();
+    if merged.len() > path_start {
+        Some(format!(
+            "{}{}",
+            &merged[..path_start],
+            remove_dot_segments(&merged[path_start..])
+        ))
+    } else {
+        Some(merged)
+    }
+}
+
+/// RFC 3986 dot-segment removal for a path (query/fragment kept).
+fn remove_dot_segments(path: &str) -> String {
+    let (path, suffix) = match path.find(['?', '#']) {
+        Some(i) => (&path[..i], &path[i..]),
+        None => (path, ""),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    let mut joined = out.join("/");
+    if (path.ends_with("/.") || path.ends_with("/..")) && !joined.ends_with('/') {
+        joined.push('/');
+    }
+    format!("{joined}{suffix}")
 }
 
 const SKIP_TAGS: &[&str] = &[
@@ -114,9 +223,9 @@ const BLOCK_TAGS: &[&str] = &[
 pub fn reader_extract(html: &str, url: &str) -> String {
     let doc = parse_html(html, url);
     let title = if doc.title.trim().is_empty() {
-        url.to_string()
+        sanitize(url, 300)
     } else {
-        doc.title.trim().to_string()
+        sanitize(&doc.title, 300)
     };
     let mut blocks: Vec<String> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
@@ -134,7 +243,7 @@ pub fn reader_extract(html: &str, url: &str) -> String {
                 if let Some(abs) = resolve_href(&doc.base_url, href) {
                     let text = collapse(&el.text_content());
                     if !text.is_empty() {
-                        links.push((truncate(&text, 120), abs));
+                        links.push((sanitize(&text, 120), sanitize_href(&abs)));
                     }
                 }
             }
@@ -142,7 +251,6 @@ pub fn reader_extract(html: &str, url: &str) -> String {
         if !skip && BLOCK_TAGS.contains(&el.tag.as_str()) && body_chars < MAX_BODY_CHARS {
             let text = collapse(&el.text_content());
             if text.chars().count() >= 2 {
-                body_chars += text.chars().count();
                 let prefix = match el.tag.as_str() {
                     "h1" => "# ",
                     "h2" => "## ",
@@ -151,6 +259,12 @@ pub fn reader_extract(html: &str, url: &str) -> String {
                     "blockquote" => "> ",
                     _ => "",
                 };
+                // Hard cap: truncate this block to the remaining
+                // budget before pushing (a single huge <pre> must
+                // not blow past MAX_BODY_CHARS).
+                let budget = MAX_BODY_CHARS - body_chars;
+                let text = truncate(&text, budget.saturating_sub(prefix.chars().count()));
+                body_chars += prefix.chars().count() + text.chars().count();
                 blocks.push(format!("{prefix}{text}"));
                 // Block consumed as text; still descend for links.
             }
@@ -168,9 +282,11 @@ pub fn reader_extract(html: &str, url: &str) -> String {
     let mut seen = std::collections::HashSet::new();
     for (text, href) in links {
         if seen.insert(href.clone()) {
-            out.push_str(&text.replace(['\t', '\n'], " "));
+            // Already sanitized at collection; sanitize again at
+            // emission so the protocol invariant holds locally.
+            out.push_str(&sanitize(&text, 120));
             out.push('\t');
-            out.push_str(&href);
+            out.push_str(&sanitize_href(&href));
             out.push('\n');
         }
     }
@@ -226,7 +342,8 @@ unsafe fn vtable_fn<T>(env: JNIEnv, index: usize) -> Option<T> {
     Some(std::mem::transmute_copy(&slot))
 }
 
-unsafe fn clear_exception(env: JNIEnv) {
+/// Returns true if a Java exception is pending (and clears it).
+unsafe fn take_exception(env: JNIEnv) -> bool {
     if let Some(occurred) =
         vtable_fn::<unsafe extern "system" fn(JNIEnv) -> JObject>(env, IDX_EXCEPTION_OCCURRED)
     {
@@ -242,8 +359,10 @@ unsafe fn clear_exception(env: JNIEnv) {
             {
                 del(env, ex);
             }
+            return true;
         }
     }
+    false
 }
 
 unsafe fn read_bytes(env: JNIEnv, array: JByteArray, cap: usize) -> Option<Vec<u8>> {
@@ -255,8 +374,7 @@ unsafe fn read_bytes(env: JNIEnv, array: JByteArray, cap: usize) -> Option<Vec<u
         IDX_GET_ARRAY_LENGTH,
     )?;
     let len = get_len(env, array);
-    if len < 0 || len as usize > cap {
-        clear_exception(env);
+    if take_exception(env) || len < 0 || len as usize > cap {
         return None;
     }
     let mut buf = vec![0u8; len as usize];
@@ -265,7 +383,10 @@ unsafe fn read_bytes(env: JNIEnv, array: JByteArray, cap: usize) -> Option<Vec<u
             unsafe extern "system" fn(JNIEnv, JByteArray, JSize, JSize, *mut u8),
         >(env, IDX_GET_BYTE_ARRAY_REGION)?;
         get_region(env, array, 0, len, buf.as_mut_ptr());
-        clear_exception(env);
+        if take_exception(env) {
+            // Failed region read must not surface as zero-filled input.
+            return None;
+        }
     }
     Some(buf)
 }
@@ -278,9 +399,8 @@ unsafe fn write_bytes(env: JNIEnv, bytes: &[u8]) -> JByteArray {
         return std::ptr::null_mut();
     };
     let array = new_array(env, bytes.len() as JSize);
-    if array.is_null() {
-        clear_exception(env);
-        return array;
+    if array.is_null() || take_exception(env) {
+        return std::ptr::null_mut();
     }
     if !bytes.is_empty() {
         let Some(set_region) = vtable_fn::<
@@ -289,14 +409,21 @@ unsafe fn write_bytes(env: JNIEnv, bytes: &[u8]) -> JByteArray {
             return std::ptr::null_mut();
         };
         set_region(env, array, 0, bytes.len() as JSize, bytes.as_ptr());
-        clear_exception(env);
+        if take_exception(env) {
+            return std::ptr::null_mut();
+        }
     }
     array
 }
 
 fn run(input: &[u8], f: impl FnOnce(&str) -> String) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(input).ok()?;
-    Some(f(text).into_bytes())
+    // Panic boundary: a parser panic on hostile HTML must return
+    // null to Kotlin, never unwind across extern "system".
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(text))) {
+        Ok(out) => Some(out.into_bytes()),
+        Err(_) => None,
+    }
 }
 
 #[no_mangle]
@@ -341,7 +468,10 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeVe
     env: JNIEnv,
     _this: JObject,
 ) -> JByteArray {
-    write_bytes(env, version_string().as_bytes())
+    match std::panic::catch_unwind(version_string) {
+        Ok(v) => write_bytes(env, v.as_bytes()),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +502,51 @@ mod tests {
         assert!(!out.contains("evil"), "{out}");
         assert!(out.contains("a link\thttps://example.com/x"), "{out}");
         assert!(!out.contains("/skip"), "{out}");
+    }
+
+    #[test]
+    fn normalize_scheme_policy() {
+        assert_eq!(
+            normalize_url("HTTPS://Example.com/x"),
+            "https://Example.com/x"
+        );
+        assert_eq!(normalize_url("file:///etc/passwd"), "");
+        assert_eq!(normalize_url("javascript:alert(1)"), "");
+        assert_eq!(normalize_url("JaVaScRiPt:alert(1)"), "");
+        assert_eq!(normalize_url("data:text/html,hi"), "");
+        assert_eq!(
+            normalize_url("example.com:8080/x"),
+            "https://example.com:8080/x"
+        );
+        assert_eq!(normalize_url("about:home"), "about:home");
+        assert_eq!(normalize_url("about:config"), "");
+    }
+
+    #[test]
+    fn reader_protocol_injection_and_hard_cap() {
+        // Title/href carrying protocol delimiters must not inject rows.
+        let html = "<html><head><title>Hi\n\u{1}LINKS\u{1}\nFake\thttps://evil.example</title></head>            <body><p>Body text here.</p>            <a href='https://ok.example/\nFake\thttps://evil.example'>good</a>            <a href='JaVaScRiPt:alert(1)'>bad</a></body></html>";
+        let out = reader_extract(html, "https://example.com/");
+        assert_eq!(out.matches("\u{1}LINKS\u{1}").count(), 1, "{out}");
+        assert!(!out.contains("\nFake\t"), "{out}");
+        assert!(!out.to_ascii_lowercase().contains("javascript:"), "{out}");
+        // Single huge block is truncated to the hard cap.
+        let big = format!("<title>t</title><pre>{}</pre>", "x".repeat(600_000));
+        let out = reader_extract(&big, "https://example.com/");
+        assert!(out.chars().count() <= MAX_BODY_CHARS + 64, "{}", out.len());
+    }
+
+    #[test]
+    fn resolve_href_query_and_dot_segments() {
+        assert_eq!(
+            resolve_href("https://a.example/dir/page?old=1", "?new=2").as_deref(),
+            Some("https://a.example/dir/page?new=2")
+        );
+        assert_eq!(
+            resolve_href("https://a.example/dir/sub/page", "../up").as_deref(),
+            Some("https://a.example/dir/up")
+        );
+        assert_eq!(resolve_href("https://a.example/", "data:text/html,x"), None);
     }
 
     #[test]

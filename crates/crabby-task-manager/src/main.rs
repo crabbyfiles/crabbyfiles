@@ -101,7 +101,7 @@ mod design;
 
 /// Density-scaled (was const 30.0 at 100%).
 fn row_h() -> f32 {
-    30.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    suite::density_scaled(30.0, 40.0, crabby_suite_ui::density_metrics().row_h)
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn header_h() -> f32 {
@@ -6175,7 +6175,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     apply_render_state(app, std::env::var("CRABBY_TM_RENDER_STATE").ok().as_deref());
     // Bounded screenshot size QA (strict WxH, fail closed).
     let (w, h) = match std::env::var("CRABBY_TM_RENDER_SIZE") {
-        Ok(v) => match design::parse_render_size(&v) {
+        Ok(v) => match suite::parse_render_size(&v) {
             Some(size) => size,
             None => {
                 eprintln!("crabby-task-manager: invalid CRABBY_TM_RENDER_SIZE {v:?} (want WxH)");

@@ -163,12 +163,12 @@ fn scan_corpus(root: &Path) -> Result<Vec<Index2Entry>, String> {
             let mut tf = Vec::new();
             token_freq(&name, &mut tf);
             let hash = if md.len() <= INDEX2_CONTENT_CAP {
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
+                match crate::core::read_bytes_bounded(&path, INDEX2_CONTENT_CAP, false) {
+                    Some(bytes) => {
                         token_freq(&String::from_utf8_lossy(&bytes), &mut tf);
                         hash_hex(&bytes)
                     }
-                    Err(_) => hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes()),
+                    None => hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes()),
                 }
             } else {
                 hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes())
@@ -242,7 +242,8 @@ fn parse_index2(text: &str) -> Vec<Index2Entry> {
 }
 
 fn load_index2(state_dir: &Path) -> Vec<Index2Entry> {
-    let text = std::fs::read_to_string(state_dir.join(INDEX2_FILE)).unwrap_or_default();
+    let text =
+        crate::read_text_capped(&state_dir.join(INDEX2_FILE), 16 * 1024 * 1024).unwrap_or_default();
     parse_index2(&text)
 }
 
@@ -787,7 +788,7 @@ fn dbus_socket_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 fn current_uid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let status = crate::read_text_capped(Path::new("/proc/self/status"), 64 * 1024)?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
             return rest.split_whitespace().next()?.parse().ok();
@@ -1452,8 +1453,11 @@ pub fn extension_runtime_proof(state_dir: &Path, now: i64) -> Result<Vec<String>
     }
     let verify = crate::host_exec::verify_extension(&ext_dir)?;
     let granted = {
-        let text = std::fs::read_to_string(state_dir.join(crate::host_exec::GRANT_LEDGER_FILE))
-            .unwrap_or_default();
+        let text = crate::read_text_capped(
+            &state_dir.join(crate::host_exec::GRANT_LEDGER_FILE),
+            1024 * 1024,
+        )
+        .unwrap_or_default();
         let mut granted: Vec<String> = Vec::new();
         for line in text.lines() {
             let p: Vec<&str> = line.split('|').collect();
@@ -1515,7 +1519,7 @@ pub fn extension_runtime_proof(state_dir: &Path, now: i64) -> Result<Vec<String>
         ));
     }
     let path = state_dir.join("extension_gate_state.txt");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = crate::read_text_capped(&path, 1024 * 1024).unwrap_or_default();
     let runs = counter_of(&existing, "runs") + 1;
     write_atomic_0600(
         &path,
@@ -1582,14 +1586,14 @@ pub fn drm_mode_counts(root: &Path) -> Option<(usize, usize, usize, u32)> {
             continue;
         }
         connectors += 1;
-        if std::fs::read_to_string(entry.path().join("status"))
+        if crate::read_text_capped(&entry.path().join("status"), 4096)
             .unwrap_or_default()
             .trim()
             == "connected"
         {
             connected += 1;
         }
-        if let Ok(text) = std::fs::read_to_string(entry.path().join("modes")) {
+        if let Some(text) = crate::read_text_capped(&entry.path().join("modes"), 256 * 1024) {
             for line in text.lines().take(256) {
                 modes += 1;
                 if let Some((w, _)) = line.trim().split_once('x') {
@@ -1610,7 +1614,7 @@ pub fn window_sync_diff(state_dir: &Path, now: i64) -> Result<Vec<String>, Strin
     let state_dir = scoped_dir(state_dir)?;
     ensure_dir(&state_dir)?;
     let path = state_dir.join("compositor_window_sync.txt");
-    let current_text = std::fs::read_to_string(&path).unwrap_or_default();
+    let current_text = crate::read_text_capped(&path, 1024 * 1024).unwrap_or_default();
     let current: Vec<String> = current_text
         .lines()
         .filter(|l| l.starts_with("window="))
@@ -1794,7 +1798,7 @@ pub fn session_deep_rows(state_dir: &Path, now: i64) -> Result<Vec<String>, Stri
     // Idle/inhibitor model: take/release inhibitors, idle
     // deadline computation, persisted counters (0600).
     let path = state_dir.join("session_idle_state.txt");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = crate::read_text_capped(&path, 1024 * 1024).unwrap_or_default();
     let runs = counter_of(&existing, "runs") + 1;
     let idle_after_secs = 300u64;
     let inhibitors = ["idle", "sleep"];
@@ -1905,7 +1909,7 @@ pub fn a11y_deep_rows(
     // Announcement queue model: enqueue polite/assertive,
     // drain in priority order, counters persisted.
     let path = state_dir.join("a11y_announce_state.txt");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = crate::read_text_capped(&path, 1024 * 1024).unwrap_or_default();
     let runs = counter_of(&existing, "runs") + 1;
     let mut queue: Vec<(&str, u8)> = vec![("polite", 1), ("assertive", 2), ("polite", 1)];
     queue.sort_by_key(|(_, priority)| std::cmp::Reverse(*priority));

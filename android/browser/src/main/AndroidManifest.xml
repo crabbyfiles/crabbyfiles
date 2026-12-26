@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Browser: fetch pages. Nothing else. No telemetry, no account. -->
+    <!-- Browser: fetch pages. Nothing else. No telemetry, no account.
+         History/bookmarks are backup-excluded (URLs can carry tokens).
+         usesCleartextTraffic stays true only so user-typed/confirmed
+         LAN http works; fetch policy blocks intent/redirect cleartext
+         surprises and the UI banners http pages as not secure. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:label="Crabby Browser"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.CrabbyBrowser">
 

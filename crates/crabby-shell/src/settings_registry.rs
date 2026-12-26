@@ -2967,8 +2967,11 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let os_release =
-                std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            let os_release = crate::read_text_capped(
+                std::path::Path::new("/etc/os-release"),
+                64 * 1024,
+            )
+            .unwrap_or_default();
             let mut cfg = settings_system_update::UpdateConfig::default();
             Some(
                 cfg.check_for_updates_with(now, &runner(60), &os_release)

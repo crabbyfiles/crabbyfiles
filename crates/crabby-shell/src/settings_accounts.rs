@@ -488,11 +488,16 @@ pub struct AccountsSnapshot {
 
 impl AccountsSnapshot {
     pub fn load(family: &BTreeSet<String>) -> Self {
-        let entries = parse_passwd(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
+        let entries = parse_passwd(
+            &crate::read_text_capped(std::path::Path::new("/etc/passwd"), 16 * 1024 * 1024)
+                .unwrap_or_default(),
+        );
         let admins =
-            parse_admin_members(&std::fs::read_to_string("/etc/group").unwrap_or_default());
-        let euid = std::fs::read_to_string("/proc/self/status")
-            .ok()
+            parse_admin_members(
+                &crate::read_text_capped(std::path::Path::new("/etc/group"), 16 * 1024 * 1024)
+                    .unwrap_or_default(),
+            );
+        let euid = crate::read_text_capped(std::path::Path::new("/proc/self/status"), 64 * 1024)
             .and_then(|t| parse_effective_uid(&t));
         let user_env = std::env::var("USER").ok();
         let home_env = std::env::var("HOME").ok();
@@ -2283,12 +2288,14 @@ pub fn configure_signin_with(
 /// copy to `~/.face` and `~/.face.icon` (what display managers
 /// and AccountsService read), verify the copy.
 pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> ExecOutcome {
-    let bytes = match std::fs::read(source) {
-        Ok(b) => b,
-        Err(e) => {
+    // Bounded above the 8 MiB refusal below so oversize images
+    // still get that message rather than a read failure.
+    let bytes = match crate::core::read_bytes_bounded(source, 16 * 1024 * 1024, true) {
+        Some(b) => b,
+        None => {
             return ExecOutcome::new(
                 ExecStatus::Unavailable,
-                format!("could not read {}: {e}", source.display()),
+                format!("could not read {}", source.display()),
                 Vec::new(),
             )
         }
@@ -2318,8 +2325,8 @@ pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> 
                 Vec::new(),
             );
         }
-        match std::fs::read(&dest) {
-            Ok(back) if back == bytes => {}
+        match crate::core::read_bytes_bounded(&dest, 8 * 1024 * 1024, true) {
+            Some(back) if back == bytes => {}
             _ => {
                 return ExecOutcome::new(
                     ExecStatus::Failed,

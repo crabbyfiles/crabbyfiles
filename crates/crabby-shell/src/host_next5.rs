@@ -83,20 +83,14 @@ fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(md) => {
-            if md.file_type().is_symlink() {
-                return Err("symlink-refused".into());
-            }
-            if !md.is_file() || md.len() as usize > cap {
-                return Err("not-a-regular-file-or-oversize".into());
-            }
-            std::fs::read_to_string(path)
-                .map(Some)
-                .map_err(|e| format!("read failed: {e}"))
+    // Single-open bounded enforcement in core; vocabulary here.
+    crate::core::read_text_no_follow_bounded(path, cap as u64).map_err(|e| match e {
+        crate::core::BoundedReadError::Symlink => "symlink-refused".to_string(),
+        crate::core::BoundedReadError::NotRegularOrOversize => {
+            "not-a-regular-file-or-oversize".to_string()
         }
-        Err(_) => Ok(None),
-    }
+        crate::core::BoundedReadError::Io(e) => format!("read failed: {e}"),
+    })
 }
 
 // ------------------------------------------------------------ leg 1: indexer query depth

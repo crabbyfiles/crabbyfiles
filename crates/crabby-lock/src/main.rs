@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -354,7 +354,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1100.0 {
+    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
@@ -364,7 +364,12 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 4];
     for (i, r) in nav.iter_mut().enumerate() {
-        *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, sidebar_w - 32.0, 42.0);
+        *r = Rect::new(
+            16.0,
+            124.0 + i as f32 * row_pitch::NAV,
+            sidebar_w - 32.0,
+            42.0,
+        );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
@@ -379,7 +384,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
     let avail_h = (h - 68.0 - 60.0).max(420.0);
-    let panel_h = avail_h.min(980.0);
+    let panel_h = avail_h.min(panel_size::PANEL_MAX_H);
     let panel_y = 68.0 + (avail_h - panel_h) / 2.0;
     Layout {
         sidebar,
@@ -1779,10 +1784,10 @@ fn draw_clipped(
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
-    let left_w = if l.content_w >= 1200.0 {
-        560.0
+    let left_w = if l.content_w >= breakpoint::CONTENT_WIDE_W {
+        panel_size::CREDENTIAL_W
     } else {
-        (l.content_w * 0.46).clamp(420.0, 540.0)
+        (l.content_w * 0.46).clamp(panel_size::CREDENTIAL_W_MIN, panel_size::CREDENTIAL_W_MAX)
     };
     draw_lock_panel(
         app,
@@ -2041,7 +2046,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
-    let card = Rect::new(cx - 300.0, l.panel_y + 120.0, 600.0, 220.0);
+    let card = Rect::new(
+        cx - panel_size::STATE_W / 2.0,
+        l.panel_y + 120.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
     p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
     chrome::crab_mark(
@@ -2402,7 +2412,12 @@ fn draw_lock_panel(
             app.hits.push(r, id);
         }
     } else {
-        let panel = Rect::new(cx - 164.0, pad_y, 328.0, 188.0 * sc);
+        let panel = Rect::new(
+            cx - panel_size::PIN_PANEL_W / 2.0,
+            pad_y,
+            panel_size::PIN_PANEL_W,
+            188.0 * sc,
+        );
         p.rounded_rect(panel, radius_token(10.0), pal.chip);
         p.border(panel, radius_token(10.0), stroke::HAIRLINE, pal.border);
         let lines: [&str; 7] = if app.auth_chkpwd {
@@ -2441,7 +2456,12 @@ fn draw_lock_panel(
 
     // Unlock button, with lockout countdown when throttled.
     let remaining = app.controller.current_lockout().remaining_secs(now);
-    let unlock = Rect::new(cx - 164.0, yy(584.0), 328.0, 46.0 * sc);
+    let unlock = Rect::new(
+        cx - panel_size::PIN_PANEL_W / 2.0,
+        yy(584.0),
+        panel_size::PIN_PANEL_W,
+        46.0 * sc,
+    );
     if remaining > 0 {
         p.rounded_rect(unlock, radius_token(9.0), pal.chip);
         p.border(unlock, radius_token(9.0), stroke::FINE, pal.border);
@@ -2478,7 +2498,7 @@ fn draw_lock_panel(
     let mut ux = x + 120.0;
     for (i, u) in app.controller.users.iter().take(4).enumerate() {
         let first = u.display_name.split_whitespace().next().unwrap_or("");
-        let label_owned = if u.sample && w >= 520.0 {
+        let label_owned = if u.sample && w >= breakpoint::LABEL_W {
             format!("{first} (sample)")
         } else {
             first.to_string()
@@ -2716,7 +2736,7 @@ fn draw_side_cards(
                     false,
                 );
             }
-            ry += 50.0 * sc;
+            ry += row_pitch::PREVIEW * sc;
         }
     }
 
@@ -3088,7 +3108,7 @@ fn draw_side_cards(
         pal.ink,
         true,
     );
-    ry += 36.0 * sc;
+    ry += row_pitch::POLICY * sc;
     for (label, on, id) in [
         (
             "Lock on suspend",
@@ -3121,7 +3141,7 @@ fn draw_side_cards(
         );
         app.hits
             .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
-        ry += 32.0 * sc;
+        ry += row_pitch::TOGGLE * sc;
     }
     text.draw(p, "Require credential", px, ry + 21.0, 13.0, pal.muted);
     let grace_label = app.policy.grace_label();
@@ -3153,7 +3173,7 @@ fn draw_side_cards(
         false,
     );
     let mut ax = x + 20.0;
-    let a11y_pad = if w < 640.0 { 28.0 } else { 64.0 };
+    let a11y_pad = if w < breakpoint::NARROW_W { 28.0 } else { 64.0 };
     for (label, on, id) in [
         ("Large text", app.a11y.large_text, "a11y-large"),
         ("High contrast", app.a11y.high_contrast, "a11y-contrast"),
@@ -3228,8 +3248,8 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::LIGHT),
     );
-    let dw = 520.0f32.min(w - 48.0);
-    let dh = 248.0;
+    let dw = dialog::UNLOCKED.width.min(w - dialog::EDGE_MARGIN);
+    let dh = dialog::UNLOCKED.height;
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.shadow(
         r,
@@ -4933,5 +4953,71 @@ mod content_token_tests {
         // exact nominal cap this app used before adoption;
         // density does not scale a readability measure.
         assert_eq!(content::STANDARD, 1720.0);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use super::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::CONTENT_WIDE_W, 1200.0);
+        assert_eq!(breakpoint::LABEL_W, 520.0);
+        assert_eq!(breakpoint::NARROW_W, 640.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::UNLOCKED.width, 520.0);
+        assert_eq!(dialog::UNLOCKED.height, 248.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::PANEL_MAX_H, 980.0);
+        assert_eq!(panel_size::CREDENTIAL_W, 560.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MIN, 420.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MAX, 540.0);
+        assert_eq!(panel_size::PIN_PANEL_W, 328.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV, 48.0);
+        assert_eq!(row_pitch::PREVIEW, 50.0);
+        assert_eq!(row_pitch::POLICY, 36.0);
+        assert_eq!(row_pitch::TOGGLE, 32.0);
     }
 }

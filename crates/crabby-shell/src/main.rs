@@ -1216,6 +1216,11 @@ impl Shell {
                 .unwrap_or(Point::new(-100.0, -100.0)),
             hover_fades: crabby_suite_ui::HoverFades::new(false),
         };
+        // Reduce-motion from the loaded a11y settings from
+        // the first frame (the main loop re-syncs per frame;
+        // non-loop renders rely on this + refresh_a11y_input).
+        s.hover_fades
+            .set_reduced_motion(a11y_input::presentation(&s.a11y).reduce_motion);
         s.refresh_procs();
         s.refresh_desktop();
         s.refresh_sys();
@@ -1741,6 +1746,8 @@ impl Shell {
         self.a11y = settings_registry::build_accessibility(&cfg);
         self.input = settings_registry::build_input(&cfg);
         self.a11y_rt.sync_settings(&self.a11y);
+        self.hover_fades
+            .set_reduced_motion(a11y_input::presentation(&self.a11y).reduce_motion);
     }
 
     /// Announce through narrator/captions/visual-alert wiring.
@@ -2194,8 +2201,7 @@ impl Shell {
     }
     fn refresh_sys(&mut self) {
         let info = sys_info();
-        let cpu_now = std::fs::read_to_string("/proc/stat")
-            .ok()
+        let cpu_now = read_text_capped(std::path::Path::new("/proc/stat"), 1024 * 1024)
             .and_then(|t| desktop::parse_proc_stat_cpu(&t));
         let cpu_pct = match (self.sys_prev_cpu, cpu_now) {
             (Some(prev), Some(cur)) => desktop::cpu_pct(prev, cur),
@@ -2225,8 +2231,7 @@ impl Shell {
             ),
             battery_pct: battery.as_ref().map(|(pct, _)| *pct),
             battery: battery.and_then(|(pct, st)| desktop::battery_label(Some(pct), &st)),
-            uptime: std::fs::read_to_string("/proc/uptime")
-                .ok()
+            uptime: read_text_capped(std::path::Path::new("/proc/uptime"), 64 * 1024)
                 .and_then(|t| desktop::parse_uptime_secs(&t))
                 .map(desktop::format_uptime)
                 .unwrap_or_default(),
@@ -27587,10 +27592,10 @@ fn main() {
     shell.refresh_agenda();
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = match std::env::var("CRABBY_SHELL_RENDER_SIZE") {
-            Ok(v) => match theme::parse_render_size(&v) {
+            Ok(v) => match chrome::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
-                    eprintln!("CRABBY_SHELL_RENDER_SIZE must be WxH digits");
+                    eprintln!("CRABBY_SHELL_RENDER_SIZE must be WxH within 640x480..5120x2880");
                     std::process::exit(2);
                 }
             },

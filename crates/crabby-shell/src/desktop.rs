@@ -769,16 +769,15 @@ pub fn battery_label(capacity: Option<u8>, status: &str) -> Option<String> {
 pub fn read_battery() -> Option<(u8, String)> {
     let rd = std::fs::read_dir("/sys/class/power_supply").ok()?;
     for e in rd.flatten() {
-        let kind = std::fs::read_to_string(e.path().join("type")).unwrap_or_default();
+        let kind = crate::read_text_capped(&e.path().join("type"), 4 * 1024).unwrap_or_default();
         if kind.trim() != "Battery" {
             continue;
         }
-        let cap: u8 = std::fs::read_to_string(e.path().join("capacity"))
-            .ok()?
+        let cap: u8 = crate::read_text_capped(&e.path().join("capacity"), 4 * 1024)?
             .trim()
             .parse()
             .ok()?;
-        let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+        let status = crate::read_text_capped(&e.path().join("status"), 4 * 1024).unwrap_or_default();
         return Some((cap.min(100), status.trim().to_string()));
     }
     None

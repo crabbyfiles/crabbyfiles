@@ -1,3 +1,7 @@
 # Rust engine binaries are built by build-rust.sh, never committed.
 src/main/jniLibs/**/*.so
 build/
+*.apk
+*.aab
+*.keystore
+*.jks

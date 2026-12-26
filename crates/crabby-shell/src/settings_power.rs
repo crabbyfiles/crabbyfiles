@@ -715,7 +715,7 @@ pub fn read_power_supplies_from(root: &Path, read_at_unix: Option<i64>) -> Power
         }
         let mut owned: Vec<(String, String)> = Vec::new();
         for file in SUPPLY_FILES {
-            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+            if let Some(text) = crate::read_text_capped(&dir.join(file), 4 * 1024) {
                 owned.push((file.to_string(), text.chars().take(4096).collect()));
             }
         }

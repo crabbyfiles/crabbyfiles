@@ -355,8 +355,9 @@ pub fn list_processes() -> Vec<ProcInfo> {
             continue;
         };
         let base = format!("/proc/{pid}");
-        if let Ok(stat) = std::fs::read_to_string(format!("{base}/stat")) {
-            let status = std::fs::read_to_string(format!("{base}/status")).unwrap_or_default();
+        if let Some(stat) = read_text_capped(Path::new(&format!("{base}/stat")), 64 * 1024) {
+            let status = read_text_capped(Path::new(&format!("{base}/status")), 64 * 1024)
+                .unwrap_or_default();
             if let Some(p) = parse_stat(&stat, &status) {
                 out.push(p);
             }
@@ -386,11 +387,10 @@ pub fn parse_meminfo(text: &str) -> (u64, u64) {
 }
 
 pub fn sys_info() -> SysInfo {
-    let (t, a) = std::fs::read_to_string("/proc/meminfo")
+    let (t, a) = read_text_capped(Path::new("/proc/meminfo"), 256 * 1024)
         .map(|s| parse_meminfo(&s))
         .unwrap_or((0, 0));
-    let load1 = std::fs::read_to_string("/proc/loadavg")
-        .ok()
+    let load1 = read_text_capped(Path::new("/proc/loadavg"), 64 * 1024)
         .and_then(|s| {
             s.split_whitespace()
                 .next()
@@ -417,9 +417,9 @@ pub fn net_interfaces() -> Vec<(String, String)> {
             if name == "lo" {
                 continue;
             }
-            let state = std::fs::read_to_string(e.path().join("operstate"))
+            let state = read_text_capped(&e.path().join("operstate"), 4 * 1024)
                 .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "unknown".into());
+                .unwrap_or_else(|| "unknown".into());
             out.push((name, state));
         }
     }
@@ -428,9 +428,8 @@ pub fn net_interfaces() -> Vec<(String, String)> {
 }
 
 pub fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
+    read_text_capped(Path::new("/etc/hostname"), 64 * 1024)
         .map(|s| s.trim().to_string())
-        .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "crabby".into())
 }
