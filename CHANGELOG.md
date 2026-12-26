@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Settings UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, coral theme
+  segmented pill), warm cream Light canvas (navy Dark, sea
+  Glass), AA coral ON toggle tiles and slider fills, rounded
+  cards, status pill, whole frame clipped to the window
+  radius. Colours resolve through the shared `app_palette`
+  single owner and the `app_pal` bridge (no per-app copy);
+  accessibility high-contrast/reduced-transparency palettes
+  still win verbatim. Geometry/hit-testing unchanged. Perf:
+  design + bridged palette cached per theme kind, re-resolved
+  only on theme change. Bounded `CRABBY_SETTINGS_RENDER_SIZE`
+  QA. Headless screenshot proof only; real Windows/macOS
+  retest owed.
+
 ### Store UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, pill search),
