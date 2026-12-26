@@ -1351,6 +1351,10 @@ pub fn plan_verification(
             && points[i].manifest_present
             && points[i].manifest_digest_ok != Some(false)
             && !severe[i]
+            // backup7: truncated findings may hide a severe one
+            // past the cap; such a point is never last-verified,
+            // quarantine policy or not.
+            && findings_total[i] <= MAX_FINDINGS_PER_POINT
             && !quarantined[i]
             && !chain_broken[i]
     });

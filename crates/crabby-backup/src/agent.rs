@@ -2272,6 +2272,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<SharedStorePlan, String> {
         self.read_gate("plan_shared_store", now)?;
+        // backup7: same pending-replacement guard as bundle/repair.
+        if self.pending_shared_store.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_shared_store",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let jobs = match self.jobs_for(job_ids) {
             Ok(jobs) => jobs,
             Err(e) => {
@@ -2406,6 +2420,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<SharedGcPlan, String> {
         self.read_gate("plan_shared_gc", now)?;
+        // backup7: same pending-replacement guard as bundle/repair.
+        if self.pending_shared_gc.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_shared_gc",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let jobs = match self.jobs_for(job_ids) {
             Ok(jobs) => jobs,
             Err(e) => {
@@ -2530,6 +2558,21 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read backup jobs".into());
+        }
+        // backup7: a read-only caller must not replace a pending
+        // restore plan an approver may be reviewing.
+        if self.pending_restore.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_restore",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
         }
         let dir = self.snapshot_dir(job_id, snapshot_id).map_err(|e| {
             self.log(now, "verify", e.clone(), false, "no state changed");

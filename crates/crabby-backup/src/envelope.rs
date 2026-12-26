@@ -1535,6 +1535,13 @@ pub fn reseal_envelope(
     generate_new_recovery: bool,
 ) -> Result<SealReport> {
     check_password(new_password)?;
+    // backup7: reseal after compromise must not retain the old
+    // password while claiming old credentials stop working.
+    if let Credential::Password(old) = old_credential {
+        if old == new_password {
+            return invalid("new password must differ from the old password when resealing");
+        }
+    }
     if keep_recovery_key.is_some() && generate_new_recovery {
         return invalid("choose either keeping the recovery key or generating a new one");
     }
@@ -1543,6 +1550,13 @@ pub fn reseal_envelope(
     let info = inspect_envelope(path)?;
     // backup6: "keep recovery key" must be the existing key.
     if let Some(text) = keep_recovery_key {
+        // backup7: keeping a recovery key requires an existing
+        // slot; otherwise this silently adds a new credential.
+        if !info.has_recovery_slot {
+            return invalid(
+                "envelope has no recovery slot to keep; generate a new recovery key instead",
+            );
+        }
         if info.has_recovery_slot {
             let mut f = fs::File::open(path)?;
             let header = read_header(&mut f)?;
