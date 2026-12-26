@@ -73296,4 +73296,174 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "InkSet InterColorProfile placement");
     }
+
+    #[test]
+    fn proof360_png_exif_gray_response_intercolor_profile() {
+        // GrayResponseCurve states the optical
+        // density of each possible grayscale pixel
+        // value and GrayResponseUnit the unit of
+        // that gray response, so either tag states
+        // a grayscale image, as the photometric
+        // gate already states, and
+        // InterColorProfile in the same IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside either gray-response
+        // tag the profile states GRAY, never RGB
+        // or CMYK. Either tag alone, and absent,
+        // state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let unit = (0x0122, 3, 3u16.to_le_bytes().to_vec());
+        let curve = (
+            0x0123,
+            3,
+            [0u16, 100]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let pair = |tag: &(u16, u16, Vec<u8>), profile: &[u8]| {
+            proof355_case(0, &[tag.clone(), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(&curve, &gray),
+                true,
+                "pin: GrayResponseCurve GRAY profile",
+            ),
+            (
+                pair(&unit, &gray),
+                true,
+                "pin: GrayResponseUnit GRAY profile",
+            ),
+            (
+                proof355_case(0, &[unit.clone(), curve.clone(), proof355_prof(&gray)], &[]),
+                true,
+                "pin: GrayResponseUnit and Curve GRAY profile",
+            ),
+            (
+                proof355_case(0, &[curve.clone()], &[]),
+                true,
+                "pin: GrayResponseCurve alone",
+            ),
+            (
+                proof355_case(0, &[unit.clone()], &[]),
+                true,
+                "pin: GrayResponseUnit alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no gray response",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no gray response",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no gray response",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(&curve, &rgb), false, "GrayResponseCurve RGB profile"),
+            (pair(&curve, &cmyk), false, "GrayResponseCurve CMYK profile"),
+            (pair(&unit, &rgb), false, "GrayResponseUnit RGB profile"),
+            (pair(&unit, &cmyk), false, "GrayResponseUnit CMYK profile"),
+        ];
+        proof351_run(&cases, "GrayResponse InterColorProfile");
+    }
+
+    #[test]
+    fn proof360_png_exif_gray_response_intercolor_profile_placement() {
+        // The gray-response tags and
+        // InterColorProfile state one image's
+        // grayscale samples and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while a gray-response tag in one IFD
+        // beside a profile in another states that
+        // other image's model and states as
+        // before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let unit = (0x0122, 3, 3u16.to_le_bytes().to_vec());
+        let curve = (
+            0x0123,
+            3,
+            [0u16, 100]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let pair = |place: u8, tag: &(u16, u16, Vec<u8>), profile: &[u8]| {
+            proof355_case(place, &[], &[tag.clone(), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[curve.clone(), proof355_prof(&gray)], &[]),
+                true,
+                "pin: IFD0 GrayResponseCurve GRAY profile",
+            ),
+            (
+                pair(1, &unit, &gray),
+                true,
+                "pin: IFD1 GrayResponseUnit GRAY profile",
+            ),
+            (
+                pair(3, &curve, &gray),
+                true,
+                "pin: SubIFD GrayResponseCurve GRAY profile",
+            ),
+            (
+                proof355_case(1, &[curve.clone()], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 GrayResponseCurve beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[curve.clone()]),
+                true,
+                "pin: IFD1 GrayResponseCurve beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[unit.clone()], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 GrayResponseUnit beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[curve.clone(), proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                ),
+                true,
+                "pin: IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                pair(1, &curve, &rgb),
+                false,
+                "IFD1 GrayResponseCurve RGB profile",
+            ),
+            (
+                pair(1, &unit, &cmyk),
+                false,
+                "IFD1 GrayResponseUnit CMYK profile",
+            ),
+            (
+                pair(3, &curve, &cmyk),
+                false,
+                "SubIFD GrayResponseCurve CMYK profile",
+            ),
+            (
+                pair(3, &unit, &rgb),
+                false,
+                "SubIFD GrayResponseUnit RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "GrayResponse InterColorProfile placement");
+    }
 }
