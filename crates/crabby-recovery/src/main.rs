@@ -31,7 +31,7 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -2531,11 +2531,11 @@ struct DialogLayout {
 
 fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
     let dh = match app.dialog {
-        Some(Dialog::Create) => 600.0,
-        Some(Dialog::Drive) => 520.0,
-        _ => 420.0,
+        Some(Dialog::Create) => dialog::CREATE.height,
+        Some(Dialog::Drive) => dialog::DRIVE.height,
+        _ => dialog::RESET.height,
     };
-    let rect = dialog_rect(w, h, 580.0, dh);
+    let rect = dialog_rect(w, h, dialog::CREATE.width, dh);
     let primary_btn = Rect::new(
         rect.right() - 24.0 - 170.0,
         rect.bottom() - 60.0,
@@ -4869,16 +4869,17 @@ mod content_token_tests {
 }
 
 #[cfg(test)]
-mod breakpoint_token_tests {
-    use crabby_suite_ui::breakpoint;
+mod dialog_token_tests {
+    use super::dialog;
 
     #[test]
-    fn breakpoint_levels_pinned() {
-        // This app has no layout collapse breakpoint today
-        // (fixed/proportional sidebar); pin the shared
-        // layout.breakpoint.* levels a future collapse
-        // must use instead of a fresh literal.
-        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
-        assert_eq!(breakpoint::COMPACT_W, 720.0);
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::CREATE.width, 580.0);
+        assert_eq!(dialog::CREATE.height, 600.0);
+        assert_eq!(dialog::DRIVE.height, 520.0);
+        assert_eq!(dialog::RESET.height, 420.0);
     }
 }
