@@ -1488,31 +1488,107 @@ fn draw_quick(
         text.draw(p, &v, x + 150.0, iy, 13.0, pal.ink);
         iy += 26.0;
     }
-    let seg_y = by + bh - 52.0;
-    let seg_w = (left_w - 36.0 - 16.0) / 3.0;
-    for (i, prof) in PowerProfile::ALL.iter().enumerate() {
-        let r = Rect::new(x + 18.0 + i as f32 * (seg_w + 8.0), seg_y, seg_w, 36.0);
-        let active = app.state.power_profile == *prof;
-        chrome::button(
-            text,
+    // Tall card: full-width selectable profile rows stretch to
+    // fill the space under the info rows (label + detail +
+    // active marker), instead of a segmented strip pinned to
+    // the bottom under a large empty area. Short cards keep
+    // the compact segmented strip. Either way the same
+    // `profile:<id>` hits are registered exactly once.
+    let rows_top = iy + 10.0;
+    let rows_avail = by + bh - 16.0 - rows_top - 28.0;
+    if let Some(row_h) = design::stretch_rows(rows_avail, 3, 10.0, 48.0, 96.0) {
+        text.draw_bold(p, "Power profile", x + 18.0, rows_top + 14.0, 13.0, pal.ink);
+        let mut ry = rows_top + 28.0;
+        for prof in PowerProfile::ALL {
+            let r = Rect::new(x + 18.0, ry, left_w - 36.0, row_h);
+            let active = app.state.power_profile == prof;
+            p.rounded_rect(
+                r,
+                design::RADIUS_ROW,
+                if active {
+                    app.design.teal_soft
+                } else {
+                    pal.chip
+                },
+            );
+            if active || r.contains(app.hover) {
+                p.border(
+                    r,
+                    design::RADIUS_ROW,
+                    1.4,
+                    if active { app.design.teal } else { CRAB },
+                );
+            }
+            let radio = Point::new(r.x() + 26.0, r.center().y);
+            p.circle_border(
+                radio,
+                9.0,
+                1.6,
+                if active { app.design.teal } else { pal.muted },
+            );
+            if active {
+                p.circle(radio, 4.5, app.design.teal);
+            }
+            text.draw_bold(
+                p,
+                prof.label(),
+                r.x() + 50.0,
+                r.center().y - 2.0,
+                14.0,
+                pal.ink,
+            );
+            text.draw(
+                p,
+                prof.detail(),
+                r.x() + 50.0,
+                r.center().y + 17.0,
+                12.0,
+                pal.muted,
+            );
+            if active {
+                let pw = text.width("Active", 11.0) + 18.0;
+                let pr = Rect::new(r.right() - pw - 14.0, r.center().y - 11.0, pw, 22.0);
+                p.rounded_rect(pr, 11.0, app.design.active_pill);
+                text.draw_center(
+                    p,
+                    "Active",
+                    pr.x() + pw / 2.0,
+                    pr.y() + 15.0,
+                    11.0,
+                    Color::WHITE,
+                    true,
+                );
+            }
+            app.hits.push(r, format!("profile:{}", prof.id()));
+            ry += row_h + 10.0;
+        }
+    } else {
+        let seg_y = by + bh - 52.0;
+        let seg_w = (left_w - 36.0 - 16.0) / 3.0;
+        for (i, prof) in PowerProfile::ALL.iter().enumerate() {
+            let r = Rect::new(x + 18.0 + i as f32 * (seg_w + 8.0), seg_y, seg_w, 36.0);
+            let active = app.state.power_profile == *prof;
+            chrome::button(
+                text,
+                p,
+                r,
+                prof.label(),
+                if active { Btn::Accent } else { Btn::Normal },
+                pal,
+                r.contains(app.hover),
+                13.0,
+            );
+            app.hits.push(r, format!("profile:{}", prof.id()));
+        }
+        text.draw(
             p,
-            r,
-            prof.label(),
-            if active { Btn::Accent } else { Btn::Normal },
-            pal,
-            r.contains(app.hover),
-            13.0,
+            app.state.power_profile.detail(),
+            x + 18.0,
+            seg_y - 10.0,
+            12.0,
+            pal.muted,
         );
-        app.hits.push(r, format!("profile:{}", prof.id()));
     }
-    text.draw(
-        p,
-        app.state.power_profile.detail(),
-        x + 18.0,
-        seg_y - 10.0,
-        12.0,
-        pal.muted,
-    );
 
     // Right: live readouts.
     let readout_h = 322.0;
@@ -1597,9 +1673,26 @@ fn draw_quick(
         ly += 18.0;
     }
     ly += 8.0;
-    let audit_start = ly;
-    let _ = audit_start;
-    for entry in app.audit.iter().rev().take(6) {
+    // Footer position first: audit entries fill the space the
+    // card actually has (was a fixed 6 above a large empty
+    // area on tall windows), then real session stats and the
+    // plan/confirm/verify steps fill what is left. Each block
+    // is gated on the remaining height so short cards keep
+    // the previous compact layout.
+    let fy = ay + ah - 74.0;
+    let capacity = design::rows_that_fit(fy - 24.0 - ly, 24.0, 0.0, 12);
+    if app.audit.is_empty() && capacity > 0 {
+        text.draw(
+            p,
+            "No changes yet this session.",
+            right_x + 18.0,
+            ly,
+            12.5,
+            pal.muted,
+        );
+        ly += 24.0;
+    }
+    for entry in app.audit.iter().rev().take(capacity) {
         p.circle(Point::new(right_x + 24.0, ly - 4.0), 3.5, CRAB);
         text.draw(
             p,
@@ -1610,12 +1703,77 @@ fn draw_quick(
             pal.ink,
         );
         ly += 24.0;
-        if ly > ay + ah - 12.0 {
-            break;
+    }
+    if fy - 24.0 - ly >= 190.0 {
+        ly += 14.0;
+        text.draw_bold(p, "At a glance", right_x + 18.0, ly + 4.0, 13.0, pal.ink);
+        ly += 18.0;
+        let on = Toggle::ALL.iter().filter(|t| app.state.get(**t)).count();
+        let stats: [(&str, String); 4] = [
+            ("Toggles on", format!("{on} of {}", Toggle::ALL.len())),
+            (
+                "Brightness",
+                format!("{}%", app.state.slider(Slider::Brightness)),
+            ),
+            (
+                "Volume",
+                if app.state.muted {
+                    "Muted".into()
+                } else {
+                    format!("{}%", app.state.slider(Slider::Volume))
+                },
+            ),
+            ("Audit entries", format!("{}", app.audit.len())),
+        ];
+        let tile_w = (right_w - 36.0 - 10.0) / 2.0;
+        for (i, (k, v)) in stats.iter().enumerate() {
+            let r = Rect::new(
+                right_x + 18.0 + (i % 2) as f32 * (tile_w + 10.0),
+                ly + (i / 2) as f32 * 74.0,
+                tile_w,
+                64.0,
+            );
+            p.rounded_rect(r, design::RADIUS_ROW, pal.chip);
+            text.draw(p, k, r.x() + 16.0, r.y() + 24.0, 12.0, pal.muted);
+            text.draw_bold(p, v, r.x() + 16.0, r.y() + 48.0, 17.0, pal.ink);
+        }
+        ly += 2.0 * 74.0;
+    }
+    if let Some(row_h) = design::stretch_rows(fy - 24.0 - ly - 42.0, 3, 8.0, 36.0, 64.0) {
+        ly += 14.0;
+        text.draw_bold(
+            p,
+            "How a system change applies",
+            right_x + 18.0,
+            ly + 4.0,
+            13.0,
+            pal.ink,
+        );
+        ly += 18.0;
+        let steps = [
+            ("1  Plan", "Exact unprivileged command shown first"),
+            ("2  Confirm", "Nothing runs until you approve the plan"),
+            (
+                "3  Verify",
+                "Read-back check; model updates only on success",
+            ),
+        ];
+        for (k, v) in steps {
+            let r = Rect::new(right_x + 18.0, ly, right_w - 36.0, row_h);
+            p.rounded_rect(r, design::RADIUS_ROW, pal.chip);
+            text.draw_bold(p, k, r.x() + 16.0, r.center().y + 4.5, 13.0, pal.ink);
+            text.draw(
+                p,
+                &text.fit(v, 12.5, right_w - 36.0 - 130.0),
+                r.x() + 116.0,
+                r.center().y + 4.5,
+                12.5,
+                pal.muted,
+            );
+            ly += row_h + 8.0;
         }
     }
     // Agent API summary pinned near the card bottom.
-    let fy = ay + ah - 74.0;
     if fy > ly + 6.0 {
         p.fill_rect(
             Rect::new(right_x + 18.0, fy - 14.0, right_w - 36.0, 1.0),
