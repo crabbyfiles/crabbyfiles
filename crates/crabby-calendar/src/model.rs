@@ -1838,7 +1838,11 @@ fn week_no_candidate_dates(rule: &RecurrenceRule, year: i32) -> Vec<Date> {
                     } else {
                         return false;
                     };
-                    yd_offset == offset
+                    // BYYEARDAY=366 in a non-leap year (or
+                    // -366 in a leap year) names no day of
+                    // this year: it must not spill into the
+                    // neighbouring year via week days.
+                    (0..days_in_year).contains(&yd_offset) && yd_offset == offset
                 });
                 if !ok {
                     return false;
@@ -2381,8 +2385,12 @@ impl CalendarStore {
     /// store) displays standalone, as before.
     fn override_suppression(
         &self,
-    ) -> std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)> {
-        let mut map: std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)> =
+    ) -> std::collections::BTreeMap<String, (BTreeSet<DateTime>, Option<DateTime>)> {
+        // Future tails suppress `start >= any tail start`,
+        // which is exactly `start >= min tail start`: keep
+        // only the minimum so each occurrence check is O(1)
+        // instead of scanning every tail.
+        let mut map: std::collections::BTreeMap<String, (BTreeSet<DateTime>, Option<DateTime>)> =
             std::collections::BTreeMap::new();
         // Index masters by UID once: per-override linear scans
         // are quadratic on override-heavy stores.
@@ -2413,7 +2421,7 @@ impl CalendarStore {
                 };
                 let entry = map.entry(master.id.clone()).or_default();
                 if over.recurrence_id_range_future {
-                    entry.1.push(wall);
+                    entry.1 = Some(entry.1.map_or(wall, |cur| cur.min(wall)));
                 } else {
                     entry.0.insert(wall);
                 }
@@ -2425,12 +2433,12 @@ impl CalendarStore {
     /// True when `start` is a master occurrence replaced by an
     /// override component (see [`CalendarStore::override_suppression`]).
     fn occurrence_suppressed(
-        suppression: &std::collections::BTreeMap<String, (BTreeSet<DateTime>, Vec<DateTime>)>,
+        suppression: &std::collections::BTreeMap<String, (BTreeSet<DateTime>, Option<DateTime>)>,
         event_id: &str,
         start: DateTime,
     ) -> bool {
         suppression.get(event_id).is_some_and(|(single, future)| {
-            single.contains(&start) || future.iter().any(|from| start >= *from)
+            single.contains(&start) || future.is_some_and(|from| start >= from)
         })
     }
 

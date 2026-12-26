@@ -1532,6 +1532,12 @@ pub enum ProposalKind {
 #[derive(Clone, Debug)]
 pub struct ItipProposal {
     pub kind: ProposalKind,
+    /// The iTIP method that produced this proposal. A
+    /// confirmed `NeedsReview` applies the reviewed method's
+    /// action (cancel records a cancellation, a reply is
+    /// never an event replacement), so the method must
+    /// travel with the proposal.
+    pub method: ItipMethod,
     pub uid: String,
     pub title: String,
     /// Human-readable explanation / change list for review UI.
@@ -1649,6 +1655,7 @@ pub fn plan_itip(
             });
         let base = |kind: ProposalKind, summary: Vec<String>| ItipProposal {
             kind,
+            method,
             uid: uid.clone(),
             title: incoming.title.clone(),
             summary,
@@ -2186,6 +2193,77 @@ pub fn apply_proposal(
             let title = event.title.clone();
             store.events.push(event);
             Ok(format!("added {title:?}"))
+        }
+        ProposalKind::NeedsReview
+            if matches!(
+                proposal.method,
+                ItipMethod::Reply
+                    | ItipMethod::Counter
+                    | ItipMethod::Refresh
+                    | ItipMethod::DeclineCounter
+            ) =>
+        {
+            // Confirming a flagged reply/counter/refresh
+            // must never replace the stored event with the
+            // incoming document: there is no safe reviewed
+            // action to apply, so refuse by name.
+            Err(format!(
+                "{} proposal needs review and is never applied as an event replacement",
+                proposal.method.ics_name()
+            ))
+        }
+        ProposalKind::NeedsReview
+            if proposal.method == ItipMethod::Cancel
+                || (proposal.method == ItipMethod::Request
+                    && proposal
+                        .incoming
+                        .as_ref()
+                        .is_some_and(|e| e.status == EventStatus::Cancelled)) =>
+        {
+            // Reviewed cancellation: mark cancelled, keep
+            // the local content (never overwrite with the
+            // sparse/unauthorised cancel document).
+            let incoming = proposal.incoming.as_ref();
+            let recurrence_id = incoming.and_then(|e| e.recurrence_id);
+            let mut touched = 0;
+            for e in store.events.iter_mut() {
+                if e.uid() == proposal.uid
+                    && (recurrence_id.is_none() || e.recurrence_id == recurrence_id)
+                {
+                    e.status = EventStatus::Cancelled;
+                    if let Some(inc) = incoming {
+                        e.sequence = e.sequence.max(inc.sequence);
+                    }
+                    touched += 1;
+                }
+            }
+            if touched == 0 {
+                return Err("event no longer in the store".into());
+            }
+            Ok(format!(
+                "marked {touched} component(s) cancelled after review (local content kept)"
+            ))
+        }
+        ProposalKind::NeedsReview
+            if !store.events.iter().any(|e| {
+                e.uid() == proposal.uid
+                    && proposal
+                        .incoming
+                        .as_ref()
+                        .is_some_and(|i| e.recurrence_id == i.recurrence_id)
+            }) =>
+        {
+            // Reviewed new invitation/exception: add it.
+            let mut event = proposal
+                .incoming
+                .clone()
+                .ok_or("proposal without an event")?;
+            if store.events.iter().any(|e| e.id == event.id) {
+                event.id = format!("{}-{}", event.id, event.sequence);
+            }
+            let title = event.title.clone();
+            store.events.push(event);
+            Ok(format!("added {title:?} after review"))
         }
         ProposalKind::Update | ProposalKind::NeedsReview => {
             let incoming = proposal
