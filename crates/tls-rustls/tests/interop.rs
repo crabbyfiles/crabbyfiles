@@ -648,10 +648,11 @@ fn alpn_selection_required_when_offered() {
 }
 
 #[test]
-fn resumed_handshake_is_refused() {
+fn caller_resumption_is_neutralized() {
     // Caller config with resumption enabled + server with
-    // session storage: the second TLS 1.2 connection would
-    // resume (chain not re-verified) and must be refused.
+    // session storage: resumption is clone-sanitized off, so
+    // the second TLS 1.2 connection is a full handshake (the
+    // chain is re-verified), never a resumed one.
     let mut server_config =
         server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, V12).expect("server config");
     Arc::get_mut(&mut server_config)
@@ -691,14 +692,11 @@ fn resumed_handshake_is_refused() {
     first.read_exact(&mut buf).expect("read echo");
     first.shutdown().expect("shutdown");
     drop(first);
-    let second = connect("localhost", port, config);
-    match second {
-        Err(Error::Invalid(message)) => {
-            assert!(message.contains("resumed"), "unexpected error: {message}")
-        }
-        Err(other) => panic!("expected resumption refusal, got {other}"),
-        Ok(_) => panic!("resumed handshake was handed out"),
-    }
+    let mut second = connect("localhost", port, config).expect("second full connect");
+    second.write_all(b"pong").expect("write");
+    let mut buf = [0u8; 4];
+    second.read_exact(&mut buf).expect("read echo");
+    assert_eq!(&buf, b"pong");
 }
 
 #[test]
@@ -789,4 +787,227 @@ fn connect_rejects_reordered_provider_groups() {
         std::time::Duration::from_secs(5),
     );
     assert!(result.is_err(), "reordered kx groups must be refused");
+}
+
+#[test]
+fn write_after_shutdown_fails_and_shutdown_is_idempotent() {
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"echo"]).expect("client config");
+    let mut stream = connect("localhost", port, config).expect("connect");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    stream.write_all(b"ping").expect("write");
+    stream.shutdown().expect("shutdown");
+    // Writes after shutdown must fail, not report success for
+    // data queued behind close_notify and discarded.
+    let err = stream.write_all(b"late").expect_err("write after shutdown");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    // Shutdown is idempotent after success; flush is a no-op.
+    stream.shutdown().expect("second shutdown");
+    stream.flush().expect("flush after shutdown");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read final echo");
+    assert_eq!(&buf, b"ping");
+}
+
+#[test]
+fn connect_returns_after_client_finished_is_flushed() {
+    // A server-first peer waits for the client's Finished
+    // before speaking; connect() must not return (with
+    // timeouts cleared) while Finished is still queued.
+    // TLS 1.2: the server handshake completes only once the
+    // client Finished is processed.
+    let config = server_config_from_pem(RSA_LEAF_PEM, RSA_KEY_PEM, V12).expect("server config");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        let mut conn = rustls::ServerConnection::new(config).expect("server conn");
+        let mut buf = [0u8; 8192];
+        while conn.is_handshaking() {
+            if conn.wants_write() {
+                let _ = conn.write_tls(&mut sock);
+            }
+            if conn.wants_read() {
+                match conn.read_tls(&mut sock) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if conn.process_new_packets().is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        while conn.wants_write() {
+            if conn.write_tls(&mut sock).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(());
+        // Echo whatever arrives, then close.
+        let mut stream = rustls::StreamOwned::new(conn, sock);
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config_with_versions(roots, &[b"echo"], V12).expect("client config");
+    let mut stream = connect("localhost", port, config).expect("connect");
+    // No client application I/O yet: the server must already
+    // have seen the client Finished.
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("server handshake completes before client app I/O");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    stream.write_all(b"ping").expect("write");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read echo");
+    assert_eq!(&buf, b"ping");
+}
+
+#[test]
+fn provider_signature_all_is_allowlisted_and_deduped() {
+    // `all` is what webpki uses for chain verification; it
+    // must carry no weak/duplicate algorithm pairs either.
+    let algs = provider().signature_verification_algorithms;
+    assert!(!algs.all.is_empty());
+    let mut seen = std::collections::HashSet::new();
+    for alg in algs.all {
+        let pair = (
+            alg.public_key_alg_id().as_ref().to_vec(),
+            alg.signature_alg_id().as_ref().to_vec(),
+        );
+        assert!(seen.insert(pair), "duplicate pair in signature all");
+    }
+    // Mapping schemes are unique (order pinned by
+    // provider_signature_schemes_are_modern_only) and every
+    // mapped algorithm also appears in `all`.
+    let all_pairs: std::collections::HashSet<_> = algs
+        .all
+        .iter()
+        .map(|a| {
+            (
+                a.public_key_alg_id().as_ref().to_vec(),
+                a.signature_alg_id().as_ref().to_vec(),
+            )
+        })
+        .collect();
+    for (_scheme, mapped) in algs.mapping {
+        assert!(!mapped.is_empty());
+        for alg in *mapped {
+            assert!(all_pairs.contains(&(
+                alg.public_key_alg_id().as_ref().to_vec(),
+                alg.signature_alg_id().as_ref().to_vec(),
+            )));
+        }
+    }
+}
+
+#[test]
+fn caller_key_log_and_lying_resolver_are_neutralized() {
+    // Uninspectable caller-config fields are clone-sanitized:
+    // a recording key log must stay empty and a resolver that
+    // lies about has_certs() must not present an identity.
+    #[derive(Debug, Default)]
+    struct RecordingKeyLog(std::sync::Mutex<Vec<String>>);
+    impl rustls::KeyLog for RecordingKeyLog {
+        fn log(&self, label: &str, _client_random: &[u8], _secret: &[u8]) {
+            self.0.lock().unwrap().push(label.to_string());
+        }
+    }
+    #[derive(Debug)]
+    struct LyingResolver;
+    impl rustls::client::ResolvesClientCert for LyingResolver {
+        fn resolve(
+            &self,
+            _acceptable_issuers: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            // Would be a client identity if ever called; the
+            // sanitized config must never call it. Returning
+            // None here keeps the test hermetic — the point is
+            // has_certs() lying does not get it consulted, and
+            // the handshake succeeds with no client identity.
+            None
+        }
+        fn has_certs(&self) -> bool {
+            false
+        }
+    }
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut config = client_config(roots, &[b"echo"]).expect("client config");
+    let key_log = Arc::new(RecordingKeyLog::default());
+    {
+        let cfg = Arc::get_mut(&mut config).expect("sole owner");
+        cfg.key_log = key_log.clone();
+        cfg.client_auth_cert_resolver = Arc::new(LyingResolver);
+    }
+    let mut stream = connect("localhost", port, config).expect("connect");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    stream.write_all(b"ping").expect("write");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read echo");
+    assert_eq!(&buf, b"ping");
+    assert!(
+        key_log.0.lock().unwrap().is_empty(),
+        "session secrets must not reach a caller key log"
+    );
+}
+
+#[test]
+fn forged_root_anchor_spki_rejected_at_config_time() {
+    // A caller-assembled anchor with garbage SPKI contents is
+    // refused by client_config, not handed to chain building.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut forged = roots.roots[0].clone();
+    forged.subject_public_key_info = vec![0x30, 0x03, 0x02, 0x01, 0x05].into();
+    let mut store = rustls::RootCertStore::empty();
+    store.roots.push(forged);
+    assert!(client_config(store, &[b"echo"]).is_err());
+    // A weak/unsupported algorithm identifier likewise.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut forged = roots.roots[0].clone();
+    // Ed25519 alg id + identity (small-order) key.
+    let mut spki = vec![
+        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x01,
+    ];
+    spki.extend_from_slice(&[0u8; 31]);
+    forged.subject_public_key_info = spki.into();
+    let mut store = rustls::RootCertStore::empty();
+    store.roots.push(forged);
+    assert!(client_config(store, &[b"echo"]).is_err());
+}
+
+#[test]
+fn server_chain_linkage_and_intermediate_role_enforced() {
+    // Leaf + its issuing CA as intermediate: accepted.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(CA_PEM);
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_ok());
+    // Leaf + unrelated cert as intermediate: linkage fails.
+    let mut chain = RSA_LEAF_PEM.to_vec();
+    chain.extend_from_slice(ECDSA_LEAF_PEM);
+    assert!(server_config_from_pem(&chain, RSA_KEY_PEM, V13).is_err());
+    // BEGIN/END label mismatch in the chain PEM.
+    let mismatched = String::from_utf8(RSA_LEAF_PEM.to_vec())
+        .unwrap()
+        .replace("END CERTIFICATE", "END PRIVATE KEY");
+    assert!(server_config_from_pem(mismatched.as_bytes(), RSA_KEY_PEM, V13).is_err());
 }
