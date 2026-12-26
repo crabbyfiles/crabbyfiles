@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::radius_token;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -45,11 +45,8 @@ use ui::{Theme, ThemeKind};
 // and density come from the shared owner
 // (`crabby_suite_ui::density_metrics`), never a local fork.
 /// `motion.*` adoption: sidebar/command hover fades via
-/// the shared suite-ui `HoverFades` / `hover_fill` helper
-/// (`motion.hover-in` 120ms / `motion.hover-out` 180ms;
-/// reduced motion snaps; slot category 0 = sidebar
-/// elements, 1 = command-bar elements — theme buttons
-/// 0..2, other buttons 16+), and
+/// the shared `ui::HoverMap` (`motion.hover-in` 120ms /
+/// `motion.hover-out` 180ms; reduced motion snaps), and
 /// the event-loop wait is capped at
 /// `motion.frame-interval` while a fade is animating.
 /// The event-loop sleep cap below remains a wakeup
@@ -59,6 +56,51 @@ use ui::{Theme, ThemeKind};
 /// named local constant rather than borrowing a motion
 /// token with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
+/// `space.*` token-plus-offset helper: resolve a nominal
+/// spacing/padding/gap to a density-scaled token,
+/// preserving its offset from the band base (shared
+/// scale xs/sm/md/lg/xl = 4/8/12/16/24 at 100%).
+/// Pixel-identical at default density; honours the
+/// padding/UI-scale sliders instead of freezing
+/// literals. Sub-8 detail offsets, sizes, font metrics
+/// and text baselines stay literal at call sites.
+fn space_token(nominal: f32) -> f32 {
+    space_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+fn space_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 24.0 {
+        (m.space_xl, 24.0)
+    } else if nominal >= 16.0 {
+        (m.space_lg, 16.0)
+    } else if nominal >= 12.0 {
+        (m.space_md, 12.0)
+    } else if nominal >= 8.0 {
+        (m.space_sm, 8.0)
+    } else {
+        (m.space_xs, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
+/// Register `slot`'s hover state for this frame and return its
+/// current fade factor (0.0..=1.0). Called unconditionally for
+/// every sidebar/command element so fade-out progresses after
+/// the pointer leaves; slot category 0 = sidebar elements,
+/// 1 = command-bar elements (theme buttons 0..2, other
+/// buttons 16+).
+fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
+    app.hover_fades.borrow_mut().set(slot, hovered)
+}
+
+/// Hover fill colour at fade factor `fade`: the existing hover
+/// colour with its alpha scaled, so a settled fade is
+/// pixel-identical to the old instant hover fill.
+fn hover_fill(color: Color, fade: f32) -> Color {
+    color.scale_alpha(fade)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
@@ -850,9 +892,10 @@ struct App {
     page: usize,
     hover: Point,
     /// Per-element sidebar/command hover fades (shared
-    /// suite-ui `HoverFades`; reduced motion snaps).
+    /// `ui::HoverMap`: `motion.hover-in` 120ms /
+    /// `motion.hover-out` 180ms; reduced motion snaps).
     /// Chrome only, never content/credential surfaces.
-    hover_fades: HoverFades,
+    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     status: String,
     confirm: Option<ConfirmState>,
     undo_arm: Option<UndoArm>,
@@ -965,7 +1008,9 @@ impl App {
             scroll: 0,
             page: 10,
             hover: Point::new(-100.0, -100.0),
-            hover_fades: HoverFades::new(crabby_suite_ui::SuiteA11y::load().reduced_motion()),
+            hover_fades: RefCell::new(ui::HoverMap::new(
+                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
+            )),
             status,
             confirm: None,
             undo_arm: None,
@@ -1645,22 +1690,32 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let ox = (w - content_w) / 2.0;
     let content_h = h.min(1080.0);
     let oy = (h - content_h) / 2.0;
-    let pad = (content_w * 0.02).clamp(16.0, 32.0);
-    let gap = m.card_gap.max(12.0);
+    let pad = (content_w * 0.02).clamp(space_token(16.0), space_token(32.0));
+    let gap = m.card_gap.max(space_token(12.0));
     // Command pill (header right): locale | accent dot | theme | refresh.
-    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, oy + 14.0, 96.0, 32.0);
-    let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
+    let refresh_btn = Rect::new(
+        ox + content_w - pad - space_token(8.0) - 96.0,
+        oy + 14.0,
+        96.0,
+        32.0,
+    );
+    let tx = refresh_btn.x() - space_token(8.0) - 62.0 * 3.0;
     let theme_btns = [
         Rect::new(tx, oy + 14.0, 62.0, 32.0),
         Rect::new(tx + 62.0, oy + 14.0, 62.0, 32.0),
         Rect::new(tx + 124.0, oy + 14.0, 62.0, 32.0),
     ];
-    let accent_btn = Rect::new(tx - 8.0 - 32.0, oy + 14.0, 32.0, 32.0);
-    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, oy + 14.0, 52.0, 32.0);
+    let accent_btn = Rect::new(tx - space_token(8.0) - 32.0, oy + 14.0, 32.0, 32.0);
+    let locale_btn = Rect::new(
+        accent_btn.x() - space_token(8.0) - 52.0,
+        oy + 14.0,
+        52.0,
+        32.0,
+    );
     let command_bar = Rect::new(
-        locale_btn.x() - 8.0,
+        locale_btn.x() - space_token(8.0),
         oy + 10.0,
-        refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
+        refresh_btn.right() + space_token(8.0) - (locale_btn.x() - space_token(8.0)),
         40.0,
     );
     // Toolbar: search | problems toggle | rescan.
@@ -1680,7 +1735,12 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
     ];
     // Body: sidebar | device list | detail. Status pill status_bar.
-    let status_bar = Rect::new(ox + pad, oy + content_h - 50.0, content_w - pad * 2.0, 40.0);
+    let status_bar = Rect::new(
+        ox + pad,
+        oy + content_h - space_token(10.0) - 40.0,
+        content_w - pad * 2.0,
+        40.0,
+    );
     let body_y = card_y + card_h + gap;
     let body_h = (status_bar.y() - gap - body_y).max(200.0);
     let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
@@ -1694,14 +1754,14 @@ fn layout_content(w: f32, h: f32) -> Layout {
         body_h,
     );
     let state_btn = Rect::new(list.center().x - 64.0, list.center().y + 44.0, 128.0, 38.0);
-    let btn_y = detail.bottom() - 16.0 - 40.0;
-    let btn_w = (detail.width() - 32.0 - gap) / 2.0;
-    let enable_btn = Rect::new(detail.x() + 16.0, btn_y, btn_w, 40.0);
+    let btn_y = detail.bottom() - space_token(16.0) - 40.0;
+    let btn_w = (detail.width() - space_token(32.0) - gap) / 2.0;
+    let enable_btn = Rect::new(detail.x() + space_token(16.0), btn_y, btn_w, 40.0);
     let uninstall_btn = Rect::new(enable_btn.right() + gap, btn_y, btn_w, 40.0);
     let update_btn = Rect::new(
-        detail.x() + 16.0,
+        detail.x() + space_token(16.0),
         btn_y - gap - 40.0,
-        detail.width() - 32.0,
+        detail.width() - space_token(32.0),
         40.0,
     );
     Layout {
@@ -1728,21 +1788,21 @@ fn layout_content(w: f32, h: f32) -> Layout {
 /// List heading band height inside the list panel.
 const LIST_HEAD_H: f32 = 40.0;
 fn page_size(l: &Layout) -> usize {
-    (((l.list.height() - LIST_HEAD_H - 12.0) / row_h()).floor() as usize).max(1)
+    (((l.list.height() - LIST_HEAD_H - space_token(12.0)) / row_h()).floor() as usize).max(1)
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new(w / 2.0 - 240.0, h / 2.0 - 150.0, 480.0, 300.0)
 }
 fn dialog_buttons(d: Rect) -> (Rect, Rect) {
     let cancel = Rect::new(
-        d.right() - 16.0 - 240.0,
-        d.bottom() - 16.0 - 40.0,
+        d.right() - space_token(16.0) - 112.0 - space_token(16.0) - 112.0,
+        d.bottom() - space_token(16.0) - 40.0,
         112.0,
         40.0,
     );
     let confirm = Rect::new(
-        d.right() - 16.0 - 112.0,
-        d.bottom() - 16.0 - 40.0,
+        d.right() - space_token(16.0) - 112.0,
+        d.bottom() - space_token(16.0) - 40.0,
         112.0,
         40.0,
     );
@@ -1818,7 +1878,7 @@ fn draw_button(
     };
     text.draw_center(
         p,
-        &text.fit(label, 13.5, r.width() - 16.0),
+        &text.fit(label, 13.5, r.width() - space_token(16.0)),
         r.center().x,
         r.center().y + 5.0,
         13.5,
@@ -1839,12 +1899,19 @@ fn status_color(app: &App, status: Status) -> Color {
 fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, right: f32, cy: f32, status: Status) {
     let tk = app.tk();
     let label = status.short_label();
-    let w = text.width(label, 12.0) + 26.0;
+    let w = text.width(label, 12.0) + space_token(26.0);
     let r = Rect::new(right - w, cy - 11.0, w, 22.0);
     let c = status_color(app, status);
     p.rounded_rect(r, radius_token(11.0), c.with_alpha(36));
     p.circle(Point::new(r.x() + 12.0, cy), 3.5, c);
-    text.draw(p, label, r.x() + 20.0, cy + 4.5, 12.0, tk.ink_primary);
+    text.draw(
+        p,
+        label,
+        r.x() + space_token(20.0),
+        cy + 4.5,
+        12.0,
+        tk.ink_primary,
+    );
 }
 
 /// Vector category icons (no emojis, no image assets): simple strokes
@@ -2075,7 +2142,7 @@ fn draw_header(
     text.draw(
         p,
         &format!("Crabby {}", app.locale.tr("title")),
-        hx + 28.0,
+        hx + space_token(28.0),
         l.command_bar.y() + 20.0,
         19.0,
         tk.ink_primary,
@@ -2086,8 +2153,12 @@ fn draw_header(
     );
     text.draw(
         p,
-        &text.fit(&sub, 12.5, (l.command_bar.x() - hx - 44.0).max(40.0)),
-        hx + 28.0,
+        &text.fit(
+            &sub,
+            12.5,
+            (l.command_bar.x() - hx - space_token(44.0)).max(40.0),
+        ),
+        hx + space_token(28.0),
         l.command_bar.y() + 40.0,
         12.5,
         tk.ink_muted,
@@ -2107,7 +2178,7 @@ fn draw_header(
     }
     p.border(l.command_bar, radius_token(20.0), 1.0, tk.border);
     let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool, slot: (u8, usize)| {
-        let fade = app.hover_fades.fade(slot, !active && r.contains(app.hover));
+        let fade = hover_fade(app, slot, !active && r.contains(app.hover));
         if active {
             p.rounded_rect(r, radius_token(16.0), tk.accent);
         } else if fade > 0.001 {
@@ -2181,7 +2252,7 @@ fn draw_toolbar(
         text.draw(
             p,
             "Search name, driver, vendor or ID…",
-            s.x() + 38.0,
+            s.x() + space_token(38.0),
             s.center().y + 5.0,
             14.0,
             tk.ink_faint,
@@ -2189,16 +2260,16 @@ fn draw_toolbar(
     } else {
         text.draw(
             p,
-            &text.fit(&app.query, 14.0, s.width() - 52.0),
-            s.x() + 38.0,
+            &text.fit(&app.query, 14.0, s.width() - space_token(52.0)),
+            s.x() + space_token(38.0),
             s.center().y + 5.0,
             14.0,
             tk.ink_primary,
         );
     }
     let label = count_label(visible_n, total, app.category, app.problems_only);
-    let label_x = s.right() + 16.0;
-    let label_max = l.problems_btn.x() - label_x - 12.0;
+    let label_x = s.right() + space_token(16.0);
+    let label_max = l.problems_btn.x() - label_x - space_token(12.0);
     if label_max > 60.0 {
         text.draw(
             p,
@@ -2243,9 +2314,9 @@ fn draw_toolbar(
         &text.fit(
             &format!("{} ({problems})", app.locale.tr("problems_only")),
             13.0,
-            pb.width() - 36.0,
+            pb.width() - space_token(36.0),
         ),
-        pb.x() + 30.0,
+        pb.x() + space_token(30.0),
         pb.center().y + 5.0,
         13.0,
         tk.ink_primary,
@@ -2315,20 +2386,31 @@ fn draw_cards(
     for (i, (label, n, sub, color)) in cards.iter().enumerate() {
         let r = l.cards[i];
         draw_panel(app, p, r, radius_token(16.0));
-        p.rounded_rect(Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0), 1.5, *color);
-        text.draw(p, label, r.x() + 16.0, r.y() + 24.0, 11.0, tk.ink_muted);
+        p.rounded_rect(
+            Rect::new(r.x() + space_token(16.0), r.y() - 1.5, 22.0, 3.0),
+            1.5,
+            *color,
+        );
+        text.draw(
+            p,
+            label,
+            r.x() + space_token(16.0),
+            r.y() + 24.0,
+            11.0,
+            tk.ink_muted,
+        );
         text.draw(
             p,
             &n.to_string(),
-            r.x() + 16.0,
+            r.x() + space_token(16.0),
             r.y() + 54.0,
             26.0,
             tk.ink_primary,
         );
         text.draw(
             p,
-            &text.fit(sub, 12.0, r.width() - 32.0),
-            r.x() + 16.0,
+            &text.fit(sub, 12.0, r.width() - space_token(32.0)),
+            r.x() + space_token(16.0),
             r.y() + 72.0,
             12.0,
             tk.ink_faint,
@@ -2343,7 +2425,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "CATEGORIES",
-        l.sidebar.x() + 16.0,
+        l.sidebar.x() + space_token(16.0),
         l.sidebar.y() + 28.0,
         12.0,
         tk.ink_muted,
@@ -2361,18 +2443,16 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let _ = total;
     for (i, (cat, label, n)) in rows.iter().enumerate() {
         let r = Rect::new(
-            l.sidebar.x() + 8.0,
+            l.sidebar.x() + space_token(8.0),
             l.sidebar.y() + 42.0 + i as f32 * cat_row_h(),
-            l.sidebar.width() - 16.0,
+            l.sidebar.width() - space_token(16.0),
             cat_row_h() - 4.0,
         );
-        if r.bottom() > l.sidebar.bottom() - 8.0 {
+        if r.bottom() > l.sidebar.bottom() - space_token(8.0) {
             break;
         }
         let selected = app.category == *cat;
-        let fade = app
-            .hover_fades
-            .fade((0, i), !selected && r.contains(app.hover));
+        let fade = hover_fade(app, (0, i), !selected && r.contains(app.hover));
         if selected {
             p.rounded_rect(r, radius_token(10.0), tk.accent_soft);
             p.rounded_rect(
@@ -2395,8 +2475,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            &text.fit(label, 13.5, r.width() - 92.0),
-            r.x() + 46.0,
+            &text.fit(label, 13.5, r.width() - space_token(92.0)),
+            r.x() + space_token(46.0),
             r.center().y + 5.0,
             13.5,
             if selected {
@@ -2406,8 +2486,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         let label_n = n.to_string();
-        let pw = text.width(&label_n, 12.0) + 16.0;
-        let pill = Rect::new(r.right() - 10.0 - pw, r.center().y - 11.0, pw, 22.0);
+        let pw = text.width(&label_n, 12.0) + space_token(16.0);
+        let pill = Rect::new(
+            r.right() - space_token(10.0) - pw,
+            r.center().y - 11.0,
+            pw,
+            22.0,
+        );
         p.rounded_rect(pill, radius_token(11.0), tk.surface_panel2);
         text.draw_center(
             p,
@@ -2427,7 +2512,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "DEVICES",
-        l.list.x() + 16.0,
+        l.list.x() + space_token(16.0),
         l.list.y() + 26.0,
         12.0,
         tk.ink_muted,
@@ -2436,7 +2521,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &shown,
-        l.list.right() - 16.0 - text.width(&shown, 12.0),
+        l.list.right() - space_token(16.0) - text.width(&shown, 12.0),
         l.list.y() + 26.0,
         12.0,
         tk.ink_faint,
@@ -2448,7 +2533,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "No devices match your search or category."
         };
         for (i, line) in text
-            .wrap(msg, 14.0, l.list.width() - 48.0, 3)
+            .wrap(msg, 14.0, l.list.width() - space_token(48.0), 3)
             .iter()
             .enumerate()
         {
@@ -2475,9 +2560,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             continue;
         };
         let r = Rect::new(
-            l.list.x() + 8.0,
+            l.list.x() + space_token(8.0),
             l.list.y() + LIST_HEAD_H + 4.0 + i as f32 * row_h(),
-            l.list.width() - 16.0,
+            l.list.width() - space_token(16.0),
             row_h() - 6.0,
         );
         let selected = app.selected.as_deref() == Some(dev.id.as_str());
@@ -2487,7 +2572,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else if r.contains(app.hover) {
             p.rounded_rect(r, radius_token(12.0), tk.surface_panel2);
         }
-        let chip = Rect::new(r.x() + 10.0, r.center().y - 18.0, 36.0, 36.0);
+        let chip = Rect::new(r.x() + space_token(10.0), r.center().y - 18.0, 36.0, 36.0);
         p.rounded_rect(
             chip,
             radius_token(10.0),
@@ -2507,12 +2592,12 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 tk.ink_muted
             },
         );
-        let pill_w = text.width(dev.status.short_label(), 12.0) + 26.0;
-        let name_max = (r.width() - 64.0 - pill_w - 18.0).max(40.0);
+        let pill_w = text.width(dev.status.short_label(), 12.0) + space_token(26.0);
+        let name_max = (r.width() - space_token(64.0) - pill_w - space_token(18.0)).max(40.0);
         text.draw(
             p,
             &text.fit(&dev.name, 14.0, name_max),
-            r.x() + 58.0,
+            r.x() + space_token(58.0),
             r.y() + 22.0,
             14.0,
             tk.ink_primary,
@@ -2526,20 +2611,27 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             &text.fit(&sub, 12.0, name_max),
-            r.x() + 58.0,
+            r.x() + space_token(58.0),
             r.y() + 41.0,
             12.0,
             tk.ink_muted,
         );
-        draw_status_pill(app, text, p, r.right() - 12.0, r.center().y, dev.status);
+        draw_status_pill(
+            app,
+            text,
+            p,
+            r.right() - space_token(12.0),
+            r.center().y,
+            dev.status,
+        );
     }
     p.pop_clip();
     if visible_idx.len() > page {
         let track = Rect::new(
-            l.list.right() - 8.0,
+            l.list.right() - space_token(8.0),
             l.list.y() + LIST_HEAD_H + 6.0,
             4.0,
-            l.list.height() - LIST_HEAD_H - 16.0,
+            l.list.height() - LIST_HEAD_H - space_token(16.0),
         );
         p.rounded_rect(track, 2.0, tk.track);
         let thumb_h = (track.height() * page as f32 / visible_idx.len() as f32).max(28.0);
@@ -2583,9 +2675,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         return;
     };
-    let x = l.detail.x() + 18.0;
-    let inner_w = l.detail.width() - 36.0;
-    let chip = Rect::new(x, l.detail.y() + 18.0, 44.0, 44.0);
+    let x = l.detail.x() + space_token(18.0);
+    let inner_w = l.detail.width() - space_token(36.0);
+    let chip = Rect::new(x, l.detail.y() + space_token(18.0), 44.0, 44.0);
     p.rounded_rect_gradient(
         chip,
         radius_token(12.0),
@@ -2593,24 +2685,31 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tk.accent,
     );
     category_icon(p, Some(dev.category), chip.center(), tk.on_accent);
-    let name_lines = text.wrap(&dev.name, 16.0, inner_w - 58.0, 2);
+    let name_lines = text.wrap(&dev.name, 16.0, inner_w - space_token(58.0), 2);
     for (i, line) in name_lines.iter().enumerate() {
         text.draw(
             p,
             line,
-            x + 58.0,
+            x + space_token(58.0),
             l.detail.y() + 38.0 + i as f32 * 20.0,
             16.0,
             tk.ink_primary,
         );
     }
     let cat_y = l.detail.y() + 38.0 + name_lines.len() as f32 * 20.0;
-    text.draw(p, dev.category.label(), x + 58.0, cat_y, 12.5, tk.ink_muted);
+    text.draw(
+        p,
+        dev.category.label(),
+        x + space_token(58.0),
+        cat_y,
+        12.5,
+        tk.ink_muted,
+    );
     draw_status_pill(
         app,
         text,
         p,
-        l.detail.right() - 18.0,
+        l.detail.right() - space_token(18.0),
         cat_y + 18.0,
         dev.status,
     );
@@ -2631,13 +2730,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     rows.extend(dev.properties.iter().cloned());
     let rows_top = cat_y + 44.0;
     let diag_h = 124.0;
-    let diag_top = l.update_btn.y() - 38.0 - diag_h;
-    let rows_bottom = diag_top - 12.0;
+    let diag_top = l.update_btn.y() - space_token(38.0) - diag_h;
+    let rows_bottom = diag_top - space_token(12.0);
     p.push_clip(Rect::new(
         l.detail.x() + 1.0,
-        rows_top - 16.0,
+        rows_top - space_token(16.0),
         l.detail.width() - 2.0,
-        (rows_bottom - rows_top + 16.0).max(0.0),
+        (rows_bottom - rows_top + space_token(16.0)).max(0.0),
     ));
     let mut y = rows_top;
     let mut shown_rows = 0usize;
@@ -2689,24 +2788,35 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.rounded_rect(card, radius_token(14.0), sev_color.with_alpha(22));
     p.border(card, radius_token(14.0), 1.0, sev_color.with_alpha(140));
     p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
-    text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
     text.draw(
         p,
-        &text.fit(&diag.headline, 14.0, inner_w - 28.0),
-        x + 14.0,
+        "DIAGNOSIS",
+        x + space_token(14.0),
+        diag_top + 22.0,
+        10.5,
+        sev_color,
+    );
+    text.draw(
+        p,
+        &text.fit(&diag.headline, 14.0, inner_w - space_token(28.0)),
+        x + space_token(14.0),
         diag_top + 42.0,
         14.0,
         tk.ink_primary,
     );
     let mut dy = diag_top + 60.0;
-    for line in text.wrap(&diag.detail, 12.0, inner_w - 28.0, 2) {
-        text.draw(p, &line, x + 14.0, dy, 12.0, tk.ink_muted);
+    for line in text.wrap(&diag.detail, 12.0, inner_w - space_token(28.0), 2) {
+        text.draw(p, &line, x + space_token(14.0), dy, 12.0, tk.ink_muted);
         dy += 16.0;
     }
     text.draw(
         p,
-        &text.fit(&diag.driver_update.summary, 11.5, inner_w - 28.0),
-        x + 14.0,
+        &text.fit(
+            &diag.driver_update.summary,
+            11.5,
+            inner_w - space_token(28.0),
+        ),
+        x + space_token(14.0),
         diag_top + diag_h - 14.0,
         11.5,
         tk.ink_faint,
@@ -2806,16 +2916,16 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let keys_w = text.width(keys, 12.0);
     let show_keys = r.width() > keys_w + 420.0;
     let max = if show_keys {
-        r.width() - keys_w - 72.0
+        r.width() - keys_w - space_token(72.0)
     } else {
-        r.width() - 48.0
+        r.width() - space_token(48.0)
     };
     // Status bar sits on shared chrome (dark navy-teal in every
     // theme), so its labels are white, not the content ink tokens.
     text.draw(
         p,
         &text.fit(&hint, 13.0, max.max(40.0)),
-        r.x() + 34.0,
+        r.x() + space_token(34.0),
         r.center().y + 5.0,
         13.0,
         Color::WHITE,
@@ -2824,7 +2934,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             keys,
-            r.right() - 20.0 - keys_w,
+            r.right() - space_token(20.0) - keys_w,
             r.center().y + 4.5,
             12.0,
             Color::WHITE.with_alpha(172),
@@ -2879,7 +2989,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw_center(
         p,
-        &text.fit(body, 13.0, r.width() - 80.0),
+        &text.fit(body, 13.0, r.width() - space_token(80.0)),
         r.center().x,
         r.center().y + 26.0,
         13.0,
@@ -2920,7 +3030,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     text.draw(
         p,
         &format!("{}?", action.label()),
-        d.x() + 24.0,
+        d.x() + space_token(24.0),
         d.y() + 42.0,
         19.0,
         tk.ink_primary,
@@ -2935,14 +3045,14 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
         _ => format!("Apply {} to {dev_name}?", action.label()),
     };
     for (i, line) in text
-        .wrap(&body, 14.0, d.width() - 48.0, 3)
+        .wrap(&body, 14.0, d.width() - space_token(48.0), 3)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 24.0,
+            d.x() + space_token(24.0),
             d.y() + 72.0 + i as f32 * 20.0,
             14.0,
             tk.ink_muted,
@@ -2952,14 +3062,14 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     // serial suffix out of view).
     let id_line = format!("ID: {}", sanitize_terminal(&state.snapshot.id, 256));
     for (i, line) in text
-        .wrap(&id_line, 12.5, d.width() - 48.0, 2)
+        .wrap(&id_line, 12.5, d.width() - space_token(48.0), 2)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 24.0,
+            d.x() + space_token(24.0),
             d.y() + 148.0 + i as f32 * 16.0,
             12.5,
             tk.ink_muted,
@@ -2970,14 +3080,14 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
         sanitize_terminal(&state.snapshot.location, 256)
     );
     for (i, line) in text
-        .wrap(&loc_line, 12.5, d.width() - 48.0, 2)
+        .wrap(&loc_line, 12.5, d.width() - space_token(48.0), 2)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 24.0,
+            d.x() + space_token(24.0),
             d.y() + 182.0 + i as f32 * 16.0,
             12.5,
             tk.ink_muted,
@@ -2987,7 +3097,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
         text.draw(
             p,
             "Window too small: enlarge it to confirm.",
-            d.x() + 24.0,
+            d.x() + space_token(24.0),
             d.y() + 222.0,
             12.5,
             tk.danger,
@@ -3094,7 +3204,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let idx = ((y - l.sidebar.y() - 42.0) / cat_row_h()).floor();
         // Only rows actually drawn are clickable.
         let row_bottom = l.sidebar.y() + 42.0 + (idx + 1.0) * cat_row_h() - 4.0;
-        if idx >= 0.0 && row_bottom <= l.sidebar.bottom() - 8.0 {
+        if idx >= 0.0 && row_bottom <= l.sidebar.bottom() - space_token(8.0) {
             if let Some(cat) = cats.get(idx as usize) {
                 if app.category != *cat {
                     app.category = *cat;
@@ -3409,6 +3519,7 @@ fn main() {
         // the wait at the frame interval.
         let hover_animating = app
             .hover_fades
+            .borrow_mut()
             .tick(hover_last_tick.elapsed().as_secs_f32());
         hover_last_tick = Instant::now();
         if hover_animating {
@@ -4211,22 +4322,50 @@ mod devmgr_ui_tests {
     }
     #[test]
     fn hover_fade_fill_alpha_and_slot_behaviour() {
-        // Shared hover_fill scales alpha only (suite-ui owns
-        // the full endpoint/midpoint/bounds pinning).
+        // hover_fill scales alpha only.
         assert_eq!(hover_fill(Color::WHITE, 1.0).a, 255);
         assert_eq!(hover_fill(Color::WHITE, 0.5).a, 128);
         assert_eq!(hover_fill(Color::WHITE, 0.0).a, 0);
         // A partial tick lands strictly between rest and full.
-        let fades = HoverFades::new(false);
-        assert_eq!(fades.fade((0, 1), true), 0.0);
+        let mut fades: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
+        assert_eq!(fades.set((0, 1), true), 0.0);
         assert!(fades.tick(0.016));
-        let v = fades.fade((0, 1), true);
+        let v = fades.set((0, 1), true);
         assert!(v > 0.0 && v < 1.0, "{v}");
         // Reduced motion snaps straight to full.
-        let reduced = HoverFades::new(true);
-        assert_eq!(reduced.fade((1, 0), true), 1.0);
+        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
+        assert_eq!(reduced.set((1, 0), true), 1.0);
     }
 
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Call sites resolve through the current density.
+        assert_eq!(
+            super::space_token(16.0),
+            super::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // Padding slider clamps to 60..=160, so build the
+        // 200%/50% equivalents by scaling the space fields
+        // of the default (100%) metrics directly.
+        let at = |scale: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= scale;
+            m.space_sm *= scale;
+            m.space_md *= scale;
+            m.space_lg *= scale;
+            m.space_xl *= scale;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(super::space_token_with(at(1.0), nominal), nominal);
+            assert_eq!(super::space_token_with(at(2.0), nominal), nominal * 2.0);
+            assert_eq!(super::space_token_with(at(0.5), nominal), nominal / 2.0);
+        }
+        assert_eq!(super::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), -8.0), 0.0);
+    }
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Device call sites resolve to the shared suite-ui helper.
