@@ -98,5 +98,11 @@ cargo run --manifest-path crates/crabby-wm/Cargo.toml -- --wayland-list-workspac
 - `src/main.rs` — GUI (tiling canvas, workspace overview,
   Alt-Tab overlay, opaque close-confirmation dialog; real
   Wayland toplevels when offered) + strict CLI.
-- `src/chrome.rs`, `src/png.rs` — suite chrome/palette and PNG
-  writer copies (same pattern as the other suite crates).
+- `src/persist.rs` — session save/restore with symlink/hardlink
+  refusal, bounded restore with repair reporting, and
+  save-time validation.
+- `src/foreground.rs` — foreground-app identity seam:
+  EWMH snapshot identity, strict render/parse, atomic publish.
+- Suite chrome/palette and the PNG writer come from
+  `crabby-suite-ui` (re-exported as `crabby_wm::png`), not
+  local copies.

@@ -22,6 +22,12 @@
 //!   clears both secret fields before returning. Cancelling or
 //!   dropping the form wipes them too. The entry id is not a
 //!   secret and is kept so a retry does not retype it.
+//! - Typed secrets expire after [`SECRET_EXPIRY_SECS`] seconds
+//!   idle: [`TotpEntryForm::tick`] wipes them (the host should
+//!   call it on every event-loop wake while the dialog is
+//!   open), and typing/focus/backspace/submit self-expire
+//!   first if no tick fired, so a stale typed password/code
+//!   is never submitted or kept.
 //! - Messages carry no password, code, counter or secret. The
 //!   `Failed` message passes through the core error, which by
 //!   its own contract never echoes secret material.
@@ -46,6 +52,8 @@ const MAX_ENTRY_ID_DIGITS: usize = 20;
 /// and lets the core judge the exact length for the entry.
 const MIN_CODE_DIGITS: usize = 6;
 const MAX_CODE_DIGITS: usize = 8;
+/// Idle seconds after which typed password/code are wiped.
+pub const SECRET_EXPIRY_SECS: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TotpFormMode {
@@ -124,6 +132,10 @@ pub struct TotpEntryForm {
     code: String,
     focus: TotpFormField,
     message: Option<TotpFormMessage>,
+    /// Last time a secret field (password/code) was typed
+    /// into, stamped from the crate clock in `push_char` so
+    /// its signature (and the GUI caller) is unchanged.
+    secret_typed_unix: Option<u64>,
 }
 
 impl std::fmt::Debug for TotpEntryForm {
@@ -148,14 +160,43 @@ impl Drop for TotpEntryForm {
 
 fn wipe(s: &mut String) {
     // Best-effort, same caveat as the vault: overwrite the
-    // live bytes before clearing so the secret does not linger
-    // in the freed allocation.
+    // live bytes and spare capacity (which can hold bytes
+    // from before a backspace/edit) before clearing, so the
+    // secret does not linger in the freed allocation.
     unsafe {
         for b in s.as_bytes_mut() {
             std::ptr::write_volatile(b, 0);
         }
     }
     s.clear();
+    // Wipe spare capacity but retain the allocation, so the
+    // next typing session does not reallocate (leaving secret
+    // prefixes in freed blocks) from zero capacity.
+    // SAFETY: bytes are valid UTF-8 (empty after clear); we
+    // only overwrite spare capacity beyond the length.
+    let v = unsafe { s.as_mut_vec() };
+    for slot in v.spare_capacity_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrite the last character's bytes before popping it, so
+/// backspacing a secret does not leave it in spare capacity.
+fn backspace_wiping(s: &mut String) {
+    if let Some(c) = s.chars().last() {
+        let start = s.len() - c.len_utf8();
+        unsafe {
+            for b in s.as_bytes_mut()[start..].iter_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        // Truncate, not pop: the zeroed bytes are individual
+        // NULs, so pop() would leave multibyte residue behind
+        // as live NUL characters in the secret.
+        s.truncate(start);
+    }
 }
 
 impl TotpEntryForm {
@@ -163,10 +204,11 @@ impl TotpEntryForm {
         Self {
             mode,
             entry_id: String::new(),
-            password: String::new(),
-            code: String::new(),
+            password: String::with_capacity(MAX_PASSWORD_BYTES),
+            code: String::with_capacity(MAX_CODE_DIGITS),
             focus: TotpFormField::EntryId,
             message: None,
+            secret_typed_unix: None,
         }
     }
 
@@ -220,18 +262,21 @@ impl TotpEntryForm {
     }
 
     pub fn set_focus(&mut self, field: TotpFormField) {
+        self.expire_secrets(crate::now_unix());
         if self.fields().contains(&field) {
             self.focus = field;
         }
     }
 
     pub fn focus_next(&mut self) {
+        self.expire_secrets(crate::now_unix());
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + 1) % fields.len()];
     }
 
     pub fn focus_prev(&mut self) {
+        self.expire_secrets(crate::now_unix());
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + fields.len() - 1) % fields.len()];
@@ -242,7 +287,9 @@ impl TotpEntryForm {
     /// field (non-digit in id/code, control character or the
     /// length bound in the password).
     pub fn push_char(&mut self, c: char) -> bool {
-        match self.focus {
+        let now = crate::now_unix();
+        self.expire_secrets(now);
+        let accepted = match self.focus {
             TotpFormField::EntryId => {
                 if c.is_ascii_digit() && self.entry_id.len() < MAX_ENTRY_ID_DIGITS {
                     self.entry_id.push(c);
@@ -270,30 +317,28 @@ impl TotpEntryForm {
                     false
                 }
             }
+        };
+        if accepted && matches!(self.focus, TotpFormField::Password | TotpFormField::Code) {
+            self.secret_typed_unix = Some(now);
         }
+        accepted
     }
 
     pub fn backspace(&mut self) {
+        let now = crate::now_unix();
+        self.expire_secrets(now);
         match self.focus {
             TotpFormField::EntryId => {
                 self.entry_id.pop();
             }
-            TotpFormField::Password => {
-                // Overwrite the removed character's bytes too,
-                // not just the live string.
-                if let Some(c) = self.password.chars().last() {
-                    let start = self.password.len() - c.len_utf8();
-                    unsafe {
-                        for b in self.password.as_bytes_mut()[start..].iter_mut() {
-                            std::ptr::write_volatile(b, 0);
-                        }
-                    }
-                }
-                self.password.pop();
-            }
-            TotpFormField::Code => {
-                self.code.pop();
-            }
+            // A code is a live credential: backspacing it
+            // wipes the removed bytes exactly like the
+            // password, never a plain pop into spare capacity.
+            TotpFormField::Password => backspace_wiping(&mut self.password),
+            TotpFormField::Code => backspace_wiping(&mut self.code),
+        }
+        if matches!(self.focus, TotpFormField::Password | TotpFormField::Code) {
+            self.secret_typed_unix = Some(now);
         }
     }
 
@@ -302,6 +347,37 @@ impl TotpEntryForm {
     pub fn clear_secrets(&mut self) {
         wipe(&mut self.password);
         wipe(&mut self.code);
+        self.secret_typed_unix = None;
+    }
+
+    /// Wipe typed secrets idle for [`SECRET_EXPIRY_SECS`] at
+    /// `now_unix` (a future stamp — clock rollback — also
+    /// expires: fail closed). Returns whether anything was
+    /// wiped.
+    fn expire_secrets(&mut self, now_unix: u64) -> bool {
+        let Some(last) = self.secret_typed_unix else {
+            return false;
+        };
+        if last <= now_unix && now_unix - last < SECRET_EXPIRY_SECS {
+            return false;
+        }
+        if self.password.is_empty() && self.code.is_empty() {
+            self.secret_typed_unix = None;
+            return false;
+        }
+        self.clear_secrets();
+        true
+    }
+
+    /// Drive time-based expiry at `now_unix`: typed password/
+    /// code idle for [`SECRET_EXPIRY_SECS`] are wiped.
+    /// Returns whether anything was wiped (so the host can
+    /// redraw). The host should call this on every event-loop
+    /// wake while the dialog exists; interactions also
+    /// self-expire, so a missing tick cannot submit a stale
+    /// secret, only leave it masked on screen longer.
+    pub fn tick(&mut self, now_unix: u64) -> bool {
+        self.expire_secrets(now_unix)
     }
 
     fn parse_entry_id(&self) -> Option<u64> {
@@ -325,6 +401,13 @@ impl TotpEntryForm {
     /// without calling the core. Both secret fields are wiped
     /// and cleared on every outcome, before this returns.
     pub fn submit(&mut self, state_dir: Option<&Path>, now_unix: u64) -> TotpFormMessage {
+        // Never submit a stale typed secret if no tick fired.
+        // Only a stamp at/before `now_unix` can be judged idle
+        // here; a future stamp is left for the tick's
+        // fail-closed expiry.
+        if matches!(self.secret_typed_unix, Some(last) if last <= now_unix) {
+            self.expire_secrets(now_unix);
+        }
         let message = self.submit_inner(state_dir, now_unix);
         self.clear_secrets();
         // Land focus where the retry starts: the id when it did
@@ -556,5 +639,80 @@ mod tests {
         assert_eq!(form.submit(Some(&dir), NOW), TotpFormMessage::Replay(id));
         assert!(form.password_is_empty() && form.code_is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security3_tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_010;
+
+    fn filled() -> TotpEntryForm {
+        let mut form = TotpEntryForm::new(TotpFormMode::Verify);
+        form.set_focus(TotpFormField::EntryId);
+        assert!(form.push_char('7'));
+        form.set_focus(TotpFormField::Password);
+        for c in "master password".chars() {
+            assert!(form.push_char(c));
+        }
+        form.set_focus(TotpFormField::Code);
+        for c in "123456".chars() {
+            assert!(form.push_char(c));
+        }
+        form
+    }
+
+    #[test]
+    fn tick_expires_typed_secrets_at_120s() {
+        let mut form = filled();
+        form.secret_typed_unix = Some(NOW);
+        assert!(!form.tick(NOW + SECRET_EXPIRY_SECS - 1));
+        assert!(!form.password_is_empty() && !form.code_is_empty());
+        assert!(form.tick(NOW + SECRET_EXPIRY_SECS));
+        assert!(form.password_is_empty() && form.code_is_empty());
+        assert_eq!(form.entry_id_text(), "7", "entry id is not a secret");
+    }
+
+    #[test]
+    fn stale_secret_is_not_submitted_and_typing_self_expires() {
+        // Submit after the idle window: expired first, so the
+        // refusal is PasswordRequired, never a core attempt.
+        let mut form = filled();
+        form.secret_typed_unix = Some(NOW);
+        assert_eq!(
+            form.submit(None, NOW + SECRET_EXPIRY_SECS),
+            TotpFormMessage::PasswordRequired
+        );
+        // Typing after the window starts from wiped fields.
+        let mut form = filled();
+        form.secret_typed_unix = Some(crate::now_unix().saturating_sub(SECRET_EXPIRY_SECS + 1));
+        form.focus = TotpFormField::Password;
+        assert!(form.push_char('x'));
+        assert_eq!(form.masked_password(), "*");
+        assert!(form.code_is_empty());
+    }
+
+    #[test]
+    fn code_backspace_and_clear() {
+        let mut form = filled();
+        form.backspace();
+        assert_eq!(form.masked_code(), "*****");
+        form.clear_secrets();
+        assert!(form.password_is_empty() && form.code_is_empty());
+        assert_eq!(form.secret_typed_unix, None);
+    }
+}
+
+#[cfg(test)]
+mod security5_tests {
+    use super::*;
+
+    #[test]
+    fn backspace_multibyte_leaves_nothing() {
+        let mut s = String::with_capacity(64);
+        s.push('é');
+        backspace_wiping(&mut s);
+        assert!(s.is_empty(), "{s:?}");
     }
 }

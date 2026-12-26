@@ -13,6 +13,10 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
+        // Bounded: never lowercase an unbounded hostile string.
+        if s.len() > 64 {
+            return None;
+        }
         match s.trim().to_ascii_lowercase().split(['-', '_']).next()? {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
@@ -21,12 +25,30 @@ impl Locale {
             _ => None,
         }
     }
+    /// Resolve from locale variables in precedence order
+    /// `CRABBY_EV_LOCALE` > `LC_ALL` > `LC_MESSAGES` > `LANG`.
+    /// The first non-empty value decides outright (POSIX locale
+    /// semantics): `C`/`POSIX`/unknown resolve to English and do
+    /// NOT fall through to a lower-precedence variable.
+    #[cfg(test)]
+    fn resolve<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Locale {
+        for value in values {
+            if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+                return Locale::parse(v).unwrap_or(Locale::En);
+            }
+        }
+        Locale::En
+    }
     pub fn from_env() -> Locale {
-        for var in ["CRABBY_EV_LOCALE", "LC_ALL", "LANG"] {
-            if let Ok(v) = std::env::var(var) {
-                if let Some(l) = Locale::parse(&v) {
-                    return l;
+        // var_os: a set-but-non-UTF-8 variable is present and
+        // decisive (resolves to English), not "unset" falling
+        // through to a lower-precedence locale.
+        for var in ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(v) = std::env::var_os(var) {
+                if v.is_empty() {
+                    continue;
                 }
+                return v.to_str().and_then(Locale::parse).unwrap_or(Locale::En);
             }
         }
         Locale::En
@@ -144,6 +166,30 @@ mod tests {
         assert_ne!(tr(Locale::Fr, Msg::Title), tr(Locale::En, Msg::Title));
         for l in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
             assert!(!tr(l, Msg::NoEvents).is_empty());
+        }
+    }
+
+    #[test]
+    fn first_non_empty_variable_decides() {
+        // Order: CRABBY_EV_LOCALE, LC_ALL, LC_MESSAGES, LANG.
+        let r = |v: [Option<&str>; 4]| Locale::resolve(v);
+        assert_eq!(r([Some("fr"), Some("de"), None, None]), Locale::Fr);
+        assert_eq!(
+            r([Some(""), Some("de"), Some("fr"), Some("es")]),
+            Locale::De
+        );
+        assert_eq!(r([None, Some("  "), Some("fr"), Some("es")]), Locale::Fr);
+        assert_eq!(r([None, None, None, Some("es_ES.UTF-8")]), Locale::Es);
+        assert_eq!(r([None, None, None, None]), Locale::En);
+        // C/POSIX/unknown decide as English; no fall-through to
+        // a lower-precedence variable that names a real locale.
+        for v in ["C", "C.UTF-8", "POSIX", "xx_YY", "klingon"] {
+            assert_eq!(
+                r([None, Some(v), Some("fr"), Some("fr")]),
+                Locale::En,
+                "{v}"
+            );
+            assert_eq!(r([Some(v), Some("fr"), None, None]), Locale::En, "{v}");
         }
     }
 }

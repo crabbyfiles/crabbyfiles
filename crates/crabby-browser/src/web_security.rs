@@ -45,9 +45,12 @@
 //! * SRI: `integrity` parsing, strongest-algorithm-wins,
 //!   sha256/384/512 verification over the fetched bytes.
 //!
-//! Honest limits: no CSP violation reporting (`report-uri`/
-//! `report-to` parsed and ignored; there is no reporting
-//! endpoint client yet), no `'strict-dynamic'` trust
+//! Honest limits: CSP violation reporting has a client
+//! model (`crate::reporting`: endpoint groups, queue,
+//! delivery planning, legacy `report-uri` shape) but the
+//! engine does not enqueue at violation sites or transmit
+//! yet, so `report-uri`/`report-to` are still not acted on
+//! live; no `'strict-dynamic'` trust
 //! propagation to dynamically inserted scripts (the subset
 //! does not execute those), `frame-ancestors` is evaluated
 //! by [`CspSet::allows_framing`] but there is no iframe
@@ -219,23 +222,34 @@ fn parse_source(token: &str) -> Source {
     if authority.is_empty() {
         return Source::Other;
     }
+    // A port-part that is present but unusable (empty,
+    // non-numeric tail, or above 65535) makes the whole
+    // source never match: CSP compares the port numerically,
+    // so `cdn.example:99999` matches no URL at all. Degrading
+    // it to "unspecified" would widen the policy to the
+    // host's default-port origin.
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         match stripped.split_once(']') {
-            Some((h, tail)) => {
-                let port = match tail.strip_prefix(':') {
-                    Some("*") => Some(None),
-                    Some(p) => p.parse::<u16>().ok().map(Some),
-                    None => None,
-                };
-                (h.to_ascii_lowercase(), port)
-            }
+            Some((h, "")) => (h.to_ascii_lowercase(), None),
+            Some((h, ":*")) => (h.to_ascii_lowercase(), Some(None)),
+            Some((h, tail)) => match tail
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse::<u16>().ok())
+            {
+                Some(p) => (h.to_ascii_lowercase(), Some(Some(p))),
+                None => return Source::Other,
+            },
             None => return Source::Other,
         }
     } else {
         match authority.rsplit_once(':') {
             Some((h, "*")) => (h.to_ascii_lowercase(), Some(None)),
             Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-                (h.to_ascii_lowercase(), p.parse::<u16>().ok().map(Some))
+                match p.parse::<u16>() {
+                    Ok(p) => (h.to_ascii_lowercase(), Some(Some(p))),
+                    Err(_) => return Source::Other,
+                }
             }
             _ => (authority.to_ascii_lowercase(), None),
         }
@@ -559,9 +573,21 @@ impl CspSet {
                     } else {
                         "blob"
                     };
+                    // A blob URL's origin is its inner URL's
+                    // origin, so 'self' matches only when that
+                    // inner origin is the document's origin; a
+                    // cross-origin, opaque (`blob:null/...`), or
+                    // malformed inner URL never inherits 'self'.
+                    let blob_self = scheme == "blob"
+                        && matches!(source, Source::Self_)
+                        && doc.as_ref().is_some_and(|doc| {
+                            parse_absolute(&url["blob:".len()..]).is_some_and(|inner| {
+                                matches!(inner.scheme.as_str(), "http" | "https")
+                                    && same_origin(doc, &inner)
+                            })
+                        });
                     return matches!(source, Source::Scheme(s) if s == scheme)
-                        // Same-origin blob: URLs match 'self'.
-                        || (scheme == "blob" && matches!(source, Source::Self_))
+                        || blob_self
                         || matches!(source, Source::Nonce(v) if nonce.is_some_and(|n| n == v));
                 }
                 match parse_absolute(url) {
@@ -612,6 +638,15 @@ impl CspSet {
                 Some(sources) => sources.contains(&Source::UnsafeEval),
             },
         )
+    }
+
+    /// Does any enforced policy carry `frame-ancestors`?
+    /// When it does, `X-Frame-Options` is ignored (CSP
+    /// framing policy takes precedence, per spec).
+    pub fn has_frame_ancestors(&self) -> bool {
+        self.policies
+            .iter()
+            .any(|policy| policy.directive("frame-ancestors").is_some())
     }
 
     /// `frame-ancestors` check (no default-src fallback).
@@ -1164,6 +1199,79 @@ mod tests {
     }
 
     #[test]
+    fn host_source_oversized_port_never_matches() {
+        // CSP host-source port-part is `:` (1*DIGIT / "*") and
+        // matching compares it numerically to the URL port, so
+        // a port above 65535 can never match any URL. It must
+        // not degrade to "unspecified" (default port only),
+        // which would silently widen the policy to the host's
+        // default-port origin.
+        let doc = "https://example.com/";
+        for policy in [
+            "script-src cdn.example:99999",
+            "script-src https://cdn.example:65536/lib/",
+            "script-src cdn.example:99999999999999999999",
+        ] {
+            let s = set(policy);
+            assert!(
+                !s.allows_url(
+                    ResourceKind::ScriptElem,
+                    doc,
+                    "https://cdn.example/lib/x.js",
+                    None
+                ),
+                "{policy} must not match the default port"
+            );
+            assert!(!s.allows_url(
+                ResourceKind::ScriptElem,
+                doc,
+                "https://cdn.example:8443/lib/x.js",
+                None
+            ));
+        }
+        // Same for a bracketed IPv6 host source, including an
+        // empty or non-numeric port tail after the bracket.
+        for policy in [
+            "script-src https://[::1]:99999",
+            "script-src https://[::1]:",
+            "script-src https://[::1]:abc",
+            "script-src https://[::1]xyz",
+        ] {
+            let s = set(policy);
+            assert!(
+                !s.allows_url(ResourceKind::ScriptElem, doc, "https://[::1]/x.js", None),
+                "{policy} must not match the default port"
+            );
+        }
+        // In-range, wildcard, and unspecified ports keep working.
+        let s = set("script-src cdn.example:8443 other.example:* plain.example");
+        assert!(s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://cdn.example:8443/x.js",
+            None
+        ));
+        assert!(s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://other.example:9000/x.js",
+            None
+        ));
+        assert!(s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://plain.example/x.js",
+            None
+        ));
+        assert!(!s.allows_url(
+            ResourceKind::ScriptElem,
+            doc,
+            "https://plain.example:8443/x.js",
+            None
+        ));
+    }
+
+    #[test]
     fn nonce_and_hash_inline_and_unsafe_inline_ignored() {
         let hash = hash_b64("sha256", b"alert(1)").unwrap();
         let s = set(&format!(
@@ -1509,6 +1617,69 @@ mod tests {
             None
         ));
         assert!(set("img-src 'self'").allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "blob:https://example.com/1234",
+            None
+        ));
+    }
+
+    #[test]
+    fn csp_blob_self_requires_same_origin_inner_url() {
+        // A blob URL's origin is its inner URL's origin
+        // (WHATWG URL), so CSP 'self' must compare that
+        // origin with the document's -- the bare `blob:`
+        // scheme alone is not same-origin.
+        let img_self = set("img-src 'self'");
+        assert!(img_self.allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "blob:https://example.com/1234",
+            None
+        ));
+        assert!(img_self.allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "BLOB:https://example.com:443/1234",
+            None
+        ));
+        for hostile in [
+            "blob:https://evil.example/1234",
+            "BLOB:https://evil.example/1234",
+            "blob:http://example.com/1234",
+            "blob:https://example.com:8443/1234",
+            "blob:https://sub.example.com/1234",
+            "blob:null/1234",
+            "blob:garbage",
+        ] {
+            assert!(
+                !img_self.allows_url(ResourceKind::Img, "https://example.com/", hostile, None),
+                "'self' must not match cross-origin {hostile}"
+            );
+        }
+        // The same gate on script/worker loads, where a
+        // cross-origin blob must not inherit 'self' trust.
+        assert!(!set("script-src 'self'").allows_url(
+            ResourceKind::ScriptElem,
+            "https://example.com/",
+            "blob:https://evil.example/payload",
+            None
+        ));
+        assert!(!set("worker-src 'self'").allows_url(
+            ResourceKind::Worker,
+            "https://example.com/",
+            "blob:https://evil.example/payload",
+            None
+        ));
+        // An explicit blob: scheme source still allows any
+        // blob URL, and bare * still excludes blob: entirely.
+        assert!(set("img-src blob:").allows_url(
+            ResourceKind::Img,
+            "https://example.com/",
+            "blob:https://evil.example/1234",
+            None
+        ));
+        assert!(!set("img-src *").allows_url(
             ResourceKind::Img,
             "https://example.com/",
             "blob:https://example.com/1234",

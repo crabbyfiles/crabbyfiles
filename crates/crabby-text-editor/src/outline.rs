@@ -99,17 +99,10 @@ fn sanitize_name(name: &str) -> Option<String> {
     let mut out = String::new();
     let mut last_space = true; // also trims the front
     for ch in name.chars() {
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{061c}'
-                    | '\u{feff}'
-                    | '\u{00ad}'
-            )
-        {
+        // Canonical invisible-format set (proof9): the local
+        // copy missed word joiner, invisible operators,
+        // deprecated formats, tags, Egyptian, noncharacters.
+        if crate::unicode_audit::is_display_hostile(ch) {
             continue;
         }
         if ch.is_whitespace() {
@@ -849,15 +842,24 @@ fn html_line(s: &str) -> Option<(String, SymbolKind, usize)> {
     for tag in [
         "main", "section", "article", "nav", "header", "footer", "form", "aside",
     ] {
-        if lower.starts_with(&format!("<{tag}"))
-            && (lower.contains(" id=\"") || lower.contains(" id='"))
-        {
-            if let Some(pos) = lower.find("id=") {
-                let rest = &s[pos + 3..];
-                let quote = rest.chars().next().unwrap_or('"');
-                if let Some(id) = rest[1..].split(quote).next() {
-                    if !id.is_empty() {
-                        return Some((format!("{tag}#{id}"), SymbolKind::Section, 0));
+        // Tag name must end here (`<mainframe` is not `<main`),
+        // and the id searched for is the quoted ` id=` attribute
+        // itself — an earlier `data-id=` must not be mistaken
+        // for it (slicing after it could split a multibyte
+        // unquoted value and panic).
+        // Guard the prefix first: slicing past a shorter line
+        // (`<nav>` vs the `header` tag) would panic.
+        let after_tag = lower
+            .strip_prefix(&format!("<{tag}"))
+            .and_then(|rest| rest.chars().next());
+        if matches!(after_tag, Some('>' | ' ' | '\t')) {
+            for quote in ['"', '\''] {
+                if let Some(pos) = lower.find(&format!(" id={quote}")) {
+                    let rest = &s[pos + 5..];
+                    if let Some(id) = rest.split(quote).next() {
+                        if !id.is_empty() {
+                            return Some((format!("{tag}#{id}"), SymbolKind::Section, 0));
+                        }
                     }
                 }
             }
@@ -878,7 +880,9 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
     if lang != Language::Markdown
         && (s.starts_with("//")
             || s.starts_with("/*")
-            || s.starts_with('*')
+            // CSS `*` is the universal selector, not a
+            // block-comment continuation (proof31).
+            || (s.starts_with('*') && lang != Language::Css)
             || s.starts_with("<!--")
             || (s.starts_with('#')
                 && matches!(
@@ -889,7 +893,10 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
         return None;
     }
     match lang {
-        Language::Markdown => md_heading(s),
+        // 4+ columns of indent is an indented code block,
+        // not an ATX heading (proof27); up to 3 is allowed.
+        Language::Markdown if indent_cols(raw) <= 3 => md_heading(s),
+        Language::Markdown => None,
         Language::Rust => rust_line(s, depth),
         Language::Python => python_line(s, depth),
         Language::JavaScript | Language::TypeScript => js_line(s, depth),
@@ -1087,9 +1094,13 @@ impl Document {
             // in full just to learn it exceeds the scale cap.
             max_len = max_len.max(raw.chars().take(120).count());
             indent = indent.min(indent_cols(raw));
+            // Any ATX level (1-6 hashes), not just H1, at
+            // most 3 columns of indent (proof27).
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
             let line_kind = if lang == Language::Markdown
-                && trimmed.starts_with('#')
-                && trimmed[1..].starts_with([' ', '\t'])
+                && indent_cols(raw) <= 3
+                && (1..=6).contains(&hashes)
+                && trimmed[hashes..].starts_with([' ', '\t'])
             {
                 MinimapKind::Heading
             } else if comment_prefix.is_some_and(|p| trimmed.starts_with(p))
@@ -1474,5 +1485,23 @@ mod hardening_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].max_len, 120);
         assert_eq!(rows[0].last_line, 1);
+    }
+    #[test]
+    fn proof3_html_landmark_hostile_id_attributes() {
+        // `data-id=` must not be mistaken for the quoted `id=`
+        // (slicing after it panicked on the multibyte value), and
+        // `<mainframe` is not the `<main` landmark.
+        let d = doc(
+            "a.html",
+            "<main data-id=\u{e9} id=\"x\">\n<mainframe id=\"y\">\n<nav>\n<section id='app'>\n",
+        );
+        let names: Vec<String> = d.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["main#x", "section#app"]);
+    }
+    #[test]
+    fn proof9_sanitize_name_canonical_format_set() {
+        assert_eq!(sanitize_name("\u{e0041}\u{2060}"), None);
+        assert_eq!(sanitize_name("a\u{13430}b"), Some("ab".to_string()));
+        assert_eq!(sanitize_name("a\u{2061}\u{fff9}b"), Some("ab".to_string()));
     }
 }

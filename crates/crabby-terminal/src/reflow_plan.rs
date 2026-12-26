@@ -27,7 +27,7 @@
 //! - Caps: row/line counts and total cells are bounded; excess
 //!   is reported in the plan, not allocated.
 
-use crate::width::{cluster_width, clusters, str_width, Ambiguous};
+use crate::width::{cluster_ranges, cluster_width, str_width, Ambiguous};
 
 /// Max old rows accepted.
 pub const MAX_ROWS: usize = 200_000;
@@ -35,11 +35,15 @@ pub const MAX_ROWS: usize = 200_000;
 pub const MAX_CELLS: usize = 8_000_000;
 /// Max anchors remapped in one plan.
 pub const MAX_ANCHORS: usize = 4096;
+/// Max planned output rows. Input caps alone allowed
+/// 200k rows x 40 cells to rewrap at 1 column into 8M
+/// planned rows (proof 12); excess is truncated+reported.
+pub const MAX_PLANNED_ROWS: usize = 1_000_000;
 /// Grid dimension ceiling.
 pub const MAX_DIM: usize = 1024;
 
 /// One old grid row with exact wrap metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GridRow {
     pub text: String,
     /// True when this row continues on the next (soft wrap).
@@ -74,7 +78,7 @@ pub enum TrailingPolicy {
 }
 
 /// One new row plus where it came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedRow {
     pub text: String,
     pub soft_wrap: bool,
@@ -86,7 +90,7 @@ pub struct PlannedRow {
     pub old_row: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReflowPlan {
     pub rows: Vec<PlannedRow>,
     pub new_cols: usize,
@@ -106,7 +110,14 @@ pub struct ReflowPlan {
 
 impl ReflowPlan {
     pub fn screen_rows(&self) -> &[PlannedRow] {
-        &self.rows[self.screen_start.min(self.rows.len())..]
+        // Never more than new_rows rows, even when the cursor
+        // pulled screen_start above the tail window or the
+        // plan fields were forged (proof14 late audit).
+        let start = self.screen_start.min(self.rows.len());
+        let end = start
+            .saturating_add(self.new_rows.min(MAX_DIM))
+            .min(self.rows.len());
+        &self.rows[start..end]
     }
     pub fn scrollback_rows(&self) -> usize {
         self.screen_start.min(self.rows.len())
@@ -126,6 +137,9 @@ impl ReflowPlan {
 
 struct LogicalLine {
     text: String,
+    /// Byte offset where the last constituent row begins;
+    /// TrimLastRow may only trim at/after it (proof 19).
+    last_row_start: usize,
     first_old_row: usize,
     /// Cell offset where each constituent old row starts.
     row_offsets: Vec<(usize, usize)>, // (old_row, cell offset)
@@ -178,12 +192,14 @@ pub fn plan_reflow(
         cells = cells.saturating_add(taken);
         let line = current.get_or_insert_with(|| LogicalLine {
             text: String::new(),
+            last_row_start: 0,
             first_old_row: idx,
             row_offsets: Vec::new(),
             width: 0,
         });
         line.row_offsets.push((idx, line.width));
         line.width = line.width.saturating_add(str_width(&text, amb));
+        line.last_row_start = line.text.len();
         line.text.push_str(&text);
         if !row.soft_wrap {
             lines.push(current.take().expect("current set above"));
@@ -195,6 +211,7 @@ pub fn plan_reflow(
     if lines.is_empty() {
         lines.push(LogicalLine {
             text: String::new(),
+            last_row_start: 0,
             first_old_row: 0,
             row_offsets: vec![(0, 0)],
             width: 0,
@@ -204,7 +221,15 @@ pub fn plan_reflow(
     // interior padding is real content positions.
     if policy == TrailingPolicy::TrimLastRow {
         for line in &mut lines {
-            let trimmed = line.text.trim_end_matches(' ').len();
+            // Only the last constituent row's padding is
+            // trimmable; interior rows are exact, so an
+            // interior trailing space survives even when
+            // the last row is empty (proof 19).
+            let trimmed = line
+                .text
+                .trim_end_matches(' ')
+                .len()
+                .max(line.last_row_start);
             line.text.truncate(trimmed);
         }
     }
@@ -216,7 +241,20 @@ pub fn plan_reflow(
     let mut line_row_ranges: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
     for (line_idx, line) in lines.iter().enumerate() {
         let range_start = rows.len();
-        let wrapped = hard_wrap(&line.text, new_cols, amb);
+        if rows.len() >= MAX_PLANNED_ROWS {
+            truncated = true;
+            dropped_rows = dropped_rows.saturating_add(line.row_offsets.len());
+            line_row_ranges.push((range_start, range_start));
+            continue;
+        }
+        let budget = MAX_PLANNED_ROWS - rows.len();
+        let mut wrapped = hard_wrap_capped(&line.text, new_cols, amb, budget + 1);
+        let line_truncated = wrapped.len() > budget;
+        if line_truncated {
+            truncated = true;
+            dropped_rows = dropped_rows.saturating_add(1);
+            wrapped.truncate(budget);
+        }
         let mut offset = 0usize;
         let count = wrapped.len();
         // Constituent-row pointer: planned offsets increase
@@ -238,7 +276,7 @@ pub fn plan_reflow(
                 .unwrap_or(line.first_old_row);
             rows.push(PlannedRow {
                 text,
-                soft_wrap: i + 1 < count,
+                soft_wrap: i + 1 < count || line_truncated,
                 logical_line: line_idx,
                 logical_offset: offset,
                 old_row,
@@ -277,7 +315,10 @@ pub fn plan_reflow(
         // Last planned row of that line starting at or before offset.
         let idx = slice.partition_point(|r| r.logical_offset <= offset);
         if idx == 0 {
-            return Anchor { row: start, col: 0 };
+            return Anchor {
+                row: start.min(rows.len().saturating_sub(1)),
+                col: 0,
+            };
         }
         let r = &slice[idx - 1];
         Anchor {
@@ -322,29 +363,87 @@ pub fn plan_reflow(
 /// A wide cluster that would straddle moves to the next row.
 /// Always returns at least one row (possibly empty).
 pub fn hard_wrap(text: &str, cols: usize, amb: Ambiguous) -> Vec<String> {
+    hard_wrap_capped(text, cols, amb, MAX_CELLS)
+}
+
+fn hard_wrap_capped(text: &str, cols: usize, amb: Ambiguous, max_rows: usize) -> Vec<String> {
     let cols = cols.max(1);
     if text.is_empty() {
         return vec![String::new()];
     }
-    let cluster_list: Vec<&str> = clusters(text).iter().map(|&(s, e)| &text[s..e]).collect();
+    // Stream clusters (proof22): materialising every
+    // cluster first meant the row cap could not stop
+    // anything, and one mega zero-width cluster landed
+    // whole in a single row. Rows are also byte-capped;
+    // a cluster past the cap is split across rows at
+    // char boundaries so concatenation stays lossless.
+    // Chief-call: 8192-byte row cap, split not truncate.
+    const MAX_ROW_BYTES: usize = 8192;
     let mut rows = Vec::new();
+    let row_cap = max_rows.saturating_add(1);
     let mut current = String::new();
     let mut used = 0usize;
-    for cluster in cluster_list {
+    for (s, e) in cluster_ranges(text) {
+        let cluster = &text[s..e];
         let w = cluster_width(cluster, amb);
-        if w > 0 && used + w > cols {
+        if w > 0 && used + w > cols && used > 0 {
             rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
             used = 0;
         }
-        current.push_str(cluster);
+        if cluster.len() <= MAX_ROW_BYTES
+            && !current.is_empty()
+            && current.len() + cluster.len() > MAX_ROW_BYTES
+        {
+            rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
+            used = 0;
+        }
+        let mut rest = cluster;
+        while !rest.is_empty() {
+            let room = MAX_ROW_BYTES - current.len();
+            if rest.len() <= room {
+                current.push_str(rest);
+                break;
+            }
+            if room == 0 {
+                rows.push(std::mem::take(&mut current));
+                if rows.len() >= row_cap {
+                    return rows;
+                }
+                used = 0;
+                continue;
+            }
+            let mut cut = room.min(rest.len());
+            while cut > 0 && !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == 0 {
+                rows.push(std::mem::take(&mut current));
+                if rows.len() >= row_cap {
+                    return rows;
+                }
+                used = 0;
+                continue;
+            }
+            current.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
+            used = 0;
+        }
         used = used.saturating_add(w);
         if used >= cols {
-            // Row exactly full: close it now so a following
-            // zero-width cluster starts the next row with its
-            // base — except zero-width clusters belong to the
-            // previous base, handled because clusters() already
-            // grouped them.
             rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
             used = 0;
         }
     }
@@ -356,18 +455,30 @@ pub fn hard_wrap(text: &str, cols: usize, amb: Ambiguous) -> Vec<String> {
 
 /// Estimate-only summary for agent/audit: counts, never text.
 pub fn summary(plan: &ReflowPlan) -> String {
+    // Cap forged geometry/counters to the planner
+    // domain and fold inconsistency into truncated
+    // (proof34).
+    let forged = plan.rows.len() > MAX_PLANNED_ROWS
+        || !(1..=MAX_DIM).contains(&plan.new_cols)
+        || plan.new_rows > MAX_DIM
+        || plan.screen_start > plan.rows.len()
+        || plan.anchors.len() > MAX_ANCHORS
+        || plan.logical_lines > MAX_ROWS
+        || plan.dropped_rows > MAX_ROWS
+        || plan.cursor.row > MAX_PLANNED_ROWS
+        || plan.cursor.col >= MAX_DIM;
     format!(
         "reflow plan: {} logical line(s) -> {} row(s) at {} col(s), screen_start={}, scrollback={}, cursor=({},{}) anchors={} dropped={} truncated={}",
-        plan.logical_lines,
-        plan.rows.len(),
-        plan.new_cols,
-        plan.screen_start,
+        plan.logical_lines.min(MAX_ROWS),
+        plan.rows.len().min(MAX_PLANNED_ROWS),
+        plan.new_cols.clamp(1, MAX_DIM),
+        plan.screen_start.min(plan.rows.len()),
         plan.scrollback_rows(),
-        plan.cursor.row,
-        plan.cursor.col,
-        plan.anchors.len(),
-        plan.dropped_rows,
-        plan.truncated
+        plan.cursor.row.min(MAX_PLANNED_ROWS),
+        plan.cursor.col.min(MAX_DIM - 1),
+        plan.anchors.len().min(MAX_ANCHORS),
+        plan.dropped_rows.min(MAX_ROWS),
+        plan.truncated || forged
     )
 }
 
@@ -378,6 +489,39 @@ pub fn estimate_rows(lines: usize, avg_cells: usize, new_cols: usize) -> usize {
     let cols = new_cols.clamp(1, MAX_DIM);
     let per_line = avg_cells.max(1).div_ceil(cols);
     lines.min(MAX_ROWS).saturating_mul(per_line)
+}
+
+// Debug carries lengths/counts only: row text is screen
+// content (proof27).
+impl std::fmt::Debug for GridRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GridRow")
+            .field("text_len", &self.text.len())
+            .field("soft_wrap", &self.soft_wrap)
+            .finish()
+    }
+}
+impl std::fmt::Debug for PlannedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedRow")
+            .field("text_len", &self.text.len())
+            .field("soft_wrap", &self.soft_wrap)
+            .field("logical_line", &self.logical_line)
+            .field("logical_offset", &self.logical_offset)
+            .field("old_row", &self.old_row)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ReflowPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReflowPlan")
+            .field("rows", &self.rows.len())
+            .field("new_cols", &self.new_cols)
+            .field("new_rows", &self.new_rows)
+            .field("screen_start", &self.screen_start)
+            .field("logical_lines", &self.logical_lines)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
