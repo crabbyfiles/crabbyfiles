@@ -43,7 +43,12 @@ pub fn default_path_from(
     os: &str,
 ) -> Option<PathBuf> {
     let usable = |p: &PathBuf| {
-        let text = p.to_string_lossy();
+        // Non-UTF-8 bases are refused, never lossy-rebuilt
+        // into a different directory (login7).
+        let Some(text) = p.to_str() else {
+            return false;
+        };
+        let text = text.to_string();
         if text.is_empty() || text.len() > 1024 {
             return false;
         }
@@ -77,19 +82,29 @@ pub fn default_path_from(
                 // untrusted XDG/HOME must not plant prefs in
                 // world-writable or system dirs. /var/lib/<user>
                 // stays legal.
-                && !["/tmp", "/var/tmp", "/dev/shm", "/etc", "/usr", "/bin", "/sbin"]
+                && !["/tmp", "/var/tmp", "/dev/shm", "/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/dev", "/var/www"]
                     .iter()
                     .any(|p| text == *p || text.starts_with(&format!("{p}/")))
+                // Sensitive dot-dirs are not a prefs base
+                // (login7): prefs creation must not land in
+                // ~/.ssh or ~/.gnupg.
+                && !text
+                    .split('/')
+                    .any(|part| matches!(part, ".ssh" | ".gnupg" | ".aws"))
         }
     };
     // One trailing slash on an otherwise clean base is
     // ordinary spelling, not a detour.
     let trim_base = |p: PathBuf| {
-        let text = p.to_string_lossy();
-        if text.len() > 1 && text.ends_with('/') {
-            PathBuf::from(text.trim_end_matches('/'))
-        } else {
-            p
+        // Trim on the original spelling only when it is
+        // valid UTF-8 (login7); a non-UTF-8 base is left
+        // untouched for `usable` to refuse, never rebuilt
+        // from lossy text into a different directory.
+        match p.to_str() {
+            Some(text) if text.len() > 1 && text.ends_with('/') => {
+                PathBuf::from(text.trim_end_matches('/'))
+            }
+            _ => p,
         }
     };
     let xdg_config_home = xdg_config_home.map(trim_base);
@@ -203,7 +218,8 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
 /// working.
 fn check_parent_components(parent: &Path) -> std::io::Result<()> {
     let mut cur = std::path::PathBuf::new();
-    for comp in parent.components() {
+    let total = parent.components().count();
+    for (i, comp) in parent.components().enumerate() {
         cur.push(comp.as_os_str());
         let Ok(md) = std::fs::symlink_metadata(&cur) else {
             continue; // not created yet; create_dir_all makes it
@@ -225,6 +241,34 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
                     cur.display()
                 ),
             ));
+        }
+        // Ancestor trust (login7): a group/world-writable
+        // (non-sticky) or foreign-owned ancestor lets an
+        // attacker pre-rename a stale trusted prefs dir
+        // into place; final-dir checks alone cannot see
+        // it. Sticky world-writable ancestors (/tmp) and
+        // root/euid-owned ones are ordinary.
+        // The final component is verify_final_dir's job
+        // (and save tightens a loose designated dir);
+        // ancestor trust applies above it.
+        #[cfg(unix)]
+        if i + 1 < total {
+            use std::os::unix::fs::MetadataExt;
+            let sticky = md.mode() & 0o1000 != 0;
+            // World-writable non-sticky or foreign-owned.
+            // Own-group writable (umask 002/007) is ordinary
+            // for home/config ancestors.
+            if (md.mode() & 0o002 != 0 && !sticky)
+                || (md.uid() != 0 && md.uid() != crate::discover::euid())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "prefs directory ancestor is foreign-owned or writable: {}",
+                        cur.display()
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -799,6 +843,19 @@ impl GreeterPrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        // Absolute, `..`-free only (login7): a relative or
+        // detouring path is cwd-dependent and can land
+        // prefs in a tree the caller never named.
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "prefs path must be absolute without .. components",
+            ));
+        }
         save_atomic(path, &self.serialize())
     }
 
@@ -810,6 +867,13 @@ impl GreeterPrefs {
     /// they were: missing vs untrusted vs corrupt are
     /// different facts and must not fold into one silence.
     pub fn load_from_with_status(path: &Path) -> (GreeterPrefs, PrefsLoadStatus) {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
+        }
         // Same parent discipline as save: a symlinked parent
         // component, or a foreign-owned/group/world-writable
         // final directory, means the file read is not where
@@ -1824,5 +1888,35 @@ mod login6_tests {
             "chmodded on refuse"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    #[test]
+    fn login7_relative_and_detour_paths_refused() {
+        let prefs = GreeterPrefs::default();
+        assert!(prefs.save_to(Path::new("crabby/prefs.txt")).is_err());
+        assert!(prefs
+            .save_to(Path::new("/tmp/crabby/../../etc/prefs.txt"))
+            .is_err());
+        assert_eq!(
+            GreeterPrefs::load_from_with_status(Path::new("prefs.txt")).1,
+            PrefsLoadStatus::UntrustedParent
+        );
+    }
+    #[test]
+    fn login7_sensitive_and_non_utf8_bases_refused() {
+        assert!(
+            default_path_from(None, Some(PathBuf::from("/home/alice/.ssh")), None, "linux")
+                .is_none()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/home/al\xffice/".to_vec()));
+            assert!(default_path_from(None, Some(bad), None, "linux").is_none());
+        }
     }
 }

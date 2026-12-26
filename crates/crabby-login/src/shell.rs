@@ -267,15 +267,19 @@ fn disambiguated_label(clean: &str, index: usize) -> String {
 /// `controller.secure_entry_enabled()`: secure entry means
 /// the real greetd/PAM path, not the preview.
 fn redacted_announcement(text: &str) -> String {
-    // "Signing in as Alice (alice2). ..." -> drop "(alice2)".
-    if let Some(rest) = text.strip_prefix("Signing in as ") {
-        if let Some(open) = rest.find(" (") {
-            if let Some(close) = rest[open..].find(").") {
-                return format!(
-                    "Signing in as {}{}",
-                    &rest[..open],
-                    &rest[open + close + 1..]
-                );
+    // "Signing in as Alice (alice2). ..." -> drop "(alice2)";
+    // "Session: GNOME (Wayland, gnome)." -> drop the final
+    // parenthetical (kind + session id). The identity
+    // parenthetical is the LAST one (login7): a crafted
+    // display name like "Alice (x). y" must not make the
+    // redaction strip its own parenthetical and leave the
+    // real username/session id standing.
+    for prefix in ["Signing in as ", "Session: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if let Some(open) = rest.rfind(" (") {
+                if let Some(close) = rest[open..].find(").") {
+                    return format!("{prefix}{}{}", &rest[..open], &rest[open + close + 1..]);
+                }
             }
         }
     }
@@ -378,7 +382,11 @@ pub fn accessibility_tree(
             "More users not shown",
             &format!(
                 "showing {} of {} users{}",
-                users_shown,
+                users_shown
+                    + usize::from(
+                        controller.selected_user >= users_shown
+                            && controller.selected_user < controller.users.len()
+                    ),
                 controller.users.len(),
                 if controller.selected_user >= users_shown
                     && controller.selected_user < controller.users.len()
@@ -454,7 +462,11 @@ pub fn accessibility_tree(
             "More sessions not shown",
             &format!(
                 "showing {} of {} sessions{}",
-                sessions_shown,
+                sessions_shown
+                    + usize::from(
+                        controller.selected_session >= sessions_shown
+                            && controller.selected_session < controller.sessions.len()
+                    ),
                 controller.sessions.len(),
                 if controller.selected_session >= sessions_shown
                     && controller.selected_session < controller.sessions.len()
@@ -487,10 +499,10 @@ pub fn accessibility_tree(
         "credential".into(),
         AccessRole::TextField,
         &format!("{} entry", controller.entry.kind().label()),
-        if controller.entry.is_empty() {
-            "empty"
-        } else {
+        if controller.entry_present() {
             "entered"
+        } else {
+            "empty"
         },
         &credential_detail,
         bg && blocked.is_none(),
@@ -648,9 +660,17 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
     // the scan cap must never default focus to confirm (or
     // anywhere): refuse rather than guess.
     let has_confirm = nodes.iter().any(|n| n.id == "power:confirm" && n.focusable);
-    let has_cancel = nodes.iter().any(|n| n.id == "power:cancel" && n.focusable);
-    if has_confirm && !has_cancel {
-        return None;
+    if has_confirm {
+        // Modal dialog up: only a usable cancel may take
+        // initial focus (login7). A focusable-but-disabled
+        // or wrong-role cancel must not let the fallback
+        // scan land on power:confirm (Enter = shutdown).
+        return match nodes.iter().find(|n| n.id == "power:cancel") {
+            Some(first) if first.focusable && first.enabled && first.role == AccessRole::Button => {
+                Some("power:cancel".to_string())
+            }
+            _ => None,
+        };
     }
     for wanted in ["power:cancel", "credential"] {
         // Bind to first occurrence, expected role and
@@ -671,7 +691,7 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     nodes
         .iter()
-        .filter(|n| n.focusable && !n.id.is_empty())
+        .filter(|n| n.focusable && !n.id.is_empty() && n.id != "power:confirm")
         .find(|n| seen.insert(n.id.as_str()))
         .map(|n| n.id.clone())
 }
@@ -969,6 +989,11 @@ pub fn diagnose(
     if let Some(reason) = controller.signin_blocked_reason(now_unix) {
         if !reason.starts_with("locked out")
             && !reason.starts_with("family limits")
+            // Normal/transient states are not unhealthy
+            // (login7): signed-in demo, and a stale/desynced
+            // entry the user fixes by retyping.
+            && reason != "already signed in (demo)"
+            && !reason.starts_with("credential")
             && controller.current_user().is_some()
             && controller.current_session().is_some()
         {
@@ -1756,6 +1781,83 @@ mod login6_tests {
         assert!(
             !format!("{tree:?}").contains("alice2"),
             "agent tree leaked username"
+        );
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    use crate::model::{sample_sessions, DesktopSession, LoginUser, SessionKind};
+    #[test]
+    fn login7_tree_announcement_crafted_names() {
+        let users = vec![
+            LoginUser::new("alice2", "Alice (x). y", 1000, "/bin/bash", "", false),
+            LoginUser::new("alice3", "Alice (x). y", 1001, "/bin/bash", "", false),
+        ];
+        let sessions = vec![
+            DesktopSession::sample("gnome-secret-id", "GNOME", SessionKind::Wayland),
+            DesktopSession::sample("gnome-other-id", "GNOME", SessionKind::Wayland),
+        ];
+        let mut c = GreeterController::new(users, sessions, "s".into(), "s".into());
+        c.select_user(0);
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        assert!(
+            !format!("{tree:?}").contains("alice2"),
+            "crafted display name leaked username"
+        );
+        c.select_session(0);
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        assert!(
+            !format!("{tree:?}").contains("gnome-secret-id"),
+            "session announcement leaked session id"
+        );
+    }
+    #[test]
+    fn login7_initial_focus_never_power_confirm() {
+        let mk = |id: &str, enabled: bool| AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled,
+            focusable: true,
+        };
+        assert_eq!(
+            initial_focus(&[mk("power:confirm", true), mk("power:cancel", false)]),
+            None
+        );
+        assert_eq!(
+            initial_focus(&[mk("power:confirm", true), mk("power:cancel", true)]),
+            Some("power:cancel".to_string())
+        );
+    }
+    #[test]
+    fn login7_signed_in_demo_is_healthy() {
+        let mut c = GreeterController::new(
+            crate::model::sample_users(),
+            sample_sessions(),
+            "s".into(),
+            "s".into(),
+        );
+        c.phase = crate::model::GreeterPhase::SignedInDemo;
+        let d = diagnose(&c, &LocalePicker::default(), &PowerMenu::default(), 100);
+        assert!(
+            !d.iter().any(|x| x.code == "selected-target-blocked"),
+            "{d:?}"
         );
     }
 }

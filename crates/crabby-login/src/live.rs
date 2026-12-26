@@ -420,11 +420,30 @@ pub(crate) fn versioned_interpreter(base: &str) -> bool {
 /// program is injection around greetd's validation.
 pub(crate) fn is_wrapper_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
-    // Suffixed builds are the same wrapper (proof23).
-    let base = base.strip_suffix(".static").unwrap_or(base);
     // Case variants are the same program (login5):
     // canonical target `Python3`/`BASH` must not pass.
-    let lowered = base.to_ascii_lowercase();
+    let mut lowered = base.to_ascii_lowercase();
+    // Suffixed builds are the same wrapper (proof23,
+    // login7): `.static`, Windows executable suffixes, and
+    // hyphen-version spellings (`python-3.11`, `node-20`)
+    // must not evade classification.
+    loop {
+        let stripped = [".static", ".exe", ".com", ".bat", ".cmd"]
+            .iter()
+            .find_map(|s| lowered.strip_suffix(s).map(str::to_string));
+        match stripped {
+            Some(s) if !s.is_empty() => lowered = s,
+            _ => break,
+        }
+    }
+    if let Some((name, version)) = lowered.rsplit_once('-') {
+        if !version.is_empty()
+            && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && versioned_interpreter(&format!("{name}{version}"))
+        {
+            lowered = format!("{name}{version}");
+        }
+    }
     let base = lowered.as_str();
     matches!(
         base,
@@ -562,6 +581,21 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "rhino"
             | "qjs"
             | "hermes"
+            // login7 exec wrappers / runtimes.
+            | "sg"
+            | "perf"
+            | "wasmtime"
+            | "wasmer"
+            | "lldb"
+            | "bubblewrap"
+            | "flatpak-spawn"
+            | "schroot"
+            | "fakechroot"
+            | "eatmydata"
+            | "catchsegv"
+            | "box64"
+            | "run0"
+            | "sudo-rs"
     ) || base.starts_with("qemu-")
         || base.starts_with("wish") && base[4..].chars().all(|c| c.is_ascii_digit() || c == '.')
         || versioned_interpreter(base)
@@ -577,8 +611,16 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
 /// a session program: `Exec=/bin/sh -c ...` is injection.
 pub(crate) fn is_session_interpreter(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
-    let base = base.strip_suffix(".static").unwrap_or(base);
-    let lowered = base.to_ascii_lowercase();
+    let mut lowered = base.to_ascii_lowercase();
+    loop {
+        let stripped = [".static", ".exe", ".com", ".bat", ".cmd"]
+            .iter()
+            .find_map(|s| lowered.strip_suffix(s).map(str::to_string));
+        match stripped {
+            Some(s) if !s.is_empty() => lowered = s,
+            _ => break,
+        }
+    }
     is_wrapper_program(program)
         || matches!(
             lowered.as_str(),
@@ -3144,5 +3186,32 @@ mod login6_tests {
         assert!(!entry2.is_empty(), "entry consumed by stale prompt");
         drop(session);
         assert_eq!(handle.join().unwrap(), 2);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    #[test]
+    fn login7_wrapper_suffix_and_families() {
+        for p in [
+            "/usr/bin/sg",
+            "perf",
+            "wasmtime",
+            "lldb",
+            "bubblewrap",
+            "flatpak-spawn",
+            "env.exe",
+            "python-3.11",
+            "node-20",
+            "run0",
+        ] {
+            assert!(is_wrapper_program(p), "{p} not refused as wrapper");
+            assert!(is_session_interpreter(p), "{p} not refused as session");
+        }
+        assert!(is_session_interpreter("bash.exe"));
+        assert!(is_session_interpreter("zsh.cmd"));
+        assert!(!is_wrapper_program("gnome-session"));
+        assert!(!is_wrapper_program("plasma-6"));
     }
 }

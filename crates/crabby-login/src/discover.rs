@@ -1157,7 +1157,13 @@ fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
     if is_system_path(dir) {
         return uid == 0 && mode & 0o020 == 0;
     }
-    true
+    // Non-system dirs get owner trust too (login7): a
+    // foreign-owned session file chooses the command run
+    // after someone else logs in, wherever the directory
+    // lives. Root or the greeter euid only; own-group
+    // writable (umask 002/007) stays ordinary, world-
+    // writable never does (checked above).
+    uid == 0 || uid == euid()
 }
 
 /// Trust for a session directory itself. A system session
@@ -1170,18 +1176,26 @@ fn session_dir_trusted(spelled_dir: &Path, canonical_dir: &Path) -> bool {
     // Spelled OR canonical system scope: a system session
     // dir symlinked outside /usr keeps system rules, or the
     // link target's looser ownership chooses the command.
-    if !is_system_path(spelled_dir) && !is_system_path(canonical_dir) {
-        return true;
-    }
+    let system = is_system_path(spelled_dir) || is_system_path(canonical_dir);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // Non-system dirs: root/euid-owned, not world-
+        // writable (login7), same reasoning as files.
         std::fs::metadata(canonical_dir)
-            .map(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+            .map(|m| {
+                m.is_dir()
+                    && if system {
+                        m.uid() == 0 && m.mode() & 0o022 == 0
+                    } else {
+                        (m.uid() == 0 || m.uid() == euid()) && m.mode() & 0o002 == 0
+                    }
+            })
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
+        let _ = system;
         canonical_dir.is_dir()
     }
 }
@@ -1876,11 +1890,17 @@ mod proof3_tests {
         ));
         assert!(!session_file_trusted(Path::new("/etc/xsessions"), 0o666, 0));
         // Per-user/test dirs: own-group writable (umask 002)
-        // is ordinary; world-writable never is.
+        // is ordinary; world-writable never is. Foreign-
+        // owned is refused wherever the dir lives (login7).
         assert!(session_file_trusted(
             Path::new("/tmp/sessions"),
             0o664,
-            1000
+            euid()
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/tmp/sessions"),
+            0o644,
+            euid().wrapping_add(4242)
         ));
         assert!(!session_file_trusted(
             Path::new("/tmp/sessions"),
