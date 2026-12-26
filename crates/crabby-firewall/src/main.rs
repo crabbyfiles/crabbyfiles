@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
+    radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke,
+    wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1182,9 +1182,9 @@ fn layout_content(w: f32, h: f32) -> Layout {
     };
     let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let sidebar_btns = [
-        Rect::new(16.0, 132.0, sidebar_w - 32.0, 40.0),
-        Rect::new(16.0, 178.0, sidebar_w - 32.0, 40.0),
-        Rect::new(16.0, 224.0, sidebar_w - 32.0, 40.0),
+        Rect::new(16.0, 132.0, sidebar_w - 32.0, control_token(40.0)),
+        Rect::new(16.0, 178.0, sidebar_w - 32.0, control_token(40.0)),
+        Rect::new(16.0, 224.0, sidebar_w - 32.0, control_token(40.0)),
     ];
     let avail = w - sidebar_w;
     let content_w = avail.min(content::STANDARD);
@@ -1192,12 +1192,12 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let pad = 28.0;
     let content = Rect::new(cx + pad, 0.0, content_w - pad * 2.0, h);
     // Command pill segments.
-    let refresh_btn = Rect::new(content.right() - 96.0, 24.0, 88.0, 36.0);
+    let refresh_btn = Rect::new(content.right() - 96.0, 24.0, 88.0, control_token(36.0));
     let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, 24.0, 62.0, 36.0),
-        Rect::new(tx + 62.0, 24.0, 62.0, 36.0),
-        Rect::new(tx + 124.0, 24.0, 62.0, 36.0),
+        Rect::new(tx, 24.0, 62.0, control_token(36.0)),
+        Rect::new(tx + 62.0, 24.0, 62.0, control_token(36.0)),
+        Rect::new(tx + 124.0, 24.0, 62.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 8.0 - 36.0, 24.0, 36.0, 36.0);
     let hero = Rect::new(content.x(), 86.0, content.width(), panel_size::HERO_H);
@@ -1210,22 +1210,37 @@ fn layout_content(w: f32, h: f32) -> Layout {
     ];
     let seg_w = (cards[0].width() - 32.0) / 3.0;
     let profile_btns = [
-        Rect::new(cards[0].x() + 16.0, cards[0].y() + 44.0, seg_w, 32.0),
+        Rect::new(
+            cards[0].x() + 16.0,
+            cards[0].y() + 44.0,
+            seg_w,
+            control_token(32.0),
+        ),
         Rect::new(
             cards[0].x() + 16.0 + seg_w,
             cards[0].y() + 44.0,
             seg_w,
-            32.0,
+            control_token(32.0),
         ),
         Rect::new(
             cards[0].x() + 16.0 + seg_w * 2.0,
             cards[0].y() + 44.0,
             seg_w,
-            32.0,
+            control_token(32.0),
         ),
     ];
-    let toggle_btn = Rect::new(hero.right() - 148.0, hero.center().y - 20.0, 124.0, 40.0);
-    let search = Rect::new(content.x(), card_y + card_h + 16.0, 420.0, 40.0);
+    let toggle_btn = Rect::new(
+        hero.right() - 148.0,
+        hero.center().y - 20.0,
+        124.0,
+        control_token(40.0),
+    );
+    let search = Rect::new(
+        content.x(),
+        card_y + card_h + 16.0,
+        420.0,
+        control_token(40.0),
+    );
     let status_bar_h = 76.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(
@@ -1234,7 +1249,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         content.width(),
         (h - table_y - status_bar_h - 20.0).max(120.0),
     );
-    let table_header = Rect::new(table.x(), table.y(), table.width(), 34.0);
+    let table_header = Rect::new(table.x(), table.y(), table.width(), control_token(34.0));
     let rows_area = Rect::new(
         table.x(),
         table.y() + 34.0,
@@ -1251,13 +1266,13 @@ fn layout_content(w: f32, h: f32) -> Layout {
         status_bar.right() - 140.0,
         status_bar.bottom() - 52.0,
         124.0,
-        40.0,
+        control_token(40.0),
     );
     let new_btn = Rect::new(
         delete_btn.x() - 12.0 - 140.0,
         status_bar.bottom() - 52.0,
         140.0,
-        40.0,
+        control_token(40.0),
     );
     Layout {
         sidebar,
@@ -1845,7 +1860,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.profile_btns[0].x(),
         l.profile_btns[0].y(),
         r.width() - 32.0,
-        32.0,
+        control_token(32.0),
     );
     p.rounded_rect(seg, radius_token(16.0), tk.panel2);
     p.border(seg, radius_token(16.0), stroke::HAIRLINE, tk.border);
@@ -2028,7 +2043,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             if selected { tk.accent } else { tk.border },
         );
         let base = y + row_h() / 2.0 + 3.0;
-        let pill = Rect::new(cols.action_x, y + 4.0, 68.0, 22.0);
+        let pill = Rect::new(cols.action_x, y + 4.0, 68.0, control_token(22.0));
         p.rounded_rect(
             pill,
             radius_token(11.0),
@@ -2204,7 +2219,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             tk.faint,
         );
         // Working Refresh in the error state.
-        let btn = Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0);
+        let btn = Rect::new(cx - 70.0, y + 20.0, 140.0, control_token(36.0));
         button(app, text, p, btn, "Refresh", 1);
     } else if app.snap.rules.is_empty() && !app.snap.warnings.is_empty() {
         shield(
@@ -2290,7 +2305,7 @@ fn error_refresh_btn(app: &App, text: &Text, l: &Layout) -> Option<Rect> {
             }
             y += text.wrap(&clean(warn), 12.0, 640.0).len() as f32 * 18.0;
         }
-        Some(Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0))
+        Some(Rect::new(cx - 70.0, y + 20.0, 140.0, control_token(36.0)))
     } else {
         None
     }
@@ -2381,12 +2396,12 @@ struct FormLayout {
 fn form_layout(d: Rect) -> FormLayout {
     let x = d.x() + 28.0;
     let w = d.width() - 56.0;
-    let field = |y: f32| Rect::new(x, y, w, 40.0);
+    let field = |y: f32| Rect::new(x, y, w, control_token(40.0));
     let pair = |y: f32| {
         let bw = (w - 10.0) / 2.0;
         [
-            Rect::new(x, y, bw, 36.0),
-            Rect::new(x + bw + 10.0, y, bw, 36.0),
+            Rect::new(x, y, bw, control_token(36.0)),
+            Rect::new(x + bw + 10.0, y, bw, control_token(36.0)),
         ]
     };
     let seg_w = w / 3.0;
@@ -2401,19 +2416,39 @@ fn form_layout(d: Rect) -> FormLayout {
         dir_btns: pair(d.y() + 292.0),
         proto_btns: pair(d.y() + 336.0),
         profile_btns: [
-            Rect::new(x, d.y() + 444.0, seg_w, 32.0),
-            Rect::new(x + seg_w, d.y() + 444.0, seg_w, 32.0),
-            Rect::new(x + seg_w * 2.0, d.y() + 444.0, seg_w, 32.0),
+            Rect::new(x, d.y() + 444.0, seg_w, control_token(32.0)),
+            Rect::new(x + seg_w, d.y() + 444.0, seg_w, control_token(32.0)),
+            Rect::new(x + seg_w * 2.0, d.y() + 444.0, seg_w, control_token(32.0)),
         ],
-        cancel_btn: Rect::new(d.right() - 28.0 - 236.0, d.bottom() - 58.0, 110.0, 38.0),
-        create_btn: Rect::new(d.right() - 28.0 - 116.0, d.bottom() - 58.0, 116.0, 38.0),
+        cancel_btn: Rect::new(
+            d.right() - 28.0 - 236.0,
+            d.bottom() - 58.0,
+            110.0,
+            control_token(38.0),
+        ),
+        create_btn: Rect::new(
+            d.right() - 28.0 - 116.0,
+            d.bottom() - 58.0,
+            116.0,
+            control_token(38.0),
+        ),
     }
 }
 
 fn confirm_layout(d: Rect) -> (Rect, Rect) {
     (
-        Rect::new(d.right() - 28.0 - 236.0, d.bottom() - 58.0, 110.0, 38.0),
-        Rect::new(d.right() - 28.0 - 116.0, d.bottom() - 58.0, 116.0, 38.0),
+        Rect::new(
+            d.right() - 28.0 - 236.0,
+            d.bottom() - 58.0,
+            110.0,
+            control_token(38.0),
+        ),
+        Rect::new(
+            d.right() - 28.0 - 116.0,
+            d.bottom() - 58.0,
+            116.0,
+            control_token(38.0),
+        ),
     )
 }
 
@@ -4113,5 +4148,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 32.0, 34.0, 36.0, 38.0, 40.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
