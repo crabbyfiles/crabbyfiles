@@ -475,6 +475,41 @@ fn opaque_pal(mut pal: Pal) -> Pal {
     pal
 }
 
+/// Move `accent` until it reads as text (AA, 4.5:1) on
+/// `surface`: darken toward black on light surfaces, lighten
+/// toward white on dark ones, in bounded 8% lerp steps (at
+/// most 48, so the loop always terminates; a surface whose
+/// AA band is unreachable from the accent returns the
+/// closest step reached). Alpha is dropped — the result is
+/// the opaque ink colour. An accent that already meets AA
+/// on `surface` is returned unchanged (opaque).
+///
+/// Single shared owner replacing the byte-identical local
+/// `ink_on` copies eight suite apps carried in their
+/// `theme.rs` (Archive, Calculator, Clipboard, Clock,
+/// Paint, Shell, Terminal, Text Editor; 68 call sites).
+/// The Paint/Text Editor `deepen_for_white(accent)` helpers
+/// are exactly `ink_on(accent, Color::WHITE)` — on white
+/// the step direction is toward black and the AA check is
+/// the same ratio — so no second helper is promoted.
+/// Equivalence with the per-app copies is pinned by
+/// `ink_on_matches_legacy_per_app_copies` in this module.
+pub fn ink_on(accent: Color, surface: Color) -> Color {
+    let mut c = Color::rgb(accent.r, accent.g, accent.b);
+    let toward = if surface.contrast_ratio(Color::BLACK) > surface.contrast_ratio(Color::WHITE) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    for _ in 0..48 {
+        if c.contrast_ratio(surface) >= 4.5 {
+            break;
+        }
+        c = c.lerp(toward, 0.08);
+    }
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1069,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ink_on_matches_legacy_per_app_copies() {
+        // The exact body the eight per-app `theme.rs` copies
+        // carried (byte-identical across Archive, Calculator,
+        // Clipboard, Clock, Paint, Shell, Terminal, Text
+        // Editor), kept here as the equivalence oracle: the
+        // shared helper must return the identical colour for
+        // every accent/surface pair, so migrating the 68
+        // call sites is a no-visual-change dedup.
+        fn legacy_ink_on(accent: Color, surface: Color) -> Color {
+            let mut c = Color::rgb(accent.r, accent.g, accent.b);
+            let toward =
+                if surface.contrast_ratio(Color::BLACK) > surface.contrast_ratio(Color::WHITE) {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                };
+            for _ in 0..48 {
+                if c.contrast_ratio(surface) >= 4.5 {
+                    break;
+                }
+                c = c.lerp(toward, 0.08);
+            }
+            c
+        }
+        // Paint/Text Editor `deepen_for_white`, verbatim.
+        fn legacy_deepen_for_white(accent: Color) -> Color {
+            let mut c = Color::rgb(accent.r, accent.g, accent.b);
+            for _ in 0..48 {
+                if Color::WHITE.contrast_ratio(c) >= 4.5 {
+                    break;
+                }
+                c = c.lerp(Color::BLACK, 0.08);
+            }
+            c
+        }
+        let accents = [
+            Color::rgb(0xea, 0x58, 0x0c), // crab coral
+            Color::rgb(0x0f, 0x76, 0x6e), // teal family
+            Color::rgb(0x12, 0x2a, 0x45), // navy anchor
+            Color::rgb(0xff, 0xe0, 0x66), // pale yellow
+            Color::WHITE,
+            Color::BLACK,
+            Color::rgb(0x80, 0x80, 0x80),
+            Color::rgb(0xd9, 0x26, 0x26),
+            Color::rgb(0x00, 0x67, 0xc0),
+            Color::rgb(0x2d, 0xc4, 0xb6),
+            Color::rgb(0xf7, 0xf2, 0xe9).with_alpha(90),
+        ];
+        let surfaces = [
+            Color::WHITE,
+            Color::BLACK,
+            Color::rgb(0xf7, 0xf2, 0xe9), // paper
+            Color::rgb(0x12, 0x2a, 0x45), // navy chrome
+            Color::rgb(0x0d, 0x1f, 0x36), // navy deep
+            Color::rgb(0x80, 0x80, 0x80),
+            Color::rgb(0x0b, 0x5e, 0x63), // teal deep
+            Color::rgb(0xea, 0x58, 0x0c),
+        ];
+        for accent in accents {
+            // deepen_for_white is ink_on on white, exactly.
+            assert_eq!(
+                ink_on(accent, Color::WHITE),
+                legacy_deepen_for_white(accent),
+                "deepen {accent:?}"
+            );
+            for surface in surfaces {
+                let got = ink_on(accent, surface);
+                assert_eq!(
+                    got,
+                    legacy_ink_on(accent, surface),
+                    "ink_on({accent:?}, {surface:?})"
+                );
+                assert_eq!(got.a, 255, "opaque ink {accent:?} on {surface:?}");
+            }
+        }
+        // Already-AA accent is returned unchanged (opaque);
+        // a stepped result meets AA where the band is
+        // reachable (white and navy surfaces here).
+        assert_eq!(
+            ink_on(Color::BLACK, Color::WHITE),
+            Color::BLACK,
+            "identity when already AA"
+        );
+        for surface in [Color::WHITE, Color::rgb(0x12, 0x2a, 0x45)] {
+            let ink = ink_on(Color::rgb(0xff, 0xe0, 0x66), surface);
+            assert!(
+                ink.contrast_ratio(surface) >= 4.5,
+                "AA on {surface:?}: {:.2}",
+                ink.contrast_ratio(surface)
+            );
+        }
+        // Crate-root re-export is the same function.
+        assert_eq!(
+            crate::ink_on(Color::rgb(0xea, 0x58, 0x0c), Color::WHITE),
+            ink_on(Color::rgb(0xea, 0x58, 0x0c), Color::WHITE)
+        );
     }
 }
