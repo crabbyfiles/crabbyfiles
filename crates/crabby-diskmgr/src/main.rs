@@ -30,11 +30,8 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 // ---------- design tokens (unified Crabby: navy / coral / teal) ----------
-// Derived from the shared suite palette (crabby-suite-ui `Pal`:
-// crab accent, sea-teal info, density metrics) tinted to the
-// navy reference brief. NOTE for chief: shared Pal Dark/Glass are
-// neutral charcoal, not navy — this app follows the reference
-// brief; if Pal moves navy, these tokens should collapse into it.
+// Thin field mapping over the shared suite-ui palette
+// (`app_palette` + chrome `Pal`); no per-app colour copy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
     Coral,
@@ -91,112 +88,40 @@ struct Tokens {
     track: Color,
 }
 fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
-    let (a_fill, a_ink) = match (kind, accent) {
-        (_, AccentChoice::Coral) => (
-            Color::rgb(0xd9, 0x4f, 0x30),
-            if kind == ThemeKind::Light {
-                Color::rgb(0xb9, 0x3f, 0x0c)
-            } else {
-                Color::rgb(0xff, 0x8a, 0x66)
-            },
-        ),
-        (_, AccentChoice::Teal) => (
-            Color::rgb(0x0f, 0x76, 0x6e),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x0b, 0x6e, 0x7a)
-            } else {
-                Color::rgb(0x2d, 0xd4, 0xbf)
-            },
-        ),
-        (_, AccentChoice::Navy) => (
-            Color::rgb(0x1d, 0x4e, 0x89),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x1d, 0x4e, 0x89)
-            } else {
-                Color::rgb(0x7d, 0xb8, 0xf0)
-            },
-        ),
-        (_, AccentChoice::Amber) => (
-            Color::rgb(0xb4, 0x53, 0x09),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x8a, 0x52, 0x00)
-            } else {
-                Color::rgb(0xf5, 0xc2, 0x6b)
-            },
-        ),
+    // Shared suite-ui palette is the single owner: surfaces/ink/
+    // teal from `app_palette`, semantic/faint/track tokens from
+    // the chrome `Pal` it derives from. No per-app hex copy.
+    let app = crabby_suite_ui::app_palette(kind);
+    let pal = suite::palette(kind);
+    let (a_fill, a_ink) = match accent {
+        AccentChoice::Coral => (app.accent, app.accent_ink),
+        AccentChoice::Teal => (app.teal, app.teal),
+        AccentChoice::Navy => (app.chrome_bottom, app.chrome_bottom),
+        AccentChoice::Amber => (pal.warn, pal.warn),
     };
-    match kind {
-        ThemeKind::Light => Tokens {
-            bg_top: Color::rgb(0xe8, 0xee, 0xf6),
-            bg_bottom: Color::rgb(0xf4, 0xf6, 0xfa),
-            chrome: Color::rgb(0xf7, 0xf9, 0xfc),
-            panel: Color::WHITE,
-            panel2: Color::rgb(0xf0, 0xf4, 0xf9),
-            ink: Color::rgb(0x12, 0x23, 0x3d),
-            muted: Color::rgb(0x4c, 0x60, 0x78),
-            faint: Color::rgb(0x6b, 0x7d, 0x94),
-            border: Color::rgb(0xd5, 0xde, 0xea),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(28),
-            teal: Color::rgb(0x0b, 0x6e, 0x7a),
-            navy: Color::rgb(0x1d, 0x4e, 0x89),
-            warn: Color::rgb(0x8a, 0x52, 0x00),
-            danger: Color::rgb(0xb3, 0x26, 0x1e),
-            good: Color::rgb(0x14, 0x6c, 0x43),
-            track: Color::rgb(0xdd, 0xe6, 0xf0),
-        },
-        ThemeKind::Dark => Tokens {
-            bg_top: Color::rgb(0x0a, 0x15, 0x26),
-            bg_bottom: Color::rgb(0x0d, 0x1c, 0x33),
-            chrome: Color::rgb(0x0e, 0x1d, 0x33),
-            panel: Color::rgb(0x12, 0x23, 0x3d),
-            panel2: Color::rgb(0x17, 0x2d, 0x4c),
-            ink: Color::rgb(0xf2, 0xf6, 0xfb),
-            muted: Color::rgb(0xa9, 0xbc, 0xd2),
-            faint: Color::rgb(0x7e, 0x93, 0xae),
-            border: Color::rgb(0x24, 0x40, 0x5f),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(56),
-            teal: Color::rgb(0x2d, 0xd4, 0xbf),
-            navy: Color::rgb(0x3b, 0x82, 0xc4),
-            warn: Color::rgb(0xf0, 0xb3, 0x5e),
-            danger: Color::rgb(0xf5, 0xa4, 0x9a),
-            good: Color::rgb(0x6c, 0xcb, 0x8f),
-            track: Color::rgb(0x1e, 0x36, 0x56),
-        },
-        ThemeKind::Glass => Tokens {
-            bg_top: Color::rgb(0x13, 0x2a, 0x4a),
-            bg_bottom: Color::rgb(0x07, 0x12, 0x22),
-            chrome: Color::rgb(0x10, 0x22, 0x3c).with_alpha(190),
-            panel: Color::WHITE.with_alpha(26),
-            panel2: Color::WHITE.with_alpha(38),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xc7, 0xd6, 0xe8),
-            faint: Color::rgb(0x9d, 0xb3, 0xcc),
-            border: Color::WHITE.with_alpha(52),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(72),
-            teal: Color::rgb(0x5e, 0xea, 0xd4),
-            navy: Color::rgb(0x7d, 0xb8, 0xf0),
-            warn: Color::rgb(0xf5, 0xc2, 0x6b),
-            danger: Color::rgb(0xff, 0xa7, 0x9c),
-            good: Color::rgb(0x7f, 0xd6, 0xa4),
-            track: Color::WHITE.with_alpha(36),
-        },
+    Tokens {
+        bg_top: app.bg_top,
+        bg_bottom: app.bg_bottom,
+        chrome: app.chrome,
+        panel: app.card,
+        panel2: app.content,
+        ink: app.ink,
+        muted: app.muted,
+        faint: pal.faint,
+        border: app.line,
+        accent: a_fill,
+        accent_ink: a_ink,
+        accent_soft: app.teal_soft,
+        teal: app.teal,
+        navy: app.chrome_bottom,
+        warn: pal.warn,
+        danger: pal.danger,
+        good: pal.good,
+        track: pal.chip,
     }
 }
 fn segment_colors(tk: &Tokens) -> [Color; 6] {
-    [
-        tk.accent,
-        tk.teal,
-        tk.navy,
-        Color::rgb(0x7c, 0x6c, 0xd9),
-        Color::rgb(0x2e, 0xa6, 0x6b),
-        Color::rgb(0xd9, 0x8a, 0x2e),
-    ]
+    [tk.accent, tk.teal, tk.navy, tk.warn, tk.good, tk.danger]
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
@@ -1024,15 +949,12 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     }
     p.border(r, radius, 1.0, tk.border);
 }
-fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, track: Color) {
-    usage_bar_tk(p, r, usage, track, None);
-}
-fn usage_bar_tk(p: &mut Painter, r: Rect, usage: &Usage, track: Color, normal: Option<Color>) {
-    p.rounded_rect(r, r.height() / 2.0, track);
+fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, tk: &Tokens) {
+    p.rounded_rect(r, r.height() / 2.0, tk.panel2);
     let fill = match usage.pressure() {
-        Pressure::Normal => normal.unwrap_or(Color::rgb(0x0f, 0x76, 0x6e)),
-        Pressure::Warning => Color::rgb(0xd9, 0x8a, 0x2e),
-        Pressure::Critical => Color::rgb(0xdc, 0x26, 0x26),
+        Pressure::Normal => tk.teal,
+        Pressure::Warning => tk.warn,
+        Pressure::Critical => tk.danger,
     };
     let w =
         (r.width() * (usage.used_pct().clamp(0.0, 100.0) / 100.0)).max(if usage.used_pct() > 0.0 {
@@ -1109,7 +1031,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         if active {
             p.rounded_rect(r, 16.0, tk.accent);
         } else if hover {
-            p.rounded_rect(r, 16.0, tk.panel2);
+            // Shared chrome is dark navy-teal in every theme.
+            p.rounded_rect(r, 16.0, tk.navy);
         }
         text.draw_center(
             p,
@@ -1117,7 +1040,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             r.center().x,
             r.center().y + 4.5,
             12.5,
-            if active { Color::WHITE } else { tk.ink },
+            Color::WHITE,
         );
     };
     pill_btn(
@@ -1315,7 +1238,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 10.0,
             ),
             &u,
-            tk.panel2,
+            &tk,
         );
     }
 
@@ -1425,7 +1348,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.right() - 30.0,
             r.y() + 42.0,
             15.0,
-            Color::rgb(0xf5, 0x9e, 0x0b),
+            tk.warn,
             Color::WHITE,
         );
     }
@@ -1566,7 +1489,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         // long paths; put state dots instead: green mounted,
         // amber read-only, grey idle.
         let dot = if disk.read_only {
-            Color::rgb(0xf5, 0x9e, 0x0b)
+            tk.warn
         } else if disk.is_mounted() {
             tk.good
         } else {
@@ -1677,15 +1600,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         bx = badge(text, p, bx, by, app.l("removable"), tk.ink, tk.panel2);
     }
     if disk.read_only {
-        bx = badge(
-            text,
-            p,
-            bx,
-            by,
-            app.l("read_only"),
-            Color::WHITE,
-            Color::rgb(0xf5, 0x9e, 0x0b),
-        );
+        bx = badge(text, p, bx, by, app.l("read_only"), Color::WHITE, tk.warn);
     }
     if disk.has_system_mount() {
         bx = badge(
@@ -1695,7 +1610,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             by,
             app.l("system_disk"),
             Color::WHITE,
-            Color::rgb(0xdc, 0x26, 0x26),
+            tk.danger,
         );
     }
     let _ = badge(
@@ -2064,12 +1979,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
         text.draw_right(p, &human_bytes(row.size), size_r, base, 13.0, tk.ink);
         match &row.usage {
             Some(u) => {
-                usage_bar(
-                    p,
-                    Rect::new(bar_x, r.center().y - 5.0, bar_w, 10.0),
-                    u,
-                    tk.panel2,
-                );
+                usage_bar(p, Rect::new(bar_x, r.center().y - 5.0, bar_w, 10.0), u, &tk);
                 text.draw(
                     p,
                     &format!("{:.0}%", u.used_pct()),
@@ -2223,7 +2133,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     9.0,
                 ),
                 u,
-                tk.panel2,
+                &tk,
             );
             text.draw_right(
                 p,
@@ -2457,25 +2367,15 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// Confirmation dialog. Always opaque, even in Glass: chrome may be
 /// glass, but a data-destruction prompt must be unmistakable.
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = &app.theme;
     let tk = app.tk();
     let Some(d) = &app.dialog else { return };
     p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(150));
     let r = dialog_rect(w, h);
     let destructive = d.kind.is_destructive();
-    // Opaque surface in every theme.
-    let surface = match t.kind {
-        ThemeKind::Light => Color::WHITE,
-        ThemeKind::Dark | ThemeKind::Glass => Color::rgb(0x12, 0x23, 0x3d),
-    };
-    let ink = match t.kind {
-        ThemeKind::Light => Color::rgb(0x1b, 0x1b, 0x1b),
-        ThemeKind::Dark | ThemeKind::Glass => Color::rgb(0xf2, 0xf2, 0xf2),
-    };
-    let muted = match t.kind {
-        ThemeKind::Light => Color::rgb(0x5d, 0x5d, 0x5d),
-        ThemeKind::Dark | ThemeKind::Glass => Color::rgb(0xb8, 0xb8, 0xb8),
-    };
+    // Opaque content surface from the shared palette.
+    let surface = tk.panel2;
+    let ink = tk.ink;
+    let muted = tk.muted;
     p.shadow(
         r,
         16.0,
@@ -2488,23 +2388,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         r,
         16.0,
         2.0,
-        if destructive {
-            Color::rgb(0xdc, 0x26, 0x26)
-        } else {
-            tk.border
-        },
+        if destructive { tk.danger } else { tk.border },
     );
 
     let x = r.x() + 28.0;
     if destructive {
-        draw_warning_icon(
-            p,
-            x + 16.0,
-            r.y() + 44.0,
-            17.0,
-            Color::rgb(0xdc, 0x26, 0x26),
-            Color::WHITE,
-        );
+        draw_warning_icon(p, x + 16.0, r.y() + 44.0, 17.0, tk.danger, Color::WHITE);
     } else {
         draw_disk_icon(
             p,
@@ -2571,11 +2460,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             x,
             y,
             13.0,
-            if destructive {
-                Color::rgb(0xdc, 0x26, 0x26)
-            } else {
-                muted
-            },
+            if destructive { tk.danger } else { muted },
         );
         y += 19.0;
     }
@@ -2603,9 +2488,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if d.typed == d.target_id
                 || (d.kind == ActionKind::ChangeLabel && !d.typed.trim().is_empty())
             {
-                Color::rgb(0x22, 0xc5, 0x5e)
+                tk.good
             } else {
-                Color::rgb(0xdc, 0x26, 0x26).with_alpha(160)
+                tk.danger.with_alpha(160)
             },
         );
         if d.typed.is_empty() {
@@ -2672,7 +2557,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     let ready = app.dialog_ready();
     let confirm_bg = if destructive {
-        Color::rgb(0xdc, 0x26, 0x26).with_alpha(if ready { 255 } else { 90 })
+        tk.danger.with_alpha(if ready { 255 } else { 90 })
     } else if ready {
         app.tk().accent
     } else {
@@ -3449,6 +3334,11 @@ mod audit_disk3_gui_tests {
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
             let tk = tokens(kind, AccentChoice::Coral);
             assert_ne!(tk.accent, tk.teal);
+            let app = crabby_suite_ui::app_palette(kind);
+            assert_eq!(tk.bg_top, app.bg_top);
+            assert_eq!(tk.ink, app.ink);
+            assert_eq!(tk.teal, app.teal);
+            assert_eq!(tk.danger, suite::palette(kind).danger);
             assert_eq!(segment_colors(&tk).len(), 6);
         }
         assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
