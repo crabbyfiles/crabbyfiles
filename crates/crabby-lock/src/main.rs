@@ -28,8 +28,9 @@
 //! owns the real lock surface. See docs/LOCK_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::radius_token;
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text};
@@ -197,12 +198,9 @@ enum SeedState {
 /// the shared `motion.duration.slow` token plus a 40ms
 /// offset (`SHAKE_DURATION_MS` in the model, exactly
 /// the previous 360ms); sidebar/command hover fades
-/// via the shared suite-ui `HoverFades` / `hover_fill`
-/// helper (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps; slot category 0 =
-/// sidebar sections, 1 = command-bar elements — theme
-/// buttons 0..2, refresh 16), chrome only, and the
-/// event-loop wait is
+/// via the shared `ui::HoverMap` (`motion.hover-in`
+/// 120ms / `motion.hover-out` 180ms; reduced motion
+/// snaps), chrome only, and the event-loop wait is
 /// capped at `motion.frame-interval` while a fade is
 /// animating. The event-loop sleep cap below remains
 /// a wakeup bound — how
@@ -212,6 +210,52 @@ enum SeedState {
 /// constant rather than borrowing a motion token
 /// with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
+
+/// Register `slot`'s hover state for this frame and return its
+/// current fade factor (0.0..=1.0). Called unconditionally for
+/// every sidebar/command element so fade-out progresses after
+/// the pointer leaves; slot category 0 = sidebar elements,
+/// 1 = command-bar elements (theme buttons 0..2, other
+/// buttons 16+).
+fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
+    app.hover_fades.borrow_mut().set(slot, hovered)
+}
+
+/// `type.*` adoption: nominal font size as nearest shared
+/// `crabby_suite_ui::type_scale` token at/below it plus its
+/// offset (e.g. 13 = CAPTION + 1, 26 = TITLE + 10), so call
+/// sites name their token provenance instead of bare literals.
+/// Returns the NOMINAL size: `Text::width`/`draw` already
+/// multiply by `current_density().text()` (UI scale × text
+/// scale), so scaling here would double-apply. Pixel-identical
+/// at every density; text-scale responsive downstream.
+fn type_token(nominal: f32) -> f32 {
+    use crabby_suite_ui::type_scale as ts;
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let base = if nominal >= ts::DISPLAY {
+        ts::DISPLAY
+    } else if nominal >= ts::TITLE {
+        ts::TITLE
+    } else if nominal >= ts::BODY {
+        ts::BODY
+    } else if nominal >= ts::BODY_SM {
+        ts::BODY_SM
+    } else if nominal >= ts::CAPTION {
+        ts::CAPTION
+    } else {
+        ts::MICRO
+    };
+    base + (nominal - base)
+}
+
+/// Hover fill colour at fade factor `fade`: the existing hover
+/// colour with its alpha scaled, so a settled fade is
+/// pixel-identical to the old instant hover fill.
+fn hover_fill(color: Color, fade: f32) -> Color {
+    color.scale_alpha(fade)
+}
 
 /// Render-only forced UI state (feed refresh is synchronous,
 /// so loading never claims async progress in the live app;
@@ -397,12 +441,11 @@ struct App {
     accent: AccentChoice,
     ui_state: UiState,
     hover: Point,
-    /// Per-element sidebar/command hover fades via
-    /// the shared suite-ui `HoverFades` (`motion.hover-in`
-    /// 120ms / `motion.hover-out` 180ms; reduced motion
-    /// snaps). Chrome only, never content/credential
-    /// surfaces.
-    hover_fades: HoverFades,
+    /// Per-element sidebar/command hover fades (shared
+    /// `ui::HoverMap`: `motion.hover-in` 120ms /
+    /// `motion.hover-out` 180ms; reduced motion snaps).
+    /// Chrome only, never content/credential surfaces.
+    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     hits: Hits,
     status: String,
     demo: bool,
@@ -665,7 +708,9 @@ impl App {
             accent: AccentChoice::Coral,
             ui_state: UiState::Normal,
             hover: Point::new(-10.0, -10.0),
-            hover_fades: HoverFades::new(crabby_suite_ui::SuiteA11y::load().reduced_motion()),
+            hover_fades: RefCell::new(ui::HoverMap::new(
+                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
+            )),
             hits: Hits::default(),
             status,
             demo,
@@ -1683,7 +1728,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             "CAPS",
             chip.x() + 28.0,
             chip.y() + 18.0,
-            11.5,
+            type_token(11.5),
             pal.warn,
             true,
         );
@@ -1694,7 +1739,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             "caps",
             chip.x() + 28.0,
             chip.y() + 18.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
             false,
         );
@@ -1745,10 +1790,10 @@ fn draw_clipped(
     let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
     text.draw_bold(
         &mut p,
-        &text.fit("Lock", 24.0, title_max),
+        &text.fit("Lock", type_token(24.0), title_max),
         l.content_x,
         40.0,
-        24.0,
+        type_token(24.0),
         app_pal.ink,
     );
     let subtitle = if app.demo {
@@ -1760,10 +1805,10 @@ fn draw_clipped(
     };
     text.draw(
         &mut p,
-        &text.fit(subtitle, 13.0, title_max),
+        &text.fit(subtitle, type_token(13.0), title_max),
         l.content_x,
         60.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1807,17 +1852,17 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
     // small 18px crab mark, no tile, coral-active section.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
-    text.draw(p, "Lock", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Lock", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby lock screen",
         28.0,
         72.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(200),
     );
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    text.draw(p, "SECTIONS", 28.0, 112.0, type_token(12.0), white_a);
     let media_label = if !app.policy.show_media_controls {
         "hidden by policy".to_string()
     } else if app.media.is_some() {
@@ -1852,7 +1897,8 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
     ];
     for (i, (label, count, active)) in rows.iter().enumerate() {
         let r = l.nav[i];
-        let fade = app.hover_fades.fade(
+        let fade = hover_fade(
+            app,
             (0, i),
             !*active && r.contains(app.hover) && app.controller.phase == LockPhase::Locked,
         );
@@ -1867,13 +1913,20 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
             Color::WHITE
         };
         p.circle(Point::new(r.x() + 24.0, r.center().y), 4.0, fg);
-        text.draw(p, label, r.x() + 42.0, r.center().y + 5.0, 14.0, fg);
+        text.draw(
+            p,
+            label,
+            r.x() + 42.0,
+            r.center().y + 5.0,
+            type_token(14.0),
+            fg,
+        );
         text.draw_right(
             p,
             count,
             r.right() - 16.0,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if *active { fg } else { white_a },
             false,
         );
@@ -1896,16 +1949,20 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
         ("Network", app.network_source.as_str()),
     ];
     let base = sidebar.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
-    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    text.draw(p, "SOURCES", 28.0, base, type_token(11.5), white_a);
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
+            &text.fit(
+                &format!("{label}: {source}"),
+                type_token(11.5),
+                sidebar.width() - 56.0,
+            ),
             48.0,
             ry,
-            11.5,
+            type_token(11.5),
             Color::WHITE,
         );
     }
@@ -1928,7 +1985,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         let r = l.theme_btns[i];
         let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
         let active = app.kind == kind;
-        let fade = app.hover_fades.fade(
+        let fade = hover_fade(
+            app,
             (1, i),
             !active && r.contains(app.hover) && app.controller.phase == LockPhase::Locked,
         );
@@ -1942,7 +2000,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1953,7 +2011,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         app.hits.push(r, format!("theme:{}", name.to_lowercase()));
     }
     let r = l.refresh_btn;
-    let fade = app.hover_fades.fade(
+    let fade = hover_fade(
+        app,
         (1, 16),
         r.contains(app.hover) && app.controller.phase == LockPhase::Locked,
     );
@@ -1965,7 +2024,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1990,7 +2049,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     } else {
         "Does not lock your session (logind request available)"
     };
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
         l.status_bar.width() - hint_w - 64.0
@@ -1999,10 +2058,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
@@ -2011,7 +2070,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             hint,
             l.status_bar.right() - 18.0,
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -2053,12 +2112,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - 80.0, 3)
         .iter()
         .enumerate()
     {
@@ -2067,7 +2126,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
@@ -2115,7 +2174,7 @@ fn draw_lock_panel(
     } else {
         "LIVE FEEDS"
     };
-    let cw = text.width(chip_label, 11.5) + 24.0;
+    let cw = text.width(chip_label, type_token(11.5)) + 24.0;
     let chip = Rect::new(x + 18.0, yy(14.0), cw, 24.0);
     p.rounded_rect(chip, radius_token(11.0), pal.accent.with_alpha(36));
     p.border(chip, radius_token(11.0), 1.0, pal.accent.with_alpha(150));
@@ -2124,7 +2183,7 @@ fn draw_lock_panel(
         chip_label,
         chip.x() + cw / 2.0,
         yy(30.0),
-        11.5,
+        type_token(11.5),
         pal.accent_ink,
         true,
     );
@@ -2138,7 +2197,7 @@ fn draw_lock_panel(
         Btn::Normal,
         pal,
         toggle.contains(app.hover),
-        12.0,
+        type_token(12.0),
     );
     app.hits.push(toggle, "hour12");
 
@@ -2150,7 +2209,7 @@ fn draw_lock_panel(
         &format_time(&local, app.hour12, false),
         cx,
         yy(82.0),
-        58.0 * sc * ts,
+        type_token(58.0) * sc * ts,
         pal.ink,
         true,
     );
@@ -2159,7 +2218,7 @@ fn draw_lock_panel(
         &format_date_long(&local),
         cx,
         yy(110.0),
-        16.0 * ts,
+        type_token(16.0) * ts,
         pal.muted,
         false,
     );
@@ -2168,7 +2227,7 @@ fn draw_lock_panel(
         &format!("Local time ({})", app.offset_source.label()),
         cx,
         yy(128.0),
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2186,7 +2245,7 @@ fn draw_lock_panel(
             &user.initials(),
             cx,
             yy(182.0),
-            23.0,
+            type_token(23.0),
             pal.on_accent,
             true,
         );
@@ -2195,11 +2254,19 @@ fn draw_lock_panel(
             &user.display_name,
             cx,
             yy(226.0),
-            21.0 * ts,
+            type_token(21.0) * ts,
             pal.ink,
             true,
         );
-        text.draw_center(p, &user.session_hint, cx, yy(246.0), 12.5, pal.muted, false);
+        text.draw_center(
+            p,
+            &user.session_hint,
+            cx,
+            yy(246.0),
+            type_token(12.5),
+            pal.muted,
+            false,
+        );
     }
 
     // Credential field (opaque in every theme), danger-red
@@ -2240,7 +2307,7 @@ fn draw_lock_panel(
             },
             cx + 14.0,
             field.y() + 31.0,
-            16.0,
+            type_token(16.0),
             pal.faint,
             false,
         );
@@ -2275,7 +2342,7 @@ fn draw_lock_panel(
             Btn::Normal,
             pal,
             kind_btn.contains(app.hover),
-            13.0,
+            type_token(13.0),
         );
         app.hits.push(kind_btn, "kind-toggle");
     } else {
@@ -2289,7 +2356,7 @@ fn draw_lock_panel(
             &label,
             kind_btn.x() + kind_btn.width() / 2.0,
             kind_btn.y() + 22.0,
-            13.0,
+            type_token(13.0),
             pal.faint,
             false,
         );
@@ -2312,7 +2379,7 @@ fn draw_lock_panel(
             },
             pal,
             r.contains(app.hover),
-            13.0,
+            type_token(13.0),
         );
         app.hits.push(r, "reject-toggle");
     } else {
@@ -2325,7 +2392,7 @@ fn draw_lock_panel(
             },
             cx + 12.0,
             yy(340.0),
-            12.5,
+            type_token(12.5),
             pal.faint,
         );
     }
@@ -2335,12 +2402,12 @@ fn draw_lock_panel(
             Some(hint) => format!("{} · {hint}.", app.controller.announcement),
             None => app.controller.announcement.clone(),
         };
-        let msg = text.fit(&announcement, 13.0 * ts, w - 48.0);
+        let msg = text.fit(&announcement, type_token(13.0) * ts, w - 48.0);
         let (color, bold) = match feedback {
             EntryFeedback::Ready => (pal.muted, false),
             _ => (pal.danger, true),
         };
-        text.draw_center(p, &msg, cx, yy(372.0), 13.0 * ts, color, bold);
+        text.draw_center(p, &msg, cx, yy(372.0), type_token(13.0) * ts, color, bold);
     }
 
     // PIN pad or password keyboard hint.
@@ -2362,7 +2429,16 @@ fn draw_lock_panel(
             } else {
                 Btn::Normal
             };
-            chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 17.0);
+            chrome::button(
+                text,
+                p,
+                r,
+                label,
+                style,
+                pal,
+                r.contains(app.hover),
+                type_token(17.0),
+            );
             let id = match *label {
                 "Clear" => "pin:clear".to_string(),
                 "Back" => "pin:back".to_string(),
@@ -2401,7 +2477,7 @@ fn draw_lock_panel(
                 line,
                 cx,
                 pad_y + (42.0 + i as f32 * 22.0) * sc,
-                13.5,
+                type_token(13.5),
                 pal.muted,
                 false,
             );
@@ -2419,7 +2495,7 @@ fn draw_lock_panel(
             &format!("Try again in {}", format_countdown(remaining)),
             cx,
             unlock.y() + 29.0,
-            15.0,
+            type_token(15.0),
             pal.muted,
             true,
         );
@@ -2436,14 +2512,21 @@ fn draw_lock_panel(
                 pressed: false,
                 focused: true,
             },
-            16.0,
+            type_token(16.0),
         );
         app.hits.push(unlock, "unlock");
     }
 
     // User switching row.
     let uy = yy(708.0 - 68.0);
-    text.draw(p, "Switch user", x + 28.0, uy + 22.0, 13.0, pal.muted);
+    text.draw(
+        p,
+        "Switch user",
+        x + 28.0,
+        uy + 22.0,
+        type_token(13.0),
+        pal.muted,
+    );
     let mut ux = x + 120.0;
     for (i, u) in app.controller.users.iter().take(4).enumerate() {
         let first = u.display_name.split_whitespace().next().unwrap_or("");
@@ -2453,7 +2536,7 @@ fn draw_lock_panel(
             first.to_string()
         };
         let label = label_owned.as_str();
-        let bw = text.width(label, 13.0) + 42.0;
+        let bw = text.width(label, type_token(13.0)) + 42.0;
         let r = Rect::new(ux, uy, bw, 34.0);
         let selected = i == app.controller.selected;
         let style = if selected {
@@ -2484,7 +2567,7 @@ fn draw_lock_panel(
             &u.initials(),
             ux + 16.0,
             uy + 21.0,
-            8.5,
+            type_token(8.5),
             Color::WHITE,
             true,
         );
@@ -2493,7 +2576,7 @@ fn draw_lock_panel(
             label,
             ux + 30.0,
             uy + 22.0,
-            13.0,
+            type_token(13.0),
             if app.policy.allow_user_switching || selected {
                 pal.ink
             } else {
@@ -2517,12 +2600,12 @@ fn draw_lock_panel(
                     "typed characters are never stored"
                 }
             ),
-            11.5,
+            type_token(11.5),
             w - 32.0,
         ),
         cx,
         yy(708.0 - 14.0),
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2551,7 +2634,7 @@ fn draw_side_cards(
     chrome::card(p, card, pal, glass);
     chrome::heading(text, p, "Notifications", x + 20.0, y + 30.0, pal);
     let priv_label = app.policy.privacy.label();
-    let pw = text.width(priv_label, 12.5) + 68.0;
+    let pw = text.width(priv_label, type_token(12.5)) + 68.0;
     let priv_btn = Rect::new(x + w - 20.0 - pw, y + 12.0, pw, 32.0);
     text.draw(
         p,
@@ -2561,12 +2644,12 @@ fn draw_side_cards(
                 app.notifications.len(),
                 app.notifications_source
             ),
-            12.0,
+            type_token(12.0),
             (priv_btn.x() - (x + 156.0) - 12.0).max(40.0),
         ),
         x + 156.0,
         y + 30.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
     );
     chrome::button(
@@ -2577,7 +2660,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         priv_btn.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
     app.hits.push(priv_btn, "privacy-cycle");
     if app.policy.privacy == NotificationPrivacy::HideAll {
@@ -2589,7 +2672,7 @@ fn draw_side_cards(
             ),
             x + w / 2.0,
             y + 112.0,
-            15.0,
+            type_token(15.0),
             pal.muted,
             false,
         );
@@ -2598,7 +2681,7 @@ fn draw_side_cards(
             "Unlock to see them. Counts only are exposed to agents.",
             x + w / 2.0,
             y + 136.0,
-            12.5,
+            type_token(12.5),
             pal.faint,
             false,
         );
@@ -2612,7 +2695,7 @@ fn draw_side_cards(
             },
             x + w / 2.0,
             y + 112.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
             false,
         );
@@ -2640,17 +2723,17 @@ fn draw_side_cards(
                 &initial,
                 tile.x() + 15.0,
                 ry + 28.0,
-                14.0,
+                type_token(14.0),
                 Color::WHITE,
                 true,
             );
             let title = preview.title.clone().unwrap_or_default();
             text.draw_bold(
                 p,
-                &text.fit(&title, 13.5, w - 220.0),
+                &text.fit(&title, type_token(13.5), w - 220.0),
                 row.x() + 52.0,
                 ry + 20.0,
-                13.5,
+                type_token(13.5),
                 pal.ink,
             );
             let sub = match &preview.body {
@@ -2659,10 +2742,10 @@ fn draw_side_cards(
             };
             text.draw(
                 p,
-                &text.fit(&sub, 12.0, w - 220.0),
+                &text.fit(&sub, type_token(12.0), w - 220.0),
                 row.x() + 52.0,
                 ry + 38.0,
-                12.0,
+                type_token(12.0),
                 pal.muted,
             );
             text.draw_right(
@@ -2670,7 +2753,7 @@ fn draw_side_cards(
                 &relative_age(n.at_unix, now),
                 row.x() + row.width() - 14.0,
                 ry + 20.0,
-                11.5,
+                type_token(11.5),
                 pal.faint,
                 false,
             );
@@ -2680,7 +2763,7 @@ fn draw_side_cards(
                     app_name,
                     row.x() + row.width() - 14.0,
                     ry + 38.0,
-                    11.5,
+                    type_token(11.5),
                     pal.faint,
                     false,
                 );
@@ -2705,10 +2788,10 @@ fn draw_side_cards(
     };
     text.draw_right(
         p,
-        &text.fit(media_source_label, 11.5, w - 160.0),
+        &text.fit(media_source_label, type_token(11.5), w - 160.0),
         x + w - 20.0,
         media_y + 28.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2718,7 +2801,7 @@ fn draw_side_cards(
             "Media controls are hidden by policy.",
             x + 20.0,
             media_y + 62.0,
-            13.5,
+            type_token(13.5),
             pal.muted,
         );
     } else if app.media.is_none() {
@@ -2727,7 +2810,7 @@ fn draw_side_cards(
             "No media player found. Start a player and it will appear here (MPRIS).",
             x + 20.0,
             media_y + 68.0,
-            13.5,
+            type_token(13.5),
             pal.muted,
         );
     } else if let Some(media) = app.media.clone() {
@@ -2757,22 +2840,22 @@ fn draw_side_cards(
         );
         text.draw_bold(
             p,
-            &text.fit(&media.title, 16.0, w - 360.0),
+            &text.fit(&media.title, type_token(16.0), w - 360.0),
             x + 100.0,
             media_y + 62.0,
-            16.0,
+            type_token(16.0),
             pal.ink,
         );
         text.draw(
             p,
             &text.fit(
                 &format!("{} · {}", media.artist, media.album),
-                13.0,
+                type_token(13.0),
                 w - 360.0,
             ),
             x + 100.0,
             media_y + 84.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
         // Progress.
@@ -2795,7 +2878,7 @@ fn draw_side_cards(
             ),
             x + 100.0,
             media_y + 120.0,
-            12.0,
+            type_token(12.0),
             pal.faint,
         );
         // Transport controls (drawn shapes).
@@ -2811,7 +2894,7 @@ fn draw_side_cards(
                 Btn::Normal,
                 pal,
                 r.contains(app.hover),
-                14.0,
+                type_token(14.0),
             );
             let c = Point::new(bx + 26.0, controls_y + 22.0);
             match kind {
@@ -2847,7 +2930,7 @@ fn draw_side_cards(
             Btn::Normal,
             pal,
             minus.contains(app.hover),
-            15.0,
+            type_token(15.0),
         );
         chrome::button(
             text,
@@ -2857,7 +2940,7 @@ fn draw_side_cards(
             Btn::Normal,
             pal,
             plus.contains(app.hover),
-            15.0,
+            type_token(15.0),
         );
         // Plus drawn as shapes: the button font fit drops it.
         let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 16.0);
@@ -2883,7 +2966,7 @@ fn draw_side_cards(
             },
             x + w - 83.0,
             vy + 21.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
             true,
         );
@@ -2892,7 +2975,7 @@ fn draw_side_cards(
             "Volume",
             x + w - 154.0,
             vy + 21.0,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -2927,10 +3010,10 @@ fn draw_side_cards(
     }
     text.draw(
         p,
-        &text.fit(&app.battery.label(), 13.0, col_w - 90.0),
+        &text.fit(&app.battery.label(), type_token(13.0), col_w - 90.0),
         x + 100.0,
         by + 18.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
     );
     // Network: signal bars + label.
@@ -2946,34 +3029,34 @@ fn draw_side_cards(
     }
     text.draw(
         p,
-        &text.fit(&app.network.label(), 13.0, col_w - 80.0),
+        &text.fit(&app.network.label(), type_token(13.0), col_w - 80.0),
         x + 72.0,
         ny + 18.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
     );
     text.draw(
         p,
         &text.fit(
             &format!("Battery: {}", app.battery_source),
-            11.5,
+            type_token(11.5),
             col_w - 8.0,
         ),
         x + 20.0,
         ny + 54.0 * sc,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
     text.draw(
         p,
         &text.fit(
             &format!("Network: {}", app.network_source),
-            11.5,
+            type_token(11.5),
             col_w - 8.0,
         ),
         x + 20.0,
         ny + 72.0 * sc,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
     // Explicit logind lock request (request-only; the system
@@ -2993,7 +3076,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         lock_btn.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
     app.hits.push(lock_btn, "lock-request");
     text.draw(
@@ -3001,7 +3084,7 @@ fn draw_side_cards(
         "Agent API: read-only, no unlock action.",
         x + 20.0,
         ny + 136.0 * sc,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
 
@@ -3010,7 +3093,14 @@ fn draw_side_cards(
     chrome::heading(text, p, "Auto-lock policy", px, sy + 30.0, pal);
     let mut ry = sy + 42.0 * sc;
     // Idle timeout stepper.
-    text.draw(p, "Lock after idle", px, ry + 21.0, 13.0, pal.muted);
+    text.draw(
+        p,
+        "Lock after idle",
+        px,
+        ry + 21.0,
+        type_token(13.0),
+        pal.muted,
+    );
     let minus = Rect::new(px + col_w - 158.0, ry, 36.0, 32.0);
     let plus = Rect::new(px + col_w - 36.0, ry, 36.0, 32.0);
     chrome::button(
@@ -3021,7 +3111,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         minus.contains(app.hover),
-        15.0,
+        type_token(15.0),
     );
     chrome::button(
         text,
@@ -3031,7 +3121,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         plus.contains(app.hover),
-        15.0,
+        type_token(15.0),
     );
     let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 16.0);
     p.line(
@@ -3053,7 +3143,7 @@ fn draw_side_cards(
         &app.policy.idle_label(),
         px + col_w - 79.0,
         ry + 21.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
         true,
     );
@@ -3080,7 +3170,7 @@ fn draw_side_cards(
             "toggle-switching",
         ),
     ] {
-        text.draw(p, label, px, ry + 20.0, 13.0, pal.muted);
+        text.draw(p, label, px, ry + 20.0, type_token(13.0), pal.muted);
         draw_switch(
             app,
             p,
@@ -3092,9 +3182,16 @@ fn draw_side_cards(
             .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
         ry += 32.0 * sc;
     }
-    text.draw(p, "Require credential", px, ry + 21.0, 13.0, pal.muted);
+    text.draw(
+        p,
+        "Require credential",
+        px,
+        ry + 21.0,
+        type_token(13.0),
+        pal.muted,
+    );
     let grace_label = app.policy.grace_label();
-    let gw = text.width(&grace_label, 12.5) + 68.0;
+    let gw = text.width(&grace_label, type_token(12.5)) + 68.0;
     let grace = Rect::new(px + col_w - gw, ry, gw, 32.0);
     chrome::button(
         text,
@@ -3104,7 +3201,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         grace.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
     app.hits.push(grace, "grace-cycle");
 
@@ -3117,7 +3214,7 @@ fn draw_side_cards(
         "Focus starts on the credential field",
         x + w - 20.0,
         ay + 12.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -3129,7 +3226,7 @@ fn draw_side_cards(
         ("Reduce motion", app.a11y.reduce_motion, "a11y-motion"),
         ("Announcements", app.a11y.announcements, "a11y-announce"),
     ] {
-        let bw = text.width(label, 12.5) + a11y_pad;
+        let bw = text.width(label, type_token(12.5)) + a11y_pad;
         let r = Rect::new(ax, ay + 22.0, bw, 34.0);
         // Surface + centred label directly: chrome::button's
         // internal fit truncates these labels at laptop widths
@@ -3149,7 +3246,7 @@ fn draw_side_cards(
             label,
             r.center().x,
             r.center().y + 4.5,
-            12.5,
+            type_token(12.5),
             if on { pal.accent_ink } else { pal.ink },
             on,
         );
@@ -3221,7 +3318,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         },
         r.x() + 96.0,
         r.y() + 52.0,
-        20.0,
+        type_token(20.0),
         Color::WHITE,
     );
     let lines: [&str; 7] = if verified {
@@ -3251,7 +3348,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
             line,
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
-            13.5,
+            type_token(13.5),
             Color::WHITE.with_alpha(205),
         );
     }
@@ -3263,7 +3360,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         "Lock again",
         relock.x() + 75.0,
         relock.y() + 27.0,
-        15.0,
+        type_token(15.0),
         pal.on_accent,
         true,
     );
@@ -3911,6 +4008,7 @@ fn main() {
         // wait at the frame interval.
         let hover_animating = app
             .hover_fades
+            .borrow_mut()
             .tick(hover_last_tick.elapsed().as_secs_f32());
         hover_last_tick = Instant::now();
         if hover_animating && app.controller.phase == LockPhase::Locked {
@@ -4768,14 +4866,14 @@ mod lock6_tests {
         assert_eq!(super::hover_fill(super::Color::WHITE, 0.5).a, 128);
         assert_eq!(super::hover_fill(super::Color::WHITE, 0.0).a, 0);
         // A partial tick lands strictly between rest and full.
-        let fades = super::HoverFades::new(false);
-        assert_eq!(fades.fade((0, 1), true), 0.0);
+        let mut fades: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
+        assert_eq!(fades.set((0, 1), true), 0.0);
         assert!(fades.tick(0.016));
-        let v = fades.fade((0, 1), true);
+        let v = fades.set((0, 1), true);
         assert!(v > 0.0 && v < 1.0, "{v}");
         // Reduced motion snaps straight to full.
-        let reduced = super::HoverFades::new(true);
-        assert_eq!(reduced.fade((1, 0), true), 1.0);
+        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
+        assert_eq!(reduced.set((1, 0), true), 1.0);
     }
 
     #[test]
@@ -4799,5 +4897,27 @@ mod lock6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(super::type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(super::type_token(11.0), ts::MICRO);
+        assert_eq!(super::type_token(12.0), ts::CAPTION);
+        assert_eq!(super::type_token(13.5), ts::BODY_SM);
+        assert_eq!(super::type_token(14.0), ts::BODY);
+        assert_eq!(super::type_token(16.0), ts::TITLE);
+        assert_eq!(super::type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(super::type_token(f32::NAN), 0.0);
+        assert_eq!(super::type_token(0.0), 0.0);
+        assert_eq!(super::type_token(-12.0), 0.0);
     }
 }
