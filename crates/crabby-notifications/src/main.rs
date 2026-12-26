@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    breakpoint, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
     wash_alpha, HoverFades,
 };
 
@@ -208,7 +208,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1100.0 {
+    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
@@ -226,7 +226,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
-    let content_w = avail.min(content::STANDARD);
+    let content_w = avail.min(1720.0);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
     let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
@@ -1168,7 +1168,7 @@ fn draw_clipped(
 ) {
     let app_pal = app_palette(app.kind);
     let pal = notifications_pal(app.kind, app.accent);
-    if w < 720.0 || h < 520.0 {
+    if w < breakpoint::COMPACT_W || h < breakpoint::COMPACT_H {
         // Below this, dialog buttons/toggles clip or overlap
         // and hits would be confirmable blind. Draw only an
         // honest resize message, register no hits.
@@ -1652,7 +1652,11 @@ fn draw_inbox(
     glass: bool,
 ) {
     let now = app.now();
-    let side_w = if w >= 1400.0 { 340.0 } else { 292.0 };
+    let side_w = if w >= breakpoint::SIDE_PANEL_WIDE_W {
+        340.0
+    } else {
+        292.0
+    };
     // ---- left column: focus + summary + actions ----
     let focus_card = Rect::new(x, y, side_w, 216.0);
     chrome::card(p, focus_card, pal, glass);
@@ -4861,30 +4865,47 @@ fn main() {
                             app.toast = None;
                         }
                     }
-                    PKey::Tab if w >= 720 && h >= 520 => {
+                    PKey::Tab
+                        if w >= breakpoint::COMPACT_W as u32
+                            && h >= breakpoint::COMPACT_H as u32 =>
+                    {
                         if app.dialog == Dialog::None {
                             app.tab = (app.tab + 1) % TABS.len();
                             app.scroll = 0.0;
                         }
                     }
                     PKey::Down
-                        if app.dialog == Dialog::None && app.tab == 0 && w >= 720 && h >= 520 =>
+                        if app.dialog == Dialog::None
+                            && app.tab == 0
+                            && w >= breakpoint::COMPACT_W as u32
+                            && h >= breakpoint::COMPACT_H as u32 =>
                     {
                         app.move_selection(1)
                     }
                     PKey::Up
-                        if app.dialog == Dialog::None && app.tab == 0 && w >= 720 && h >= 520 =>
+                        if app.dialog == Dialog::None
+                            && app.tab == 0
+                            && w >= breakpoint::COMPACT_W as u32
+                            && h >= breakpoint::COMPACT_H as u32 =>
                     {
                         app.move_selection(-1)
                     }
-                    PKey::Delete | PKey::Backspace if w >= 720 && h >= 520 && app.tab == 0 => {
+                    PKey::Delete | PKey::Backspace
+                        if w >= breakpoint::COMPACT_W as u32
+                            && h >= breakpoint::COMPACT_H as u32
+                            && app.tab == 0 =>
+                    {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
                                 app.activate(&format!("dismiss:{id}"));
                             }
                         }
                     }
-                    PKey::Enter if w >= 720 && h >= 520 && app.tab == 0 => {
+                    PKey::Enter
+                        if w >= breakpoint::COMPACT_W as u32
+                            && h >= breakpoint::COMPACT_H as u32
+                            && app.tab == 0 =>
+                    {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
                                 app.dialog = Dialog::Details(id);
@@ -5811,14 +5832,17 @@ mod stroke_token_tests {
 }
 
 #[cfg(test)]
-mod content_token_tests {
-    use super::content;
+mod breakpoint_token_tests {
+    use super::breakpoint;
 
     #[test]
-    fn content_max_width_level_pinned() {
-        // Shared layout.content.max-width.* level pins the
-        // exact nominal cap this app used before adoption;
-        // density does not scale a readability measure.
-        assert_eq!(content::STANDARD, 1720.0);
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
+        assert_eq!(breakpoint::COMPACT_H, 520.0);
+        assert_eq!(breakpoint::SIDE_PANEL_WIDE_W, 1400.0);
     }
 }
