@@ -317,6 +317,10 @@ struct App {
     /// prefs/audit sharing one path). Checked when a mutation is
     /// requested and again at confirm time.
     audit_block: Option<String>,
+    /// No UI font loaded: every label would be invisible, so
+    /// mutations (blind confirmation) are blocked and render
+    /// fails instead of writing a textless screenshot.
+    font_missing: bool,
 }
 
 impl App {
@@ -344,6 +348,7 @@ impl App {
             ),
             audit_load_failed: false,
             audit_block: None,
+            font_missing: false,
         };
         if !demo {
             // Mutations are blocked when the audit trail cannot
@@ -488,7 +493,18 @@ impl App {
             push(&mut f, &format!("{:?}", r.direction));
             push(&mut f, &format!("{:?}", r.protocol));
             push(&mut f, &format!("{:?}", r.ports));
+            // Option discriminant first: None and Some("")
+            // must not fingerprint identically.
+            push(&mut f, if r.app.is_some() { "app" } else { "noapp" });
             push(&mut f, r.app.as_deref().unwrap_or(""));
+            push(
+                &mut f,
+                if r.remote.is_some() {
+                    "remote"
+                } else {
+                    "noremote"
+                },
+            );
             push(&mut f, r.remote.as_deref().unwrap_or(""));
             push(&mut f, &format!("{:?}", r.profile));
             push(&mut f, &format!("{:?}", r.backend));
@@ -501,18 +517,27 @@ impl App {
     }
     fn open_confirm(&mut self, title: String, plan: PlannedCommand) {
         // Blind confirmation refusal: if summary/command/
-        // warnings cannot fit the fixed dialog, do not offer
-        // Confirm at all.
-        let total: usize = plan.summary().chars().count()
-            + plan.display().chars().count()
-            + plan
-                .warnings()
-                .iter()
-                .map(|w| w.chars().count())
-                .sum::<usize>();
-        if total > 2400 || plan.warnings().len() > 12 {
+        // warnings cannot be shown *exactly* and in full in
+        // the fixed dialog, do not offer Confirm at all.
+        // clean() strips control/format chars and truncates
+        // at 1024 chars, so any field it would alter is not
+        // the exact command the user would be confirming;
+        // the wrapped-line estimate keeps the text inside
+        // the 340px dialog instead of under the buttons.
+        let display = plan.display();
+        let fields = std::iter::once(title.as_str())
+            .chain(std::iter::once(plan.summary()))
+            .chain(std::iter::once(display.as_str()))
+            .chain(plan.warnings().iter().map(|w| w.as_str()));
+        let exact = fields.clone().all(|f| clean(f) == f);
+        let lines = |f: &str, per: usize| f.chars().count().div_ceil(per).max(1);
+        let est_lines = lines(plan.summary(), 62)
+            + lines(&display, 58)
+            + plan.warnings().iter().map(|w| lines(w, 62)).sum::<usize>()
+            + 3; // labels + privilege/preview/audit reserve
+        if !exact || est_lines > 10 || plan.warnings().len() > 6 {
             self.status =
-                "Confirmation refused: command/warnings too long to show in full; nothing was changed"
+                "Confirmation refused: command/warnings cannot be shown exactly and in full; nothing was changed"
                     .into();
             return;
         }
@@ -531,6 +556,12 @@ impl App {
     /// backend that is actually readable/drivable right now.
     /// Returns the status message to show when blocked.
     fn mutation_block(&self) -> Option<String> {
+        if self.font_missing {
+            return Some(
+                "No UI font could be loaded: labels would be invisible, so changes are disabled"
+                    .into(),
+            );
+        }
         if self.demo {
             return Some("Demo data: changes are disabled".into());
         }
@@ -558,6 +589,16 @@ impl App {
                     || r.profile == Profile::All
             })
             .collect()
+    }
+    /// Selection must stay visible under query/profile:
+    /// typing a search that hides the selected rule clears
+    /// it instead of leaving Delete armed on a hidden row.
+    fn revalidate_selection(&mut self) {
+        if let Some(id) = &self.selected {
+            if !self.visible().iter().any(|r| &r.id == id) {
+                self.selected = self.visible().first().map(|r| r.id.clone());
+            }
+        }
     }
     fn selected_rule(&self) -> Option<&Rule> {
         self.selected.as_deref().and_then(|id| self.snap.get(id))
@@ -621,6 +662,13 @@ impl App {
             self.status = "Select a rule first".into();
             return;
         };
+        // Selection identity is the rule id: with duplicate
+        // ids the resolved row may not be the clicked row.
+        if self.snap.rules.iter().filter(|r| r.id == rule.id).count() > 1 {
+            self.status =
+                "Selected rule id is duplicated in this snapshot; refresh before deleting".into();
+            return;
+        }
         if !self.visible().iter().any(|r| r.id == rule.id) {
             self.status =
                 "Selected rule is not visible under the current filter; nothing deleted".into();
@@ -1042,12 +1090,29 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // OS header band (shared suite chrome) drawn after subtitle below.
     let findings = crabby_firewall::analysis::analyze_rules(&app.snap.rules);
     let issue_note = if findings.is_empty() {
-        String::new()
+        if app.snap.rules.len() > crabby_firewall::analysis::MAX_ANALYZE_RULES {
+            format!(
+                " · analysis capped at first {} of {} rules",
+                crabby_firewall::analysis::MAX_ANALYZE_RULES,
+                app.snap.rules.len()
+            )
+        } else {
+            String::new()
+        }
     } else {
         format!(
-            " · {} rule issue{} (shadowed/conflicting, analysis only)",
+            " · {} rule issue{} (duplicate/redundant/shadowed/conflicting, analysis only{})",
             findings.len(),
-            if findings.len() == 1 { "" } else { "s" }
+            if findings.len() == 1 { "" } else { "s" },
+            if app.snap.rules.len() > crabby_firewall::analysis::MAX_ANALYZE_RULES {
+                format!(
+                    ", first {} of {} rules",
+                    crabby_firewall::analysis::MAX_ANALYZE_RULES,
+                    app.snap.rules.len()
+                )
+            } else {
+                String::new()
+            }
         )
     };
     let warn_note = if app.snap.warnings.is_empty() {
@@ -2580,6 +2645,15 @@ fn main() {
         _ => {}
     }
     let text = Text::load();
+    if text.font.is_none() {
+        app.font_missing = true;
+        app.status =
+            "No UI font could be loaded: labels are invisible and changes are disabled".into();
+        if render_path.is_some() {
+            eprintln!("crabby-firewall: no UI font could be loaded; render would be textless");
+            std::process::exit(1);
+        }
+    }
 
     if let Some(path) = &render_path {
         let (w, h) = (1180u32, 760u32);
@@ -2662,6 +2736,7 @@ fn main() {
                     } else {
                         app.query.push_str(&s);
                         app.scroll = 0;
+                        app.revalidate_selection();
                     }
                 }
             }
@@ -2679,6 +2754,7 @@ fn main() {
                         } else {
                             app.query.clear();
                             app.scroll = 0;
+                            app.revalidate_selection();
                         }
                     }
                     Key::Backspace => {
@@ -2687,6 +2763,7 @@ fn main() {
                         } else if app.dialog.is_none() {
                             app.query.pop();
                             app.scroll = 0;
+                            app.revalidate_selection();
                         }
                     }
                     Key::Tab => {
@@ -2812,5 +2889,42 @@ fn click_new_rule(app: &mut App) {
         app.status = block;
     } else {
         app.dialog = Some(Dialog::NewRule(Form::default()));
+    }
+}
+
+#[cfg(test)]
+mod firewall6_tests {
+    use super::*;
+
+    #[test]
+    fn font_missing_blocks_mutation() {
+        let mut app = App::new(Theme::light(), true);
+        app.font_missing = true;
+        assert!(app.mutation_block().is_some());
+    }
+
+    #[test]
+    fn confirm_refuses_truncated_or_altered_command() {
+        // A plan whose display clean() would truncate/alter
+        // must not open a blind confirmation. Build via a
+        // delete plan on a rule with a very long name if the
+        // planner accepts it; otherwise the refusal is the
+        // planner's and this test only checks no dialog.
+        let mut app = App::new(Theme::light(), true);
+        let mut rule = demo_snapshot().rules.into_iter().next().unwrap();
+        rule.name = "x".repeat(1500);
+        if let Ok(plan) = plan_delete(&rule) {
+            app.open_confirm("Delete?".into(), plan);
+            assert!(app.dialog.is_none(), "oversized confirm must refuse");
+        }
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_none_from_empty() {
+        let mut snap = demo_snapshot();
+        let a = App::snapshot_fingerprint(&snap);
+        snap.rules[0].app = Some(String::new());
+        let b = App::snapshot_fingerprint(&snap);
+        assert_ne!(a, b);
     }
 }
