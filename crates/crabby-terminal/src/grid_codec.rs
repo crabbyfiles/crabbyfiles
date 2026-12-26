@@ -138,6 +138,19 @@ impl Grid {
                     break;
                 };
                 if ch == '\x1b' {
+                    // DEL padding after ESC is ignored
+                    // (proof35, vt agreement): it landed
+                    // as a cell and the introducer after
+                    // it printed as text. Bounded like
+                    // the sequence scans below.
+                    let mut padding = 0usize;
+                    while chars.peek() == Some(&'\x7f') {
+                        chars.next();
+                        padding += 1;
+                        if padding >= 8192 {
+                            break 'row;
+                        }
+                    }
                     match chars.peek() {
                         Some('[') => {
                             chars.next();
@@ -246,14 +259,18 @@ impl Grid {
                             // left B as a cell.
                             let mut c = chars.next().unwrap_or('\0');
                             let mut examined = 0usize;
-                            while ('\x20'..='\x2f').contains(&c) && examined < 8192 {
+                            // DEL padding inside the
+                            // intermediates is ignored too
+                            // (proof35: `ESC ( DEL B`).
+                            while (('\x20'..='\x2f').contains(&c) || c == '\x7f') && examined < 8192
+                            {
                                 examined += 1;
                                 match chars.next() {
                                     Some(next) => c = next,
                                     None => break,
                                 }
                             }
-                            if examined >= 8192 && ('\x20'..='\x2f').contains(&c) {
+                            if examined >= 8192 && (('\x20'..='\x2f').contains(&c) || c == '\x7f') {
                                 break 'row;
                             }
                             if c == '\x1b'

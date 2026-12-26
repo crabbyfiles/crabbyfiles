@@ -2520,11 +2520,11 @@ fn main() {
         };
         print_once(&snap, args.json);
         if let (Some(path), Some(text)) = (&args.log, &log_text) {
-            let ev = bundle::parse_log(text);
+            let (ev, truncated) = bundle::parse_log_detailed(text);
             println!(
                 "log {}: {}",
                 escape_path(path),
-                clean(&bundle::log_summary(&ev))
+                clean(&bundle::log_summary_detailed(&ev, truncated))
             );
             for e in ev.iter().take(20) {
                 println!(

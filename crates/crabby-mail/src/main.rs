@@ -15094,6 +15094,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window must not shrink to a bare title bar
+    // (#1333): 760x450 keeps folder sidebar, message list and reading pane on screen; the
+    // layout degrades without overlap down to there.
+    window.set_min_size(760, 450);
     let (mut w, mut h) = window.size();
     let mut first_frame = true;
     loop {

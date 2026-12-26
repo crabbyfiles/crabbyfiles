@@ -153,14 +153,11 @@ fn untrusted_ca_is_rejected() {
     assert!(client_config(rustls::RootCertStore::empty(), &[]).is_err());
     // A root store that does not contain the test CA: webpki
     // must refuse the chain at handshake time.
-    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
-    let (roots, added, _) = roots_from_pem_bundle(ECDSA_LEAF_PEM);
-    assert_eq!(added, 1);
-    let config = client_config(roots, &[]).expect("client config");
-    assert!(
-        connect("localhost", port, config).is_err(),
-        "untrusted chain must not connect"
-    );
+    // A leaf cert is not a trust anchor (non-CA anchors are
+    // refused at production, not widened into issuers).
+    let (roots, added, skipped) = roots_from_pem_bundle(ECDSA_LEAF_PEM);
+    assert_eq!((added, skipped), (0, 1));
+    assert!(client_config(roots, &[]).is_err());
 }
 
 #[test]
@@ -727,16 +724,16 @@ fn server_pem_strict_shape_and_roles() {
 
 #[test]
 fn roots_duplicate_padding_does_not_starve_distinct() {
-    // 2100 copies of the CA, then a distinct cert: the
-    // distinct anchor behind the duplicates must be examined.
+    // 2100 copies of the CA, then a leaf: duplicates collapse
+    // and the non-CA leaf behind them is examined and refused.
     let mut bundle = Vec::new();
     for _ in 0..2100 {
         bundle.extend_from_slice(CA_PEM);
     }
     bundle.extend_from_slice(ECDSA_LEAF_PEM);
     let (_roots, added, skipped) = roots_from_pem_bundle(&bundle);
-    assert_eq!(added, 2);
-    assert_eq!(skipped, 2099);
+    assert_eq!(added, 1);
+    assert_eq!(skipped, 2100);
 }
 
 #[test]
@@ -1010,4 +1007,56 @@ fn server_chain_linkage_and_intermediate_role_enforced() {
         .unwrap()
         .replace("END CERTIFICATE", "END PRIVATE KEY");
     assert!(server_config_from_pem(mismatched.as_bytes(), RSA_KEY_PEM, V13).is_err());
+}
+
+#[test]
+fn tls6_provider_identity_and_fragment_and_timeout_bounds() {
+    #[derive(Debug)]
+    struct ZeroRandom;
+    impl rustls::crypto::SecureRandom for ZeroRandom {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+            buf.fill(0);
+            Ok(())
+        }
+    }
+    static ZERO: ZeroRandom = ZeroRandom;
+    // Same labels, predictable RNG: refused by identity.
+    let mut forged = provider();
+    forged.secure_random = &ZERO;
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(forged))
+        .with_protocol_versions(V13)
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp");
+    match connect_over(
+        sock,
+        "localhost",
+        Arc::new(config),
+        std::time::Duration::from_secs(5),
+    ) {
+        Err(Error::Invalid(m)) => assert!(m.contains("provider"), "{m}"),
+        Err(other) => panic!("expected provider refusal, got {other}"),
+        Ok(_) => panic!("forged provider connected"),
+    }
+    // Fragment size pinned off, not merely bounded.
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let mut config = client_config(roots, &[b"echo"]).expect("config");
+    Arc::get_mut(&mut config).expect("sole").max_fragment_size = Some(1024);
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp");
+    assert!(connect_over(sock, "localhost", config, std::time::Duration::from_secs(5)).is_err());
+    // Overflow timeout refused, not silently unbounded.
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"echo"]).expect("config");
+    let stream = connect("localhost", port, config).expect("connect");
+    assert!(stream
+        .set_read_timeout(Some(std::time::Duration::MAX))
+        .is_err());
+    assert!(stream
+        .set_write_timeout(Some(std::time::Duration::ZERO))
+        .is_err());
 }

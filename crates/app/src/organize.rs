@@ -1512,8 +1512,9 @@ impl App {
             return None;
         }
         let pt = Point::new(x, y);
-        // Sidebar places.
-        if x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
+        // Sidebar places (not a drop target while collapsed
+        // at narrow widths, #1333).
+        if sidebar_visible(w) && x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
             let side_top = TABS_H + TOOLBAR_H;
             let idx = ((y - side_top - 48.0) / 42.0).floor();
             if idx >= 0.0 {

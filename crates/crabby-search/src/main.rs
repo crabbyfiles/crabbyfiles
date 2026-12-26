@@ -1679,15 +1679,40 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                     "LD_PRELOAD",
                     "LD_LIBRARY_PATH",
                     "LD_AUDIT",
+                    "LD_DEBUG",
+                    "LD_PROFILE",
                     "DYLD_INSERT_LIBRARIES",
                     "DYLD_LIBRARY_PATH",
+                    "DYLD_FRAMEWORK_PATH",
+                    "DYLD_FALLBACK_LIBRARY_PATH",
+                    "DYLD_FALLBACK_FRAMEWORK_PATH",
                     "PYTHONPATH",
                     "PYTHONSTARTUP",
+                    "PYTHONHOME",
                     "RUBYOPT",
+                    "RUBYLIB",
                     "NODE_OPTIONS",
                     "PERL5OPT",
+                    "PERL5LIB",
+                    "GCONV_PATH",
+                    "OPENSSL_CONF",
+                    "OPENSSL_ENGINES",
+                    "JAVA_TOOL_OPTIONS",
+                    "_JAVA_OPTIONS",
+                    "BASH_ENV",
+                    "ENV",
                 ] {
                     command.env_remove(var);
+                }
+                // Child helpers must not resolve from cwd via
+                // empty/relative PATH entries we refused.
+                if let Some(path) = std::env::var_os("PATH") {
+                    let clean: Vec<_> = std::env::split_paths(&path)
+                        .filter(|d| d.is_absolute())
+                        .collect();
+                    if let Ok(joined) = std::env::join_paths(clean) {
+                        command.env("PATH", joined);
+                    }
                 }
                 match command
                     .args(&argv[1..])
@@ -2628,6 +2653,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window must not shrink to a bare title bar
+    // (#1333): 640x400 keeps query field and a usable results list on screen; the
+    // layout degrades without overlap down to there.
+    window.set_min_size(640, 400);
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     loop {

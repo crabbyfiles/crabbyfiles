@@ -4281,6 +4281,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window must not shrink to a bare title bar
+    // (#1333): 720x450 keeps ribbon and a usable document/sheet area on screen; the
+    // layout degrades without overlap down to there.
+    window.set_min_size(720, 450);
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     let mut shown_title = String::new();

@@ -416,28 +416,20 @@ impl AgentApi {
     /// fields are private so a holder of &mut AgentApi cannot
     /// grant itself permissions or swap jobs bypassing audit).
     pub fn jobs(&self) -> &[BackupJob] {
-        &self.jobs
+        // backup6: read gate applies to host getters too; a
+        // can_read=false holder must not enumerate job paths.
+        if self.permissions.can_read {
+            &self.jobs
+        } else {
+            &[]
+        }
     }
     pub fn permissions(&self) -> AgentPermissions {
         self.permissions
     }
-    /// Host replaces jobs/permissions; pending plans approved
-    /// against the old set are cleared, never carried over.
-    pub fn set_jobs(&mut self, jobs: Vec<BackupJob>) {
-        self.jobs = jobs;
-        self.clear_all_pending();
-    }
-    pub fn set_permissions(&mut self, permissions: AgentPermissions) {
-        self.permissions = permissions;
-        self.clear_all_pending();
-    }
-    fn clear_all_pending(&mut self) {
-        self.pending_restore = None;
-        self.pending_bundle_import = None;
-        self.pending_repair = None;
-        self.pending_shared_store = None;
-        self.pending_shared_gc = None;
-    }
+    // backup6 seal: no set_jobs/set_permissions — a holder
+    // must not grant itself permissions or swap jobs. Hosts
+    // construct a fresh AgentApi (pending plans never carry).
     fn clear_pending_for(&mut self, job_id: &str) {
         if self
             .pending_repair
@@ -1074,6 +1066,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<RestoreDryRun, String> {
         self.read_gate("restore_dry_run", now)?;
+        if self.pending_restore.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_restore",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err("a pending restore plan is awaiting confirmation; replacing it needs control permission".into());
+        }
         let dir = self.snapshot_dir(job_id, snapshot_id)?;
         match dry_run_restore(&dir, target_root, policy) {
             Ok((_plan, mut dry)) => {
@@ -2013,6 +2015,21 @@ impl AgentApi {
         now: i64,
     ) -> Result<BundleImportPlan, String> {
         self.read_gate("plan_bundle_import", now)?;
+        // backup6: a read-only caller must not silently replace
+        // a pending destructive plan an approver may be reviewing.
+        if self.pending_bundle_import.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_bundle_import",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let policy = match bundle_policy(trusted_keys_hex, require_signed, require_trusted) {
             Ok(p) => p,
             Err(e) => {
@@ -2059,6 +2076,9 @@ impl AgentApi {
     /// The pending bundle-import plan, if any, so an approver
     /// sees exactly what `execute_bundle_import` will run.
     pub fn pending_bundle_import_summary(&self) -> Option<PendingBundleImportView> {
+        if !self.permissions.can_read && !self.permissions.can_control {
+            return None;
+        }
         self.pending_bundle_import
             .as_ref()
             .map(|p| PendingBundleImportView {
@@ -2083,6 +2103,21 @@ impl AgentApi {
         now: i64,
     ) -> Result<RepairPlanView, String> {
         self.read_gate("plan_repair", now)?;
+        // backup6: a read-only caller must not silently replace
+        // a pending destructive plan an approver may be reviewing.
+        if self.pending_repair.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_repair",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let job = match self.job(job_id) {
             Ok(j) => j.clone(),
             Err(e) => {
@@ -2123,6 +2158,9 @@ impl AgentApi {
     /// The pending repair plan, if any, so an approver sees
     /// exactly what `execute_repair` will run.
     pub fn pending_repair_summary(&self) -> Option<RepairPlanView> {
+        if !self.permissions.can_read && !self.permissions.can_control {
+            return None;
+        }
         self.pending_repair
             .as_ref()
             .map(|p| RepairPlanView::of(&p.job_id, &p.plan))
@@ -2193,6 +2231,9 @@ impl AgentApi {
     /// (job ids, shared store, plan fingerprint).
     /// `None` = execute will refuse.
     pub fn pending_shared_store_summary(&self) -> Option<PendingSharedPlanView> {
+        if !self.permissions.can_read && !self.permissions.can_control {
+            return None;
+        }
         self.pending_shared_store
             .as_ref()
             .map(|p| PendingSharedPlanView {
@@ -2207,6 +2248,9 @@ impl AgentApi {
     /// shared store, plan fingerprint).
     /// `None` = execute will refuse.
     pub fn pending_shared_gc_summary(&self) -> Option<PendingSharedPlanView> {
+        if !self.permissions.can_read && !self.permissions.can_control {
+            return None;
+        }
         self.pending_shared_gc
             .as_ref()
             .map(|p| PendingSharedPlanView {
@@ -2228,6 +2272,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<SharedStorePlan, String> {
         self.read_gate("plan_shared_store", now)?;
+        // backup7: same pending-replacement guard as bundle/repair.
+        if self.pending_shared_store.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_shared_store",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let jobs = match self.jobs_for(job_ids) {
             Ok(jobs) => jobs,
             Err(e) => {
@@ -2362,6 +2420,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<SharedGcPlan, String> {
         self.read_gate("plan_shared_gc", now)?;
+        // backup7: same pending-replacement guard as bundle/repair.
+        if self.pending_shared_gc.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_shared_gc",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let jobs = match self.jobs_for(job_ids) {
             Ok(jobs) => jobs,
             Err(e) => {
@@ -2487,6 +2559,21 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read backup jobs".into());
         }
+        // backup7: a read-only caller must not replace a pending
+        // restore plan an approver may be reviewing.
+        if self.pending_restore.is_some() && !self.permissions.can_control {
+            self.log(
+                now,
+                "plan_restore",
+                "refused: pending plan replacement needs control permission".into(),
+                false,
+                "pending plan kept",
+            );
+            return Err(
+                "a pending plan is awaiting confirmation; replacing it needs control permission"
+                    .into(),
+            );
+        }
         let dir = self.snapshot_dir(job_id, snapshot_id).map_err(|e| {
             self.log(now, "verify", e.clone(), false, "no state changed");
             e
@@ -2593,6 +2680,9 @@ impl AgentApi {
     /// empty argument object — and (b) refuse an Overwrite
     /// plan presented through the non-overwrite verb.
     pub fn pending_restore_summary(&self) -> Option<RestorePlanSummary> {
+        if !self.permissions.can_read && !self.permissions.can_control {
+            return None;
+        }
         self.pending_restore
             .as_ref()
             .map(|plan| RestorePlanSummary {
@@ -4339,6 +4429,14 @@ impl AgentApi {
         self.gate("notification_rules_record", confirmed, now)?;
         let job = self.job(job_id)?.clone();
         let mut book = crate::load_notification_rules(&job.job_dir())?.unwrap_or_default();
+        if book.job == "job" {
+            book.job = job_id.to_string();
+        } else if book.job != job_id {
+            return Err(format!(
+                "notification rules book belongs to job {:?}, not {job_id:?}; refusing",
+                book.job
+            ));
+        }
         let lines = book.apply_record(entry_spec)?;
         crate::save_notification_rules(&job.job_dir(), &book)
             .map_err(|e| format!("could not save notification rules: {e}"))?;
@@ -5005,7 +5103,11 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read || self.permissions.can_control {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 

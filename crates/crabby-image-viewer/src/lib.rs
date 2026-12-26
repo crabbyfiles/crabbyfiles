@@ -69,6 +69,7 @@
 //! - [`proof32`]: hostile/false-ready depth round 32.
 //! - [`proof33`]: hostile/false-ready depth round 33.
 //! - [`proof34`]: hostile/false-ready depth round 34.
+//! - [`proof35`]: hostile/false-ready depth round 35.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -124,6 +125,7 @@ pub mod proof31;
 pub mod proof32;
 pub mod proof33;
 pub mod proof34;
+pub mod proof35;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
@@ -281,8 +283,8 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
 ///
 /// GIF and BMP joined PNM under the full audit in
 /// proof31, SVG in proof32 (pixel-claim exempt), and
-/// PNG in proof33 and JPEG in proof34 (both
-/// metadata/ICC exempt):
+/// PNG in proof33, JPEG in proof34 and WebP in
+/// proof35 (all metadata/ICC exempt):
 /// like PNM they carry no EXIF/XMP payload to
 /// spare (a GIF comment extension audits as info, a BMP
 /// V5 profile is a colour claim the colour reader
@@ -384,37 +386,20 @@ fn still_gate_refusal(data: &[u8]) -> Option<String> {
         return None;
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        // Exact RIFF accounting, as the metadata readers
-        // already require: a nonzero RIFF size ends
-        // exactly at EOF (size 0 is the streaming-writer
-        // placeholder, proof27) and the chunk walk tiles
-        // the file with no partial trailing chunk.
-        let riff_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-        let end = if riff_len == 0 {
-            data.len()
-        } else {
-            match 8usize.checked_add(riff_len) {
-                Some(end) if end == data.len() => end,
-                _ => return Some("WebP: RIFF size disagrees with the file".into()),
-            }
-        };
-        let mut pos = 12usize;
-        while pos < end {
-            let Some(header) = data.get(pos..pos + 8) else {
-                return Some("WebP: partial trailing chunk".into());
-            };
-            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-            let Some(next) = pos
-                .checked_add(8)
-                .and_then(|v| v.checked_add(len))
-                .and_then(|v| v.checked_add(len % 2))
-            else {
-                return Some("WebP: partial trailing chunk".into());
-            };
-            if next > end {
-                return Some("WebP: partial trailing chunk".into());
-            }
-            pos = next;
+        // WebP joined the audit in proof35, the third
+        // metadata-payload format to do so: VP8X header
+        // claims (reserved flags/bytes, placement,
+        // duplication, flag-vs-chunk disagreement),
+        // chunk discipline, ALPH shape and animation
+        // structure refuse, while metadata-payload and
+        // ICC-family errors stay exempt (see
+        // hostile::audit_webp_still) and RIFF size 0
+        // stays the streaming placeholder (proof27).
+        // The audit's RIFF accounting subsumes the
+        // exact-tiling gate proof30 installed here.
+        let report = hostile::audit_webp_still(data);
+        if report.has_errors() {
+            return Some(format!("WebP: {}", report.summary()));
         }
         return None;
     }

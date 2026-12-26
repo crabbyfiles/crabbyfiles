@@ -137,9 +137,15 @@ fn kind(decision: &FamilyDecision) -> DecisionKind {
 }
 
 fn is_blocked(decision: &FamilyDecision) -> bool {
+    // NoProfile is blocked too: a profile deleted or renamed
+    // mid-session must raise the same lock signal as bedtime,
+    // not silently stop enforcing.
     matches!(
         kind(decision),
-        DecisionKind::Bedtime | DecisionKind::ScreenTimeExhausted | DecisionKind::CategoryBlocked
+        DecisionKind::Bedtime
+            | DecisionKind::ScreenTimeExhausted
+            | DecisionKind::CategoryBlocked
+            | DecisionKind::NoProfile
     )
 }
 
@@ -210,6 +216,7 @@ impl FamilySessionWatcher {
         // (proof24), not only clearing to None.
         if self.app.as_deref() != app {
             self.last_launch_decision = None;
+            self.last_decision = None;
         }
         self.app = app.map(str::to_string);
     }
@@ -377,6 +384,14 @@ impl FamilySessionWatcher {
         date: &str,
         hour: u8,
     ) -> io::Result<SessionTick> {
+        // An out-of-range hour is not "not bedtime": refuse
+        // before accruing or deciding, never allow.
+        if hour > 23 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid hour {hour}: must be 0..=23"),
+            ));
+        }
         self.accrue_to(now_secs);
         let recorded = match self.record_accrued(roots, date) {
             Ok(recorded) => recorded,
@@ -444,6 +459,15 @@ impl FamilySessionWatcher {
     ) -> io::Result<u32> {
         self.accrue_to(now_secs);
         let flushed = self.record_accrued(roots, date)?;
+        // Switching to the identical child/category/app is a
+        // no-op, not a reset: the sub-minute remainder,
+        // decision history, warnings and queued events all
+        // survive, so ping-ponging switch cannot discard
+        // accrual and evade the cap.
+        if self.child == child && self.category.as_deref() == category && self.app.as_deref() == app
+        {
+            return Ok(flushed);
+        }
         self.child = child.to_string();
         self.category = category.map(str::to_string);
         self.app = app.map(str::to_string);
@@ -1004,5 +1028,102 @@ mod proof24_tests {
             "stale Allowed survived app switch"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof35_tests {
+    use super::*;
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof35-famsess-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+    fn seed_kid(r: &BackendRoots, with_kid: bool) {
+        let mut s = crate::settings_family::FamilySettings::default();
+        if with_kid {
+            let mut kid = crate::settings_family::ChildProfile::new(
+                "Kid",
+                crate::settings_family::AgeBand::Under13,
+            )
+            .unwrap();
+            kid.screen_time_daily_limit_mins = Some(60);
+            kid.bedtime = Some(crate::settings_family::BedtimeWindow::new(20, 7).unwrap());
+            s.add_child(kid).unwrap();
+        }
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(r, "family"),
+            s.to_text(),
+        )
+        .unwrap();
+    }
+    const DATE: &str = "2026-12-18";
+    #[test]
+    fn proof35_tick_invalid_hour_never_allowed() {
+        let r = roots("hour");
+        seed_kid(&r, true);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        // 21:00 is inside bedtime; hour 24/255 must not read
+        // as "not bedtime" and allow.
+        assert!(w.tick(&r, 1_000, DATE, 24).is_err());
+        assert!(w.tick(&r, 1_060, DATE, 255).is_err());
+        assert_eq!(w.accrued_unrecorded_secs(), 0);
+    }
+    #[test]
+    fn proof35_same_child_switch_keeps_remainder_and_history() {
+        let r = roots("switch");
+        seed_kid(&r, true);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        w.tick(&r, 59, DATE, 12).unwrap();
+        w.switch(&r, 59, DATE, "Kid", None).unwrap();
+        let t = w.tick(&r, 60, DATE, 12).unwrap();
+        assert_eq!(
+            t.recorded_mins, 1,
+            "same-child switch discarded the sub-minute remainder"
+        );
+        assert!(w.last_decision().is_some());
+    }
+    #[test]
+    fn proof35_set_app_clears_legacy_decision_too() {
+        let r = roots("setapp");
+        seed_kid(&r, true);
+        let mut w = FamilySessionWatcher::new_with_app("Kid", None, Some("Paint"));
+        w.tick(&r, 1_000, DATE, 12).unwrap();
+        assert!(matches!(
+            w.last_decision(),
+            Some(FamilyDecision::Allowed { .. })
+        ));
+        w.set_app(Some("Browser"));
+        assert_eq!(w.last_decision(), None, "stale legacy Allowed survived");
+        assert_eq!(w.last_launch_decision(), None);
+    }
+    #[test]
+    fn proof35_profile_removed_raises_blocked() {
+        let r = roots("noprofile");
+        seed_kid(&r, true);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        let t = w.tick(&r, 0, DATE, 12).unwrap();
+        assert!(matches!(t.decision, FamilyDecision::Allowed { .. }));
+        seed_kid(&r, false);
+        let t = w.tick(&r, 60, DATE, 12).unwrap();
+        assert_eq!(t.decision, FamilyDecision::NoProfile);
+        assert!(
+            t.events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Blocked(_))),
+            "profile removal raised no Blocked event: {:?}",
+            t.events
+        );
     }
 }

@@ -91,6 +91,22 @@ fn ok22(value: f64) -> Option<f64> {
     }
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 35).
+fn compensated_add22((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
 /// Product of `numerators` over product of `denominators`,
 /// computed on mantissas with a summed binary exponent so
 /// intermediates neither underflow to a false 0 nor
@@ -1263,7 +1279,10 @@ pub fn lethality_integral22(profile: &[(f64, f64)], ref_c: f64, z_c: f64) -> Opt
     {
         return None;
     }
-    let mut total = 0.0;
+    // Compensated segment sum (proof 35): thousands of
+    // tiny segments below half the running total's
+    // spacing vanished.
+    let mut total = (0.0, 0.0);
     for pair in profile.windows(2) {
         let (t0, temp0) = pair[0];
         let (t1, temp1) = pair[1];
@@ -1290,12 +1309,15 @@ pub fn lethality_integral22(profile: &[(f64, f64)], ref_c: f64, z_c: f64) -> Opt
             let log_avg = top + ((10f64.powf(e0 - top) + 10f64.powf(e1 - top)) * 0.5).log10();
             10f64.powf((t1 - t0).log10() + log_avg)
         };
-        total += segment;
-        if !total.is_finite() {
+        if !segment.is_finite() {
+            return None;
+        }
+        total = compensated_add22(total, segment);
+        if !total.0.is_finite() {
             return None;
         }
     }
-    ok22(total)
+    ok22(total.0 + total.1)
 }
 
 /// `F0` sterilisation lethality of a profile: equivalent
@@ -1318,7 +1340,8 @@ pub fn degree_minutes_above22(profile: &[(f64, f64)], threshold_c: f64) -> Optio
     if profile.len() < 2 || profile.len() > MAX_ITEMS22 || !temp_c22(threshold_c) {
         return None;
     }
-    let mut total = 0.0;
+    // Compensated segment sum (proof 35), as lethality.
+    let mut total = (0.0, 0.0);
     for pair in profile.windows(2) {
         let (t0, temp0) = pair[0];
         let (t1, temp1) = pair[1];
@@ -1333,12 +1356,16 @@ pub fn degree_minutes_above22(profile: &[(f64, f64)], threshold_c: f64) -> Optio
         let e0 = (temp0 - threshold_c).max(0.0);
         let e1 = (temp1 - threshold_c).max(0.0);
         // dt last: dt * 0.5 flushed a subnormal dt.
-        total += (t1 - t0) * (0.5 * (e0 + e1));
-        if !total.is_finite() {
+        let segment = (t1 - t0) * (0.5 * (e0 + e1));
+        if !segment.is_finite() {
+            return None;
+        }
+        total = compensated_add22(total, segment);
+        if !total.0.is_finite() {
             return None;
         }
     }
-    ok22(total)
+    ok22(total.0 + total.1)
 }
 
 /// Arrhenius rate constant `k = A exp(-Ea / (R T))`.
@@ -1462,19 +1489,21 @@ pub fn mean_kinetic_temp_c22(temps_c: &[f64], ea_j_mol: f64) -> Option<f64> {
     // to exactly 1 and the LSE form collapses to the
     // hottest reading instead of the harmonic-mean limit.
     // The expm1/ln_1p form is accurate in that regime.
+    // Compensated sums (proof 35): thousands of cold
+    // readings' scaled factors below half the hot
+    // reading's spacing vanished inside the log.
     let ln_mean = if min_e > -0.5 {
-        (temps_c
+        let (sum, compensation) = temps_c
             .iter()
             .map(|&temp_c| exponent(temp_c).exp_m1())
-            .sum::<f64>()
-            / temps_c.len() as f64)
-            .ln_1p()
+            .fold((0.0, 0.0), compensated_add22);
+        ((sum + compensation) / temps_c.len() as f64).ln_1p()
     } else {
-        let scaled_mean = temps_c
+        let (sum, compensation) = temps_c
             .iter()
             .map(|&temp_c| (exponent(temp_c) - max_e).exp())
-            .sum::<f64>()
-            / temps_c.len() as f64;
+            .fold((0.0, 0.0), compensated_add22);
+        let scaled_mean = (sum + compensation) / temps_c.len() as f64;
         max_e + scaled_mean.ln()
     };
     ok22(-ea_j_mol / GAS_CONSTANT22 / ln_mean - 273.15)
@@ -1542,17 +1571,19 @@ pub fn u_value22(resistances_m2_k_w: &[f64]) -> Option<f64> {
     if resistances_m2_k_w.is_empty() || resistances_m2_k_w.len() > MAX_ITEMS22 {
         return None;
     }
-    let mut total = 0.0;
+    // Compensated total (proof 35): tiny layers below
+    // half a large layer's spacing vanished.
+    let mut total = (0.0, 0.0);
     for &r in resistances_m2_k_w {
         if !positive22(r, 1.0e9) {
             return None;
         }
-        total += r;
-        if !total.is_finite() {
+        total = compensated_add22(total, r);
+        if !total.0.is_finite() {
             return None;
         }
     }
-    ok22(1.0 / total)
+    ok22(1.0 / (total.0 + total.1))
 }
 
 /// Net radiative heat rate from a surface to surroundings,
@@ -1867,20 +1898,47 @@ pub fn coulomb_count_soc22(soc0: f64, capacity_ah: f64, profile: &[(f64, f64)]) 
     // Saturate after each sample, as a real gauge does:
     // summing net amp-hours first let an overcharge then
     // discharge read as full instead of empty (proof 18).
-    let mut soc = soc0;
+    // Compensated SOC pair (proof 35): per-sample deltas
+    // below half the SOC's spacing never moved the naive
+    // gauge. The clamp still applies after each sample,
+    // resetting the compensation when it saturates.
+    let mut soc = (soc0, 0.0);
     for &(dt_secs, current_a) in profile {
         if !nonnegative22(dt_secs, 1.0e9) || !finite_in22(current_a, -1.0e9, 1.0e9) {
             return None;
         }
         // Scaled delta: current*dt underflowed to 0 at
         // tiny scales (proof 26).
-        soc = (soc + scaled_prod_div22(&[current_a, dt_secs], &[3_600.0, capacity_ah]))
-            .clamp(0.0, 1.0);
-        if !soc.is_finite() {
+        let delta = scaled_prod_div22(&[current_a, dt_secs], &[3_600.0, capacity_ah]);
+        if delta > 1.0 {
+            soc = (1.0, 0.0);
+        } else if delta < -1.0 {
+            soc = (0.0, 0.0);
+        } else {
+            soc = compensated_add22(soc, delta);
+            // Pair comparisons against the clamps, exact
+            // for either sign of compensation.
+            let above_one = if soc.1 >= 0.0 {
+                soc.0 > 1.0 || (soc.0 == 1.0 && soc.1 > 0.0)
+            } else {
+                soc.0 > 1.0 && soc.0 - 1.0 > -soc.1
+            };
+            let below_zero = if soc.1 <= 0.0 {
+                soc.0 < 0.0 || (soc.0 == 0.0 && soc.1 < 0.0)
+            } else {
+                soc.0 < 0.0 && -soc.0 > soc.1
+            };
+            if above_one {
+                soc = (1.0, 0.0);
+            } else if below_zero {
+                soc = (0.0, 0.0);
+            }
+        }
+        if !soc.0.is_finite() {
             return None;
         }
     }
-    ok22(soc)
+    ok22((soc.0 + soc.1).clamp(0.0, 1.0))
 }
 
 /// SOC after self-discharge at a fractional rate per month:

@@ -790,6 +790,7 @@ struct Scanner {
     report: InstalledAppsReport,
     seen_ids: HashSet<String>,
     dirs_visited: usize,
+    entries_seen: usize,
     desktop_env: Option<String>,
 }
 
@@ -858,6 +859,13 @@ impl Scanner {
             listing.entries.into_iter().map(|(n, _)| n).collect();
         names.sort();
         for name_os in names {
+            // Aggregate work cap, not just per-dir: hidden/
+            // broken entries must not multiply the scan.
+            self.entries_seen += 1;
+            if self.entries_seen > 65_536 {
+                self.report.truncated = true;
+                return true;
+            }
             if self.report.apps.len() >= MAX_INSTALLED_APPS {
                 self.report.truncated = true;
                 return true;
@@ -962,7 +970,11 @@ pub fn scan_installed_apps_with_env(
         report: InstalledAppsReport::default(),
         seen_ids: HashSet::new(),
         dirs_visited: 0,
-        desktop_env: desktop_env.map(str::to_string),
+        entries_seen: 0,
+        desktop_env: desktop_env
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string),
     };
     for dir in dirs {
         // Roots are host-chosen and may be symlinks; pin

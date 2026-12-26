@@ -598,8 +598,7 @@ pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
     ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
         && upper.len() == 4
-        && upper.as_bytes()[3].is_ascii_digit()
-        && upper.as_bytes()[3] != b'0')
+        && upper.as_bytes()[3].is_ascii_digit())
         // Windows also reserves the superscript spellings
         // COM\u{b9}..COM\u{b3} / LPT\u{b9}..LPT\u{b3}.
         || ((upper.starts_with("COM") || upper.starts_with("LPT"))

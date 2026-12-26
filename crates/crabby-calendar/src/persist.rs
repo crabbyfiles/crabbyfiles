@@ -1214,6 +1214,11 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             "reminder" if fields.len() == 4 || fields.len() == 6 => {
                 let id = event_mut(&mut store, fields[1])?;
                 let minutes_before = parse_i64(fields[2], "reminder minutes").map_err(&at)?;
+                if minutes_before.unsigned_abs() > crate::model::MAX_REMINDER_LEAD_MINUTES as u64 {
+                    return Err(at(fmt_err(format!(
+                        "reminder minutes {minutes_before} exceeds the lead bound"
+                    ))));
+                }
                 let action = match fields[3] {
                     "DISPLAY" | "EMAIL" | "AUDIO" => ReminderAction::from_ics_name(fields[3]),
                     other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
@@ -1297,9 +1302,12 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 let address = unescape(fields[2]).map_err(&at)?;
                 let partstat = unescape(fields[3]).map_err(&at)?;
                 let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
-                if event.attendee_partstats.len() < 5_000 {
-                    event.attendee_partstats.push((address, partstat));
+                if event.attendee_partstats.len() >= 5_000 {
+                    return Err(at(fmt_err(
+                        "event has more than 5000 attendee-state records".to_string(),
+                    )));
                 }
+                event.attendee_partstats.push((address, partstat));
             }
             other => {
                 return Err(at(fmt_err(format!(
@@ -1458,6 +1466,23 @@ fn validate_store_for_save(store: &CalendarStore) -> Result<()> {
         if !cal_ids.contains(event.calendar_id.as_str()) {
             return Err(refuse(
                 "event references a missing calendar; refusing to save an unloadable store".into(),
+            ));
+        }
+        if event.reminders.len() > 256
+            || event.attendees.len() > 5_000
+            || event.attendee_partstats.len() > 5_000
+            || event.categories.len() > 256
+            || event.exdates.len() > 10_000
+            || event.rdates.len() > 10_000
+            || event.reminders.iter().any(|r| {
+                r.minutes_before().is_some_and(|m| {
+                    m.unsigned_abs() > crate::model::MAX_REMINDER_LEAD_MINUTES as u64
+                })
+            })
+        {
+            return Err(refuse(
+                "event exceeds reminder/attendee/category/date caps; refusing to save a store that would lose records on load"
+                    .into(),
             ));
         }
     }

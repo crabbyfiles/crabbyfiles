@@ -514,7 +514,10 @@ impl RecentQueries {
             };
             let q = sanitize_query_text(&raw);
             let q = q.trim();
-            if !q.is_empty() && !out.queries.iter().any(|e| e.eq_ignore_ascii_case(q)) {
+            if !q.is_empty()
+                && !crate::providers::looks_sensitive(q)
+                && !out.queries.iter().any(|e| e.eq_ignore_ascii_case(q))
+            {
                 out.queries.push(q.to_string());
             }
         }

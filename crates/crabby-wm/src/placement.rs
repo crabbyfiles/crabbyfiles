@@ -79,6 +79,10 @@ impl Strut {
         };
         Strut {
             thickness: self.thickness.clamp(0, limit.max(0)),
+            // wm7: a forged reversed span never covered anything,
+            // so the strut was silently escapable. `partial()`
+            // sorts; sanitizing a struct literal must too.
+            span: self.span.map(|(s, e)| (s.min(e), s.max(e))),
             ..self
         }
     }
@@ -101,7 +105,8 @@ impl Strut {
 pub fn work_area_with_struts(monitor: Geo, struts: &[Strut]) -> Geo {
     let m = monitor.sanitized();
     let (mut x, mut y, mut r, mut b) = (m.x, m.y, m.right(), m.bottom());
-    for s in struts.iter().map(|s| s.sanitized(m)) {
+    // wm7: same bounded prefix as push_out_of_struts.
+    for s in struts.iter().take(64).map(|s| s.sanitized(m)) {
         if s.span.is_some() {
             continue;
         }
@@ -129,7 +134,7 @@ pub fn work_area_with_struts(monitor: Geo, struts: &[Strut]) -> Geo {
 /// (full or partial) of `monitor`.
 pub fn rect_avoids_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> bool {
     let m = monitor.sanitized();
-    for s in struts.iter().map(|s| s.sanitized(m)) {
+    for s in struts.iter().take(64).map(|s| s.sanitized(m)) {
         if s.thickness == 0 {
             continue;
         }
@@ -1392,5 +1397,26 @@ mod wm5_tests {
             &[Strut::full(Edge::Left, 50), Strut::full(Edge::Right, 50)],
         );
         assert!(wa.x >= 0 && wa.right() <= 100 && wa.w >= 1, "{wa:?}");
+    }
+}
+
+#[cfg(test)]
+mod wm7_tests {
+    use super::*;
+    #[test]
+    fn wm7_reversed_strut_span_still_blocks() {
+        let monitor = Geo::new(0, 0, 800, 600);
+        let strut = Strut {
+            edge: Edge::Left,
+            thickness: 64,
+            span: Some((500, 100)),
+        };
+        assert!(!rect_avoids_struts(
+            Geo::new(0, 200, 800, 600),
+            monitor,
+            &[strut]
+        ));
+        let moved = push_out_of_struts(Geo::new(0, 200, 400, 300), monitor, &[strut]);
+        assert!(moved.x >= 64, "{moved:?}");
     }
 }

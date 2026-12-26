@@ -52,31 +52,61 @@ impl Locale {
     }
 
     pub fn from_env() -> Locale {
-        // App override: an unknown tag must not block fallback
-        // to the system locale vars.
-        if let Ok(value) = std::env::var("CRABBY_LOCALE") {
+        Self::from_env_pairs(
+            std::env::var_os("CRABBY_LOCALE"),
+            std::env::var_os("LC_ALL"),
+            std::env::var_os("LC_MESSAGES"),
+            std::env::var_os("LANG"),
+        )
+    }
+
+    /// Pure resolver for tests. `None` = unset; a set but
+    /// non-UTF-8 value decides at its precedence level
+    /// (English) instead of falling through, and an explicit
+    /// C/POSIX/en app override decides English rather than
+    /// deferring to the system locale.
+    pub fn from_env_pairs(
+        app: Option<std::ffi::OsString>,
+        lc_all: Option<std::ffi::OsString>,
+        lc_messages: Option<std::ffi::OsString>,
+        lang: Option<std::ffi::OsString>,
+    ) -> Locale {
+        if let Some(value) = app {
+            let Ok(value) = value.into_string() else {
+                return Locale::En;
+            };
             let value = value.trim();
-            let primary = value
-                .split(['-', '_', '.', '@'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(primary.as_str(), "en" | "es" | "fr" | "de") {
-                return Locale::from_tag(value);
+            if !value.is_empty() {
+                if matches!(value, "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
+                    return Locale::En;
+                }
+                // Oversized tags decide English here; extracting
+                // a known primary subtag from one must not mint
+                // that language (from_tag caps at 64).
+                if value.len() > 64 {
+                    return Locale::En;
+                }
+                let primary = value
+                    .split(['-', '_', '.', '@'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(primary.as_str(), "en" | "es" | "fr" | "de") {
+                    return Locale::from_tag(value);
+                }
+                // Unknown app tag: fall back to system vars.
             }
         }
-        // POSIX precedence: the first non-empty of
-        // LC_ALL/LC_MESSAGES/LANG decides. C/POSIX (and any
-        // unsupported language) at that level means English —
-        // it must not fall through to a lower-precedence var.
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(value) = std::env::var(var) {
-                let value = value.trim();
-                if value.is_empty() {
-                    continue;
-                }
-                return Locale::from_tag(value);
+        for value in [lc_all, lc_messages, lang] {
+            let Some(value) = value else { continue };
+            let Ok(value) = value.into_string() else {
+                return Locale::En;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
             }
+            return Locale::from_tag(value);
         }
         Locale::En
     }
@@ -565,5 +595,48 @@ mod tests {
         assert_eq!(Locale::from_tag("   "), Locale::En);
         assert_eq!(tr(Locale::Fr, "page.privacy"), "Confidentialité");
         assert_eq!(tr(Locale::En, "no.such.key"), "no.such.key");
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    use std::ffi::OsString;
+    fn os(s: &str) -> Option<OsString> {
+        Some(OsString::from(s))
+    }
+    #[test]
+    fn explicit_c_locale_decides_english() {
+        assert_eq!(
+            Locale::from_env_pairs(os("C"), os("fr_FR.UTF-8"), None, None),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_env_pairs(os("POSIX"), os("fr_FR.UTF-8"), None, None),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_env_pairs(
+                os(&format!("fr-{}", "x".repeat(100))),
+                os("de_DE.UTF-8"),
+                None,
+                None
+            ),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_env_pairs(None, os("fr_FR.UTF-8"), None, os("de_DE.UTF-8")),
+            Locale::Fr
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_locale_decides_at_its_level() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = Some(OsString::from_vec(vec![0xff]));
+        assert_eq!(
+            Locale::from_env_pairs(None, bad, None, os("fr_FR.UTF-8")),
+            Locale::En
+        );
     }
 }

@@ -478,7 +478,10 @@ impl ITerm2Assembler {
             // later multipart image (proof26).
             self.poisoned = false;
         }
-        if self.header.is_none() {
+        // An invalid header is not stored (proof35):
+        // in_progress claimed an image was arriving and
+        // push_part accepted parts for a forged header.
+        if self.header.is_none() && header_ok {
             self.header = Some(header);
             self.encoded_chars = 0;
             self.padding = 0;

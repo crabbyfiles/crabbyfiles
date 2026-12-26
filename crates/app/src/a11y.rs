@@ -91,8 +91,13 @@ impl App {
         }
         out.push(FocusTarget::Address);
         out.push(FocusTarget::Search);
-        for i in 0..self.places.len() {
-            out.push(FocusTarget::Place(i));
+        // Places are not Tab stops while the sidebar is
+        // collapsed at narrow widths (#1333) — focus must
+        // never land on an invisible row.
+        if sidebar_visible(self.win_w) {
+            for i in 0..self.places.len() {
+                out.push(FocusTarget::Place(i));
+            }
         }
         if self.view == ViewMode::List && !self.dual {
             // One Tab stop per visible sortable details column,
@@ -706,6 +711,10 @@ impl App {
             FocusTarget::Address => address_rect(w),
             FocusTarget::Search => search_rect(w),
             FocusTarget::Place(i) => {
+                // No rect while the sidebar is collapsed (#1333).
+                if !sidebar_visible(w) {
+                    return None;
+                }
                 let side_top = toolbar_y() + TOOLBAR_H;
                 Rect::new(
                     sidebar_x(w) + 10.0,
@@ -1572,31 +1581,41 @@ impl App {
             )
             .children(toolbar_children);
 
-        // Sidebar places
+        // Sidebar places (empty while collapsed at narrow
+        // widths, #1333 — the tree must not advertise rows
+        // that are not on screen)
         let side_top = toolbar_y() + TOOLBAR_H;
-        let place_children: Vec<A11yNode> = self
-            .places
-            .iter()
-            .enumerate()
-            .map(|(i, place)| {
-                let r = self
-                    .focus_rect(FocusTarget::Place(i), w, h)
-                    .unwrap_or(Rect::ZERO);
-                b.node(Role::ListItem, place.label.clone(), r)
-                    .action_id(format!("place:{}", place.path.display()))
-                    .value(place.path.display().to_string())
-                    .state(A11yState {
-                        selected: place.path == tab.current,
-                        focused: self.focused(FocusTarget::Place(i)),
-                        ..Default::default()
-                    })
-            })
-            .collect();
+        let place_children: Vec<A11yNode> = if sidebar_visible(w) {
+            self.places
+                .iter()
+                .enumerate()
+                .map(|(i, place)| {
+                    let r = self
+                        .focus_rect(FocusTarget::Place(i), w, h)
+                        .unwrap_or(Rect::ZERO);
+                    b.node(Role::ListItem, place.label.clone(), r)
+                        .action_id(format!("place:{}", place.path.display()))
+                        .value(place.path.display().to_string())
+                        .state(A11yState {
+                            selected: place.path == tab.current,
+                            focused: self.focused(FocusTarget::Place(i)),
+                            ..Default::default()
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let sidebar = b
             .node(
                 Role::List,
                 i18n::t("sidebar.quick_access"),
-                Rect::new(sidebar_x(w), side_top, SIDEBAR_W, h - side_top - STATUS_H),
+                Rect::new(
+                    sidebar_x(w),
+                    side_top,
+                    sidebar_w(w),
+                    h - side_top - STATUS_H,
+                ),
             )
             .action_id("list.places")
             .children(place_children);

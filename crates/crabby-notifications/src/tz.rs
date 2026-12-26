@@ -476,10 +476,10 @@ impl TimeZone {
             if text.is_empty() {
                 None
             } else {
-                // A footer we cannot parse is dropped, not
-                // fatal: recorded transitions stay usable and
-                // the last type then holds (honest limit).
-                parse_posix_tz(text).ok()
+                Some(
+                    parse_posix_tz(text)
+                        .map_err(|_| "TZif footer is not a parseable POSIX TZ rule".to_string())?,
+                )
             }
         };
         Ok(Self::from_block(None, version, block, footer))
@@ -643,7 +643,7 @@ fn parse_tzif_block(
             .position(|b| *b == 0)
             .ok_or_else(|| "TZif abbreviation is not NUL-terminated".to_string())?;
         let raw = &tail[..nul];
-        if raw.is_empty() || raw.iter().any(|b| !(0x21..=0x7e).contains(b)) {
+        if raw.is_empty() || raw.len() > 64 || raw.iter().any(|b| !(0x21..=0x7e).contains(b)) {
             return Err("TZif abbreviation is empty or non-printable".into());
         }
         types.push(TzType {
@@ -973,7 +973,7 @@ pub fn load_zone_named(name: &str, roots: &[PathBuf]) -> Option<TimeZone> {
     if !valid_zone_name(name) {
         return None;
     }
-    for root in roots {
+    for root in roots.iter().take(16) {
         if let Some(zone) = read_tzif_file(&root.join(name)) {
             return Some(zone.with_name(name.to_string()));
         }
@@ -1087,11 +1087,19 @@ pub fn discover_local_clock(
     }
     if let Some(name) = explicit_zone_name {
         if !valid_zone_name(name) {
-            return Err(format!("invalid timezone name {name:?}"));
+            return Err(format!(
+                "invalid timezone name ({} chars)",
+                name.chars().count()
+            ));
         }
         return load_zone_named(name, &zoneinfo_roots())
             .map(LocalClock::Zone)
-            .ok_or_else(|| format!("timezone {name:?} not found in zoneinfo"));
+            .ok_or_else(|| {
+                format!(
+                    "timezone ({} chars) not found in zoneinfo",
+                    name.chars().count()
+                )
+            });
     }
     if let Some(min) = explicit_offset_min {
         // Clamp extreme caller values to the same range the
@@ -1102,7 +1110,7 @@ pub fn discover_local_clock(
         Ok(v) => {
             return crate::schedule::parse_env_offset_secs(&v)
                 .map(LocalClock::FixedOffsetMin)
-                .ok_or_else(|| format!("invalid CRABBY_TZ_OFFSET_SECS {v:?}; refusing to guess"));
+                .ok_or_else(|| "invalid CRABBY_TZ_OFFSET_SECS; refusing to guess".to_string());
         }
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err("CRABBY_TZ_OFFSET_SECS is not valid UTF-8".into());
@@ -1113,7 +1121,7 @@ pub fn discover_local_clock(
         Ok(tz) => {
             return zone_from_tz_value(&tz, &zoneinfo_roots())
                 .map(LocalClock::Zone)
-                .ok_or_else(|| format!("invalid TZ {tz:?}; refusing to guess"));
+                .ok_or_else(|| "invalid TZ; refusing to guess".to_string());
         }
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err("TZ is not valid UTF-8".into());
