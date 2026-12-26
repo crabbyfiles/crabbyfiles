@@ -42,8 +42,6 @@
 //! Restore/Health dialogs are modal in the registry. Not yet
 //! verified with a real screen reader.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -53,9 +51,8 @@ use crabby_backup::i18n::{locale_from_env, parse_locale_tag, tr, tr_count, Backu
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y,
+    app_pal, app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y, Text,
 };
-use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -76,94 +73,11 @@ fn parse_action_index(s: &str) -> Option<usize> {
 }
 const GREEN: Color = Color::rgb(0x1e, 0x9e, 0x63);
 
-// ---------- text (same glyph-cache approach as the explorer/shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn draw_right(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        right: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        self.draw(p, s, right - self.width(s, size), baseline, size, color);
-    }
-    fn draw_center(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        cx: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("...", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push_str("...");
-        out
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (imported above): load/width/fit/draw signatures match the
+// former local copy, and right/center-aligned labels go
+// through its `draw_right`/`draw_center` with `bold = false`,
+// same geometry/baselines.
 
 // ---------- palette: shared teal-glass AppPalette ----------
 // One token source (`crabby_suite_ui::app_palette`, bridged
@@ -7742,6 +7656,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary
         } else {
             app.pal.text
         },
+        false,
     );
 }
 
@@ -7760,6 +7675,7 @@ fn button_enabled(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str,
             r.center().y + size * 0.37,
             size,
             app.pal.faint,
+            false,
         );
     }
 }
@@ -7777,7 +7693,7 @@ fn pill(
     let w = text.width(label, 11.5) + 18.0;
     let r = Rect::new(x, y, w, 22.0);
     p.rounded_rect(r, 11.0, fill);
-    text.draw_center(p, label, r.center().x, r.center().y + 4.0, 11.5, fg);
+    text.draw_center(p, label, r.center().x, r.center().y + 4.0, 11.5, fg, false);
     let _ = app;
     w
 }
@@ -7905,6 +7821,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             } else {
                 Color::rgb(0xb9, 0xd2, 0xd8)
             },
+            false,
         );
     }
     // Run command pill.
@@ -7925,6 +7842,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         run.center().y + 5.0,
         13.5,
         pal.on_accent,
+        false,
     );
 
     draw_jobs(app, text, &mut p, &l);
@@ -8122,6 +8040,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             h - 18.0,
             12.5,
             pal.faint,
+            false,
         );
     }
 
@@ -8237,6 +8156,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.jobs_panel.y() + 28.0,
         12.0,
         pal.faint,
+        false,
     );
     for (slot, (i, demo)) in app
         .jobs
@@ -8274,6 +8194,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.y() + 30.0 * dy,
             11.5,
             pal.faint,
+            false,
         );
         text.draw(
             p,
@@ -8348,6 +8269,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.prev_jobs_btn.center().y + 5.0,
         12.5,
         pal.muted,
+        false,
     );
     if total > JOBS_PER_PAGE {
         let track = Rect::new(
@@ -8444,6 +8366,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.y() + 38.0,
         12.5,
         pal.faint,
+        false,
     );
 
     let sources = demo
@@ -8622,6 +8545,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.y() + 32.0,
         12.0,
         pal.faint,
+        false,
     );
     p.line(
         Point::new(r.x() + 20.0, r.y() + 46.0),
@@ -8882,6 +8806,7 @@ fn draw_orch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     draw_wrapped_note(
         text,
@@ -8982,6 +8907,7 @@ fn draw_verify_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     draw_wrapped_note(
         text,
@@ -9063,6 +8989,7 @@ fn draw_kit_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     draw_wrapped_note(
         text,
@@ -9153,6 +9080,7 @@ fn draw_window_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     draw_wrapped_note(
         text,
@@ -9241,6 +9169,7 @@ fn draw_service_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     draw_wrapped_note(
         text,
@@ -9325,6 +9254,7 @@ fn draw_shared_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     text.draw(
         p,
@@ -9394,7 +9324,15 @@ fn draw_shared_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.rounded_rect(box_r, 5.0, pal.panel_alt);
     p.border(box_r, 5.0, 1.0, pal.border);
     if app.shared_retire {
-        text.draw_center(p, "x", box_r.center().x, box_r.center().y + 5.0, 14.0, CRAB);
+        text.draw_center(
+            p,
+            "x",
+            box_r.center().x,
+            box_r.center().y + 5.0,
+            14.0,
+            CRAB,
+            false,
+        );
     }
     text.draw(
         p,
@@ -9469,6 +9407,7 @@ fn draw_bundle_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     text.draw(
         p,
@@ -9614,6 +9553,7 @@ fn draw_manage_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     for (i, (tab, key)) in [
         (ManageTab::Keys, "manage.tab_keys"),
@@ -9779,6 +9719,7 @@ fn draw_rotate_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     text.draw(
         p,
@@ -9919,6 +9860,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     let visible = (((d.bottom() - 208.0) - (d.y() + 78.0)) / 19.0)
         .floor()
@@ -9953,6 +9895,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             d.bottom() - 210.0,
             11.0,
             pal.muted,
+            false,
         );
     }
     button(
@@ -10163,6 +10106,7 @@ fn draw_timeline_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         d.y() + 42.0,
         12.0,
         pal.muted,
+        false,
     );
     let mut ly = d.y() + 74.0;
     for line in lines.iter().take(12) {
@@ -10333,6 +10277,7 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.y() + 40.0,
         12.0,
         pal.muted,
+        false,
     );
     if let Some(id) = &editor.editing_id {
         text.draw(
