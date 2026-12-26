@@ -79,6 +79,35 @@ fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
     app.hover_fades.borrow_mut().set(slot, hovered)
 }
 
+/// `type.*` adoption: nominal font size as nearest shared
+/// `crabby_suite_ui::type_scale` token at/below it plus its
+/// offset (e.g. 13 = CAPTION + 1, 26 = TITLE + 10), so call
+/// sites name their token provenance instead of bare literals.
+/// Returns the NOMINAL size: `Text::width`/`draw` already
+/// multiply by `current_density().text()` (UI scale × text
+/// scale), so scaling here would double-apply. Pixel-identical
+/// at every density; text-scale responsive downstream.
+fn type_token(nominal: f32) -> f32 {
+    use crabby_suite_ui::type_scale as ts;
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let base = if nominal >= ts::DISPLAY {
+        ts::DISPLAY
+    } else if nominal >= ts::TITLE {
+        ts::TITLE
+    } else if nominal >= ts::BODY {
+        ts::BODY
+    } else if nominal >= ts::BODY_SM {
+        ts::BODY_SM
+    } else if nominal >= ts::CAPTION {
+        ts::CAPTION
+    } else {
+        ts::MICRO
+    };
+    base + (nominal - base)
+}
+
 /// Hover fill colour at fade factor `fade`: the existing
 /// hover colour with its alpha scaled by the fade.
 fn hover_fill(color: Color, fade: f32) -> Color {
@@ -1200,13 +1229,20 @@ fn draw_clipped(
             app_pal.bg_top,
             app_pal.bg_bottom,
         );
-        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, app_pal.ink);
+        text.draw_bold(
+            &mut p,
+            "Window too small",
+            24.0,
+            48.0,
+            type_token(16.0),
+            app_pal.ink,
+        );
         text.draw(
             &mut p,
             "Resize to at least 720x520 to use Crabby Notifications.",
             24.0,
             76.0,
-            13.0,
+            type_token(13.0),
             app_pal.muted,
         );
         if clip.is_some() {
@@ -1237,10 +1273,10 @@ fn draw_clipped(
     let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
     text.draw_bold(
         &mut p,
-        &text.fit("Notifications", 24.0, title_max),
+        &text.fit("Notifications", type_token(24.0), title_max),
         l.content_x,
         40.0,
-        24.0,
+        type_token(24.0),
         app_pal.ink,
     );
     let subtitle = if app.demo {
@@ -1250,10 +1286,10 @@ fn draw_clipped(
     };
     text.draw(
         &mut p,
-        &text.fit(subtitle, 13.0, title_max),
+        &text.fit(subtitle, type_token(13.0), title_max),
         l.content_x,
         60.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1261,7 +1297,7 @@ fn draw_clipped(
         // Collapsed sidebar: tab chips under the header.
         let mut cx = l.content_x;
         for (i, label) in app.locale.tabs().iter().enumerate() {
-            let cw = text.width(label, 13.0) + 36.0;
+            let cw = text.width(label, type_token(13.0)) + 36.0;
             let r = Rect::new(cx, 76.0, cw, 36.0);
             let active = app.tab == i;
             if active {
@@ -1277,7 +1313,7 @@ fn draw_clipped(
                 label,
                 r.center().x,
                 r.center().y + 5.0,
-                13.0,
+                type_token(13.0),
                 if active {
                     app_pal.on_accent
                 } else {
@@ -1362,17 +1398,24 @@ fn draw_sidebar(
     // small 18px crab mark, no tile, coral-active section.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
-    text.draw(p, "Notifications", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        p,
+        "Notifications",
+        54.0,
+        42.0,
+        type_token(17.0),
+        Color::WHITE,
+    );
     text.draw(
         p,
         "Crabby notification center",
         28.0,
         72.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(200),
     );
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    text.draw(p, "SECTIONS", 28.0, 112.0, type_token(12.0), white_a);
     let focus_label = match app.center.effective_focus() {
         FocusMode::Off => "banners on",
         FocusMode::DoNotDisturb => "do not disturb",
@@ -1413,13 +1456,20 @@ fn draw_sidebar(
             Color::WHITE
         };
         p.circle(Point::new(r.x() + 24.0, r.center().y), 4.0, fg);
-        text.draw(p, label, r.x() + 42.0, r.center().y + 5.0, 14.0, fg);
+        text.draw(
+            p,
+            label,
+            r.x() + 42.0,
+            r.center().y + 5.0,
+            type_token(14.0),
+            fg,
+        );
         text.draw_right(
             p,
             count,
             r.right() - 16.0,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { fg } else { white_a },
             false,
         );
@@ -1442,16 +1492,20 @@ fn draw_sidebar(
         ("Win/macOS", "stubs (Platform)"),
     ];
     let base = sidebar.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
-    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    text.draw(p, "SOURCES", 28.0, base, type_token(11.5), white_a);
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
+            &text.fit(
+                &format!("{label}: {source}"),
+                type_token(11.5),
+                sidebar.width() - 56.0,
+            ),
             48.0,
             ry,
-            11.5,
+            type_token(11.5),
             Color::WHITE,
         );
     }
@@ -1489,7 +1543,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1513,7 +1567,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1534,7 +1588,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         accent_fill(app),
     );
     let hint = "Linux D-Bus wired opt-in - see Platform";
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
         l.status_bar.width() - hint_w - 64.0
@@ -1543,10 +1597,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
@@ -1555,7 +1609,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             hint,
             l.status_bar.right() - 18.0,
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -1597,12 +1651,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - 80.0, 3)
         .iter()
         .enumerate()
     {
@@ -1611,7 +1665,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
@@ -1638,8 +1692,8 @@ fn toggle(
     label_w: f32,
 ) -> Rect {
     // Label left, switch right-aligned within label_w.
-    let shown = text.fit(label, 12.5, label_w - 56.0);
-    text.draw(p, &shown, x, y + 16.0, 12.5, pal.ink);
+    let shown = text.fit(label, type_token(12.5), label_w - 56.0);
+    text.draw(p, &shown, x, y + 16.0, type_token(12.5), pal.ink);
     let r = Rect::new(x + label_w - 46.0, y, 46.0, 24.0);
     p.rounded_rect(
         r,
@@ -1680,7 +1734,7 @@ fn draw_inbox(
     ];
     let mut mx = x + 16.0;
     for (mode, label, id) in modes.iter() {
-        let bw = btn_w(text, label, 12.0);
+        let bw = btn_w(text, label, type_token(12.0));
         let r = Rect::new(mx, y + 44.0, bw, 34.0);
         mx += bw + 6.0;
         let style = if app.center.focus == *mode {
@@ -1688,7 +1742,16 @@ fn draw_inbox(
         } else {
             Btn::Normal
         };
-        chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 12.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            label,
+            style,
+            pal,
+            r.contains(app.hover),
+            type_token(12.0),
+        );
         app.hits.push(r, *id);
     }
     let focus_note = match effective {
@@ -1699,7 +1762,7 @@ fn draw_inbox(
         FocusMode::Focus => "Critical plus allow-listed apps banner (set per app in Apps).",
     };
     for (i, line) in text
-        .wrap(focus_note, 12.5, side_w - 32.0, 2)
+        .wrap(focus_note, type_token(12.5), side_w - 32.0, 2)
         .iter()
         .enumerate()
     {
@@ -1708,7 +1771,7 @@ fn draw_inbox(
             line,
             x + 16.0,
             y + 102.0 + i as f32 * 17.0,
-            12.5,
+            type_token(12.5),
             pal.muted,
         );
     }
@@ -1731,7 +1794,7 @@ fn draw_inbox(
         "Acts as do not disturb on schedule.",
         x + 16.0,
         qy + 44.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
     if effective != app.center.focus {
@@ -1740,7 +1803,7 @@ fn draw_inbox(
             "Quiet hours are active right now.",
             x + 16.0,
             qy + 64.0,
-            11.5,
+            type_token(11.5),
             pal.warn,
         );
     }
@@ -1758,13 +1821,13 @@ fn draw_inbox(
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
         let ry = sy + 52.0 + i as f32 * 17.0;
-        text.draw(p, label, x + 16.0, ry, 12.5, pal.muted);
+        text.draw(p, label, x + 16.0, ry, type_token(12.5), pal.muted);
         text.draw_right(
             p,
             &value.to_string(),
             x + side_w - 16.0,
             ry,
-            12.5,
+            type_token(12.5),
             pal.ink,
             true,
         );
@@ -1784,7 +1847,7 @@ fn draw_inbox(
             pressed: false,
             focused: true,
         },
-        13.5,
+        type_token(13.5),
     );
     if send.bottom() <= y + h {
         app.hits.push(send, "send-test");
@@ -1799,7 +1862,7 @@ fn draw_inbox(
         Btn::Normal,
         pal,
         mark.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
     if mark.bottom() <= y + h {
         app.hits.push(mark, "mark-all-read");
@@ -1813,7 +1876,7 @@ fn draw_inbox(
         Btn::Danger,
         pal,
         clear.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
     if clear.bottom() <= y + h {
         app.hits.push(clear, "clear-all");
@@ -1842,7 +1905,7 @@ fn draw_inbox(
             format!("{} silenced waiting for the next summary.", status.queued)
         };
         for (i, line) in text
-            .wrap(&queued_line, 12.5, side_w - 32.0, 2)
+            .wrap(&queued_line, type_token(12.5), side_w - 32.0, 2)
             .iter()
             .enumerate()
         {
@@ -1851,7 +1914,7 @@ fn draw_inbox(
                 line,
                 x + 16.0,
                 dy + 56.0 + i as f32 * 17.0,
-                12.5,
+                type_token(12.5),
                 pal.muted,
             );
         }
@@ -1862,10 +1925,10 @@ fn draw_inbox(
         );
         text.draw(
             p,
-            &text.fit(&policy_line, 11.5, side_w - 32.0),
+            &text.fit(&policy_line, type_token(11.5), side_w - 32.0),
             x + 16.0,
             dy + 94.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
         );
         let flush = Rect::new(x + 16.0, dy + 104.0, side_w - 32.0, 34.0);
@@ -1881,7 +1944,7 @@ fn draw_inbox(
             },
             pal,
             flush.contains(app.hover),
-            12.5,
+            type_token(12.5),
         );
         if flush.bottom() <= y + h {
             app.hits.push(flush, "digest-flush");
@@ -1910,7 +1973,7 @@ fn draw_inbox(
             "All caught up",
             lx + lw / 2.0,
             y + 122.0,
-            16.0,
+            type_token(16.0),
             pal.ink,
             true,
         );
@@ -1919,7 +1982,7 @@ fn draw_inbox(
             "No live notifications. Send a test, or check History.",
             lx + lw / 2.0,
             y + 146.0,
-            12.5,
+            type_token(12.5),
             pal.muted,
             false,
         );
@@ -1968,9 +2031,20 @@ fn draw_inbox(
                 13.0,
                 pal,
             );
-            let clear_w0 = btn_w(text, "Clear", 12.0);
-            let fitted_name = text.fit(&group.app_name, 14.0, (lw - clear_w0 - 220.0).max(60.0));
-            text.draw_bold(p, &fitted_name, lx + 34.0, cy + 20.0, 14.0, pal.ink);
+            let clear_w0 = btn_w(text, "Clear", type_token(12.0));
+            let fitted_name = text.fit(
+                &group.app_name,
+                type_token(14.0),
+                (lw - clear_w0 - 220.0).max(60.0),
+            );
+            text.draw_bold(
+                p,
+                &fitted_name,
+                lx + 34.0,
+                cy + 20.0,
+                type_token(14.0),
+                pal.ink,
+            );
             let count = format!(
                 "{} notification{}",
                 group.notification_ids.len(),
@@ -1980,18 +2054,28 @@ fn draw_inbox(
                     "s"
                 }
             );
-            let name_w = text.width(&fitted_name, 14.0);
-            text.draw(p, &count, lx + 42.0 + name_w, cy + 20.0, 12.0, pal.faint);
+            let name_w = text.width(&fitted_name, type_token(14.0));
+            text.draw(
+                p,
+                &count,
+                lx + 42.0 + name_w,
+                cy + 20.0,
+                type_token(12.0),
+                pal.faint,
+            );
             if group.unread > 0 {
                 p.circle(
-                    Point::new(lx + 50.0 + name_w + text.width(&count, 12.0), cy + 15.0),
+                    Point::new(
+                        lx + 50.0 + name_w + text.width(&count, type_token(12.0)),
+                        cy + 15.0,
+                    ),
                     4.0,
                     pal.accent,
                 );
             }
             // Collapse/expand chevron on the group header,
             // left of the Clear button (sized to its label).
-            let clear_w = btn_w(text, "Clear", 12.0);
+            let clear_w = btn_w(text, "Clear", type_token(12.0));
             let collapsed = app.collapsed_groups.contains(&group.app_id);
             if group.notification_ids.len() > 1 {
                 let chev = Rect::new(lx + lw - clear_w - 36.0, cy + 2.0, 28.0, 28.0);
@@ -2038,7 +2122,7 @@ fn draw_inbox(
                 Btn::Ghost,
                 pal,
                 clear_r.contains(app.hover),
-                12.0,
+                type_token(12.0),
             );
             if clear_r.y() >= y - 4.0 && clear_r.y() + 28.0 <= y + h + 4.0 {
                 app.hits
@@ -2073,8 +2157,8 @@ fn draw_inbox(
         }
         if collapsed && group.notification_ids.len() > 1 {
             let raw_label = format!("+{} more from {}", group.hidden_count(true), group.app_name);
-            let label = text.fit(&raw_label, 11.5, (lw - 64.0).max(60.0));
-            let pill_w = (text.width(&label, 11.5) + 28.0).min(lw - 18.0);
+            let label = text.fit(&raw_label, type_token(11.5), (lw - 64.0).max(60.0));
+            let pill_w = (text.width(&label, type_token(11.5)) + 28.0).min(lw - 18.0);
             let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, 22.0);
             if pill.y() < y + h {
                 p.rounded_rect(pill, radius_token(11.0), pal.chip);
@@ -2084,7 +2168,7 @@ fn draw_inbox(
                     &label,
                     pill.center().x,
                     pill.y() + 15.5,
-                    11.5,
+                    type_token(11.5),
                     pal.muted,
                     false,
                 );
@@ -2155,16 +2239,16 @@ fn draw_notification_card(
         relative_label(now, n.created_unix)
     };
     let chip_label = n.urgency.label();
-    let chip_w = text.width(chip_label, 11.0) + 16.0;
-    let time_w = text.width(&time_label, 11.5);
+    let chip_w = text.width(chip_label, type_token(11.0)) + 16.0;
+    let time_w = text.width(&time_label, type_token(11.5));
     let title_max = w - 36.0 - chip_w - time_w - 24.0;
-    let title = text.fit(&n.title, 14.5, title_max);
+    let title = text.fit(&n.title, type_token(14.5), title_max);
     text.draw_bold(
         p,
         &title,
         tx,
         y + 26.0,
-        14.5,
+        type_token(14.5),
         if n.read { pal.muted } else { pal.ink },
     );
     if !n.read {
@@ -2181,7 +2265,7 @@ fn draw_notification_card(
         chip_label,
         chip_r.x() + chip_w / 2.0,
         y + 26.0,
-        11.0,
+        type_token(11.0),
         urgency_color(n.urgency, pal),
         true,
     );
@@ -2190,14 +2274,21 @@ fn draw_notification_card(
         &time_label,
         chip_r.x() - 10.0,
         y + 26.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
     // Body, two lines max.
-    let body_lines = text.wrap(&n.body, 12.5, w - 36.0, 2);
+    let body_lines = text.wrap(&n.body, type_token(12.5), w - 36.0, 2);
     for (i, line) in body_lines.iter().enumerate() {
-        text.draw(p, line, tx, y + 47.0 + i as f32 * 15.0, 12.5, pal.muted);
+        text.draw(
+            p,
+            line,
+            tx,
+            y + 47.0 + i as f32 * 15.0,
+            type_token(12.5),
+            pal.muted,
+        );
     }
     // Footer: actions left, Details/Snooze/Dismiss right.
     // Measure the right cluster first so the inline actions
@@ -2211,12 +2302,12 @@ fn draw_notification_card(
     ];
     let right_w: f32 = right_labels
         .iter()
-        .map(|(label, _)| btn_w(text, label, 12.0) + 8.0)
+        .map(|(label, _)| btn_w(text, label, type_token(12.0)) + 8.0)
         .sum();
     let actions_right = x + w - 14.0 - right_w - 12.0;
     let mut bx = tx;
     for action in n.actions.iter().take(2) {
-        let bw = btn_w(text, &action.label, 12.0).min((actions_right - bx).max(0.0));
+        let bw = btn_w(text, &action.label, type_token(12.0)).min((actions_right - bx).max(0.0));
         if bw < 48.0 {
             break;
         }
@@ -2229,7 +2320,7 @@ fn draw_notification_card(
             Btn::Selected,
             pal,
             br.contains(app.hover),
-            12.0,
+            type_token(12.0),
         );
         if hit_visible(br) {
             app.hits
@@ -2239,13 +2330,13 @@ fn draw_notification_card(
     }
     if let Some(key) = &n.group_key {
         let thread = format!("Thread: {key}");
-        if bx + 2.0 + text.width(&thread, 11.5) <= actions_right {
-            text.draw(p, &thread, bx + 2.0, fy + 19.0, 11.5, pal.faint);
+        if bx + 2.0 + text.width(&thread, type_token(11.5)) <= actions_right {
+            text.draw(p, &thread, bx + 2.0, fy + 19.0, type_token(11.5), pal.faint);
         }
     }
     let mut rx = x + w - 14.0;
     for (label, id) in right_labels {
-        let bw = btn_w(text, label, 12.0);
+        let bw = btn_w(text, label, type_token(12.0));
         rx -= bw;
         let br = Rect::new(rx, fy, bw, 30.0);
         let style = if label == "Dismiss" {
@@ -2253,7 +2344,16 @@ fn draw_notification_card(
         } else {
             Btn::Normal
         };
-        chrome::button(text, p, br, label, style, pal, br.contains(app.hover), 12.0);
+        chrome::button(
+            text,
+            p,
+            br,
+            label,
+            style,
+            pal,
+            br.contains(app.hover),
+            type_token(12.0),
+        );
         if hit_visible(br) {
             app.hits.push(br, id);
         }
@@ -2289,13 +2389,13 @@ fn draw_history(
                 Apps can opt out of history in the Apps tab.";
     text.draw(
         p,
-        &text.fit(note, 12.5, w - 190.0),
+        &text.fit(note, type_token(12.5), w - 190.0),
         x,
         y + 38.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
-    let clear_w = btn_w(text, "Clear history", 12.5).max(150.0);
+    let clear_w = btn_w(text, "Clear history", type_token(12.5)).max(150.0);
     let clear = Rect::new(x + w - clear_w, y, clear_w, 34.0);
     chrome::button(
         text,
@@ -2305,7 +2405,7 @@ fn draw_history(
         Btn::Danger,
         pal,
         clear.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
     app.hits.push(clear, "clear-history");
     let list_y = y + 54.0;
@@ -2318,7 +2418,7 @@ fn draw_history(
             "No history yet",
             x + w / 2.0,
             list_y + 54.0,
-            15.0,
+            type_token(15.0),
             pal.ink,
             true,
         );
@@ -2327,7 +2427,7 @@ fn draw_history(
             "Closed notifications will appear here with the reason they closed.",
             x + w / 2.0,
             list_y + 78.0,
-            12.5,
+            type_token(12.5),
             pal.muted,
             false,
         );
@@ -2358,10 +2458,10 @@ fn draw_history(
                 15.0,
                 pal,
             );
-            let reason = text.fit(&entry.reason.label(), 11.5, 200.0);
-            let reason_w = text.width(&reason, 11.5) + 20.0;
-            let title = text.fit(&entry.title, 14.0, w - 220.0 - reason_w);
-            text.draw_bold(p, &title, x + 60.0, cy + 25.0, 14.0, pal.ink);
+            let reason = text.fit(&entry.reason.label(), type_token(11.5), 200.0);
+            let reason_w = text.width(&reason, type_token(11.5)) + 20.0;
+            let title = text.fit(&entry.title, type_token(14.0), w - 220.0 - reason_w);
+            text.draw_bold(p, &title, x + 60.0, cy + 25.0, type_token(14.0), pal.ink);
             let sub = format!(
                 "{}  ·  {}  ·  closed {}",
                 entry.app_name,
@@ -2370,10 +2470,10 @@ fn draw_history(
             );
             text.draw(
                 p,
-                &text.fit(&sub, 12.0, w - 220.0 - reason_w),
+                &text.fit(&sub, type_token(12.0), w - 220.0 - reason_w),
                 x + 60.0,
                 cy + 45.0,
-                12.0,
+                type_token(12.0),
                 pal.muted,
             );
             let chip = Rect::new(x + w - 14.0 - reason_w, cy + 17.0, reason_w, 24.0);
@@ -2383,7 +2483,7 @@ fn draw_history(
                 &reason,
                 chip.x() + reason_w / 2.0,
                 cy + 33.0,
-                11.5,
+                type_token(11.5),
                 pal.muted,
                 false,
             );
@@ -2416,7 +2516,14 @@ fn draw_apps(
         "Unknown apps are allowed on first post and appear here. Blocked apps \
          are recorded in History. Sound is disabled (--no-sound or environment)."
     };
-    text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
+    text.draw(
+        p,
+        &text.fit(note, type_token(12.5), w),
+        x,
+        y + 38.0,
+        type_token(12.5),
+        pal.muted,
+    );
     let list_y = y + 54.0;
     let list_h = h - 54.0;
     // Column headers for the six toggles.
@@ -2436,7 +2543,7 @@ fn draw_apps(
             label.as_ref(),
             cols_x + (i as f32 + 1.0) * col_w - 14.0,
             list_y + 14.0,
-            12.0,
+            type_token(12.0),
             pal.faint,
             true,
         );
@@ -2462,14 +2569,18 @@ fn draw_apps(
                 16.0,
                 pal,
             );
-            let name = text.fit(&perm.app_name, 14.5, cols_x - x - 76.0);
-            text.draw_bold(p, &name, x + 62.0, cy + 28.0, 14.5, pal.ink);
+            let name = text.fit(&perm.app_name, type_token(14.5), cols_x - x - 76.0);
+            text.draw_bold(p, &name, x + 62.0, cy + 28.0, type_token(14.5), pal.ink);
             text.draw(
                 p,
-                &text.fit(&perm.app_id, 11.5, (cols_x - x - 76.0).max(40.0)),
+                &text.fit(
+                    &perm.app_id,
+                    type_token(11.5),
+                    (cols_x - x - 76.0).max(40.0),
+                ),
                 x + 62.0,
                 cy + 48.0,
-                11.5,
+                type_token(11.5),
                 pal.faint,
             );
             let values = [
@@ -2511,7 +2622,7 @@ fn draw_apps(
             "No apps have posted yet.",
             x,
             rows_y + 24.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
     }
@@ -2532,22 +2643,43 @@ fn draw_platform(
     chrome::heading(text, p, "Platform bridges", x, y + 16.0, pal);
     let note = "Honest status: Linux D-Bus is wired opt-in (--serve-dbus owns the name \
                 politely; GUI and server centers not merged yet). Windows/macOS are stubs.";
-    text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
+    text.draw(
+        p,
+        &text.fit(note, type_token(12.5), w),
+        x,
+        y + 38.0,
+        type_token(12.5),
+        pal.muted,
+    );
     let mut cy = y + 54.0;
     for bridge in all_bridges() {
         if cy > y + _h {
             break;
         }
-        let summary_lines = text.wrap(bridge.summary, 12.5, w - 36.0, 2);
+        let summary_lines = text.wrap(bridge.summary, type_token(12.5), w - 36.0, 2);
         let card_h = 140.0 + summary_lines.len() as f32 * 17.0;
         let r = Rect::new(x, cy, w, card_h);
         chrome::card(p, r, pal, glass);
-        text.draw_bold(p, bridge.platform, x + 18.0, cy + 30.0, 16.0, pal.ink);
-        let mech_x = x + 18.0 + text.width(bridge.platform, 16.0) + 12.0;
-        text.draw(p, bridge.mechanism, mech_x, cy + 30.0, 12.5, pal.muted);
+        text.draw_bold(
+            p,
+            bridge.platform,
+            x + 18.0,
+            cy + 30.0,
+            type_token(16.0),
+            pal.ink,
+        );
+        let mech_x = x + 18.0 + text.width(bridge.platform, type_token(16.0)) + 12.0;
+        text.draw(
+            p,
+            bridge.mechanism,
+            mech_x,
+            cy + 30.0,
+            type_token(12.5),
+            pal.muted,
+        );
         // Stub chip, top right.
         let label = bridge.status.label();
-        let cw = text.width(label, 11.0) + 20.0;
+        let cw = text.width(label, type_token(11.0)) + 20.0;
         let chip = Rect::new(x + w - 16.0 - cw, cy + 14.0, cw, 24.0);
         p.rounded_rect(chip, radius_token(12.0), pal.warn.with_alpha(32));
         p.border(chip, radius_token(12.0), 1.0, pal.warn.with_alpha(150));
@@ -2556,7 +2688,7 @@ fn draw_platform(
             label,
             chip.x() + cw / 2.0,
             cy + 30.0,
-            11.0,
+            type_token(11.0),
             pal.warn,
             true,
         );
@@ -2566,13 +2698,20 @@ fn draw_platform(
                 line,
                 x + 18.0,
                 cy + 56.0 + i as f32 * 17.0,
-                12.5,
+                type_token(12.5),
                 pal.muted,
             );
         }
         // Next steps, two columns.
         let steps_y = cy + 72.0 + summary_lines.len() as f32 * 17.0;
-        text.draw_bold(p, "Next steps", x + 18.0, steps_y, 12.0, pal.ink);
+        text.draw_bold(
+            p,
+            "Next steps",
+            x + 18.0,
+            steps_y,
+            type_token(12.0),
+            pal.ink,
+        );
         let col_w = (w - 48.0) / 2.0;
         for (i, step) in bridge.next_steps.iter().enumerate() {
             let sx = x + 18.0 + (i % 2) as f32 * (col_w + 12.0);
@@ -2580,10 +2719,10 @@ fn draw_platform(
             p.circle(Point::new(sx + 4.0, sy - 4.0), 2.5, pal.accent);
             text.draw(
                 p,
-                &text.fit(step, 12.0, col_w - 18.0),
+                &text.fit(step, type_token(12.0), col_w - 18.0),
                 sx + 14.0,
                 sy,
-                12.0,
+                type_token(12.0),
                 pal.muted,
             );
         }
@@ -2630,14 +2769,25 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         16.0,
         pal,
     );
-    let app_label = text.fit(&n.app_name.to_ascii_uppercase(), 10.5, tw - 120.0);
-    text.draw_bold(p, &app_label, x + 56.0, y + 24.0, 10.5, app_pal.accent);
+    let app_label = text.fit(
+        &n.app_name.to_ascii_uppercase(),
+        type_token(10.5),
+        tw - 120.0,
+    );
+    text.draw_bold(
+        p,
+        &app_label,
+        x + 56.0,
+        y + 24.0,
+        type_token(10.5),
+        app_pal.accent,
+    );
     text.draw_right(
         p,
         "now",
         x + tw - 42.0,
         y + 24.0,
-        11.0,
+        type_token(11.0),
         Color::WHITE.with_alpha(160),
         false,
     );
@@ -2658,15 +2808,22 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     );
     app.hits
         .push(Rect::new(cx - 12.0, cy - 12.0, 24.0, 24.0), "toast-close");
-    let title = text.fit(&n.title, 14.5, tw - 72.0);
-    text.draw_bold(p, &title, x + 56.0, y + 46.0, 14.5, Color::WHITE);
-    let body = text.fit(&n.body, 12.5, tw - 72.0);
+    let title = text.fit(&n.title, type_token(14.5), tw - 72.0);
+    text.draw_bold(
+        p,
+        &title,
+        x + 56.0,
+        y + 46.0,
+        type_token(14.5),
+        Color::WHITE,
+    );
+    let body = text.fit(&n.body, type_token(12.5), tw - 72.0);
     text.draw(
         p,
         &body,
         x + 56.0,
         y + 66.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(205),
     );
     // Footer actions.
@@ -2675,7 +2832,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     if let Some(action) = n.actions.first() {
         // Reserve room for Open + Snooze; a long hostile
         // action label must not overlap them.
-        let bw = btn_w(text, &action.label, 12.0).min((tw - 240.0).max(0.0));
+        let bw = btn_w(text, &action.label, type_token(12.0)).min((tw - 240.0).max(0.0));
         let br = Rect::new(bx, fy, bw, 28.0);
         chrome::button(
             text,
@@ -2685,13 +2842,13 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             Btn::Accent,
             pal,
             br.contains(app.hover),
-            12.0,
+            type_token(12.0),
         );
         app.hits
             .push(br, format!("action:{}:{}", n.id, hit_enc(&action.id)));
         bx += bw + 8.0;
     }
-    let open = Rect::new(bx, fy, btn_w(text, "Open", 12.0), 28.0);
+    let open = Rect::new(bx, fy, btn_w(text, "Open", type_token(12.0)), 28.0);
     chrome::button(
         text,
         p,
@@ -2700,11 +2857,11 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Btn::Normal,
         pal,
         open.contains(app.hover),
-        12.0,
+        type_token(12.0),
     );
     app.hits.push(open, format!("toast-open:{}", n.id));
     let snooze_label = "Snooze";
-    let sw = btn_w(text, snooze_label, 12.0);
+    let sw = btn_w(text, snooze_label, type_token(12.0));
     let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, 28.0);
     chrome::button(
         text,
@@ -2714,7 +2871,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Btn::Normal,
         pal,
         sr.contains(app.hover),
-        12.0,
+        type_token(12.0),
     );
     app.hits.push(sr, format!("snooze:{}", n.id));
 }
@@ -2762,8 +2919,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 19.0,
                 pal,
             );
-            let title = text.fit(&n.title, 17.0, dw - 110.0);
-            text.draw_bold(p, &title, x + 70.0, y + 38.0, 17.0, pal.ink);
+            let title = text.fit(&n.title, type_token(17.0), dw - 110.0);
+            text.draw_bold(p, &title, x + 70.0, y + 38.0, type_token(17.0), pal.ink);
             let sub = format!(
                 "{}  ·  {}  ·  {}",
                 n.app_name,
@@ -2772,15 +2929,22 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             );
             text.draw(
                 p,
-                &text.fit(&sub, 12.5, dw - 110.0),
+                &text.fit(&sub, type_token(12.5), dw - 110.0),
                 x + 70.0,
                 y + 60.0,
-                12.5,
+                type_token(12.5),
                 pal.muted,
             );
-            let body_lines = text.wrap(&n.body, 13.5, dw - 56.0, 4);
+            let body_lines = text.wrap(&n.body, type_token(13.5), dw - 56.0, 4);
             for (i, line) in body_lines.iter().enumerate() {
-                text.draw(p, line, x + 28.0, y + 98.0 + i as f32 * 19.0, 13.5, pal.ink);
+                text.draw(
+                    p,
+                    line,
+                    x + 28.0,
+                    y + 98.0 + i as f32 * 19.0,
+                    type_token(13.5),
+                    pal.ink,
+                );
             }
             // Metadata rows.
             let meta = [
@@ -2814,13 +2978,13 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let my = y + 98.0 + body_lines.len() as f32 * 19.0 + 22.0;
             for (i, (label, value)) in meta.iter().enumerate() {
                 let ry = my + i as f32 * 22.0;
-                text.draw(p, label, x + 28.0, ry, 12.5, pal.faint);
+                text.draw(p, label, x + 28.0, ry, type_token(12.5), pal.faint);
                 text.draw(
                     p,
-                    &text.fit(value, 12.5, dw - 156.0),
+                    &text.fit(value, type_token(12.5), dw - 156.0),
                     x + 128.0,
                     ry,
-                    12.5,
+                    type_token(12.5),
                     pal.ink,
                 );
             }
@@ -2828,7 +2992,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let ay = y + dh - 104.0;
             let mut bx = x + 28.0;
             for action in n.actions.iter().take(3) {
-                let bw = btn_w(text, &action.label, 12.5)
+                let bw = btn_w(text, &action.label, type_token(12.5))
                     .min(240.0)
                     .min((x + dw - 28.0 - bx).max(0.0));
                 if bw < 48.0 {
@@ -2843,7 +3007,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                     Btn::Selected,
                     pal,
                     br.contains(app.hover),
-                    12.5,
+                    type_token(12.5),
                 );
                 app.hits
                     .push(br, format!("dialog-action:{}", hit_enc(&action.id)));
@@ -2855,7 +3019,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                     "No actions on this notification.",
                     x + 28.0,
                     ay + 22.0,
-                    12.5,
+                    type_token(12.5),
                     pal.faint,
                 );
             }
@@ -2866,7 +3030,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 ("Snooze 15m", "dialog-snooze:15"),
                 ("Snooze 1h", "dialog-snooze:60"),
             ] {
-                let bw = btn_w(text, label, 12.5);
+                let bw = btn_w(text, label, type_token(12.5));
                 let br = Rect::new(bx, by, bw, 36.0);
                 chrome::button(
                     text,
@@ -2876,13 +3040,13 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                     Btn::Normal,
                     pal,
                     br.contains(app.hover),
-                    12.5,
+                    type_token(12.5),
                 );
                 app.hits.push(br, id);
                 bx += bw + 8.0;
             }
-            let close_w = btn_w(text, "Close", 12.5).max(92.0);
-            let dismiss_w = btn_w(text, "Dismiss", 12.5).max(104.0);
+            let close_w = btn_w(text, "Close", type_token(12.5)).max(92.0);
+            let dismiss_w = btn_w(text, "Dismiss", type_token(12.5)).max(104.0);
             let dismiss_r = Rect::new(
                 x + dw - 28.0 - close_w - 8.0 - dismiss_w,
                 by,
@@ -2897,7 +3061,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 Btn::Danger,
                 pal,
                 dismiss_r.contains(app.hover),
-                12.5,
+                type_token(12.5),
             );
             app.hits.push(dismiss_r, "dialog-dismiss");
             let close_r = Rect::new(x + dw - 28.0 - close_w, by, close_w, 36.0);
@@ -2909,7 +3073,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 Btn::Accent,
                 pal,
                 close_r.contains(app.hover),
-                12.5,
+                type_token(12.5),
             );
             app.hits.push(close_r, "dialog-close");
         }
@@ -3002,21 +3166,25 @@ fn confirm_dialog(
     );
     p.border(r, radius_token(16.0), 1.0, pal.border);
     chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, pal.accent);
-    text.draw_bold(p, title, x + 64.0, y + 46.0, 16.5, pal.ink);
-    for (i, line) in text.wrap(body, 13.0, dw - 56.0, 3).iter().enumerate() {
+    text.draw_bold(p, title, x + 64.0, y + 46.0, type_token(16.5), pal.ink);
+    for (i, line) in text
+        .wrap(body, type_token(13.0), dw - 56.0, 3)
+        .iter()
+        .enumerate()
+    {
         text.draw(
             p,
             line,
             x + 28.0,
             y + 84.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
     }
     let by = y + dh - 58.0;
     let mut bx = x + dw - 28.0;
     for (label, id, style) in buttons.iter().rev() {
-        let bw = btn_w(text, label, 12.5);
+        let bw = btn_w(text, label, type_token(12.5));
         bx -= bw;
         let br = Rect::new(bx, by, bw, 38.0);
         chrome::button(
@@ -3027,7 +3195,7 @@ fn confirm_dialog(
             *style,
             pal,
             br.contains(app.hover),
-            12.5,
+            type_token(12.5),
         );
         app.hits.push(br, *id);
         bx -= 8.0;
@@ -5732,5 +5900,27 @@ mod notifications_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
     }
 }
