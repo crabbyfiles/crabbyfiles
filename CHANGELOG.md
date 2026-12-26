@@ -33,6 +33,38 @@ version (currently 0.2.0, pre-release).
   layout APIs still return zeros, there is no live event
   loop or MSE/video decoder, and debug-build load is slow.
 
+### Chief cycle 2026-12-26 03:41 EST: AT visibility, calendar COUNT credit, backup hardlink guards
+
+- Files: assistive-technology activation now acts only on
+  what is on screen. One `preview_visible` predicate gates
+  pane draw, content edges, the AT tree, and preview-copy
+  (the tree omitted the drawn pane in dual Columns/Gallery;
+  preview-copy fired with the pane closed). AT row
+  activation resolves visible rows only — a search/hidden
+  filtered entry no longer opens invisibly — archive-row
+  toggles displayed rows only, closed tab ids and stale
+  place/nav indices refuse, and dialog actions refuse when
+  no dialog is open.
+- Calendar: very old recurring series with COUNT now reach
+  current windows exactly in more cases — sub-daily rules
+  limited by BYMONTH/BYMONTHDAY credit pre-window
+  occurrences analytically (qualifying days, 400-year
+  cycle, or periodic intervals) instead of truncating, and
+  variable-shape daily/weekly/monthly/yearly series credit
+  by 400-year cycle. Only pathological combinations past a
+  bounded operation budget keep the previous truncation
+  bound.
+- Backup: hardlinked in-place write targets are refused on
+  Unix, extending the checkpoint-journal guard — history
+  and drill-history log appends, restore metadata-only
+  stamps, and demo-file writes check the link count so a
+  planted hard link cannot redirect a write onto a victim
+  file; restore overwrites of hardlinked destinations
+  still land by rename without chmodding the shared inode.
+  Temp-and-rename writers were audited and already replace
+  only the name. Windows link counts are not exposed by
+  std, so the guard remains Unix-only there.
+
 ### UI overhaul integrator sync 2026-12-26: gallery, catalog, changelog
 
 - Gallery: 69 new Light/Dark/Glass hero captures
