@@ -1307,7 +1307,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
 /// GrayResponseCurve states 2^BitsPerSample SHORT
-/// densities (agreeing with a stated BitsPerSample),
+/// densities (agreeing with a stated BitsPerSample;
+/// the gray-response tags state a grayscale image,
+/// so beside either a stated InterColorProfile in
+/// the same IFD states a GRAY data colour space,
+/// never RGB or CMYK),
 /// InterColorProfile states a structurally exact ICC
 /// profile as UNDEFINED bytes in a main IFD (its data
 /// colour space stating that image's colour model, so
@@ -5041,6 +5045,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // before, and an InkSet in another IFD
         // states that image's inks.
         if ink_set_value == Some(1) && icc_space.is_some_and(|space| &space != b"CMYK") {
+            return false;
+        }
+        // GrayResponseCurve states the optical
+        // density of each possible grayscale pixel
+        // value and GrayResponseUnit the unit of
+        // that gray response, so either tag states
+        // a grayscale image, as the photometric
+        // gate above states, and InterColorProfile
+        // in this IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside
+        // either gray-response tag the profile
+        // states GRAY, never RGB or CMYK. Either
+        // tag alone states as before, and a
+        // gray-response tag in another IFD states
+        // that image's gray response.
+        if gray_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
             return false;
         }
         // The CCITT option words and fax line tags
