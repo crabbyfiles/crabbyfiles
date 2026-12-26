@@ -19,6 +19,10 @@ pub struct Framebuffer {
     tap_scratch: Vec<[usize; 3]>,
     /// Reusable glass column-sum table (separable blur).
     col_scratch: Vec<[u32; 3]>,
+    /// Reusable image column map `(sx0, sx1, fx_frac)` per
+    /// destination column, retained so steady-state image
+    /// draws allocate nothing.
+    img_col_scratch: Vec<(usize, usize, f32)>,
 }
 
 /// Hard pixel cap for a framebuffer (aligned with the image
@@ -81,6 +85,7 @@ impl Framebuffer {
             glass_scratch: Vec::new(),
             tap_scratch: Vec::new(),
             col_scratch: Vec::new(),
+            img_col_scratch: Vec::new(),
         }
     }
 
@@ -153,6 +158,17 @@ impl Framebuffer {
         }
     }
 
+    pub(crate) fn take_img_col_scratch(&mut self) -> Vec<(usize, usize, f32)> {
+        std::mem::take(&mut self.img_col_scratch)
+    }
+    pub(crate) fn put_img_col_scratch(&mut self, scratch: Vec<(usize, usize, f32)>) {
+        if scratch.capacity() <= self.width as usize + 2
+            && scratch.capacity() > self.img_col_scratch.capacity()
+        {
+            self.img_col_scratch = scratch;
+        }
+    }
+
     /// Capacity of the retained glass snapshot buffer (tests/metrics).
     pub fn glass_scratch_capacity(&self) -> usize {
         self.glass_scratch.capacity()
@@ -199,6 +215,9 @@ impl Framebuffer {
         }
         if self.col_scratch.capacity() > width as usize + 2 {
             self.col_scratch = Vec::new();
+        }
+        if self.img_col_scratch.capacity() > width as usize + 2 {
+            self.img_col_scratch = Vec::new();
         }
     }
 
@@ -292,11 +311,24 @@ impl Framebuffer {
         }
         // Integer source-over for the common opaque backdrop
         // (see `blend_over_opaque`); non-opaque pixels keep the
-        // exact float path.
+        // exact float path. Source terms are hoisted: the
+        // per-pixel form recomputed `channel * alpha` three
+        // times per pixel of every translucent span (shadow
+        // interiors, washes). Same arithmetic, bit-identical.
+        let sa = u32::from(color.a);
+        let inv = 255 - sa;
+        let (sr, sg, sb) = (
+            u32::from(color.r) * sa,
+            u32::from(color.g) * sa,
+            u32::from(color.b) * sa,
+        );
         for px in &mut self.pixels[a..b] {
             let dst = *px;
             if dst >> 24 == 0xff {
-                *px = blend_over_opaque(color, dst);
+                let r = div255_round(sr + ((dst >> 16) & 0xff) * inv);
+                let g = div255_round(sg + ((dst >> 8) & 0xff) * inv);
+                let bl = div255_round(sb + (dst & 0xff) * inv);
+                *px = 0xff00_0000 | (r << 16) | (g << 8) | bl;
             } else {
                 *px = color.blend_over(Color::from_argb_u32(dst)).to_argb_u32();
             }

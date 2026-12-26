@@ -24,6 +24,25 @@
 //! | image-cover+thumbs | 42.956 | 21.853 | 158.351 | 82.258 |
 //! | corners+polygon | 15.768 | 2.057 | 70.729 | 4.616 |
 //! | alloc+fill/frame | 0.233 | 0.243 | 1.616 | 1.483 |
+//!
+//! Checkpoint 2 (same conditions; focused scenes added for
+//! the shadow falloff band, glass edge/refraction band and
+//! image bilinear path; checksums identical before/after):
+//!
+//! | scene | 1280x800 before | after | 2560x1440 before | after |
+//! |---|---|---|---|---|
+//! | gradient+glass | 26.392 | 20.773 | 74.786 | 66.024 |
+//! | 100-cards | 16.330 | 9.601 | 37.694 | 24.578 |
+//! | image-cover+thumbs | 22.034 | 20.048 | 81.246 | 73.464 |
+//! | shadow-only | 16.337 | 9.057 | 37.506 | 24.148 |
+//! | glass-edge-grid | 38.403 | 26.170 | 138.236 | 98.165 |
+//! | image-full-up | 25.082 | 23.098 | 93.250 | 83.179 |
+//! | text-list-rows | 2.267 | 2.304 | 8.329 | 9.196 |
+//! | corners+polygon | 3.036 | 2.100 | 4.154 | 4.360 |
+//!
+//! (text/corners unchanged by checkpoint 2; their deltas
+//! are shared-CPU noise. A bilinear row-pair cache for
+//! vertical upscale was measured slower and not kept.)
 
 use std::time::Instant;
 
@@ -295,9 +314,15 @@ fn main() {
         bench("corners+polygon", w, h, scale, |fb| {
             scene_corners_polygon(fb, wf, hf)
         });
-        bench("shadow-only", w, h, scale, |fb| scene_shadow_only(fb, wf, hf));
-        bench("glass-edge-grid", w, h, scale, |fb| scene_glass_edge(fb, wf, hf));
-        bench("image-full-up", w, h, scale, |fb| scene_image_up(fb, wf, hf, &img));
+        bench("shadow-only", w, h, scale, |fb| {
+            scene_shadow_only(fb, wf, hf)
+        });
+        bench("glass-edge-grid", w, h, scale, |fb| {
+            scene_glass_edge(fb, wf, hf)
+        });
+        bench("image-full-up", w, h, scale, |fb| {
+            scene_image_up(fb, wf, hf, &img)
+        });
         // App main-loop pattern audit: fresh framebuffer per frame
         // (allocation + zeroing) vs reusing one buffer.
         bench("alloc+fill/frame", w, h, scale * 2, |fb| {
