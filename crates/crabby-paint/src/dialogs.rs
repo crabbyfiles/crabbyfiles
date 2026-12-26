@@ -42,7 +42,7 @@ pub(crate) fn draw_dynamics_panel(
         panel.x() + 16.0,
         panel.y() + 28.0,
         pal.ink,
-        pal.accent_ink,
+        pal.info,
     );
     text.draw(
         p,
@@ -156,7 +156,7 @@ pub(crate) fn draw_image_panel(
         panel.x() + 16.0,
         panel.y() + 28.0,
         pal.ink,
-        pal.accent_ink,
+        pal.info,
     );
     text.draw(
         p,
@@ -285,7 +285,7 @@ pub(crate) fn draw_image_panel(
         panel.x() + 16.0,
         y,
         pal.ink,
-        pal.accent_ink,
+        pal.info,
     );
     let field = Rect::new(panel.x() + 16.0, y + 10.0, w - 32.0 - 76.0, 32.0);
     draw_field(p, field, pal, app.focus_rename);
@@ -320,7 +320,7 @@ pub(crate) fn draw_image_panel(
         panel.x() + 16.0,
         y,
         pal.ink,
-        pal.accent_ink,
+        pal.info,
     );
     if app.recent_files.is_empty() {
         text.draw(

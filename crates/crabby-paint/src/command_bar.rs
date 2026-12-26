@@ -52,16 +52,18 @@ pub(crate) fn draw_command_bar(
     let mut x = pill.x() + 8.0;
     for (i, (label, id, style)) in buttons.iter().enumerate() {
         if i == 7 {
-            // Edit-group separator: teal hairline.
+            // Edit-group separator: teal hairline (`pal.info`
+            // is the teal token; the AAA palette in high
+            // contrast).
             p.line(
                 Point::new(x + 2.0, y + 7.0),
                 Point::new(x + 2.0, y + 31.0),
-                1.0,
-                design.teal.with_alpha(120),
+                1.5,
+                pal.info,
             );
             x += 12.0;
         }
-        let bw = text.width(label, 13.5) + 28.0;
+        let bw = text.width(label, suite::type_scale::BODY_SM) + 28.0;
         let r = Rect::new(x, y, bw, 38.0);
         let style = match *id {
             "undo" if !app.history.can_undo() => Btn::Disabled,
@@ -70,7 +72,16 @@ pub(crate) fn draw_command_bar(
             "image" if app.image_open => Btn::Selected,
             _ => *style,
         };
-        draw_small_button_sized(text, p, r, label, style, pal, r.contains(app.hover), 13.5);
+        draw_small_button_sized(
+            text,
+            p,
+            r,
+            label,
+            style,
+            pal,
+            r.contains(app.hover),
+            suite::type_scale::BODY_SM,
+        );
         let mut meta = HitMeta::button(if *id == "dynamics" {
             "Brush dynamics panel".to_string()
         } else if *id == "image" {

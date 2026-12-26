@@ -27,14 +27,15 @@
 //! never overridden (see `PaintDesign::apply`).
 
 use crabby_suite_ui::chrome::Pal;
-use foundation::{Color, Rect};
+use foundation::Color;
 use ui::ThemeKind;
 
 /// `density.logo` — small crab mark size. The old oversized
 /// logo tile is gone; 18px matches native icon scale.
 pub(crate) const LOGO_PX: f32 = 18.0;
-/// Default accent: crab coral.
-pub(crate) const DEFAULT_ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
+/// Default accent: the shared crab coral (`suite::CRAB`),
+/// not a Paint-local copy of the same value.
+pub(crate) const DEFAULT_ACCENT: Color = crabby_suite_ui::CRAB;
 /// Secondary brand mark colour (sea teal), sparing use.
 pub(crate) const TEAL: Color = Color::rgb(0x0e, 0x7c, 0x86);
 
@@ -182,18 +183,21 @@ pub(crate) struct PaintDesign {
     pub checker_a: Color,
     pub checker_b: Color,
     pub shadow: Color,
-    // space.* / radius.* / density.* (logical px)
-    pub space_xs: f32,
-    pub space_sm: f32,
-    pub space_md: f32,
-    pub space_lg: f32,
-    pub space_xl: f32,
+    // radius.* (logical px). Spacing/control/chip density
+    // tokens are NOT mirrored here: draw code reads the
+    // shared owner directly (`suite::space::*`,
+    // `density_metrics().control_h`). Paint radii are the
+    // shared density radii plus a fixed offset, clamped —
+    // the shared scale (6/8/12 at 100%) is deliberately
+    // tighter than the Paint overhaul bar; flagged to the
+    // chief as a unified-system inconsistency rather than
+    // silently diverging further. `radius_pill` is the
+    // command-pill radius (COMMAND_H/2), not the shared
+    // chip pill (`Metrics::pill_radius` = chip_h/2).
     pub radius_control: f32,
     pub radius_card: f32,
     pub radius_dialog: f32,
     pub radius_pill: f32,
-    pub control_h: f32,
-    pub chip_h: f32,
     // motion.* (ms; honoured only where Paint animates —
     // currently nothing animates, the tokens pin the scale
     // and collapse under reduced motion)
@@ -293,17 +297,10 @@ impl PaintDesign {
             checker_a: Color::WHITE,
             checker_b: hex(0xe6dfd0),
             shadow: hex(0x0d2650).with_alpha(36),
-            space_xs: m.space_xs,
-            space_sm: m.space_sm,
-            space_md: m.space_md,
-            space_lg: m.space_lg,
-            space_xl: m.space_xl,
             radius_control,
             radius_card,
             radius_dialog,
             radius_pill: 25.0,
-            control_h: m.control_h,
-            chip_h: m.chip_h,
             motion_fast_ms,
             motion_base_ms,
         };
@@ -497,88 +494,12 @@ impl PaintDesign {
     }
 }
 
-/// Damage tracking for present: the union of logical rects
-/// changed since the last presented frame, in device pixels.
-/// The platform `present_region` contract assumes the rest
-/// of the window already shows the previous frame, so the
-/// caller must only use a sub-region when the previous
-/// framebuffer is retained and redrawn in place; anything
-/// structural (resize, theme, first frame) is full damage.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Damage {
-    rect: Option<Rect>,
-}
-
-impl Damage {
-    pub(crate) fn full() -> Self {
-        Self {
-            rect: Some(Rect::new(0.0, 0.0, f32::MAX / 4.0, f32::MAX / 4.0)),
-        }
-    }
-    pub(crate) fn add(&mut self, r: Rect) {
-        if !(r.width() > 0.0 && r.height() > 0.0) {
-            return;
-        }
-        self.rect = Some(match self.rect {
-            None => r,
-            Some(d) => Rect::new(
-                d.x().min(r.x()),
-                d.y().min(r.y()),
-                d.right().max(r.right()) - d.x().min(r.x()),
-                d.bottom().max(r.bottom()) - d.y().min(r.y()),
-            ),
-        });
-    }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.rect.is_none()
-    }
-    /// Device-pixel region clamped to the framebuffer, or
-    /// `None` for empty damage. A region covering (nearly)
-    /// the whole frame reports as the whole frame so the
-    /// caller can take the plain full-present path.
-    pub(crate) fn device_region(
-        &self,
-        scale: f32,
-        fb_w: u32,
-        fb_h: u32,
-    ) -> Option<(u32, u32, u32, u32)> {
-        let r = self.rect?;
-        let x0 = (r.x() * scale).floor().max(0.0) as u32;
-        let y0 = (r.y() * scale).floor().max(0.0) as u32;
-        let x1 = ((r.right() * scale).ceil() as i64).clamp(0, fb_w as i64) as u32;
-        let y1 = ((r.bottom() * scale).ceil() as i64).clamp(0, fb_h as i64) as u32;
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        Some((
-            x0.min(fb_w),
-            y0.min(fb_h),
-            x1 - x0.min(fb_w),
-            y1 - y0.min(fb_h),
-        ))
-    }
-    /// True when the region is worth a partial present
-    /// (strictly smaller than the frame by a real margin).
-    pub(crate) fn is_partial(&self, scale: f32, fb_w: u32, fb_h: u32) -> bool {
-        match self.device_region(scale, fb_w, fb_h) {
-            Some((_, _, w, h)) => (w as u64 * h as u64) < (fb_w as u64 * fb_h as u64) * 3 / 4,
-            None => false,
-        }
-    }
-}
-
-/// Frame pacing: coalesce pointer-move redraws to at most
-/// one present per interval while drawing (the event loop
-/// already only redraws on events; this caps a fast pointer
-/// stream at display rate instead of event rate). Returns
-/// how long to wait before the next present is due.
-pub(crate) fn pace_wait_ms(since_last_present_ms: u64, drawing: bool) -> u64 {
-    const FRAME_MS: u64 = 16;
-    if !drawing {
-        return 0;
-    }
-    FRAME_MS.saturating_sub(since_last_present_ms)
-}
+// Damage tracking and frame pacing are the shared single
+// owners now (`render::framebuffer::{DamageSet, FramePacer}`
+// via `Framebuffer::compute_damage` and
+// `suite::motion::frame_pacer`); the Paint-local union-rect
+// `Damage` and 16ms `pace_wait_ms` mirrors are gone. The
+// present decision lives in `main::partial_present_region`.
 
 #[cfg(test)]
 mod tests {
@@ -721,36 +642,8 @@ mod tests {
         assert_eq!(pal.ink, base.ink);
         assert_eq!(pal.card, base.card);
         let pal = d.pal(base, false);
+        assert_eq!(pal.info, d.teal, "teal is the secondary accent");
         assert_eq!(pal.card, d.surface_card);
         assert_eq!(pal.sidebar_top, d.surface_sidebar_top);
-    }
-
-    #[test]
-    fn damage_union_clamps_and_classifies() {
-        let mut dmg = Damage::default();
-        assert!(dmg.is_empty());
-        assert_eq!(dmg.device_region(1.0, 100, 100), None);
-        dmg.add(Rect::new(10.0, 10.0, 20.0, 10.0));
-        dmg.add(Rect::new(50.0, 5.0, 10.0, 10.0));
-        assert_eq!(dmg.device_region(2.0, 200, 200), Some((20, 10, 100, 30)));
-        assert!(dmg.is_partial(2.0, 200, 200));
-        // Off-frame damage clamps instead of wrapping.
-        let mut off = Damage::default();
-        off.add(Rect::new(90.0, 90.0, 50.0, 50.0));
-        assert_eq!(off.device_region(1.0, 100, 100), Some((90, 90, 10, 10)));
-        // Full damage is never partial.
-        assert!(!Damage::full().is_partial(1.0, 100, 100));
-        assert_eq!(
-            Damage::full().device_region(1.0, 100, 100),
-            Some((0, 0, 100, 100))
-        );
-    }
-
-    #[test]
-    fn frame_pacing_only_caps_drawing() {
-        assert_eq!(pace_wait_ms(0, false), 0);
-        assert_eq!(pace_wait_ms(0, true), 16);
-        assert_eq!(pace_wait_ms(10, true), 6);
-        assert_eq!(pace_wait_ms(100, true), 0);
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn draw_palette(
         x + 16.0,
         y + 28.0,
         pal.ink,
-        pal.accent_ink,
+        pal.info,
     );
     // Primary / secondary swatches (gradient ends) + swap.
     let swatch = Rect::new(x + 16.0, y + 36.0, 52.0, 30.0);
@@ -195,7 +195,7 @@ pub(crate) fn draw_palette(
         x + 16.0,
         cy + 14.0,
         pal.ink,
-        pal.accent_ink,
+        pal.info,
     );
     let tr = |key: &str| crabby_paint::strings::tr(&app.lang, key);
     let layer_btns: [(&str, &str); 6] = [
@@ -477,7 +477,7 @@ pub(crate) fn draw_palette(
             x + 16.0,
             cy + 14.0,
             pal.ink,
-            pal.accent_ink,
+            pal.info,
         );
         // Heading-row controls: Hue (no grid slot left) and
         // the destructive / adjustment-layer mode toggle.

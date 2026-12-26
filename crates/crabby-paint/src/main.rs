@@ -5606,6 +5606,27 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
     }
 }
 
+/// Partial-present decision over the shared damage set:
+/// `Some(region)` when the bounding damage is worth a
+/// `present_region`, `None` for a plain full present (the
+/// caller skips the present entirely when the set is empty).
+/// The 3/4-area threshold is Paint policy — the shared
+/// `DamageSet` only knows `covers_frame` — kept because a
+/// near-full region present saves nothing over full present
+/// on the current backends.
+fn partial_present_region(
+    damage: &render::framebuffer::DamageSet,
+    pw: u32,
+    ph: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if damage.covers_frame(pw, ph) {
+        return None;
+    }
+    let region = damage.bounding_rect()?.to_present_region(pw, ph)?;
+    let area = u64::from(region.2) * u64::from(region.3);
+    (area < u64::from(pw) * u64::from(ph) * 3 / 4).then_some(region)
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -5892,16 +5913,18 @@ fn main() {
         None
     };
     let mut dirty = true;
-    // Retained framebuffer + damage tracking: redraws paint
-    // into the same buffer (draw() repaints every region),
-    // and presents use present_region when the change is
-    // provably bounded (stroke/pan moves touch only the
-    // canvas viewport + status bar). Anything structural is
-    // full damage. Backends without partial present fall
-    // back to full present inside the platform trait.
-    let mut retained: Option<Framebuffer> = None;
-    let mut damage = theme::Damage::full();
-    let mut last_present = Instant::now();
+    // Shared damage + pacing (Glint checkpoint): two retained
+    // framebuffers swapped after each present. draw() repaints
+    // every region over an opaque background, so the back
+    // buffer needs no clearing; `compute_damage` against the
+    // previously presented frame gives the exact device-pixel
+    // damage (empty = skip the present), replacing the
+    // Paint-local bounded-rect tracking. Backends without
+    // partial present fall back to full present inside the
+    // platform trait.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
     loop {
         match window.next_event(Duration::from_millis(120)) {
             Some(Event::Close) => {
@@ -5919,23 +5942,10 @@ fn main() {
                 w = width;
                 h = height;
                 dirty = true;
-                damage = theme::Damage::full();
             }
             Some(Event::MouseMove { x, y, modifiers }) => {
-                let bounded = app.drawing || app.pan_drag.is_some();
                 app.pointer_move(Point::new(x as f32, y as f32), modifiers);
                 dirty = true;
-                if bounded && damage.is_empty() {
-                    damage.add(app.canvas_viewport);
-                    damage.add(Rect::new(
-                        0.0,
-                        h as f32 - suite::status_h(),
-                        w as f32,
-                        suite::status_h(),
-                    ));
-                } else if !bounded {
-                    damage = theme::Damage::full();
-                }
             }
             Some(Event::MouseDown {
                 x,
@@ -5952,7 +5962,6 @@ fn main() {
             }) => {
                 app.pointer_up();
                 dirty = true;
-                damage = theme::Damage::full();
             }
             Some(Event::MouseDown {
                 x,
@@ -5981,15 +5990,6 @@ fn main() {
             }) => {
                 if app.wheel_pan(Point::new(x as f32, y as f32), delta_x, delta_y) {
                     dirty = true;
-                    if damage.is_empty() {
-                        damage.add(app.canvas_viewport);
-                        damage.add(Rect::new(
-                            0.0,
-                            h as f32 - suite::status_h(),
-                            w as f32,
-                            suite::status_h(),
-                        ));
-                    }
                 }
             }
             Some(Event::Key {
@@ -6293,24 +6293,34 @@ fn main() {
         }
         if app.poll_a11y_commands() {
             dirty = true;
-            damage = theme::Damage::full();
         }
         if dirty {
-            // Frame pacing: cap stroke presents at display
-            // rate instead of pointer-event rate.
-            let wait = theme::pace_wait_ms(last_present.elapsed().as_millis() as u64, app.drawing);
-            if wait > 0 {
-                std::thread::sleep(Duration::from_millis(wait));
+            // Frame pacing (shared pacer, suite motion token):
+            // cap stroke presents at display rate instead of
+            // pointer-event rate. Only drawing is paced —
+            // discrete actions present immediately (Paint
+            // policy; the pacer itself is policy-free).
+            if app.drawing {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
             }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let (pw, ph) = (pw.max(1), ph.max(1));
-            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
             if fb.width() != pw || fb.height() != ph {
                 *fb = Framebuffer::new(pw, ph);
-                damage = theme::Damage::full();
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
             }
             draw(&mut app, &text, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
             // Tell the IME where the text entry is (enables
             // text-input-v3 / XIM focus and places the
             // candidate window); `None` outside an entry so
@@ -6319,17 +6329,18 @@ fn main() {
                 app.ime_anchor
                     .map(|r| (r.x(), r.y(), r.width(), r.height())),
             );
-            if damage.is_partial(scale, pw, ph) {
-                if let Some(region) = damage.device_region(scale, pw, ph) {
-                    window.present_region(fb.pixels(), pw, ph, region);
-                } else {
-                    window.present(fb.pixels(), pw, ph);
+            if !damage.is_empty() {
+                match partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
                 }
-            } else {
-                window.present(fb.pixels(), pw, ph);
             }
-            last_present = Instant::now();
-            damage = theme::Damage::default();
+            // The just-drawn frame is now the presented one
+            // (also when damage was empty: it is identical);
+            // the old presented buffer becomes the next back
+            // buffer and is fully repainted next frame.
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             dirty = false;
         }
     }
@@ -6338,6 +6349,46 @@ fn main() {
 #[cfg(test)]
 mod gui_wiring_tests {
     use super::*;
+
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{DamageRect, DamageSet};
+        // Empty damage: caller skips the present.
+        assert!(DamageSet::new().is_empty());
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        // Stroke-sized damage presents as its bounding region,
+        // coalesced by the shared set.
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 10));
+        dmg.add_rect(DamageRect::new(50, 5, 10, 10));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 5, 50, 15))
+        );
+        // Off-frame damage clamps instead of wrapping.
+        let mut off = DamageSet::new();
+        off.add_rect(DamageRect::new(90, 90, 50, 50));
+        assert_eq!(
+            partial_present_region(&off, 100, 100),
+            Some((90, 90, 10, 10))
+        );
+        // Full and near-full damage take the full-present path.
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        let mut near = DamageSet::new();
+        near.add_rect(DamageRect::new(0, 0, 100, 80));
+        assert_eq!(partial_present_region(&near, 100, 100), None);
+    }
+
+    #[test]
+    fn frame_pacer_is_the_shared_motion_token() {
+        // 16_667us suite interval, not Paint's old 16ms mirror.
+        assert_eq!(
+            suite::motion::frame_pacer().interval(),
+            suite::motion::FRAME_INTERVAL
+        );
+    }
 
     #[test]
     fn font_picker_modal_blocks_non_font_a11y_commands() {

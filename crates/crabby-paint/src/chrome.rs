@@ -125,7 +125,7 @@ pub(crate) fn end_dialog(p: &mut Painter, r: Rect, design: &PaintDesign) {
     end_card(p, r, design.radius_dialog, design.border_strong);
 }
 
-/// Section heading: coral tick + semibold label. One
+/// Section heading: secondary-accent tick + semibold label. One
 /// language for Tools / Colour / Layers / Adjust / panels.
 pub(crate) fn draw_section_heading(
     text: &Text,
@@ -136,9 +136,9 @@ pub(crate) fn draw_section_heading(
     ink: Color,
     tick: Color,
 ) {
-    let s = text.scaled(13.5);
+    let s = text.scaled(suite::type_scale::BODY_SM);
     p.rounded_rect(Rect::new(x, y - s * 0.82, 3.0, s * 1.12), 1.5, tick);
-    text.draw_bold(p, label, x + 10.0, y, 13.5, ink);
+    text.draw_bold(p, label, x + 10.0, y, suite::type_scale::BODY_SM, ink);
 }
 
 /// Inset text field surface: cream/navy fill, hairline,
@@ -202,7 +202,8 @@ pub(crate) fn draw_small_button_sized(
     hover: bool,
     base_size: f32,
 ) {
-    let radius = (crabby_suite_ui::density_metrics().radius_md + 4.0).clamp(8.0, 12.0);
+    // Shared density radius + the Paint offset (see theme).
+    let radius = (suite::radius::control() + 4.0).clamp(8.0, 12.0);
     let (fill, ink, border) = match style {
         Btn::Accent => (pal.accent, Color::WHITE, pal.accent),
         Btn::Selected => (pal.card_sel, pal.ink, pal.accent_ink),
@@ -294,7 +295,12 @@ pub(crate) fn draw_titlebar(
             design.accent
         },
     );
-    let mark = Rect::new(m.space_lg, th / 2.0 - LOGO_PX / 2.0, LOGO_PX, LOGO_PX);
+    let mark = Rect::new(
+        suite::space::lg(),
+        th / 2.0 - LOGO_PX / 2.0,
+        LOGO_PX,
+        LOGO_PX,
+    );
     draw_crab_mark(
         p,
         mark,
@@ -304,10 +310,11 @@ pub(crate) fn draw_titlebar(
             design.accent
         },
     );
-    let tx = mark.right() + m.space_md;
+    let tx = mark.right() + suite::space::md();
     let seg_bw = (62.0 * crabby_suite_ui::current_density().ui())
         .max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
-    let title_max = (w - tx - (seg_bw * 3.0 + 8.0) - m.space_lg - m.space_md).max(0.0);
+    let title_max =
+        (w - tx - (seg_bw * 3.0 + 8.0) - suite::space::lg() - suite::space::md()).max(0.0);
     let title_fit = text.fit_styled(title, 16.0, title_max, true);
     let sub_fit = text.fit(subtitle, 12.0, title_max);
     if sub_fit.is_empty() {
@@ -340,7 +347,7 @@ pub(crate) fn draw_titlebar(
     let bw = seg_bw;
     let bh = m.control_h * 0.86;
     let track = Rect::new(
-        w - m.space_lg - bw * 3.0 - m.space_sm,
+        w - suite::space::lg() - bw * 3.0 - suite::space::sm(),
         (th - bh - 8.0) / 2.0,
         bw * 3.0 + 8.0,
         bh + 8.0,
@@ -410,7 +417,6 @@ pub(crate) fn draw_statusbar(
     pal: &Pal,
     high_contrast: bool,
 ) {
-    let m = crabby_suite_ui::density_metrics();
     let sh = suite::status_h();
     let (band, ink, muted) = if high_contrast {
         (pal.chrome, pal.on_chrome, pal.on_chrome_muted)
@@ -427,18 +433,32 @@ pub(crate) fn draw_statusbar(
         p.fill_rect(Rect::new(0.0, h - sh, w, sh), band);
     }
     p.circle(
-        Point::new(m.space_lg + 3.0, h - sh / 2.0),
+        Point::new(suite::space::lg() + 3.0, h - sh / 2.0),
         3.0,
         if high_contrast {
             pal.accent
         } else {
-            design.accent
+            // Teal secondary mark (coral stays on the title
+            // hairline / active states).
+            design.teal
         },
     );
     let right_fit = text.fit(right, 12.0, (w * 0.45).max(0.0));
     let right_w = text.width(&right_fit, 12.0);
-    let left_fit = text.fit(left, 12.0, (w - right_w - m.space_xl * 2.0 - 14.0).max(0.0));
+    let left_fit = text.fit(
+        left,
+        12.0,
+        (w - right_w - suite::space::xl() * 2.0 - 14.0).max(0.0),
+    );
     let baseline = h - sh / 2.0 + text.scaled(12.0) * 0.36;
-    text.draw(p, &left_fit, m.space_lg + 14.0, baseline, 12.0, ink);
-    text.draw_right(p, &right_fit, w - m.space_lg, baseline, 12.0, muted, false);
+    text.draw(p, &left_fit, suite::space::lg() + 14.0, baseline, 12.0, ink);
+    text.draw_right(
+        p,
+        &right_fit,
+        w - suite::space::lg(),
+        baseline,
+        12.0,
+        muted,
+        false,
+    );
 }
