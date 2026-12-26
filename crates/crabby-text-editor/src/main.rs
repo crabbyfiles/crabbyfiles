@@ -76,7 +76,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use crabby_suite_ui::chrome::{self as suite, HitMeta, Hits};
+use crabby_suite_ui::chrome::{self as suite, parse_render_size, HitMeta, Hits};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use crabby_text_editor::lsp::{
@@ -4113,20 +4113,6 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
     }
 }
 
-/// `CRABBY_EDIT_RENDER_SIZE` value: `WxH` within sane
-/// screenshot bounds (same range the other overhauled apps
-/// accept), anything else refuses.
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (a, b) = v.split_once('x')?;
-    let w: u32 = a.parse().ok()?;
-    let h: u32 = b.parse().ok()?;
-    if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
 fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -4568,7 +4554,7 @@ Outline + minimap: click to jump/scroll."
                 Some(sz) => sz,
                 None => {
                     eprintln!(
-                        "crabby-text-editor: CRABBY_EDIT_RENDER_SIZE must be WxH within 1000x720..3840x2160"
+                        "crabby-text-editor: CRABBY_EDIT_RENDER_SIZE must be WxH within 640x480..5120x2880"
                     );
                     std::process::exit(2);
                 }
@@ -6661,16 +6647,29 @@ mod damage_tests {
 
     #[test]
     fn render_size_is_bounded() {
+        // Shared chrome::parse_render_size: 640x480..5120x2880,
+        // wider than the old local 1000x720..3840x2160.
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        // Previously rejected by the narrower local bounds.
+        assert_eq!(parse_render_size("800x600"), Some((800, 600)));
+        assert_eq!(parse_render_size("3841x2160"), Some((3841, 2160)));
         for bad in [
             "",
             "2560",
             "2560X1440",
-            "999x720",
-            "3841x2160",
+            "639x480",
+            "5121x2880",
+            "640x479",
+            "640x2881",
             "x800",
             "1280x",
+            // Canonical form only: the old local parse
+            // accepted leading zeros and a leading '+'.
+            "02560x1440",
+            "+2560x1440",
         ] {
             assert_eq!(parse_render_size(bad), None, "{bad:?}");
         }
