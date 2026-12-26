@@ -654,10 +654,12 @@ pub fn export_csv(services: &[Service]) -> String {
         let startup = s.startup.label().to_ascii_lowercase();
         let pid = s.main_pid.map(|p| p.to_string()).unwrap_or_default();
         let domain = s.launchd_domain.map(|d| d.label()).unwrap_or_default();
+        let name = crate::unitfiles::redact_free_text(&s.name);
+        let description = crate::unitfiles::redact_free_text(&s.description);
         let row: [&str; 11] = [
             &s.id,
-            &s.name,
-            &s.description,
+            &name,
+            &description,
             &state,
             &startup,
             &s.load_state,

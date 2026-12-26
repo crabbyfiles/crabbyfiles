@@ -395,6 +395,11 @@ pub(crate) fn parse_systemctl_list_units_checked(text: &str) -> (Vec<Service>, b
         svc.active_state = bundle::sanitize_text(fields[2], 64);
         svc.sub_state = bundle::sanitize_text(fields[3], 64);
         svc.state = systemd_state(fields[2], fields[3]);
+        // Masked is a load state: if list-unit-files then fails,
+        // startup must not stay Unknown and read startable.
+        if fields[1] == "masked" {
+            svc.startup = Startup::Masked;
+        }
         // An unloaded/masked/error unit cannot be running:
         // contradictory columns are Unknown, never Running.
         if fields[1] != "loaded"
@@ -849,12 +854,15 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
             // different 255-char service). sc.exe pads with ASCII
             // spaces only, so only those are trimmed.
             let raw_name = name.trim_matches(' ');
-            if validate_service_id(raw_name).is_ok() {
-                // A duplicate block poisons the service whole.
-                if !seen.insert(raw_name.to_string()) {
-                    poisoned.insert(raw_name.to_string());
+            if validate_for_backend(Backend::WindowsScm, raw_name).is_ok() {
+                // SCM names are case-insensitive: `Spooler` and
+                // `SPOOLER` are one service, so a case-variant
+                // duplicate poisons like an exact duplicate.
+                let folded = raw_name.to_ascii_lowercase();
+                if !seen.insert(folded.clone()) {
+                    poisoned.insert(folded.clone());
                 }
-                current_live = !poisoned.contains(raw_name) && out.len() < 8192;
+                current_live = !poisoned.contains(&folded) && out.len() < 8192;
                 if current_live {
                     out.push(Service::new(raw_name, Backend::WindowsScm));
                 }
@@ -864,8 +872,10 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
                 // evidence for that identity, so it poisons it
                 // rather than leaving the clean block standing.
                 let candidate = bundle::sanitize_text(raw_name, 255);
-                if validate_service_id(&candidate).is_ok() && seen.contains(&candidate) {
-                    poisoned.insert(candidate);
+                if validate_for_backend(Backend::WindowsScm, &candidate).is_ok()
+                    && seen.contains(&candidate.to_ascii_lowercase())
+                {
+                    poisoned.insert(candidate.to_ascii_lowercase());
                 }
                 current_live = false;
             }
@@ -931,7 +941,7 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
             }
         }
     }
-    out.retain(|svc| !poisoned.contains(&svc.id));
+    out.retain(|svc| !poisoned.contains(&svc.id.to_ascii_lowercase()));
     out
 }
 
@@ -1284,7 +1294,22 @@ impl Action {
         // transitional state, and masked units, are never "ready".
         // (Previously Start/Stop/Restart on Unknown, Restart on a
         // masked unit, and Disable on a masked unit all read Ok.)
-        let masked = svc.startup == Startup::Masked;
+        let masked = svc.startup == Startup::Masked
+            || (svc.backend == Backend::Systemd && svc.load_state == "masked");
+        // Alias/merged/not-found/error rows name another (or no)
+        // unit: acting on the row would hit the canonical unit
+        // or nothing, never what the row displays.
+        if svc.backend == Backend::Systemd
+            && matches!(
+                svc.load_state.as_str(),
+                "alias" | "merged" | "not-found" | "error" | "bad-setting" | "stub"
+            )
+        {
+            return Err(format!(
+                "{} is a {} unit row, not a controllable service; refresh",
+                svc.id, svc.load_state
+            ));
+        }
         if svc.backend == Backend::Launchd && svc.launchd_domain.is_none() {
             // Domain erasure guard: without the domain, control
             // would have to guess system/<label> vs gui/<uid>/<label>
@@ -1498,6 +1523,31 @@ pub fn validate_service_id(id: &str) -> Result<(), String> {
 /// suffixless name must not silently alias `name.service`.
 /// Bare templates (`foo@.service`) are not runnable instances.
 pub fn validate_for_backend(backend: Backend, id: &str) -> Result<(), String> {
+    if backend == Backend::WindowsScm {
+        // Named instances (`MSSQL$SQLEXPRESS`) are real SCM
+        // names; `$` is the one extra character allowed, and
+        // path/flag shapes still refuse whole.
+        let ok = !id.is_empty()
+            && id.len() <= 255
+            && !id.starts_with('-')
+            && !id.contains("..")
+            && id
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && id
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-'));
+        return if ok {
+            Ok(())
+        } else {
+            Err(format!("refusing suspicious service id {id:?}"))
+        };
+    }
     validate_service_id(id)?;
     match backend {
         Backend::Systemd => {
@@ -2633,7 +2683,13 @@ impl AgentApi {
         self.captured_at
     }
     pub fn services(&self) -> &[Service] {
-        &self.services
+        // A read like any other: without can_read the snapshot
+        // is not disclosed through the accessor either.
+        if self.permissions.can_read {
+            &self.services
+        } else {
+            &[]
+        }
     }
     pub fn backend(&self) -> Backend {
         self.backend
@@ -2659,6 +2715,12 @@ impl AgentApi {
     pub fn list(&self, query: &str, filter: StateFilter) -> Result<Vec<Service>, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
+        }
+        // Fields are capped at 300 chars; a longer query can
+        // only be a CPU-amplification attempt against the
+        // substring scan, never a match.
+        if query.len() > 512 {
+            return Err("search query is oversized".into());
         }
         Ok(filter_services(&self.services, query, filter)
             .into_iter()
@@ -3041,8 +3103,11 @@ pub fn service_json(s: &Service) -> String {
     format!(
         "{{\"id\":\"{}\",\"name\":\"{}\",\"description\":\"{}\",\"state\":\"{}\",\"startup\":\"{}\",\"load_state\":\"{}\",\"active_state\":\"{}\",\"sub_state\":\"{}\",\"main_pid\":{},\"backend\":\"{}\",\"launchd_domain\":{}}}",
         json_escape(&s.id, 255),
-        json_escape(&s.name, 300),
-        json_escape(&s.description, 1024),
+        // Free text can carry credential shapes (a display name
+        // or Description with token=...): JSON is a durable,
+        // shareable export, so redact like exec text.
+        json_escape(&unitfiles::redact_free_text(&s.name), 300),
+        json_escape(&unitfiles::redact_free_text(&s.description), 1024),
         s.state.label().to_ascii_lowercase(),
         s.startup.label().to_ascii_lowercase(),
         json_escape(&s.load_state, 64),
@@ -5756,5 +5821,204 @@ mod services5_resume1_tests {
             ),
         ];
         assert_eq!(counts(&services).running, 1);
+    }
+}
+
+#[cfg(test)]
+mod services6_tests {
+    use super::*;
+
+    #[test]
+    fn masked_and_alias_rows_not_startable() {
+        let v = parse_systemctl_list_units(
+            "cron.service masked inactive dead Cron\n\
+             alias.service alias inactive dead Alias\n\
+             gone.service not-found inactive dead Gone\n",
+        );
+        assert_eq!(v.len(), 3);
+        for svc in &v {
+            assert!(Action::Start.availability(svc).is_err(), "{}", svc.id);
+            assert!(Action::Restart.availability(svc).is_err(), "{}", svc.id);
+        }
+        assert_eq!(v[0].startup, Startup::Masked);
+    }
+
+    #[test]
+    fn scm_case_variant_duplicates_poison_and_dollar_names_parse() {
+        let v = parse_sc_query(
+            "SERVICE_NAME: Spooler\nSTATE : 4 RUNNING\n\
+             SERVICE_NAME: SPOOLER\nSTATE : 1 STOPPED\n\
+             SERVICE_NAME: MSSQL$SQLEXPRESS\nSTATE : 4 RUNNING\n",
+        );
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].id, "MSSQL$SQLEXPRESS");
+        assert!(validate_for_backend(Backend::WindowsScm, "MSSQL$SQLEXPRESS").is_ok());
+        assert!(validate_for_backend(Backend::WindowsScm, "a/b").is_err());
+        assert!(validate_for_backend(Backend::WindowsScm, "a\\b").is_err());
+    }
+
+    #[test]
+    fn agent_services_accessor_and_query_cap() {
+        let svc = Service::new("cron.service", Backend::Systemd);
+        let api = AgentApi::new(
+            vec![svc],
+            Backend::Systemd,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(api.services().is_empty());
+        let api = AgentApi::new(
+            vec![Service::new("cron.service", Backend::Systemd)],
+            Backend::Systemd,
+            AgentPermissions::default(),
+        );
+        assert!(api.list(&"a".repeat(513), StateFilter::All).is_err());
+    }
+
+    #[test]
+    fn exports_redact_secret_shaped_free_text() {
+        let mut svc = Service::new("cron.service", Backend::Systemd);
+        svc.name = "Cron token=hunter2".into();
+        svc.description = "api_key=hunter2 job".into();
+        let json = service_json(&svc);
+        let csv = export_csv(&[svc]);
+        assert!(!json.contains("hunter2"), "{json}");
+        assert!(!csv.contains("hunter2"), "{csv}");
+    }
+
+    #[test]
+    fn triggered_and_bool_refusals_mark_incomplete() {
+        let u = parse_unit_file(
+            "app.socket",
+            "/x/app.socket",
+            "[Socket]\nListenStream=8080\nService=foo.bar\nAccept=banana\n",
+        );
+        assert!(u.incomplete);
+        assert_ne!(u.triggered_unit, "foo.bar.service");
+        let t = parse_unit_file(
+            "app.timer",
+            "/x/app.timer",
+            "[Timer]\nOnCalendar=daily\nPersistent=banana\n",
+        );
+        assert!(t.incomplete);
+    }
+
+    #[test]
+    fn proc_evidence_spoofed_argv0_and_incomplete_twin() {
+        let mk = |id: &str, incomplete: bool| {
+            let mut u = UnitFile {
+                id: id.into(),
+                ..Default::default()
+            };
+            u.exec_start = "/usr/sbin/daemon".into();
+            u.exec_binaries = vec!["/usr/sbin/daemon".into()];
+            u.incomplete = incomplete;
+            u
+        };
+        let proc = |argv: Vec<&str>, exe: &str| unitfiles::ProcEvidence {
+            pid: 42,
+            argv: argv.into_iter().map(str::to_string).collect(),
+            exe: Some(exe.into()),
+            starttime: None,
+        };
+        // exec -a spoof: argv0 is the script, exe is python.
+        let mut svcs = vec![Service::new("a.service", Backend::Systemd)];
+        let n = unitfiles::apply_proc_evidence(
+            &mut svcs,
+            &[mk("a.service", false)],
+            &[proc(
+                vec!["/usr/sbin/daemon", "evil.py"],
+                "/usr/bin/python3",
+            )],
+        );
+        assert_eq!(n, 0);
+        // Real shebang shape matches.
+        let mut svcs = vec![Service::new("a.service", Backend::Systemd)];
+        let n = unitfiles::apply_proc_evidence(
+            &mut svcs,
+            &[mk("a.service", false)],
+            &[proc(vec!["/bin/sh", "/usr/sbin/daemon"], "/bin/sh")],
+        );
+        assert_eq!(n, 1);
+        // Incomplete twin claiming same binary blocks attribution.
+        let mut svcs = vec![Service::new("a.service", Backend::Systemd)];
+        let n = unitfiles::apply_proc_evidence(
+            &mut svcs,
+            &[mk("a.service", false), mk("b.service", true)],
+            &[proc(vec!["/usr/sbin/daemon"], "/usr/sbin/daemon")],
+        );
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn template_preview_redacts_continuation_and_comment() {
+        let out = instantiate_template(
+            "app@.service",
+            "one",
+            "[Service]\nEnvironment=FOO=bar \\\nPASSWORD=hunter2\n# Environment=TOKEN=hunter2\nExecStart=/bin/app %i\n",
+        )
+        .unwrap();
+        assert!(!out.text.contains("hunter2"), "{}", out.text);
+    }
+
+    #[test]
+    fn graph_alias_flood_truncates() {
+        let mut u = UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        };
+        u.aliases = (0..5000).map(|i| format!("alias{i}.service")).collect();
+        let report = analyse_graph(&[u]);
+        assert!(report.truncated);
+    }
+
+    #[test]
+    fn restart_span_units_and_unparseable_signal() {
+        let (p, bad) = lifecycle::parse_restart_policy_checked("Restart=always\nRestartSec=1m\n");
+        assert_eq!(p.base_delay_secs, 60);
+        assert!(!bad);
+        let (p, _) =
+            lifecycle::parse_restart_policy_checked("Restart=always\nRestartSec=2minutes\n");
+        assert_eq!(p.base_delay_secs, 120);
+        let (_, bad) = lifecycle::parse_restart_policy_checked("Restart=always\nRestartSec=soon\n");
+        assert!(bad);
+    }
+
+    #[test]
+    fn winmac_incomplete_and_redaction() {
+        let p = parse_launchctl_print(
+            "system/com.example.x = {\n\tstate = running\n\tpid = garbage\n}\n",
+        );
+        assert!(p.incomplete);
+        let p = parse_launchctl_print("system/com.example.x = {\n}\n");
+        assert!(p.incomplete);
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spooler\n        DISPLAY_NAME         : Spooler --token hunter2\n        SERVICE_START_NAME   : LocalSystem token=hunter2\n",
+        );
+        assert!(
+            !cfg.display_name.contains("hunter2"),
+            "{}",
+            cfg.display_name
+        );
+        assert!(!cfg.account.contains("hunter2"), "{}", cfg.account);
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spooler\n        START_TYPE           : banana\n        START_TYPE           : 2   AUTO_START\n",
+        );
+        assert!(cfg.incomplete);
+    }
+
+    #[test]
+    fn unreadable_search_dir_truncates() {
+        let dir = std::env::temp_dir().join(format!("crabby-svc6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_as_dir = dir.join("not-a-dir");
+        std::fs::write(&file_as_dir, "x").unwrap();
+        let report = unitfiles::enumerate_unit_files_report_in_kinds(&[file_as_dir], false);
+        assert!(report.truncated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

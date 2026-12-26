@@ -65,6 +65,19 @@ fn pending_expired(armed_at: Option<Instant>, now: Instant) -> bool {
 /// consequence with an ellipsis and still executing would break
 /// the dialog's whole promise.
 fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) -> f32) -> bool {
+    // Non-finite/negative measurements fail closed: NaN
+    // comparisons are all false and would pass every field.
+    let width = &|s: &str, size: f32| {
+        let v = width(s, size);
+        if v.is_finite() && v >= 0.0 {
+            v
+        } else {
+            f32::INFINITY
+        }
+    };
+    if !w.is_finite() {
+        return false;
+    }
     let dw = 540.0_f32.min(w - 48.0);
     let inner_w = dw - 48.0;
     if inner_w <= 0.0 {
@@ -83,6 +96,12 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     // The administrator note is drawn under the undo line;
     // it must fit too (checked whether or not it will show).
     if width("Administrator approval may be required.", 12.0) > inner_w {
+        return false;
+    }
+    // Button labels must fit their fixed buttons (150/110px
+    // minus padding), or the exact action is truncated.
+    let confirm_label = format!("{} service", pending.action.label());
+    if width(&confirm_label, 14.0) > 134.0 || width("Cancel", 14.0) > 94.0 {
         return false;
     }
     // Consequence: greedy word wrap (as drawn) must finish in
@@ -492,6 +511,7 @@ struct App {
     filter: StateFilter,
     selected: Option<String>,
     detail: Option<ServiceDetail>,
+    detail_error: Option<String>,
     scroll: usize,
     hover: Point,
     status: String,
@@ -534,6 +554,7 @@ impl App {
             filter: prefs.filter,
             selected: decode_selected_from_prefs(prefs.selected.as_deref()),
             detail: None,
+            detail_error: None,
             scroll: 0,
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
@@ -583,7 +604,16 @@ impl App {
         let n = self.visible().len();
         self.scroll = self.scroll.min(n.saturating_sub(1));
         if let Some(svc) = self.selected_service().cloned() {
-            self.detail = service_detail_for(&svc).ok();
+            match service_detail_for(&svc) {
+                Ok(d) => {
+                    self.detail = Some(d);
+                    self.detail_error = None;
+                }
+                Err(e) => {
+                    self.detail = None;
+                    self.detail_error = Some(e);
+                }
+            }
         }
         self.sync_pending_tracking();
     }
@@ -609,7 +639,12 @@ impl App {
     fn sync_pending_tracking(&mut self) {
         if self.gate.pending().is_none() {
             self.pending_since = None;
-            self.enter_suppressed = false;
+            // Keep suppression until Enter is released: clearing
+            // it on confirm let a held Enter's auto-repeat
+            // immediately re-arm the same action.
+            if !self.enter_down {
+                self.enter_suppressed = false;
+            }
         }
     }
 
@@ -677,6 +712,7 @@ impl App {
             .map(|s| s.id.clone())
             .unwrap_or_else(|| key.to_string());
         let id = id.as_str();
+        self.detail_error = None;
         self.detail = if self.demo {
             Some(ServiceDetail {
                 id: id.to_string(),
@@ -689,9 +725,18 @@ impl App {
                 ..Default::default()
             })
         } else {
-            self.selected_service()
+            match self
+                .selected_service()
                 .cloned()
-                .and_then(|svc| service_detail_for(&svc).ok())
+                .map(|svc| service_detail_for(&svc))
+            {
+                Some(Ok(d)) => Some(d),
+                Some(Err(e)) => {
+                    self.detail_error = Some(e);
+                    None
+                }
+                None => None,
+            }
         };
         self.persist();
     }
@@ -1348,6 +1393,27 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     }
 }
 
+fn state_guidance(state: ServiceState) -> &'static str {
+    match state {
+        ServiceState::Running | ServiceState::Starting => {
+            "Running now. Stop, restart and disable ask for confirmation first and may need administrator approval."
+        }
+        ServiceState::Unknown => {
+            "State unknown; this listing cannot prove it is stopped. Refresh before controlling it."
+        }
+        ServiceState::Paused => {
+            "Paused (frozen). Resume or stop ask for confirmation first."
+        }
+        ServiceState::Failed => {
+            "Failed. Start/restart ask for confirmation first; check the journal for the cause."
+        }
+        ServiceState::Stopping => "Stopping now; refresh before controlling it.",
+        ServiceState::Stopped | ServiceState::Exited => {
+            "Not running. Start and enable ask for confirmation first and may need administrator approval."
+        }
+    }
+}
+
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     panel(app, p, l.detail, t.radius_lg);
@@ -1492,6 +1558,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         y += 18.0;
     }
 
+    if let Some(err) = &app.detail_error {
+        if y < btn_top - 30.0 {
+            let msg = text.fit(&format!("Detail unavailable: {err}"), 12.0, inner_w);
+            text.draw(p, &msg, x, y, 12.0, t.text_muted);
+            y += 18.0;
+        }
+    }
     // Guidance fills the detail column and sets expectations:
     // every control below asks first, nothing runs silently.
     if y < btn_top - 44.0 {
@@ -1503,10 +1576,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         let note = if app.demo {
             "Demo data: controls show the confirmation flow only and never touch a real service."
-        } else if svc.state.is_running() {
-            "Running now. Stop, restart and disable ask for confirmation first and may need administrator approval."
         } else {
-            "Not running. Start and enable ask for confirmation first and may need administrator approval."
+            state_guidance(svc.state)
         };
         for (i, line) in text.wrap(note, 12.0, inner_w, 2).iter().enumerate() {
             text.draw(p, line, x, y + 22.0 + i as f32 * 16.0, 12.0, t.text_muted);
@@ -1969,8 +2040,15 @@ fn main() {
         // keep their exact domain; a bare label present in
         // both domains is ambiguous, never a guess.
         let matches: Vec<&Service> = d.services.iter().filter(|s| &s.id == id).collect();
+        let degraded = discovery_failure(&d.source_note);
         let detail_result = match matches.as_slice() {
             [svc] => service_detail_for(svc),
+            // Absence in a degraded listing is unproven: the
+            // backend fallback could pick the wrong domain.
+            [] if degraded.is_some() => Err(format!(
+                "{id:?} not found in a degraded listing ({}); absence is unproven",
+                degraded.as_deref().unwrap_or_default()
+            )),
             [] => service_detail(d.backend, id),
             _ => Err(format!(
                 "{id:?} matches {} discovered services (same label in multiple domains); \
@@ -1994,7 +2072,16 @@ fn main() {
                     det.before.join(", "),
                     det.conflicts.join(", ")
                 );
-                std::process::exit(emit_stdout(&out).unwrap_or(0));
+                if let Some(code) = emit_stdout(&out) {
+                    std::process::exit(code);
+                }
+                if let Some(note) = degraded {
+                    eprintln!(
+                        "crabby-services: discovery degraded: {note}; detail above may be incomplete"
+                    );
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
             }
             Err(e) => {
                 eprintln!("crabby-services: {e}");
@@ -2176,7 +2263,9 @@ fn main() {
                             }
                         }
                         Key::Enter | Key::Space => {
-                            if let Some(i) = app.focus_action {
+                            if key == Key::Enter && app.enter_suppressed {
+                                app.status = "Release Enter, then press it again to request".into();
+                            } else if let Some(i) = app.focus_action {
                                 app.request(Action::ALL[i]);
                             }
                         }
@@ -2466,5 +2555,49 @@ mod services5_resume1_tests {
             "{admin_baseline} !< {}",
             confirm.y()
         );
+    }
+}
+
+#[cfg(test)]
+mod services6_tests {
+    use super::*;
+
+    fn pending() -> PendingAction {
+        PendingAction {
+            backend: Backend::Systemd,
+            launchd_domain: None,
+            action: Action::Stop,
+            service_id: "cron.service".into(),
+            command: "systemctl stop cron.service".into(),
+            consequence: "Stops cron.".into(),
+            undo_note: "Start it again.".into(),
+            armed_state: ServiceState::Running,
+            armed_startup: Startup::Enabled,
+            armed_main_pid: Some(1),
+        }
+    }
+
+    #[test]
+    fn confirm_gate_fails_closed_on_nan_and_label_overflow() {
+        let p = pending();
+        assert!(confirm_text_fits(&p, 800.0, &|s, _| s.len() as f32 * 4.0));
+        assert!(!confirm_text_fits(&p, 800.0, &|_, _| f32::NAN));
+        assert!(!confirm_text_fits(&p, 800.0, &|_, _| -1.0));
+        // Only the button label overflows.
+        assert!(!confirm_text_fits(&p, 800.0, &|s, _| {
+            if s == "Stop service" {
+                200.0
+            } else {
+                s.len() as f32 * 4.0
+            }
+        }));
+    }
+
+    #[test]
+    fn guidance_is_state_specific() {
+        assert!(state_guidance(ServiceState::Unknown).contains("cannot prove"));
+        assert!(state_guidance(ServiceState::Paused).contains("Paused"));
+        assert!(state_guidance(ServiceState::Failed).contains("Failed"));
+        assert!(state_guidance(ServiceState::Stopped).contains("Not running"));
     }
 }
