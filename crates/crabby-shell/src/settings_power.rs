@@ -6320,3 +6320,196 @@ mod proof29_tests {
         assert!(!s.wake_timers[0].enabled);
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    fn agent_settings(action: AgentAction, perm: Permission) -> PowerSettings {
+        let mut s = PowerSettings::default();
+        s.agent.enabled = true;
+        s.agent.permissions.insert(action, perm);
+        s
+    }
+    fn ctx(confirmed: bool) -> AgentContext {
+        AgentContext {
+            actions_used: 0,
+            confirmed,
+            typed_confirmation: None,
+            unix_secs: 1_000,
+        }
+    }
+    #[test]
+    fn proof36_forged_plan_delay_and_inhibitors_refused() {
+        // Delay beyond the documented cap must not confirm or
+        // execute just because commands/confirmation match.
+        let mut plan = plan_session_action(SessionAction::Sleep, 0, false, vec![], false);
+        plan.delay_secs = MAX_SESSION_DELAY_SECS + 1;
+        assert!(
+            confirm_session_action(plan.clone(), None, true, None).is_err(),
+            "over-cap delay confirmed"
+        );
+        let forged = ConfirmedPlan {
+            plan,
+            confirmed_at_unix: None,
+        };
+        let runner = MockRunner::new().on(&["systemctl", "suspend"], CommandOutput::ok(""));
+        assert_eq!(forged.execute_with(&runner).status, ExecStatus::Refused);
+        assert!(runner.calls().is_empty());
+        // Blank/spoof inhibitor labels are not an honest
+        // inhibitor list a user can acknowledge with force.
+        for inhibitors in [
+            vec!["".to_string()],
+            vec!["  ".to_string()],
+            vec!["call\u{202e}evil".to_string()],
+            vec!["x".repeat(129)],
+        ] {
+            let plan =
+                plan_session_action(SessionAction::Shutdown, 0, false, inhibitors, true);
+            assert!(
+                confirm_session_action(plan, Some("SHUTDOWN"), true, None).is_err(),
+                "junk inhibitor list confirmed with force"
+            );
+        }
+    }
+    #[test]
+    fn proof36_agent_lock_logout_not_mislabelled_as_sleep() {
+        // Lock/sign-out are not agent power actions: the
+        // refusal must say so regardless of the sleep
+        // permission, not borrow RequestSleep's verdict.
+        let mut s = agent_settings(AgentAction::RequestSleep, Permission::Deny);
+        let mut audit = AuditLog::from_config(&s.agent.audit);
+        for action in [SessionAction::Lock, SessionAction::LogOut] {
+            let err = agent_apply(
+                &mut s,
+                AgentMutation::RequestSession {
+                    action,
+                    delay_secs: 0,
+                },
+                &ctx(true),
+                &mut audit,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AgentError::InvalidValue(_)),
+                "{action:?} request mislabelled: {err:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof36_agent_button_shutdown_needs_typed_phrase() {
+        // Arming lid/power-button shutdown is destructive:
+        // a generic Ask confirmation must not suffice.
+        let mut s = agent_settings(AgentAction::SetButtonActions, Permission::Ask);
+        let mut audit = AuditLog::from_config(&s.agent.audit);
+        let err = agent_apply(
+            &mut s,
+            AgentMutation::SetPowerButtonAction {
+                action: ButtonAction::Shutdown,
+            },
+            &ctx(true),
+            &mut audit,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AgentError::NeedsTypedConfirmation(_)),
+            "button shutdown armed on click-confirm only: {err:?}"
+        );
+        assert_ne!(s.buttons.power_button, ButtonAction::Shutdown);
+        let mut typed = ctx(true);
+        typed.typed_confirmation = Some("SHUTDOWN".into());
+        assert!(agent_apply(
+            &mut s,
+            AgentMutation::SetLidAction {
+                source: PowerSource::Battery,
+                action: ButtonAction::Shutdown,
+            },
+            &typed,
+            &mut audit,
+        )
+        .is_ok());
+    }
+    #[test]
+    fn proof36_agent_cannot_loosen_idle_lock_timeout() {
+        // The idle lock is a security gate: an agent may
+        // shorten it, never lengthen or disable it.
+        let mut s = agent_settings(AgentAction::SetTimeouts, Permission::Allow);
+        let mut audit = AuditLog::from_config(&s.agent.audit);
+        for minutes in [None, Some(11), Some(1440)] {
+            assert!(
+                agent_apply(
+                    &mut s,
+                    AgentMutation::SetTimeout {
+                        source: PowerSource::Ac,
+                        field: "lock",
+                        minutes,
+                    },
+                    &ctx(true),
+                    &mut audit,
+                )
+                .is_err(),
+                "agent loosened idle lock to {minutes:?}"
+            );
+        }
+        assert_eq!(s.timeouts.on_ac.lock_min, Some(10));
+        assert!(agent_apply(
+            &mut s,
+            AgentMutation::SetTimeout {
+                source: PowerSource::Ac,
+                field: "lock",
+                minutes: Some(5),
+            },
+            &ctx(true),
+            &mut audit,
+        )
+        .is_ok());
+    }
+    #[test]
+    fn proof36_validate_warns_sleep_before_lock_without_signin() {
+        let mut s = PowerSettings::default();
+        s.timeouts.on_ac.sleep_min = Some(5);
+        s.timeouts.on_ac.lock_min = Some(30);
+        s.timeouts.require_sign_in_on_wake = false;
+        assert!(
+            s.validate()
+                .iter()
+                .any(|i| i.message.contains("lock") && i.message.contains("sleep")),
+            "sleep-before-lock with no sign-in on wake validated clean: {:?}",
+            s.validate()
+        );
+        // Lock never + sleep set + no sign-in: same hole.
+        s.timeouts.on_ac.lock_min = None;
+        assert!(
+            s.validate()
+                .iter()
+                .any(|i| i.message.contains("lock") && i.message.contains("sleep")),
+            "never-lock sleep without sign-in validated clean"
+        );
+    }
+    #[test]
+    fn proof36_audit_forged_cap_and_spoof_detail_bounded() {
+        let mut log = AuditLog::from_config(&AuditConfig::default());
+        log.max_entries = usize::MAX;
+        for i in 0..10_001 {
+            log.record(i, AgentAction::ViewPower, Decision::Allow, "get x");
+        }
+        assert!(
+            log.entries().len() <= 10_000,
+            "forged audit cap unbounded: {}",
+            log.entries().len()
+        );
+        let mut log = AuditLog::from_config(&AuditConfig::default());
+        log.record(
+            1,
+            AgentAction::ViewPower,
+            Decision::Allow,
+            "ok\u{202e}evil\u{200b} /home/user/secret",
+        );
+        let detail = &log.entries()[0].detail;
+        assert!(
+            !detail.contains('\u{202e}') && !detail.contains('\u{200b}'),
+            "spoof chars kept in audit detail: {detail:?}"
+        );
+        assert!(!detail.contains("/home"), "path not redacted: {detail:?}");
+    }
+}

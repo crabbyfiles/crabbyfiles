@@ -793,3 +793,58 @@ mod proof22_tests {
         assert!(record_usage(&roots, "Kid\u{202e}", "2026-12-18", 15).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof36-usage-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+    #[test]
+    fn proof36_ghost_profiles_cannot_crowd_out_real_child() {
+        let r = roots("ghost");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        // Fill the store to its cap with ghost children who
+        // have no profile; the real child's minute must still
+        // record (oldest ghost entries make room), never a
+        // permanent refusal that fails the child closed.
+        let mut body = String::new();
+        for i in 0..1024 {
+            body.push_str(&format!("Ghost{i}\t2026-12-18\t1\n"));
+        }
+        std::fs::write(usage_file(&r), body).unwrap();
+        assert_eq!(
+            record_usage(&r, "Kid", "2026-12-18", 5).unwrap(),
+            5,
+            "ghost crowd-out refused the real child"
+        );
+        assert_eq!(used_minutes(&r, "Kid", "2026-12-18").unwrap(), 5);
+    }
+    #[test]
+    fn proof36_usage_minutes_canonical_only() {
+        let r = roots("canonical");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        for body in [
+            "Kid\t2026-12-18\t005\n",
+            "Kid\t2026-12-18\t00\n",
+            "Kid\u{2028}Evil\t2026-12-18\t5\n",
+        ] {
+            std::fs::write(usage_file(&r), body).unwrap();
+            assert!(
+                used_minutes(&r, "Kid", "2026-12-18").is_err(),
+                "non-canonical usage row trusted: {body:?}"
+            );
+        }
+    }
+}

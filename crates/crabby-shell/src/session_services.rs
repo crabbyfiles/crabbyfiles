@@ -1857,3 +1857,105 @@ mod tests {
         assert_eq!(report.family_app.as_deref(), Some("Paint"));
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    #[derive(Default)]
+    struct FakeExec;
+    impl ActuatorExecutor for FakeExec {
+        fn run(&mut self, _plan: &ActuatorPlan) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    fn setup(tag: &str) -> (BackendRoots, SessionServices) {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof36-svc-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(15);
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+        let zero = EffectiveTimeouts {
+            display_mins: 0,
+            sleep_mins: 0,
+            hibernate_mins: 0,
+        };
+        let mut config =
+            SessionServicesConfig::new(zero, zero, 0, true, SessionKind::X11);
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(roots.clone());
+        (roots, SessionServices::new(config))
+    }
+    fn input(now: i64) -> TickInput<'static> {
+        let mut i = TickInput::new(now, true);
+        i.date = "2026-12-18";
+        i.hour = 12;
+        i
+    }
+    #[test]
+    fn proof36_deleted_or_tampered_gate_seam_republished() {
+        let (roots, mut svc) = setup("seam");
+        let mut exec = FakeExec;
+        let report = svc.tick(&input(1_000_000), &mut exec);
+        assert!(report.family_gate_published, "{report:?}");
+        let gate = crate::family_gate::family_gate_file(&roots);
+        let published = std::fs::read_to_string(&gate).unwrap();
+        // Externally deleted: an unchanged verdict must still
+        // rewrite the seam login/lock consult, not dedup
+        // against a file that is no longer there.
+        std::fs::remove_file(&gate).unwrap();
+        let report = svc.tick(&input(1_000_010), &mut exec);
+        assert!(
+            report.family_gate_published,
+            "deleted gate seam not republished: {report:?}"
+        );
+        assert!(gate.exists());
+        // Externally tampered to a different verdict: rewrite.
+        std::fs::write(&gate, "tampered\n").unwrap();
+        let report = svc.tick(&input(1_000_020), &mut exec);
+        assert!(
+            report.family_gate_published,
+            "tampered gate seam not republished: {report:?}"
+        );
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(text.starts_with("crabby-family-gate 3\n"), "{text:?}");
+        assert_ne!(text, published.replace("1000000", "1000020").replace("1000010", "1000020"));
+    }
+    #[test]
+    fn proof36_backwards_clock_refreshes_gate_stamp() {
+        let (roots, mut svc) = setup("clock");
+        let mut exec = FakeExec;
+        assert!(svc.tick(&input(1_000_000), &mut exec).family_gate_published);
+        // Clock steps back well past reader skew tolerance: the
+        // unchanged verdict must republish with the current
+        // stamp instead of deduping on a negative age while
+        // readers fail closed on the future stamp.
+        let report = svc.tick(&input(900_000), &mut exec);
+        assert!(
+            report.family_gate_published,
+            "backwards clock deduped against a future stamp: {report:?}"
+        );
+        let text = std::fs::read_to_string(crate::family_gate::family_gate_file(&roots)).unwrap();
+        assert!(text.contains("updated-epoch-secs\t900000\n"), "{text:?}");
+    }
+}

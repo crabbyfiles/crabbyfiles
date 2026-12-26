@@ -3044,3 +3044,158 @@ mod proof32_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    const PASSWD: &str = "root:x:0:0:Root:/root:/bin/bash\n\
+        alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+        bob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+    #[test]
+    fn proof36_resolve_env_cannot_override_effective_uid() {
+        let entries = parse_passwd(PASSWD);
+        let admins: BTreeSet<String> = ["alice".to_string()].into_iter().collect();
+        // Effective uid present but unmatched: $USER must not
+        // nominate an admin (or root) identity instead.
+        assert_eq!(
+            resolve_current_user(&entries, &admins, Some(4242), Some("alice"), None),
+            None,
+            "env nominated admin over unmatched euid"
+        );
+        assert_eq!(
+            resolve_current_user(&entries, &admins, Some(4242), Some("root"), None),
+            None
+        );
+        // No euid: env name and home disagreeing is ambiguous,
+        // and env alone never resolves root.
+        assert_eq!(
+            resolve_current_user(
+                &entries,
+                &admins,
+                None,
+                Some("alice"),
+                Some("/home/bob")
+            ),
+            None,
+            "disagreeing USER/HOME resolved anyway"
+        );
+        assert_eq!(
+            resolve_current_user(&entries, &admins, None, Some("root"), None),
+            None,
+            "env alone resolved root"
+        );
+        // Agreeing env still resolves the human user.
+        let p = resolve_current_user(
+            &entries,
+            &admins,
+            None,
+            Some("alice"),
+            Some("/home/alice"),
+        )
+        .unwrap();
+        assert_eq!(p.username, "alice");
+    }
+    #[test]
+    fn proof36_passwd_duplicate_uid_and_spoof_rows_not_human() {
+        // Two names sharing one uid is ambiguous identity:
+        // neither may present as the human account.
+        let entries = parse_passwd(
+            "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+             mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n\
+             bob:x:1001:1001:Bob:/home/bob:/bin/bash\n",
+        );
+        assert!(
+            entries.iter().all(|e| e.uid != 1000),
+            "duplicate-uid rows kept: {entries:?}"
+        );
+        // Spoof display names strip, junk shells are not human.
+        let entries = parse_passwd(
+            "alice:x:1000:1000:Al\u{202e}ice:/home/alice:/bin/bash\n\
+             rel:x:1002:1002:Rel:/home/rel:bash\n\
+             fake:x:1003:1003:Fake:/home/fake:/usr/sbin/nologin-foo\n\
+             nohome:x:1004:1004:No::/bin/bash\n",
+        );
+        let alice = entries.iter().find(|e| e.name == "alice").unwrap();
+        assert!(
+            !alice.full_name.contains('\u{202e}'),
+            "bidi kept in display name: {:?}",
+            alice.full_name
+        );
+        for name in ["rel", "fake", "nohome"] {
+            let e = entries.iter().find(|e| e.name == name).unwrap();
+            assert!(!e.is_human(), "{name} presented human: {e:?}");
+        }
+    }
+    #[test]
+    fn proof36_decide_requires_audit_and_log_cap_honest() {
+        let mut s = AgentSettings {
+            enabled: true,
+            level: PermissionLevel::AllowListed,
+            allowed: [AgentAction::ReadFiles].into_iter().collect(),
+            audit: AuditSettings {
+                enabled: false,
+                ..AuditSettings::default()
+            },
+        };
+        assert_eq!(
+            decide(&s, AgentAction::ReadFiles),
+            Decision::Deny,
+            "pre-allowed action allowed with audit off"
+        );
+        s.audit.enabled = true;
+        assert_eq!(decide(&s, AgentAction::ReadFiles), Decision::Allow);
+        // Forged cap 0 must not report stored while dropping,
+        // and a forged huge cap stays bounded.
+        let mut log = AuditLog::new(100);
+        log.max_entries = 0;
+        assert!(log.record(1, AgentAction::ReadFiles, Decision::Allow, "x", true));
+        assert_eq!(log.entries().len(), 1, "cap-0 record silently dropped");
+        log.max_entries = usize::MAX;
+        for i in 0..100_001 {
+            log.record(i, AgentAction::ReadFiles, Decision::Allow, "x", true);
+        }
+        assert!(log.entries().len() <= 100_000);
+        // Prune with extreme stamps must not overflow-panic.
+        assert_eq!(log.prune(i64::MIN, u32::MAX), 0);
+    }
+    #[test]
+    fn proof36_proposal_and_email_spoof_padding_refused() {
+        let proposal = NewAccountProposal {
+            username: " alice ".into(),
+            display_name: "Alice".into(),
+            account_type: AccountType::Standard,
+            family_member: false,
+        };
+        assert!(
+            !is_valid(&proposal.validate(&[])),
+            "padded username validated ready"
+        );
+        let proposal = NewAccountProposal {
+            username: "alice".into(),
+            display_name: "\u{202e}\u{200b}".into(),
+            account_type: AccountType::Standard,
+            family_member: false,
+        };
+        assert!(
+            !is_valid(&proposal.validate(&[])),
+            "spoof-only display name validated ready"
+        );
+        for address in [
+            ".alice@example.com",
+            "alice..x@example.com",
+            "alice@example..com",
+            "alice@-example.com",
+            "alice@example-.com",
+            "alice\u{202e}@example.com",
+        ] {
+            assert!(
+                validate_email_address(address).is_err(),
+                "junk email accepted: {address:?}"
+            );
+        }
+        assert!(
+            EmailAccount::new("\u{202e}", "alice@example.com", EmailProvider::Gmail).is_err(),
+            "spoof-only email label accepted"
+        );
+    }
+}

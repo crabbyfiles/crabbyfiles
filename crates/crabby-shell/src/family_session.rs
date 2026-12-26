@@ -1127,3 +1127,122 @@ mod proof35_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof36-famsess-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+    fn seed_kid(r: &BackendRoots) {
+        let mut s = crate::settings_family::FamilySettings::default();
+        let mut kid = crate::settings_family::ChildProfile::new(
+            "Kid",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        kid.screen_time_daily_limit_mins = Some(60);
+        kid.bedtime = Some(crate::settings_family::BedtimeWindow::new(20, 7).unwrap());
+        s.add_child(kid).unwrap();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(60);
+        s.add_child(jo).unwrap();
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(r, "family"),
+            s.to_text(),
+        )
+        .unwrap();
+    }
+    const DATE: &str = "2026-12-18";
+    #[test]
+    fn proof36_watcher_junk_identity_refused_before_accrual() {
+        let r = roots("junk");
+        seed_kid(&r);
+        for child in ["", " Kid", "Kid ", "Kid\u{202e}", "a=b", "a:b", "Kid\u{2028}x"] {
+            let mut w = FamilySessionWatcher::new(child, None);
+            assert!(
+                w.tick(&r, 1_000, DATE, 12).is_err(),
+                "junk child identity ticked ready: {child:?}"
+            );
+            assert_eq!(w.accrued_unrecorded_secs(), 0);
+        }
+        // Junk category/app identities are refused too, and a
+        // switch to a junk child leaves the watcher untouched.
+        let mut w = FamilySessionWatcher::new_with_app("Kid", Some(" games"), None);
+        assert!(w.tick(&r, 1_000, DATE, 12).is_err());
+        let mut w = FamilySessionWatcher::new_with_app("Kid", None, Some("none"));
+        assert!(w.tick(&r, 1_000, DATE, 12).is_err());
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        assert!(w.switch(&r, 30, DATE, " Jo", None).is_err());
+        assert_eq!(w.child(), "Kid");
+    }
+    #[test]
+    fn proof36_pending_events_bounded_during_outage() {
+        let r = roots("pending-bound");
+        seed_kid(&r);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        std::fs::write(crate::family_usage::usage_file(&r), "garbage\n").unwrap();
+        // Flip allowed<->bedtime every minute while recording
+        // fails: queued events must stay bounded, not grow
+        // with the outage length.
+        for i in 1..=200i64 {
+            let hour = if i % 2 == 0 { 12 } else { 21 };
+            assert!(w.tick(&r, i * 60, DATE, hour).is_err());
+        }
+        std::fs::remove_file(crate::family_usage::usage_file(&r)).unwrap();
+        let t = w.tick(&r, 200 * 60, DATE, 21).unwrap();
+        assert!(
+            t.events.len() <= 64,
+            "pending events unbounded: {} delivered",
+            t.events.len()
+        );
+        assert!(
+            t.events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Blocked(_))),
+            "latest blocked transition lost in the bound: {:?}",
+            t.events
+        );
+    }
+    #[test]
+    fn proof36_pending_blocked_not_lost_on_flush_and_switch() {
+        let r = roots("pending-switch");
+        seed_kid(&r);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        std::fs::write(crate::family_usage::usage_file(&r), "garbage\n").unwrap();
+        assert!(w.tick(&r, 120, DATE, 21).is_err());
+        std::fs::remove_file(crate::family_usage::usage_file(&r)).unwrap();
+        // Flush records the minutes but cannot deliver events;
+        // switching child must not silently drop the queued
+        // Blocked transition.
+        assert_eq!(w.flush(&r, DATE).unwrap(), 2);
+        w.switch(&r, 120, DATE, "Jo", None).unwrap();
+        let t = w.tick(&r, 120, DATE, 12).unwrap();
+        assert!(
+            t.events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Blocked(_))),
+            "queued Blocked lost across flush+switch: {:?}",
+            t.events
+        );
+    }
+}

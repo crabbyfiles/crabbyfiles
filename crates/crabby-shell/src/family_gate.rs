@@ -1053,3 +1053,51 @@ mod proof35_tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    #[test]
+    fn proof36_gate_zero_stamp_and_impossible_child_refused() {
+        let d = FamilyDecision::Allowed {
+            remaining_mins: Some(30),
+        };
+        // Epoch 0 is never a real publish stamp; readers fail
+        // closed on it, so rendering it is a false-ready seam.
+        assert!(
+            render_family_gate_stamped("Kid", "2026-12-18", 12, &d, None, 1, 0).is_err(),
+            "zero publish stamp rendered"
+        );
+        // Child names the family model can never hold (=/:)
+        // or the reserved sentinel must not publish Allowed.
+        for child in ["a=b", "a:b", "none", "None"] {
+            assert!(
+                render_family_gate_stamped(child, "2026-12-18", 12, &d, None, 1, 1_000_000)
+                    .is_err(),
+                "impossible child identity rendered: {child:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof36_gate_publish_zero_stamp_writes_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof36-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let r = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        let d = FamilyDecision::Allowed {
+            remaining_mins: Some(30),
+        };
+        let err = publish_family_gate_decision_at(&r, "Kid", "2026-12-18", 12, &d, None, 1, 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!family_gate_file(&r).exists());
+    }
+}

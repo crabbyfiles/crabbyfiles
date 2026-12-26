@@ -10652,3 +10652,64 @@ mod proof35_tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+    #[test]
+    fn proof36_sessionpower_confirm_reverse_mismatch_refused() {
+        // Pref says no confirmation while the entry demands
+        // one: a reader trusting the pref skips the confirm
+        // the entry promised. Incoherent either direction.
+        for text in [
+            "panel=sessionpower\nconfirm_signout=false\nentry=sign-out:Sign out:action:shown:yes:false\n",
+            "panel=sessionpower\nconfirm_restart=false\nentry=restart:Restart:action:shown:yes:false\n",
+            "panel=sessionpower\nconfirm_shutdown=false\nentry=shutdown:Shut down:action:shown:yes:false\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::SessionPower, text).is_err(),
+                "reverse confirm mismatch parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof36_sessionpower_confirm_apply_stays_coherent() {
+        let mut s = PanelSurface::in_memory(PanelKind::SessionPower);
+        // User drops the sign-out confirmation pref: the entry
+        // must follow, so stored state reloads coherent.
+        assert!(s.apply(set("confirm_signout", "false"), true).is_applied());
+        assert!(
+            s.state
+                .items
+                .iter()
+                .any(|i| i.starts_with("sign-out:") && i.contains(":shown:no:")),
+            "entry kept confirm=yes under pref=false: {:?}",
+            s.state.items
+        );
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            &s.state.to_text_for(PanelKind::SessionPower)
+        )
+        .is_ok());
+        // Agent re-arms the entry confirmation (tightening):
+        // the pref must follow back to true.
+        assert!(s
+            .apply(set("confirm:sign-out", "yes"), false)
+            .is_applied());
+        assert_eq!(s.state.pref("confirm_signout"), "true");
+        // User drops the entry confirmation: pref follows.
+        assert!(s.apply(set("confirm:restart", "no"), true).is_applied());
+        assert_eq!(s.state.pref("confirm_restart"), "false");
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            &s.state.to_text_for(PanelKind::SessionPower)
+        )
+        .is_ok());
+    }
+}
