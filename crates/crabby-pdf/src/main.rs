@@ -241,7 +241,7 @@ fn toolbar_h() -> f32 {
 }
 /// Density-scaled (was const 28.0 at 100%).
 fn status_h() -> f32 {
-    28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(28.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 const SIDEBAR_W: f32 = 254.0;
 
