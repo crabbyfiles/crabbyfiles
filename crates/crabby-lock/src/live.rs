@@ -86,13 +86,26 @@ fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Re
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let mut flags = 0x0004;
         if !follow {
+            // Per-OS O_NOFOLLOW (lock6, mirroring persist):
+            // BSD/illumos values differ and a guessed flag
+            // is worse than the pre-check alone.
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                flags |= 0o400000; // O_NOFOLLOW
+                flags |= 0o400000;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
             {
-                flags |= 0x0100; // O_NOFOLLOW
+                flags |= 0x0100;
+            }
+            #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+            {
+                flags |= 0x20000;
             }
         }
         options.custom_flags(flags);
@@ -1584,8 +1597,51 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
 }
 
 pub fn read_notifications() -> (Vec<LockNotification>, String) {
-    let path = notifications_path();
-    match read_bounded(&path, MAX_NOTIFICATION_BYTES) {
+    read_notifications_from(&notifications_path())
+}
+
+/// History trust (lock6): the file is lock-screen content
+/// from an env/XDG-directed path, so a symlinked,
+/// other-owned, or group/world-writable history (planted
+/// phishing notifications) is refused, as is a symlinked
+/// or world-writable-non-sticky parent. Missing is the
+/// ordinary no-history state.
+fn read_notifications_from(path: &Path) -> (Vec<LockNotification>, String) {
+    let trusted = (|| -> bool {
+        let Ok(md) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if md.file_type().is_symlink() || !md.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.mode() & 0o022 != 0 {
+                return false;
+            }
+            if let Some(uid) = current_uid() {
+                if md.uid() != uid && md.uid() != 0 {
+                    return false;
+                }
+            }
+            if let Some(parent) = path.parent() {
+                if let Ok(pmd) = std::fs::symlink_metadata(parent) {
+                    if pmd.file_type().is_symlink()
+                        || !pmd.is_dir()
+                        || (pmd.mode() & 0o002 != 0 && pmd.mode() & 0o1000 == 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    })();
+    if !trusted {
+        return (Vec::new(), "no Crabby Shell notification history".into());
+    }
+    match read_bounded_follow(path, MAX_NOTIFICATION_BYTES, false) {
         Ok(content) => {
             let items = parse_notifications(&content);
             let label = format!("Crabby Shell history ({} unread)", items.len());
@@ -1630,8 +1686,11 @@ impl UnixChkpwdAuthenticator {
             timeout: Duration::from_secs(10),
         }
     }
-    /// Injectable helper path/timeout for tests.
-    pub fn with_helper(helper: PathBuf, current_user: String, timeout: Duration) -> Self {
+    /// Injectable helper path/timeout for tests. Crate-
+    /// private (lock6): a public constructor accepting
+    /// any helper path would send the real secret to it.
+    #[cfg(test)]
+    pub(crate) fn with_helper(helper: PathBuf, current_user: String, timeout: Duration) -> Self {
         Self {
             helper,
             current_user,
@@ -1738,6 +1797,7 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
             return AuthOutcome::BackendUnavailable;
         }
         let mut child = match std::process::Command::new(&self.helper)
+            .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .arg(&self.current_user)
@@ -1824,8 +1884,7 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
 fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
     // Duplicate keys are ambiguous evidence, not first-wins:
     // a second PlaybackStatus/CanControl/title must not be
-    // ignored into the first value's claim. (Callers that treat
-    // absence as a default check `dict_has_duplicate` first.)
+    // ignored into the first value's claim.
     let mut found: Option<&Value> = None;
     for item in items.iter() {
         if let Value::DictEntry(k, v) = item {
@@ -1843,16 +1902,6 @@ fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
         }
     }
     found
-}
-
-fn dict_has_duplicate(items: &[Value], key: &str) -> bool {
-    items
-        .iter()
-        .filter(|item| {
-            matches!(item, Value::DictEntry(k, _) if matches!(k.as_ref(), Value::String(name) if name == key))
-        })
-        .count()
-        > 1
 }
 
 /// Capability boolean over every occurrence: a duplicate
@@ -4672,5 +4721,38 @@ mod audit_fix_tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].sensitive);
         assert!(items[0].body.is_empty(), "sensitive body retained");
+    }
+}
+
+#[cfg(test)]
+mod lock6_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn notification_history_trust_refuses_symlink_and_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-lock6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("notifications.txt");
+        std::fs::write(
+            &real,
+            "crabby-shell-notifications 1\n1\t100\t1\t0\t0\tMail\tHi\tBody\t\t\t\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (items, _) = read_notifications_from(&real);
+        assert_eq!(items.len(), 1, "trusted history loads");
+        // Group/world-writable: planted phishing content.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (items, label) = read_notifications_from(&real);
+        assert!(items.is_empty() && label.contains("no Crabby Shell"));
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (items, _) = read_notifications_from(&link);
+        assert!(items.is_empty(), "symlinked history refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

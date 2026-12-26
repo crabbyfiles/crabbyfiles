@@ -1309,7 +1309,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// GrayResponseCurve states 2^BitsPerSample SHORT
 /// densities (agreeing with a stated BitsPerSample),
 /// InterColorProfile states a structurally exact ICC
-/// profile as UNDEFINED bytes in a main IFD,
+/// profile as UNDEFINED bytes in a main IFD (its data
+/// colour space stating that image's colour model, so
+/// GRAY beside a grayscale photometric and RGB beside
+/// an RGB photometric; a palette or YCbCr photometric
+/// states no profile space here),
 /// CFARepeatPatternDim/CFAPattern state the TIFF/EP
 /// colour filter array there (two positive SHORT
 /// repeat dimensions, that many BYTE colour codes
@@ -1505,8 +1509,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// sensor's pattern, so never beside a stated
 /// SensingMethod naming another sensor; IFD0's
 /// TIFF/EP CFA tags state that same pattern, so
-/// likewise never beside one (a thumbnail or
-/// SubIFD image's CFA tags state its own).
+/// likewise never beside one, and beside a
+/// stated Exif CFAPattern their stated repeat
+/// dimensions and colour codes agree with its
+/// (a thumbnail or SubIFD image's CFA tags state
+/// its own).
 /// SensitivityType states which sensitivity
 /// parameter(s) are recorded (SOS, REI, ISO
 /// speed, or their combinations), so a stated
@@ -1589,7 +1596,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// likewise defines a gamma of 2.2, so beside
 /// either a stated Gamma more than a half from
 /// 2.2 states a transfer curve that colour
-/// space denies. FocalPlaneX/YResolution state
+/// space denies. Each likewise states an RGB
+/// space, so beside either a stated IFD0
+/// InterColorProfile states an RGB data colour
+/// space, never GRAY or CMYK (uncalibrated
+/// states no space; a thumbnail or SubIFD
+/// profile states its own image).
+/// FocalPlaneX/YResolution state
 /// the pixels per FocalPlaneResolutionUnit on
 /// the focal plane, so beside the pixel
 /// dimensions they state the sensor diagonal,
@@ -1691,6 +1704,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // InteroperabilityIndex in its sub-IFD, so
     // their agreement is checked after every IFD.
     let (mut color_space, mut interop_r98) = (None::<u16>, false);
+    // IFD0's InterColorProfile data colour space,
+    // checked after every IFD against ColorSpace;
+    // a thumbnail or SubIFD profile states its
+    // own image.
+    let mut main_icc_space: Option<[u8; 4]> = None;
     // Gamma states in the Exif IFD beside
     // ColorSpace, so their agreement is checked
     // after every IFD with the primaries'.
@@ -1713,7 +1731,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // Exif IFD, so their agreement is checked
     // after every IFD; a thumbnail or SubIFD
     // image's CFA tags state its own pattern.
+    // The Exif CFAPattern states that same array
+    // in one tag, so IFD0's stated dimensions
+    // and codes are likewise checked against it
+    // after every IFD.
     let (mut main_tiff_cfa, mut exif_sensing) = (false, None::<u16>);
+    let mut main_cfa_dim: Option<(u16, u16)> = None;
+    let mut main_cfa_codes: Option<Vec<u8>> = None;
+    let mut exif_cfa: Option<((u16, u16), Vec<u8>)> = None;
     // ImageWidth/ImageLength state in IFD0 and
     // PixelXDimension/PixelYDimension in the Exif
     // IFD, so their agreement is checked after
@@ -1844,6 +1869,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut subfile_value: Option<u16> = None;
         let mut ink_tag = false;
         let mut transfer_range_stated = false;
+        // InterColorProfile's data colour space in
+        // this IFD, checked below against this
+        // IFD's stated photometric.
+        let mut icc_space: Option<[u8; 4]> = None;
         let (mut pixel_width, mut pixel_height) = (None::<u64>, None::<u64>);
         let mut subject_centres: Vec<(u16, u16)> = Vec::new();
         let (mut subject_area_centre, mut subject_location_centre) =
@@ -2315,7 +2344,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // are a structurally exact ICC profile,
                 // as an iCCP profile states. Placement
                 // above states it in a main IFD only.
-                0x8773 => ty == 7 && icc_profile_exact(value).is_some(),
+                // Its data colour space is stated for
+                // the photometric agreement below.
+                0x8773 => {
+                    let exact = ty == 7 && icc_profile_exact(value).is_some();
+                    if exact {
+                        icc_space = value[16..20].try_into().ok();
+                        if kind == Ifd::Main0 {
+                            main_icc_space = icc_space;
+                        }
+                    }
+                    exact
+                }
                 // CFARepeatPatternDim/CFAPattern: the
                 // TIFF/EP colour filter array split
                 // across two tags, as Exif CFAPattern
@@ -2335,12 +2375,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     if ty == 3 && n == 2 {
                         cfa_grid = Some(u64::from(v[0]) * u64::from(v[1]));
+                        if kind == Ifd::Main0 {
+                            main_cfa_dim = Some((v[0], v[1]));
+                        }
                     }
                     ty == 3 && n == 2 && v[0] > 0 && v[1] > 0
                 }
                 0x828E => {
                     if kind == Ifd::Main0 {
                         main_tiff_cfa = true;
+                        if ty == 1 {
+                            main_cfa_codes = Some(value.to_vec());
+                        }
                     }
                     cfa_pattern_count = Some(n);
                     ty == 1 && value.iter().all(|b| *b <= 6)
@@ -3504,16 +3550,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // magenta, yellow, white). It states
                     // the pattern when a one-chip colour
                     // area sensor is used, checked below
-                    // against a stated SensingMethod.
+                    // against a stated SensingMethod and
+                    // IFD0's TIFF/EP CFA tags.
                     cfa_stated = true;
-                    ty == 7 && n >= 5 && {
+                    let stated = ty == 7 && n >= 5 && {
                         let grid = shorts(&value[..4]);
                         let (rows, cols) = (grid[0] as u64, grid[1] as u64);
                         rows > 0
                             && cols > 0
                             && n == 4 + rows * cols
                             && value[4..].iter().all(|b| *b <= 6)
+                    };
+                    if stated {
+                        let grid = shorts(&value[..4]);
+                        exif_cfa = Some(((grid[0], grid[1]), value[4..].to_vec()));
                     }
+                    stated
                 }
                 0xA401 | 0xA403 => ty == 3 && n == 1 && short1(value) <= 1,
                 0xA402 => {
@@ -4933,6 +4985,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || (refbw_tag && !matches!(photo, 2 | 6))
                 || (gray_tag && !matches!(photo, 0 | 1))
             {
+                return false;
+            }
+        }
+        // InterColorProfile's data colour space
+        // states this image's colour model, as this
+        // IFD's PhotometricInterpretation states it:
+        // a grayscale photometric (0/1) states gray
+        // samples, so its profile states GRAY, and
+        // an RGB photometric (2) states RGB samples,
+        // so its profile states RGB. A palette
+        // photometric states indices into its
+        // ColorMap and a YCbCr photometric states
+        // YCbCr samples a profile may state in RGB,
+        // so neither states the profile's space
+        // here; either tag alone states as before.
+        if let (Some(photo), Some(space)) = (photometric, icc_space) {
+            let stated = match photo {
+                0 | 1 => &space == b"GRAY",
+                2 => &space == b"RGB ",
+                _ => true,
+            };
+            if !stated {
                 return false;
             }
         }
@@ -7212,6 +7286,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
             }
         }
     }
+    // ColorSpace 1 (sRGB) and 2 (Adobe RGB) each
+    // state the main image's colour space as an
+    // RGB space, and IFD0's InterColorProfile
+    // states that image's ICC profile, whose data
+    // colour space states its samples' colour
+    // model, so beside either stated colour space
+    // the profile states RGB, never GRAY or CMYK.
+    // Either alone, an RGB profile beside either,
+    // and any profile beside uncalibrated
+    // (0xFFFF), which states no colour space,
+    // state as before; a thumbnail or SubIFD
+    // profile states its own image.
+    if color_space.is_some_and(|space| matches!(space, 1 | 2))
+        && main_icc_space.is_some_and(|space| &space != b"RGB ")
+    {
+        return false;
+    }
     // ImageWidth/ImageLength state the main
     // image's stored width and length and
     // PixelXDimension/PixelYDimension its valid
@@ -7272,6 +7363,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // image's CFA tags state as before.
     if main_tiff_cfa && exif_sensing.is_some_and(|v| matches!(v, 3 | 4 | 5 | 7 | 8)) {
         return false;
+    }
+    // IFD0's CFARepeatPatternDim/CFAPattern and
+    // the Exif CFAPattern state the main image
+    // sensor's one colour filter array, so beside
+    // a stated Exif CFAPattern the stated repeat
+    // dimensions and colour codes agree with its,
+    // each TIFF tag answering for the half it
+    // states. Either form alone, and a thumbnail
+    // or SubIFD image's CFA tags, state as before.
+    if let Some((dim, codes)) = &exif_cfa {
+        if main_cfa_dim.is_some_and(|stated| stated != *dim)
+            || main_cfa_codes
+                .as_ref()
+                .is_some_and(|stated| stated != codes)
+        {
+            return false;
+        }
     }
     // IFDs overlap neither each other nor external
     // values; values overlap only as exact aliases.
@@ -71761,5 +71869,759 @@ mod proof223b_tests {
             ),
         ];
         proof351_run(&cases, "TIFF CFA sensing placement");
+    }
+
+    // Place: 0 TIFF CFA entries in IFD0, 1 in IFD1,
+    // 3 in a SubIFD, 5 absent. The Exif CFAPattern,
+    // when stated, states in the Exif IFD as repeat
+    // rows/columns SHORTs then colour codes.
+    // Entries state (tag, type, value bytes), sorted.
+    fn proof354_case(
+        place: u8,
+        entries: &[(u16, u16, Vec<u8>)],
+        exif: Option<(u16, u16, &[u8])>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_entries: Vec<(u16, u16, Vec<u8>)> = exif
+            .map(|(rows, cols, codes)| {
+                let mut value = rows.to_le_bytes().to_vec();
+                value.extend_from_slice(&cols.to_le_bytes());
+                value.extend_from_slice(codes);
+                vec![(0xA302, 7, value)]
+            })
+            .unwrap_or_default();
+        let ifd0_count = usize::from(place == 3)
+            + if place == 0 { entries.len() } else { 0 }
+            + usize::from(exif.is_some());
+        let after_ifd0 = 8 + size(ifd0_count) + if place == 0 { external_len(entries) } else { 0 };
+        let second_at = after_ifd0;
+        let exif_at = if matches!(place, 1 | 3) {
+            second_at + size(entries.len()) + external_len(entries)
+        } else {
+            after_ifd0
+        };
+        let mut ifd0: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 0 {
+            ifd0.extend(entries.iter().cloned());
+        }
+        if exif.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if matches!(place, 1 | 3) {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(entries, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        if exif.is_some() {
+            assert_eq!(d.len(), exif_at);
+            let (stated_exif, external_exif) = stated(&exif_entries, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+            d.extend_from_slice(&external_exif);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof354_png_exif_cfa_pattern_agreement() {
+        // IFD0's CFARepeatPatternDim/CFAPattern and
+        // the Exif IFD's CFAPattern state the main
+        // image sensor's one colour filter array:
+        // the repeat rows and columns, then that
+        // many colour codes 0..=6 in the same order.
+        // Beside both, the stated dimensions and
+        // codes agree, each stated TIFF tag answering
+        // for the half it states; either form alone,
+        // and absent, state as before.
+        let pair = |rows: u16, cols: u16, codes: &[u8], exif: Option<(u16, u16, &[u8])>| {
+            proof354_case(0, &[proof352_dim(rows, cols), proof352_pat(codes)], exif)
+        };
+        let dim = |rows: u16, cols: u16, exif: Option<(u16, u16, &[u8])>| {
+            proof354_case(0, &[proof352_dim(rows, cols)], exif)
+        };
+        let pat = |codes: &[u8], exif: Option<(u16, u16, &[u8])>| {
+            proof354_case(0, &[proof352_pat(codes)], exif)
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair(2, 2, &[0, 1, 1, 2], Some((2, 2, &[0, 1, 1, 2]))),
+                true,
+                "pin: CFA pair and Exif CFAPattern 2x2 RGGB",
+            ),
+            (
+                pair(1, 4, &[3, 4, 5, 6], Some((1, 4, &[3, 4, 5, 6]))),
+                true,
+                "pin: CFA pair and Exif CFAPattern 1x4 CMYW",
+            ),
+            (
+                pair(3, 2, &[0, 1, 2, 3, 4, 5], Some((3, 2, &[0, 1, 2, 3, 4, 5]))),
+                true,
+                "pin: CFA pair and Exif CFAPattern 3x2",
+            ),
+            (
+                dim(2, 2, Some((2, 2, &[0, 1, 1, 2]))),
+                true,
+                "pin: CFARepeatPatternDim beside agreeing Exif CFAPattern",
+            ),
+            (
+                pat(&[0, 1, 1, 2], Some((2, 2, &[0, 1, 1, 2]))),
+                true,
+                "pin: CFAPattern beside agreeing Exif CFAPattern",
+            ),
+            (
+                pair(2, 2, &[0, 1, 1, 2], None),
+                true,
+                "pin: TIFF CFA pair alone",
+            ),
+            (
+                proof354_case(5, &[], Some((2, 2, &[0, 1, 1, 2]))),
+                true,
+                "pin: Exif CFAPattern alone",
+            ),
+            (proof354_case(5, &[], None), true, "pin: CFA tags absent"),
+            (
+                pair(2, 2, &[0, 1, 1, 2], Some((2, 2, &[2, 1, 1, 0]))),
+                false,
+                "CFA codes against Exif CFAPattern BGGR",
+            ),
+            (
+                pair(2, 2, &[0, 1, 1, 2], Some((1, 4, &[0, 1, 1, 2]))),
+                false,
+                "CFA 2x2 against Exif CFAPattern 1x4",
+            ),
+            (
+                pair(2, 2, &[0, 1, 1, 2], Some((4, 1, &[0, 1, 1, 2]))),
+                false,
+                "CFA 2x2 against Exif CFAPattern 4x1",
+            ),
+            (
+                pair(3, 2, &[0, 1, 2, 3, 4, 5], Some((2, 3, &[0, 1, 2, 3, 4, 5]))),
+                false,
+                "CFA 3x2 against Exif CFAPattern 2x3",
+            ),
+            (
+                dim(2, 2, Some((1, 4, &[0, 1, 1, 2]))),
+                false,
+                "CFARepeatPatternDim 2x2 against Exif CFAPattern 1x4",
+            ),
+            (
+                dim(2, 3, Some((2, 2, &[0, 1, 1, 2]))),
+                false,
+                "CFARepeatPatternDim 2x3 against Exif CFAPattern 2x2",
+            ),
+            (
+                pat(&[0, 1, 1, 2], Some((2, 2, &[0, 1, 2, 1]))),
+                false,
+                "CFAPattern codes against Exif CFAPattern",
+            ),
+            (
+                pat(&[0, 1, 1], Some((2, 2, &[0, 1, 1, 2]))),
+                false,
+                "CFAPattern three codes against Exif CFAPattern 2x2",
+            ),
+        ];
+        proof351_run(&cases, "CFA pattern agreement");
+    }
+
+    #[test]
+    fn proof354_png_exif_cfa_pattern_agreement_placement() {
+        // The Exif CFAPattern states the main
+        // image's sensor pattern, so only IFD0's
+        // TIFF CFA tags answer to it: a thumbnail
+        // (IFD1) or SubIFD image's CFA tags state
+        // that image's own pattern and state as
+        // before beside a differing Exif CFAPattern.
+        let pair = |place: u8| {
+            proof354_case(
+                place,
+                &[proof352_dim(2, 2), proof352_pat(&[2, 1, 1, 0])],
+                Some((2, 2, &[0, 1, 1, 2])),
+            )
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof354_case(
+                    0,
+                    &[proof352_dim(2, 2), proof352_pat(&[0, 1, 1, 2])],
+                    Some((2, 2, &[0, 1, 1, 2])),
+                ),
+                true,
+                "pin: IFD0 CFA pair beside agreeing Exif CFAPattern",
+            ),
+            (
+                pair(1),
+                true,
+                "pin: IFD1 CFA pair beside differing Exif CFAPattern",
+            ),
+            (
+                pair(3),
+                true,
+                "pin: SubIFD CFA pair beside differing Exif CFAPattern",
+            ),
+            (
+                proof354_case(1, &[proof352_dim(1, 4)], Some((2, 2, &[0, 1, 1, 2]))),
+                true,
+                "pin: IFD1 CFARepeatPatternDim beside differing Exif CFAPattern",
+            ),
+            (
+                proof354_case(
+                    3,
+                    &[proof352_pat(&[2, 1, 1, 0])],
+                    Some((2, 2, &[0, 1, 1, 2])),
+                ),
+                true,
+                "pin: SubIFD CFAPattern beside differing Exif CFAPattern",
+            ),
+            (pair(0), false, "IFD0 CFA pair against Exif CFAPattern"),
+            (
+                proof354_case(0, &[proof352_dim(1, 4)], Some((2, 2, &[0, 1, 1, 2]))),
+                false,
+                "IFD0 CFARepeatPatternDim against Exif CFAPattern",
+            ),
+            (
+                proof354_case(
+                    0,
+                    &[proof352_pat(&[2, 1, 1, 0])],
+                    Some((2, 2, &[0, 1, 1, 2])),
+                ),
+                false,
+                "IFD0 CFAPattern against Exif CFAPattern",
+            ),
+        ];
+        proof351_run(&cases, "CFA pattern agreement placement");
+    }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Entries state (tag, type,
+    // value bytes), sorted within each IFD.
+    fn proof355_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let second_at = 8 + size(main.len() + usize::from(place == 3)) + external_len(main);
+        let mut ifd0 = main.to_vec();
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+            ifd0.sort_by_key(|e| e.0);
+        }
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    fn proof355_gray_profile() -> Vec<u8> {
+        p236_profile(
+            b"mntr",
+            b"GRAY",
+            &p236_joined(&[p236_base(), vec![(b"kTRC", p236_curv0())]]),
+        )
+    }
+
+    fn proof355_cmyk_profile() -> Vec<u8> {
+        p236_profile(
+            b"prtr",
+            b"CMYK",
+            &p236_joined(&[
+                p236_base(),
+                vec![
+                    (b"A2B0", p236_mft2(4, 3)),
+                    (b"B2A0", p236_mft2(3, 4)),
+                    (b"gamt", p236_mft2(4, 1)),
+                ],
+            ]),
+        )
+    }
+
+    fn proof355_photo(value: u16) -> (u16, u16, Vec<u8>) {
+        (0x0106, 3, value.to_le_bytes().to_vec())
+    }
+
+    fn proof355_prof(profile: &[u8]) -> (u16, u16, Vec<u8>) {
+        (0x8773, 7, profile.to_vec())
+    }
+
+    #[test]
+    fn proof355_png_exif_intercolor_profile_photometric() {
+        // InterColorProfile states the image's ICC
+        // profile, whose data colour space states
+        // the colour model of that image's samples,
+        // as PhotometricInterpretation states it in
+        // the same IFD: a grayscale photometric
+        // (0/1) states gray samples, so its profile
+        // states GRAY, and an RGB photometric (2)
+        // states RGB samples, so its profile states
+        // RGB. A palette photometric states indices
+        // into its ColorMap and a YCbCr photometric
+        // states YCbCr samples a profile may state
+        // in RGB (as a JPEG's does), so neither
+        // states the profile's space here; either
+        // tag alone, and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |photo: u16, profile: &[u8]| {
+            proof355_case(0, &[proof355_photo(photo), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(0, &gray), true, "pin: WhiteIsZero GRAY profile"),
+            (pair(1, &gray), true, "pin: BlackIsZero GRAY profile"),
+            (pair(2, &rgb), true, "pin: RGB photometric RGB profile"),
+            (pair(3, &rgb), true, "pin: palette RGB profile"),
+            (pair(3, &gray), true, "pin: palette GRAY profile"),
+            (pair(6, &rgb), true, "pin: YCbCr RGB profile"),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no photometric",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no photometric",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no photometric",
+            ),
+            (
+                proof355_case(0, &[proof355_photo(0)], &[]),
+                true,
+                "pin: grayscale photometric alone",
+            ),
+            (
+                proof355_case(0, &[proof355_photo(2)], &[]),
+                true,
+                "pin: RGB photometric alone",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: profile absent"),
+            (pair(0, &rgb), false, "WhiteIsZero RGB profile"),
+            (pair(1, &rgb), false, "BlackIsZero RGB profile"),
+            (pair(0, &cmyk), false, "WhiteIsZero CMYK profile"),
+            (pair(2, &gray), false, "RGB photometric GRAY profile"),
+            (pair(2, &cmyk), false, "RGB photometric CMYK profile"),
+        ];
+        proof351_run(&cases, "InterColorProfile photometric");
+    }
+
+    #[test]
+    fn proof355_png_exif_intercolor_profile_photometric_placement() {
+        // The profile and the photometric state one
+        // image's colour model in that image's IFD,
+        // so a thumbnail (IFD1) or SubIFD image's
+        // pair answers likewise, while a profile in
+        // one IFD beside a photometric in another
+        // states that other image's model and
+        // states as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |place: u8, photo: u16, profile: &[u8]| {
+            proof355_case(place, &[], &[proof355_photo(photo), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[proof355_photo(2), proof355_prof(&rgb)], &[]),
+                true,
+                "pin: IFD0 RGB photometric RGB profile",
+            ),
+            (pair(1, 0, &gray), true, "pin: IFD1 grayscale GRAY profile"),
+            (
+                pair(1, 2, &rgb),
+                true,
+                "pin: IFD1 RGB photometric RGB profile",
+            ),
+            (
+                pair(3, 0, &gray),
+                true,
+                "pin: SubIFD grayscale GRAY profile",
+            ),
+            (
+                pair(3, 2, &rgb),
+                true,
+                "pin: SubIFD RGB photometric RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_photo(0)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 grayscale beside IFD1 RGB profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&rgb)], &[proof355_photo(0)]),
+                true,
+                "pin: IFD1 grayscale beside IFD0 RGB profile",
+            ),
+            (
+                proof355_case(3, &[proof355_photo(0)], &[proof355_prof(&rgb)]),
+                true,
+                "pin: IFD0 grayscale beside SubIFD RGB profile",
+            ),
+            (
+                proof355_case(3, &[proof355_photo(2)], &[proof355_prof(&gray)]),
+                true,
+                "pin: IFD0 RGB beside SubIFD GRAY profile",
+            ),
+            (pair(1, 0, &rgb), false, "IFD1 grayscale RGB profile"),
+            (
+                pair(1, 2, &gray),
+                false,
+                "IFD1 RGB photometric GRAY profile",
+            ),
+            (pair(3, 0, &rgb), false, "SubIFD grayscale RGB profile"),
+            (
+                pair(3, 2, &cmyk),
+                false,
+                "SubIFD RGB photometric CMYK profile",
+            ),
+        ];
+        proof351_run(&cases, "InterColorProfile photometric placement");
+    }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Main entries state in
+    // IFD0; space states ColorSpace in the Exif
+    // IFD when present. Entries state (tag, type,
+    // value bytes), sorted within each IFD.
+    fn proof356_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+        space: Option<u16>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_at = 8
+            + size(main.len() + usize::from(space.is_some()) + usize::from(place == 3))
+            + external_len(main);
+        let second_at = exif_at + if space.is_some() { size(1) } else { 0 };
+        let mut ifd0 = main.to_vec();
+        if space.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        ifd0.sort_by_key(|e| e.0);
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if let Some(space) = space {
+            assert_eq!(d.len(), exif_at);
+            let exif = [(0xA001, 3, space.to_le_bytes().to_vec())];
+            let (stated_exif, _) = stated(&exif, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+        }
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof356_png_exif_color_space_intercolor_profile() {
+        // ColorSpace 1 (sRGB) and 2 (Adobe RGB)
+        // state the main image's colour space as an
+        // RGB space, and IFD0's InterColorProfile
+        // states that image's ICC profile, whose
+        // data colour space states its samples'
+        // colour model, so beside either stated
+        // colour space the profile states RGB,
+        // never GRAY or CMYK. Uncalibrated
+        // (0xFFFF) states no colour space, so any
+        // profile states beside it; either tag
+        // alone, and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |space: u16, profile: &[u8]| {
+            proof356_case(0, &[proof355_prof(profile)], &[], Some(space))
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(1, &rgb), true, "pin: sRGB ColorSpace RGB profile"),
+            (pair(2, &rgb), true, "pin: Adobe RGB ColorSpace RGB profile"),
+            (pair(0xFFFF, &gray), true, "pin: uncalibrated GRAY profile"),
+            (pair(0xFFFF, &cmyk), true, "pin: uncalibrated CMYK profile"),
+            (
+                proof356_case(0, &[], &[], Some(1)),
+                true,
+                "pin: sRGB ColorSpace alone",
+            ),
+            (
+                proof356_case(0, &[], &[], Some(2)),
+                true,
+                "pin: Adobe RGB ColorSpace alone",
+            ),
+            (
+                proof356_case(0, &[proof355_prof(&rgb)], &[], None),
+                true,
+                "pin: RGB profile no ColorSpace",
+            ),
+            (
+                proof356_case(0, &[proof355_prof(&gray)], &[], None),
+                true,
+                "pin: GRAY profile no ColorSpace",
+            ),
+            (
+                proof356_case(0, &[proof355_prof(&cmyk)], &[], None),
+                true,
+                "pin: CMYK profile no ColorSpace",
+            ),
+            (proof356_case(0, &[], &[], None), true, "pin: both absent"),
+            (pair(1, &gray), false, "sRGB ColorSpace GRAY profile"),
+            (pair(1, &cmyk), false, "sRGB ColorSpace CMYK profile"),
+            (pair(2, &gray), false, "Adobe RGB ColorSpace GRAY profile"),
+            (pair(2, &cmyk), false, "Adobe RGB ColorSpace CMYK profile"),
+        ];
+        proof351_run(&cases, "ColorSpace InterColorProfile");
+    }
+
+    #[test]
+    fn proof356_png_exif_color_space_intercolor_profile_placement() {
+        // ColorSpace and IFD0's InterColorProfile
+        // state the main image, so a thumbnail
+        // (IFD1) or SubIFD image's profile states
+        // that image's colour model and states as
+        // before beside the main ColorSpace, while
+        // an IFD0 profile denying the stated
+        // ColorSpace states against it however a
+        // second image's profile states.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof356_case(1, &[], &[proof355_prof(&gray)], Some(1)),
+                true,
+                "pin: sRGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof356_case(3, &[], &[proof355_prof(&gray)], Some(1)),
+                true,
+                "pin: sRGB beside SubIFD GRAY profile",
+            ),
+            (
+                proof356_case(1, &[], &[proof355_prof(&cmyk)], Some(2)),
+                true,
+                "pin: Adobe RGB beside IFD1 CMYK profile",
+            ),
+            (
+                proof356_case(1, &[proof355_prof(&rgb)], &[proof355_prof(&gray)], Some(1)),
+                true,
+                "pin: IFD0 RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof356_case(3, &[proof355_prof(&rgb)], &[proof355_prof(&cmyk)], Some(1)),
+                true,
+                "pin: IFD0 RGB beside SubIFD CMYK profile",
+            ),
+            (
+                proof356_case(1, &[proof355_prof(&gray)], &[proof355_prof(&rgb)], Some(1)),
+                false,
+                "IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                proof356_case(3, &[proof355_prof(&cmyk)], &[proof355_prof(&rgb)], Some(2)),
+                false,
+                "IFD0 CMYK beside SubIFD RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "ColorSpace InterColorProfile placement");
     }
 }

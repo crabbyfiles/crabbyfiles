@@ -103,9 +103,18 @@ fn policy_token(word: &str) -> Option<(bool, Action, bool)> {
 /// State                                 OFF
 /// ```
 pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
+    parse_netsh_profiles_detailed(text).0
+}
+
+/// As [`parse_netsh_profiles`], plus whether the dump was
+/// partial (duplicate/unknown/lookalike section, oversized
+/// line, unknown policy token): three clean sections beside a
+/// poisoned fourth must not read as a complete dump.
+fn parse_netsh_profiles_detailed(text: &str) -> (Vec<NetshProfile>, bool) {
     if text.len() > MAX_BACKEND_TEXT_BYTES {
-        return Vec::new();
+        return (Vec::new(), true);
     }
+    let mut partial = false;
     let mut out: Vec<NetshProfile> = Vec::new();
     let mut seen_headings: Vec<String> = Vec::new();
     // Inside a duplicated section: its fields are ignored whole, so
@@ -117,6 +126,7 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
     let mut policy_seen: Vec<usize> = Vec::new();
     for line in text.lines() {
         if line.len() > MAX_BACKEND_LINE_BYTES {
+            partial = true;
             // An oversized heading-like line poisons its section,
             // and an oversized State/Policy line still counts as
             // that field's first (unreadable) occurrence: a later
@@ -153,6 +163,7 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
             "Public Profile Settings:" | "Private Profile Settings:" | "Domain Profile Settings:"
         );
         if heading_like && !exact_heading {
+            partial = true;
             in_duplicate = true;
             continue;
         }
@@ -166,17 +177,20 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
                 "Private Profile Settings:" => (Profile::Home, "Private"),
                 "Domain Profile Settings:" => (Profile::Home, "Domain"),
                 _ => {
+                    partial = true;
                     in_duplicate = true;
                     continue;
                 }
             };
             if seen_headings.iter().any(|h| h == line) {
+                partial = true;
                 in_duplicate = true;
                 continue;
             }
             seen_headings.push(line.to_string());
             in_duplicate = false;
             if out.len() >= 64 {
+                partial = true;
                 in_duplicate = true;
                 continue;
             }
@@ -263,7 +277,10 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
                     // An unknown/empty token is conflicting
                     // evidence; the recognised half must not
                     // survive as a clean policy verdict.
-                    None => unknown_token = true,
+                    None => {
+                        unknown_token = true;
+                        partial = true;
+                    }
                 }
             }
             cur.default_inbound = if inbound_conflict || unknown_token {
@@ -278,7 +295,7 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
             };
         }
     }
-    out
+    (out, partial)
 }
 
 /// Parse `netsh advfirewall firewall show rule name=all` (many record
@@ -312,12 +329,19 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
     let mut block_poisoned = false;
     let mut poisoned_blocks = 0usize;
     let mut cap_warned = false;
+    // 1-based record index for ids: dropped records still
+    // consume their index, so surviving ids do not shift.
+    let mut record_idx = 0usize;
     let flush = |block: &str,
                  poisoned: bool,
                  rules: &mut Vec<Rule>,
                  poisoned_blocks: &mut usize,
                  cap_warned: &mut bool,
-                 warnings: &mut Vec<String>| {
+                 warnings: &mut Vec<String>,
+                 record_idx: &mut usize| {
+        if block.contains("Rule Name:") {
+            *record_idx += 1;
+        }
         if !block.contains("Rule Name:") {
             // A poisoned block with no readable Rule Name (the
             // name line itself was oversized) is still a dropped
@@ -342,7 +366,7 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
             return;
         }
         if let Some(mut rule) = parse_netsh_rule(block) {
-            rule.id = format!("windows:{}#{}", rule.name, rules.len() + 1);
+            rule.id = format!("windows:{}#{}", rule.name, *record_idx);
             rules.push(rule);
         } else {
             // A rejected record is a dropped rule (possibly a
@@ -365,6 +389,7 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
                     &mut poisoned_blocks,
                     &mut cap_warned,
                     &mut warnings,
+                    &mut record_idx,
                 );
             }
             // A fresh record also clears any poisoned preamble.
@@ -395,6 +420,7 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
         &mut poisoned_blocks,
         &mut cap_warned,
         &mut warnings,
+        &mut record_idx,
     );
     if poisoned_blocks > 0 {
         warnings.push(format!(
@@ -420,7 +446,7 @@ fn parse_netsh_rules_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
 /// `show allprofiles` does not say which profile is current, so no
 /// current profile is guessed (`Profile::All` = not determined).
 pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Snapshot {
-    let profiles = parse_netsh_profiles(profiles_text);
+    let (profiles, profiles_partial) = parse_netsh_profiles_detailed(profiles_text);
     let (mut rules, mut warnings) = match rules_text {
         Some(text) => parse_netsh_rules_detailed(text),
         None => (Vec::new(), Vec::new()),
@@ -503,6 +529,11 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
     } else if !complete {
         warnings.push(
             "netsh profile dump is partial (Domain, Private and Public with known state are required); firewall enabled state is unknown and rules on OFF/unknown profiles are shown disabled"
+                .into(),
+        );
+    } else if profiles_partial {
+        warnings.push(
+            "netsh profile dump contained duplicate/unknown sections or unknown policy tokens beside the three profiles; dump is partial"
                 .into(),
         );
     }
@@ -1003,9 +1034,12 @@ pub fn snapshot_from_macos(
         line == "Firewall is enabled. (State = 2)"
     });
     if block_all {
-        // Block-all overrides per-app Allow rules.
+        // Block-all overrides inbound Allow rules at both
+        // layers (per-app ALF and pf port rules): leaving pf
+        // Allows enabled counted them as exposure under
+        // block-all.
         for r in &mut rules {
-            if r.app.is_some() && r.action == Action::Allow {
+            if r.direction == Direction::Inbound && r.action == Action::Allow {
                 r.enabled = false;
             }
         }
@@ -2026,6 +2060,60 @@ mod firewall4_winmac_tests {
         assert_eq!(
             parse_pfctl_info("Status: Enabled for 3 days 04:12:33"),
             Some(true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod firewall6_tests {
+    use super::*;
+
+    const PROFILES_ON: &str = "\
+Domain Profile Settings:
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+
+Private Profile Settings:
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+
+Public Profile Settings:
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+Ok.
+";
+
+    #[test]
+    fn duplicate_profile_section_warns_partial() {
+        let dup = format!(
+            "{PROFILES_ON}\nPublic Profile Settings:\nState                                 OFF\nFirewall Policy                       AllowInbound,AllowOutbound\n"
+        );
+        let snap = snapshot_from_netsh(&dup, None);
+        assert_eq!(snap.status.enabled, Some(true));
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("partial")),
+            "{:?}",
+            snap.warnings
+        );
+    }
+
+    #[test]
+    fn block_all_disables_pf_allows() {
+        let snap = snapshot_from_macos(
+            Some("Firewall is enabled. (State = 2)\n"),
+            None,
+            Some("pass in proto tcp from any to any port 22\nblock drop in proto tcp from any to any port 23\n"),
+            Some("Status: Enabled\n"),
+            Vec::new(),
+        );
+        let pf_allow = snap
+            .rules
+            .iter()
+            .find(|r| r.action == Action::Allow)
+            .expect("pf allow listed");
+        assert!(
+            !pf_allow.enabled,
+            "pf Allow must not read enabled under block-all"
         );
     }
 }
