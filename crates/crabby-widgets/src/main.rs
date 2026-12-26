@@ -10,6 +10,13 @@
 //!                  [--now UNIX] [--edit]
 //!                  [--view board|add|configure|confirm]
 //!   crabby-widgets --render out.png   (headless screenshot)
+//!     CRABBY_WIDGETS_RENDER_SIZE=<w>x<h> sizes a --render,
+//!     strict (junk/out-of-range exits 2); unset is 1280x880.
+//!     Unified teal-glass UI (`crabby_suite_ui::app_palette`)
+//!     with a command-pill header (Edit/Add pills +
+//!     Light/Dark/Glass segmented, hit ids
+//!     `theme:light|dark|glass`, as before) and a floating
+//!     status pill.
 //! Env equivalents: CRABBY_WIDGETS_THEME / _RENDER / _STORE /
 //! _NOTES_STORE / _CLOCK_STORE / _CALENDAR_ICS. With --render,
 //! CRABBY_WIDGETS_RENDER_STATE=empty|calendar-next-month|
@@ -33,7 +40,7 @@
 //! labelled unavailable elsewhere; times use a fixed UTC
 //! offset (no DST database).
 
-use crabby_suite_ui::chrome;
+use crabby_suite_ui::{app_palette, chrome};
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -41,7 +48,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB};
+use chrome::{Btn, HitMeta, Hits, Pal, Text, CRAB};
 use crabby_widgets::media::{
     MediaCommand, MediaProvider, MediaState, MprisProvider, TransportAction,
 };
@@ -60,10 +67,105 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
-const TOOLBAR_H: f32 = 50.0;
 const BOARD_PAD: f32 = 16.0;
 const GAP: f32 = 14.0;
 const ROW_H: f32 = 169.0;
+
+/// Unified teal-glass palette: the shared `app_palette`
+/// tokens bridged into the chrome `Pal` the helpers (and
+/// `view::draw_card`) take, so the board cards get the same
+/// surfaces as the overhauled apps with no per-app fork.
+/// Widgets carries no `SuiteA11y`, so there is no
+/// high-contrast/reduced-transparency override to preserve —
+/// the pre-overhaul surface likewise resolved plain
+/// `chrome::palette(kind)`; this is exactly `app_pal`'s
+/// no-override result, via the shared bridge (mirrors
+/// Installer).
+fn widgets_palette(kind: ThemeKind) -> Pal {
+    Pal::from_app_palette(&app_palette(kind), &chrome::palette(kind))
+}
+
+/// Strict `CRABBY_WIDGETS_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros,
+/// within sane window bounds. Anything else is refused,
+/// never guessed (mirrors Clipboard/Installer/Archive).
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
+}
+
+/// Command-pill header / floating-status geometry, shared
+/// by draw and tests. The board column caps and centres on
+/// very wide windows instead of stretching cards across
+/// 2560px; on narrow/short windows every rect stays inside
+/// the window (text is fitted, never spilled).
+const HEADER_H: f32 = 56.0;
+const COMMAND_H: f32 = 46.0;
+const STATUS_RESERVE: f32 = 44.0;
+const CONTENT_MAX_W: f32 = 1880.0;
+
+fn content_column(w: f32) -> (f32, f32) {
+    let width = (w - BOARD_PAD * 2.0).clamp(0.0, CONTENT_MAX_W);
+    ((w - width) / 2.0, width)
+}
+
+fn board_area(w: f32, h: f32) -> Rect {
+    let (x, width) = content_column(w);
+    let y = HEADER_H + COMMAND_H;
+    Rect::new(x, y, width, (h - y - STATUS_RESERVE).max(0.0))
+}
+
+/// Light/Dark/Glass segmented geometry: flush segments in
+/// one pill track at the header's right edge. Pure in `w`
+/// so tests exercise the real rects; segment width shrinks
+/// on narrow windows so the track never leaves the header.
+fn theme_segment_rects(w: f32) -> [Rect; 3] {
+    let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
+    let track_w = seg_w * 3.0 + 6.0;
+    let x = (w - BOARD_PAD - track_w).max(0.0);
+    let y = (HEADER_H - 36.0) / 2.0;
+    [
+        Rect::new(x + 3.0, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w, y, seg_w, 36.0),
+        Rect::new(x + 3.0 + seg_w * 2.0, y, seg_w, 36.0),
+    ]
+}
+
+/// Edit/Add command-pill rects in the row under the header,
+/// aligned to the (capped, centred) board column.
+fn command_pill_rects(w: f32) -> [Rect; 2] {
+    let (x, _) = content_column(w);
+    let y = HEADER_H + 6.0;
+    [
+        Rect::new(x, y, 124.0, 34.0),
+        Rect::new(x + 134.0, y, 118.0, 34.0),
+    ]
+}
+
+/// Floating status-pill rect: centred, width capped to the
+/// window, always fully inside it.
+fn status_pill_rect(w: f32, h: f32, desired_w: f32) -> Rect {
+    let pill_w = desired_w
+        .min((w - 32.0).max(0.0))
+        .max(320.0_f32.min((w - 16.0).max(0.0)));
+    let pill_h = 30.0;
+    Rect::new(
+        (w - pill_w) / 2.0,
+        (h - pill_h - 7.0).max(0.0),
+        pill_w,
+        pill_h,
+    )
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
@@ -913,32 +1015,24 @@ fn seed_demo(board: &mut Board) {
 
 // ---------- drawing ----------
 
-fn board_area(w: f32, h: f32) -> Rect {
-    Rect::new(
-        BOARD_PAD,
-        chrome::title_h() + TOOLBAR_H + 6.0,
-        w - BOARD_PAD * 2.0,
-        h - chrome::status_h() - (chrome::title_h() + TOOLBAR_H + 6.0) - 12.0,
-    )
-}
-
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    let pal = widgets_palette(app.kind);
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Widgets",
-        "Widget board: clock, calendar, weather, system and more",
-        app.kind,
-        &pal,
-        &mut app.hits,
-    );
-    draw_toolbar(app, text, &mut p, w, &pal);
+    // Teal-glass background: AppPalette gradient, with teal/
+    // crab glows under the translucent Glass cards.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
+    if app.kind == ThemeKind::Glass {
+        p.circle(
+            Point::new(w * 0.86, h * 0.10),
+            190.0,
+            pal.info.with_alpha(16),
+        );
+        p.circle(Point::new(w * 0.06, h * 0.94), 150.0, CRAB.with_alpha(12));
+    }
+    draw_header(app, text, &mut p, w, &pal);
+    draw_command_row(app, text, &mut p, w, &pal);
 
     let area = board_area(w, h);
     let layout = app.board.layout(BOARD_COLUMNS);
@@ -953,11 +1047,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let col_w = (area.width() - GAP * (BOARD_COLUMNS - 1) as f32) / BOARD_COLUMNS as f32;
 
     if app.board.widgets.is_empty() {
-        let msg = "The board is empty. Use Add widget to place your first widget.";
+        let msg = text.fit(
+            "The board is empty. Use Add widget to place your first widget.",
+            15.0,
+            (area.width() - 32.0).max(0.0),
+        );
         text.draw_center(
             &mut p,
-            msg,
-            w / 2.0,
+            &msg,
+            area.center().x,
             area.y() + area.height() / 2.0,
             15.0,
             pal.muted,
@@ -1017,15 +1115,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // dialog hits (pushed later) are unaffected.
     app.hits.clip_from(board_hit_mark, area);
     if max_scroll > 0.0 {
-        // Scrollbar thumb on the board's right edge.
-        let track = Rect::new(w - 9.0, area.y(), 4.0, area.height());
+        // Scrollbar thumb just right of the (capped) board.
+        let sx = (area.right() + 5.0).min(w - 9.0).max(0.0);
+        let track = Rect::new(sx, area.y(), 4.0, area.height());
         p.rounded_rect(track, 2.0, pal.border.with_alpha(120));
-        let thumb_h = (area.height() * area.height() / content_h).max(36.0);
+        let thumb_h = (area.height() * area.height() / content_h)
+            .max(36.0)
+            .min(area.height());
         let thumb_y = area.y() + (area.height() - thumb_h) * (app.scroll / max_scroll);
         p.rounded_rect(
-            Rect::new(w - 9.0, thumb_y, 4.0, thumb_h),
+            Rect::new(sx, thumb_y, 4.0, thumb_h),
             2.0,
-            CRAB.with_alpha(180),
+            pal.info.with_alpha(190),
         );
     }
 
@@ -1043,22 +1144,203 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else {
         "Not saved this session"
     };
-    chrome::draw_statusbar(
-        text,
-        &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        right,
-        app.kind,
-        &pal,
+    draw_status_pill(app, text, &mut p, w, h, right, &pal);
+}
+
+/// Command-pill header: navy-teal chrome gradient, small
+/// crab logo tile, title/subtitle, and the Light/Dark/Glass
+/// segmented control. Hit ids/roles match the old shared
+/// titlebar exactly (`theme:light|dark|glass`, RadioButton,
+/// selected/checked, group "Theme") and register first, as
+/// before, so hit/Tab order is unchanged.
+fn draw_header(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, HEADER_H),
+        0.0,
+        pal.chrome,
+        pal.chrome_bottom,
+    );
+    p.fill_rect(
+        Rect::new(0.0, HEADER_H - 1.0, w, 1.0),
+        pal.info.with_alpha(90),
+    );
+    let tile = Rect::new(BOARD_PAD, (HEADER_H - 34.0) / 2.0, 34.0, 34.0);
+    p.rounded_rect(tile, 9.0, pal.accent);
+    chrome::crab_mark(
+        p,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        9.5,
+        Color::WHITE,
+    );
+    let segs = theme_segment_rects(w);
+    let title_x = tile.right() + 12.0;
+    let title_max = (segs[0].x() - title_x - 18.0).max(0.0);
+    text.draw_bold(
+        p,
+        &text.fit("Crabby Widgets", 17.0, title_max),
+        title_x,
+        HEADER_H / 2.0 - 3.0,
+        17.0,
+        pal.on_chrome,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Widget board: clock, calendar, weather, system and more",
+            11.5,
+            title_max,
+        ),
+        title_x,
+        HEADER_H / 2.0 + 14.0,
+        11.5,
+        pal.on_chrome_muted,
+    );
+    let track = Rect::new(
+        segs[0].x() - 3.0,
+        segs[0].y() - 3.0,
+        segs[2].right() - segs[0].x() + 6.0,
+        segs[0].height() + 6.0,
+    );
+    p.rounded_rect(track, track.height() / 2.0, Color::WHITE.with_alpha(10));
+    p.border(
+        track,
+        track.height() / 2.0,
+        1.0,
+        Color::WHITE.with_alpha(28),
+    );
+    for (r, (label, kind)) in segs.iter().zip([
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]) {
+        let active = app.kind == kind;
+        if active {
+            p.rounded_rect(*r, r.height() / 2.0, pal.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(*r, r.height() / 2.0, Color::WHITE.with_alpha(30));
+        }
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            if active {
+                pal.on_accent
+            } else {
+                pal.on_chrome_muted
+            },
+            active,
+        );
+        app.hits.push_semantic(
+            *r,
+            format!("theme:{}", label.to_ascii_lowercase()),
+            HitMeta::button(format!("{label} theme"))
+                .role(ui::Role::RadioButton)
+                .selected(active)
+                .checked(active)
+                .group("Theme"),
+        );
+    }
+}
+
+/// One command pill on the content surface: coral when
+/// active, glass card at rest, teal wash on hover. Label
+/// fitted, never spilled.
+fn command_pill(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    active: bool,
+    hover: bool,
+    pal: &Pal,
+) {
+    let rad = r.height() / 2.0;
+    if active {
+        p.rounded_rect(r, rad, pal.accent);
+    } else {
+        p.rounded_rect(r, rad, if hover { pal.hover } else { pal.card });
+        p.border(
+            r,
+            rad,
+            1.0,
+            if hover {
+                pal.info.with_alpha(150)
+            } else {
+                pal.border
+            },
+        );
+    }
+    let fitted = text.fit(label, 13.5, (r.width() - 20.0).max(0.0));
+    text.draw_center(
+        p,
+        &fitted,
+        r.center().x,
+        r.center().y + 4.5,
+        13.5,
+        if active { pal.on_accent } else { pal.ink },
+        active,
     );
 }
 
-fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
-    let y = chrome::title_h() + 9.0;
-    let edit_r = Rect::new(BOARD_PAD, y, 118.0, 34.0);
-    chrome::button(
+/// Floating status pill over the background at the bottom:
+/// teal dot + status left, board-source note right, both
+/// fitted inside the pill. No hit regions (as the old
+/// status bar), so focus order is unchanged.
+fn draw_status_pill(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    right: &str,
+    pal: &Pal,
+) {
+    let size = 12.0;
+    let desired = text.width(&app.status, size) + text.width(right, size) + 84.0;
+    let pill = status_pill_rect(w, h, desired);
+    let pill_w = pill.width();
+    p.shadow(
+        pill,
+        pill.height() / 2.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        pal.shadow,
+    );
+    // Opaque chrome fill: the pill floats over the board's
+    // lower edge but status text must stay readable in Glass.
+    p.rounded_rect(
+        pill,
+        pill.height() / 2.0,
+        pal.chrome_bottom.blend_over(pal.bg_bottom.with_alpha(255)),
+    );
+    p.border(pill, pill.height() / 2.0, 1.0, pal.info.with_alpha(80));
+    p.circle(Point::new(pill.x() + 18.0, pill.center().y), 3.5, pal.info);
+    let baseline = pill.center().y + 4.0;
+    let right_fit = text.fit(right, size, (pill_w - 240.0).max(0.0));
+    let right_w = text.width(&right_fit, size);
+    let left_fit = text.fit(&app.status, size, (pill_w - right_w - 76.0).max(0.0));
+    text.draw(p, &left_fit, pill.x() + 30.0, baseline, size, pal.on_chrome);
+    text.draw_right(
+        p,
+        &right_fit,
+        pill.right() - 18.0,
+        baseline,
+        size,
+        pal.on_chrome_muted,
+        false,
+    );
+}
+
+/// Command-pill row under the header: Edit/Add pills
+/// (hit ids `edit-toggle`/`add-open`, plain hits as before,
+/// registered after the theme segments and before the
+/// cards), board counts fitted to the space left, and the
+/// demo pill at the column's right edge.
+fn draw_command_row(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
+    let [edit_r, add_r] = command_pill_rects(w);
+    command_pill(
         text,
         p,
         edit_r,
@@ -1067,55 +1349,65 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         } else {
             "Edit board"
         },
-        if app.edit_mode {
-            Btn::Accent
-        } else {
-            Btn::Normal
-        },
-        pal,
+        app.edit_mode,
         edit_r.contains(app.hover),
-        13.5,
+        pal,
     );
     app.hits.push(edit_r, "edit-toggle");
-    let add_r = Rect::new(BOARD_PAD + 128.0, y, 118.0, 34.0);
-    chrome::button(
+    command_pill(
         text,
         p,
         add_r,
         "Add widget",
-        Btn::Normal,
-        pal,
+        false,
         add_r.contains(app.hover),
-        13.5,
+        pal,
     );
     app.hits.push(add_r, "add-open");
+    let (col_x, col_w) = content_column(w);
+    let col_right = col_x + col_w;
+    let demo_w = if app.demo {
+        text.width("DEMO BOARD", 11.0) + 18.0
+    } else {
+        0.0
+    };
+    let text_x = add_r.right() + 16.0;
+    let text_max = (col_right - demo_w - 12.0 - text_x).max(0.0);
+    let y = edit_r.y() + 22.0;
     let count = format!(
         "{} widgets · {} columns",
         app.board.widgets.len(),
         BOARD_COLUMNS
     );
-    text.draw(p, &count, BOARD_PAD + 262.0, y + 22.0, 12.5, pal.muted);
+    let count_fit = text.fit(&count, 12.5, text_max);
+    text.draw(p, &count_fit, text_x, y, 12.5, pal.muted);
     let live = app
         .board
         .widgets
         .iter()
         .filter(|wd| wd.kind.refresh_interval_secs().is_some())
         .count();
-    text.draw(
-        p,
-        &format!("{live} data sources · layout saved per board"),
-        BOARD_PAD + 262.0 + text.width(&count, 12.5) + 18.0,
-        y + 22.0,
-        12.5,
-        pal.faint,
-    );
+    let sources = format!("{live} data sources · layout saved per board");
+    let sources_x = text_x + text.width(&count_fit, 12.5) + 18.0;
+    let sources_max = (col_right - demo_w - 12.0 - sources_x).max(0.0);
+    // Only when it fits whole: a clipped fragment of the
+    // secondary note reads as a layout bug on narrow windows.
+    if text.width(&sources, 12.5) <= sources_max {
+        text.draw(p, &sources, sources_x, y, 12.5, pal.faint);
+    }
     if app.demo {
-        let label = "DEMO BOARD";
-        let cw = text.width(label, 11.0) + 18.0;
-        let r = Rect::new(w - BOARD_PAD - cw, y + 6.0, cw, 22.0);
-        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
+        let r = Rect::new(col_right - demo_w, edit_r.y() + 6.0, demo_w, 22.0);
+        p.rounded_rect(r, 11.0, pal.accent_soft);
         p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
-        text.draw_center(p, label, r.x() + cw / 2.0, y + 21.0, 11.0, CRAB, true);
+        text.draw_center(
+            p,
+            "DEMO BOARD",
+            r.center().x,
+            r.y() + 15.0,
+            11.0,
+            pal.accent_ink,
+            true,
+        );
     }
 }
 
@@ -1124,15 +1416,9 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
 fn dialog_panel(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -> Rect {
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(96));
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
-    p.shadow(
-        r,
-        14.0,
-        Point::new(0.0, 5.0),
-        14.0,
-        Color::BLACK.with_alpha(70),
-    );
-    p.rounded_rect(r, 14.0, pal.paper);
-    p.border(r, 14.0, 1.4, CRAB);
+    p.shadow(r, 16.0, Point::new(0.0, 5.0), 14.0, pal.shadow);
+    p.rounded_rect(r, 16.0, pal.paper);
+    p.border(r, 16.0, 1.2, pal.info.with_alpha(120));
     r
 }
 
@@ -1140,36 +1426,47 @@ fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
     let (dw, dh) = (640.0f32.min(w - 32.0), 592.0f32.min(h - 32.0));
     let r = dialog_panel(p, w, h, dw, dh, pal);
     chrome::heading(text, p, "Add a widget", r.x() + 22.0, r.y() + 36.0, pal);
-    text.draw(
-        p,
+    let sub = text.fit(
         "Data sources are labelled honestly; unavailable says why.",
-        r.x() + 22.0,
-        r.y() + 58.0,
         12.5,
-        pal.muted,
+        (dw - 44.0).max(0.0),
     );
-    let mut y = r.y() + 72.0;
+    text.draw(p, &sub, r.x() + 22.0, r.y() + 58.0, 12.5, pal.muted);
+    // Rows compress on short windows so all kinds + Close
+    // stay inside the panel instead of spilling past it.
+    let rows_top = 72.0;
+    let avail = (dh - rows_top - 60.0).max(0.0);
+    let step = (avail / WidgetKind::ALL.len() as f32).min(58.0);
+    let row_h = (step - 4.0).max(24.0);
+    let mut y = r.y() + rows_top;
     for kind in WidgetKind::ALL {
-        let row = Rect::new(r.x() + 16.0, y, dw - 32.0, 54.0);
+        let row = Rect::new(r.x() + 16.0, y, dw - 32.0, row_h);
         chrome::list_row(p, row, pal, row.contains(app.hover), false);
         view::draw_icon(
             p,
             kind,
-            Point::new(row.x() + 24.0, row.y() + 27.0),
-            CRAB,
+            Point::new(row.x() + 24.0, row.y() + row_h / 2.0),
+            pal.info,
             pal,
         );
         text.draw_bold(
             p,
             kind.title(),
             row.x() + 48.0,
-            row.y() + 23.0,
+            row.y()
+                + if row_h >= 44.0 {
+                    23.0
+                } else {
+                    row_h / 2.0 + 5.0
+                },
             14.0,
             pal.ink,
         );
-        let desc = text.fit(kind.description(), 12.0, dw - 220.0);
-        text.draw(p, &desc, row.x() + 48.0, row.y() + 42.0, 12.0, pal.muted);
-        let source = text.fit(kind.data_source(), 11.0, 170.0);
+        if row_h >= 44.0 {
+            let desc = text.fit(kind.description(), 12.0, (dw - 220.0).max(0.0));
+            text.draw(p, &desc, row.x() + 48.0, row.y() + 42.0, 12.0, pal.muted);
+        }
+        let source = text.fit(kind.data_source(), 11.0, (dw - 340.0).clamp(0.0, 170.0));
         text.draw_right(
             p,
             &source,
@@ -1179,7 +1476,12 @@ fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
             pal.faint,
             false,
         );
-        let add_r = Rect::new(row.x() + dw - 116.0, row.y() + 11.0, 72.0, 32.0);
+        let add_r = Rect::new(
+            row.x() + dw - 116.0,
+            row.y() + (row_h - 32.0).max(0.0) / 2.0,
+            72.0,
+            32.0_f32.min(row_h),
+        );
         chrome::button(
             text,
             p,
@@ -1191,7 +1493,7 @@ fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
             13.0,
         );
         app.hits.push(add_r, format!("add:{}", kind.id()));
-        y += 58.0;
+        y += step;
     }
     let close_r = Rect::new(r.x() + dw - 122.0, r.y() + dh - 52.0, 100.0, 36.0);
     chrome::button(
@@ -1227,7 +1529,7 @@ fn field_row(
         field_r,
         9.0,
         if focused { 1.8 } else { 1.0 },
-        if focused { CRAB } else { pal.border },
+        if focused { pal.info } else { pal.border },
     );
     let shown = if value.is_empty() { placeholder } else { value };
     let shown = text.fit(shown, 14.0, r.width() - 52.0);
@@ -1241,7 +1543,7 @@ fn field_row(
     );
     if focused {
         let cx = field_r.x() + 14.0 + text.width(&shown, 14.0);
-        p.fill_rect(Rect::new(cx, field_r.y() + 9.0, 2.0, 20.0), CRAB);
+        p.fill_rect(Rect::new(cx, field_r.y() + 9.0, 2.0, 20.0), pal.info);
     }
     app.hits.push(field_r, id);
 }
@@ -1259,7 +1561,7 @@ fn toggle_row(
     pal: &Pal,
 ) {
     text.draw(p, label, r.x(), r.y() + 20.0, 13.0, pal.ink);
-    let bw = 92.0;
+    let bw = 112.0;
     for (i, (label2, active)) in [(on_label, on), (off_label, !on)].iter().enumerate() {
         let br = Rect::new(
             r.x() + r.width() - bw * 2.0 - 6.0 + i as f32 * (bw + 6.0),
@@ -1907,7 +2209,10 @@ Usage: crabby-widgets [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_WIDGETS_RENDER too;
                    env CRABBY_WIDGETS_RENDER_STATE=empty|
                    calendar-next-month|configure-notes renders
-                   those states for screenshots)
+                   those states for screenshots;
+                   CRABBY_WIDGETS_RENDER_SIZE=<w>x<h> sets the
+                   logical size, strict 640-5120 x 480-2880,
+                   junk exits 2; unset is 1280x880)
   --help           This text
 
 Weather: Open-Meteo current conditions for the configured
@@ -2044,7 +2349,20 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 880u32);
+        // Logical render size (strict env parse, refused
+        // junk exits 2; unset keeps the 1280x880 default).
+        let (w, h) = match std::env::var_os("CRABBY_WIDGETS_RENDER_SIZE") {
+            None => (1280u32, 880u32),
+            Some(v) => match v.to_str().and_then(parse_render_size) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-widgets: CRABBY_WIDGETS_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+        };
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -2287,6 +2605,126 @@ mod tests {
         let (freshness, label) = app.freshness_for(weather_id, WidgetKind::Weather);
         assert_eq!(freshness, Freshness::Static);
         assert!(label.contains("not fetched"));
+    }
+
+    #[test]
+    fn palette_tokens_come_from_shared_app_palette() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let ap = app_palette(kind);
+            let pal = widgets_palette(kind);
+            assert_eq!(pal, Pal::from_app_palette(&ap, &chrome::palette(kind)));
+            assert_eq!(pal.chrome, ap.chrome);
+            assert_eq!(pal.bg_top, ap.bg_top);
+            assert_eq!(pal.bg_bottom, ap.bg_bottom);
+            assert_eq!(pal.card, ap.card);
+            assert_eq!(pal.ink, ap.ink);
+            assert_eq!(pal.border, ap.line);
+            assert_eq!(pal.info, ap.teal);
+        }
+    }
+
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for bad in [
+            "",
+            "1280",
+            "1280x",
+            "x800",
+            "1280x800x1",
+            " 1280x800",
+            "1280x800 ",
+            "01280x800",
+            "1280x0800",
+            "+1280x800",
+            "-1280x800",
+            "1280X800",
+            "639x800",
+            "5121x800",
+            "1280x479",
+            "1280x2881",
+            "0x0",
+            "abcxdef",
+            "1280.5x800",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn geometry_caps_centres_and_stays_inside() {
+        // Wide: board column caps and centres, pills align to it.
+        let area = board_area(2560.0, 1440.0);
+        assert_eq!(area.width(), CONTENT_MAX_W);
+        assert_eq!(area.x(), (2560.0 - CONTENT_MAX_W) / 2.0);
+        assert_eq!(command_pill_rects(2560.0)[0].x(), area.x());
+        assert!(area.bottom() <= 1440.0 - STATUS_RESERVE + 0.01);
+        // Narrow/short (render minimum) and common sizes:
+        // header segments, command pills, board and status
+        // pill all stay inside the window, in order.
+        for (w, h) in [
+            (640.0, 480.0),
+            (800.0, 600.0),
+            (1280.0, 800.0),
+            (1366.0, 768.0),
+        ] {
+            let segs = theme_segment_rects(w);
+            assert!(segs[0].x() >= 0.0 && segs[2].right() <= w, "{w}x{h}");
+            assert!(segs[0].right() <= segs[1].x() && segs[1].right() <= segs[2].x());
+            let pills = command_pill_rects(w);
+            assert!(pills[0].x() >= 0.0 && pills[1].right() <= w, "{w}x{h}");
+            assert!(pills[0].y() >= HEADER_H && pills[0].bottom() <= HEADER_H + COMMAND_H);
+            let area = board_area(w, h);
+            assert!(
+                area.x() >= 0.0 && area.right() <= w && area.bottom() <= h,
+                "{w}x{h}"
+            );
+            assert!(area.y() >= pills[0].bottom());
+            let pill = status_pill_rect(w, h, 4000.0);
+            assert!(
+                pill.x() >= 0.0 && pill.right() <= w && pill.bottom() <= h,
+                "{w}x{h}"
+            );
+            assert!(pill.y() >= area.bottom(), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn drawn_header_hit_order_ids_and_roles_preserved() {
+        // Theme segments register first (as the old titlebar
+        // did), then Edit/Add, then cards: hit/Tab order and
+        // the segmented roles are unchanged by the overhaul.
+        let mut app = demo();
+        app.kind = ThemeKind::Dark;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        let entries: Vec<(&str, &HitMeta)> = app.hits.entries().map(|(_, id, m)| (id, m)).collect();
+        let ids: Vec<&str> = entries.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            &ids[..5],
+            [
+                "theme:light",
+                "theme:dark",
+                "theme:glass",
+                "edit-toggle",
+                "add-open"
+            ]
+        );
+        for (i, label) in ["Light", "Dark", "Glass"].iter().enumerate() {
+            let meta = entries[i].1;
+            assert_eq!(meta.label, format!("{label} theme"));
+            assert_eq!(meta.role, ui::Role::RadioButton);
+            assert_eq!(meta.group.as_deref(), Some("Theme"));
+            assert_eq!(meta.selected, *label == "Dark");
+            assert_eq!(meta.checked, *label == "Dark");
+        }
+        // Segmented activation still switches theme in place.
+        app.activate("theme:glass");
+        assert_eq!(app.kind, ThemeKind::Glass);
+        assert_eq!(app.status, "Glass theme");
     }
 
     #[test]
