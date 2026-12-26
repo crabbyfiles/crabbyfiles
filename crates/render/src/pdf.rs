@@ -10045,6 +10045,36 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         bool,
         std::hash::BuildHasherDefault<FastHasher>,
     > = std::collections::HashMap::default();
+    // Sole-remainder skip work shared across the
+    // distinct segments of a many-distinct-segment
+    // name (proof224 perf: the skip verdict above
+    // is cached per segment text, but a hostile
+    // name's segments are all distinct, so every
+    // segment regenerated the candidate pieces of
+    // each of its windows -- confusable readings,
+    // deletion keys and piece-index lookups -- and
+    // rescanned every shortish segment for every
+    // piece and source, although the windows repeat
+    // across segments and the pieces are drawn from
+    // the finite known-name piece set). A window's
+    // candidate pieces are a pure function of the
+    // window text, and the shortish positions a
+    // piece leaves as its remaining source material
+    // are a pure function of the piece and this
+    // name's shortish list; the occurrence being
+    // settled is excluded from those positions
+    // exactly as the uncached scan excluded it, so
+    // the skip verdict is unchanged.
+    let mut window_pieces_cache: std::collections::HashMap<
+        String,
+        std::rc::Rc<Vec<String>>,
+        std::hash::BuildHasherDefault<FastHasher>,
+    > = std::collections::HashMap::default();
+    let mut piece_sole_positions_cache: std::collections::HashMap<
+        String,
+        std::rc::Rc<Vec<usize>>,
+        std::hash::BuildHasherDefault<FastHasher>,
+    > = std::collections::HashMap::default();
     // Neighbour-independent extraction predicates
     // by segment, piece and source (proof223 perf:
     // the gated-candidate cache above keys on the
@@ -10173,67 +10203,102 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // itself spelled confusably or as a
                 // five-character edited spelling,
                 // `r0ma`/`romxa`, likewise escaped).
-                let leaves_sole_short = shortish_distinct <= 144
-                    && (0..segment.len().saturating_sub(1)).any(|start| {
-                        (start + 2..=(start + 5).min(segment.len())).any(|end| {
+                let leaves_sole_short = shortish_distinct <= 144 && {
+                    let mut leaves = false;
+                    'windows: for start in 0..segment.len().saturating_sub(1) {
+                        for end in start + 2..=(start + 5).min(segment.len()) {
                             let window = &segment[start..end];
-                            let Some(readings) = confusable_segment_readings(window) else {
-                                return false;
-                            };
-                            let mut candidate_pieces: Vec<String> = Vec::new();
-                            for reading in &readings {
-                                if pieces.contains_key(reading.as_str())
-                                    && !candidate_pieces.contains(reading)
-                                {
-                                    candidate_pieces.push(reading.clone());
-                                }
-                                let mut keys = vec![reading.clone()];
-                                for position in 0..reading.len() {
-                                    let mut deletion = String::with_capacity(reading.len() - 1);
-                                    deletion.push_str(&reading[..position]);
-                                    deletion.push_str(&reading[position + 1..]);
-                                    if pieces.contains_key(&deletion)
-                                        && !candidate_pieces.contains(&deletion)
-                                    {
-                                        candidate_pieces.push(deletion.clone());
-                                    }
-                                    keys.push(deletion);
-                                }
-                                for key in &keys {
-                                    if let Some(candidates) = pieces_by_deletion.get(key) {
-                                        for piece in candidates {
-                                            if edit_distance_one(reading, piece)
-                                                && !candidate_pieces.contains(piece)
+                            let candidate_pieces = match window_pieces_cache.get(window) {
+                                Some(pieces) => pieces.clone(),
+                                None => {
+                                    let mut candidate_pieces: Vec<String> = Vec::new();
+                                    if let Some(readings) = confusable_segment_readings(window) {
+                                        for reading in &readings {
+                                            if pieces.contains_key(reading.as_str())
+                                                && !candidate_pieces.contains(reading)
                                             {
-                                                candidate_pieces.push(piece.clone());
+                                                candidate_pieces.push(reading.clone());
+                                            }
+                                            let mut keys = vec![reading.clone()];
+                                            for position in 0..reading.len() {
+                                                let mut deletion =
+                                                    String::with_capacity(reading.len() - 1);
+                                                deletion.push_str(&reading[..position]);
+                                                deletion.push_str(&reading[position + 1..]);
+                                                if pieces.contains_key(&deletion)
+                                                    && !candidate_pieces.contains(&deletion)
+                                                {
+                                                    candidate_pieces.push(deletion.clone());
+                                                }
+                                                keys.push(deletion);
+                                            }
+                                            for key in &keys {
+                                                if let Some(candidates) =
+                                                    pieces_by_deletion.get(key)
+                                                {
+                                                    for piece in candidates {
+                                                        if edit_distance_one(reading, piece)
+                                                            && !candidate_pieces.contains(piece)
+                                                        {
+                                                            candidate_pieces.push(piece.clone());
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    let candidate_pieces = std::rc::Rc::new(candidate_pieces);
+                                    window_pieces_cache
+                                        .insert(window.to_string(), candidate_pieces.clone());
+                                    candidate_pieces
                                 }
-                            }
-                            candidate_pieces.iter().any(|piece| {
-                                pieces.get(piece).is_some_and(|sources| {
-                                    sources.iter().any(|source| {
-                                        source.match_indices(piece.as_str()).any(|(offset, _)| {
-                                            let remaining = format!(
-                                                "{}{}",
-                                                &source[..offset],
-                                                &source[offset + piece.len()..]
-                                            );
-                                            !remaining.is_empty()
-                                                && shortish_segments.iter().any(
-                                                    |(position, sole)| {
-                                                        *position != index
+                            };
+                            for piece in candidate_pieces.iter() {
+                                let sole_positions = match piece_sole_positions_cache
+                                    .get(piece.as_str())
+                                {
+                                    Some(positions) => positions.clone(),
+                                    None => {
+                                        let mut positions: Vec<usize> = Vec::new();
+                                        if let Some(sources) = pieces.get(piece) {
+                                            for source in sources {
+                                                for (offset, _) in
+                                                    source.match_indices(piece.as_str())
+                                                {
+                                                    let remaining = format!(
+                                                        "{}{}",
+                                                        &source[..offset],
+                                                        &source[offset + piece.len()..]
+                                                    );
+                                                    if remaining.is_empty() {
+                                                        continue;
+                                                    }
+                                                    for (position, sole) in &shortish_segments {
+                                                        if !positions.contains(position)
                                                             && sole_near(&remaining, sole)
                                                             && remainder_matches(&remaining, sole)
-                                                    },
-                                                )
-                                        })
-                                    })
-                                })
-                            })
-                        })
-                    });
+                                                        {
+                                                            positions.push(*position);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let positions = std::rc::Rc::new(positions);
+                                        piece_sole_positions_cache
+                                            .insert(piece.clone(), positions.clone());
+                                        positions
+                                    }
+                                };
+                                if sole_positions.iter().any(|position| *position != index) {
+                                    leaves = true;
+                                    break 'windows;
+                                }
+                            }
+                        }
+                    }
+                    leaves
+                };
                 short_skip_cache.insert(segment, !buries_source && !leaves_sole_short);
                 if !buries_source && !leaves_sole_short {
                     continue;
