@@ -1651,32 +1651,37 @@ struct Layout {
 }
 
 /// layout_content: one geometry owner for draw + hit testing.
-/// Content caps at 1680 and centers on desktop; laptop uses the
-/// full frame. space.*/radius.*/density.* from shared metrics.
+/// Content caps at 1680x1080 and centers on desktop; laptop uses
+/// the full frame. Without the height cap a 2560x1440 window
+/// stretched the body panels full-height, stranding the detail
+/// diagnosis/actions at the bottom under a tall void.
+/// space.*/radius.*/density.* from shared metrics.
 fn layout_content(w: f32, h: f32) -> Layout {
     let m = crabby_suite_ui::density_metrics();
     let content_w = w.min(1680.0);
     let ox = (w - content_w) / 2.0;
+    let content_h = h.min(1080.0);
+    let oy = (h - content_h) / 2.0;
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
     // Command pill (header right): locale | accent dot | theme | refresh.
-    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, 14.0, 96.0, 32.0);
+    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, oy + 14.0, 96.0, 32.0);
     let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, 14.0, 62.0, 32.0),
-        Rect::new(tx + 62.0, 14.0, 62.0, 32.0),
-        Rect::new(tx + 124.0, 14.0, 62.0, 32.0),
+        Rect::new(tx, oy + 14.0, 62.0, 32.0),
+        Rect::new(tx + 62.0, oy + 14.0, 62.0, 32.0),
+        Rect::new(tx + 124.0, oy + 14.0, 62.0, 32.0),
     ];
-    let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
-    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
+    let accent_btn = Rect::new(tx - 8.0 - 32.0, oy + 14.0, 32.0, 32.0);
+    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, oy + 14.0, 52.0, 32.0);
     let command_bar = Rect::new(
         locale_btn.x() - 8.0,
-        10.0,
+        oy + 10.0,
         refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
         40.0,
     );
     // Toolbar: search | problems toggle | rescan.
-    let toolbar_y = 64.0;
+    let toolbar_y = oy + 64.0;
     let rescan_btn = Rect::new(ox + content_w - pad - 196.0, toolbar_y, 196.0, 42.0);
     let problems_btn = Rect::new(rescan_btn.x() - gap - 168.0, toolbar_y, 168.0, 42.0);
     let search_w = (problems_btn.x() - gap - (ox + pad)).clamp(220.0, 560.0);
@@ -1692,7 +1697,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
     ];
     // Body: sidebar | device list | detail. Status pill status_bar.
-    let status_bar = Rect::new(ox + pad, h - 50.0, content_w - pad * 2.0, 40.0);
+    let status_bar = Rect::new(ox + pad, oy + content_h - 50.0, content_w - pad * 2.0, 40.0);
     let body_y = card_y + card_h + gap;
     let body_h = (status_bar.y() - gap - body_y).max(200.0);
     let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
@@ -2078,12 +2083,17 @@ fn draw_header(
 ) {
     let tk = app.tk();
     let hx = l.cards[0].x();
-    suite::crab_mark(p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
+    suite::crab_mark(
+        p,
+        Point::new(hx + 9.0, l.command_bar.y() + 21.0),
+        9.0,
+        tk.accent_ink,
+    );
     text.draw(
         p,
         &format!("Crabby {}", app.locale.tr("title")),
         hx + 28.0,
-        30.0,
+        l.command_bar.y() + 20.0,
         19.0,
         tk.ink_primary,
     );
@@ -2095,7 +2105,7 @@ fn draw_header(
         p,
         &text.fit(&sub, 12.5, (l.command_bar.x() - hx - 44.0).max(40.0)),
         hx + 28.0,
-        50.0,
+        l.command_bar.y() + 40.0,
         12.5,
         tk.ink_muted,
     );
@@ -2563,6 +2573,17 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
+/// Detail property-row divider Y for a row whose first baseline
+/// is `baseline` and whose value wrapped to `value_lines` lines.
+/// Rows advance 22px per line-block (16px per extra value line);
+/// the divider sits 5px below the last baseline — clear of
+/// descenders (~3px) and of the next row's text top (~10px
+/// above its baseline). The old `next_baseline - 6` placement
+/// struck through the next row's text.
+fn detail_divider_y(baseline: f32, value_lines: usize) -> f32 {
+    baseline + value_lines.saturating_sub(1) as f32 * 16.0 + 5.0
+}
+
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     draw_panel(app, p, l.detail, radius_token(16.0));
@@ -2652,9 +2673,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 tk.ink_primary,
             );
         }
+        let divider_y = detail_divider_y(y, vlines.len());
         y += 22.0 + (vlines.len().saturating_sub(1) as f32) * 16.0;
         p.fill_rect(
-            Rect::new(x, y - 6.0, inner_w, 1.0),
+            Rect::new(x, divider_y, inner_w, 1.0),
             tk.border.with_alpha(90),
         );
     }
@@ -4058,6 +4080,38 @@ mod devmgr_ui_tests {
                 assert!(r.x() >= l.detail.x() && r.right() <= l.detail.right() + 0.5);
                 assert!(r.bottom() <= l.detail.bottom() + 0.5);
             }
+        }
+    }
+
+    #[test]
+    fn layout_caps_height_and_centers_at_2560() {
+        // 2560x1440: content is 1680x1080 centered, so the body
+        // panels match a 1080-tall frame instead of stretching
+        // to the full 1440 height.
+        let big = layout_content(2560.0, 1440.0);
+        let capped = layout_content(1680.0, 1080.0);
+        assert_eq!(big.detail.height(), capped.detail.height());
+        assert_eq!(big.list.height(), capped.list.height());
+        assert_eq!(big.command_bar.y(), 190.0);
+        assert_eq!(big.status_bar.bottom(), 1440.0 - 180.0 - 10.0);
+        assert_eq!(big.sidebar.x(), capped.sidebar.x() + 440.0);
+        // Laptop/normal sizes are unchanged (no vertical offset).
+        let lap = layout_content(1366.0, 768.0);
+        assert_eq!(lap.command_bar.y(), 10.0);
+        assert_eq!(lap.status_bar.bottom(), 758.0);
+    }
+
+    #[test]
+    fn detail_divider_clears_both_rows() {
+        for lines in [1usize, 2] {
+            let baseline = 100.0;
+            let last_baseline = baseline + (lines - 1) as f32 * 16.0;
+            let next_baseline = baseline + 22.0 + (lines - 1) as f32 * 16.0;
+            let d = detail_divider_y(baseline, lines);
+            // Below descenders of this row, above the next row's
+            // text top (12.5px font, ~10px ascent): no strikethrough.
+            assert!(d > last_baseline + 3.0, "{lines}: {d}");
+            assert!(d + 1.0 < next_baseline - 10.0, "{lines}: {d}");
         }
     }
 
