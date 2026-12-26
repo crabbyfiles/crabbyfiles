@@ -137,6 +137,11 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
     let mut field_start = true;
     let mut in_quotes = false;
     let mut after_quote = false;
+    // Spaces/tabs seen after a closing quote (proof35):
+    // padding before the delimiter is not cell content,
+    // but if real text follows they belong to the cell
+    // ("a" x -> "a x", with the diagnostic).
+    let mut after_quote_pad = String::new();
 
     let push_cell = |table: &mut Table,
                      row: &mut Vec<String>,
@@ -186,7 +191,17 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             }
             continue;
         }
-        if c == '"' && field_start {
+        if c == '"'
+            && (field_start
+                || (!after_quote
+                    && !cell.is_empty()
+                    && cell.chars().all(|ch| matches!(ch, ' ' | '\t'))))
+        {
+            // Padded CSV: ` "b" ` — the leading padding is
+            // not content and the quote still opens the
+            // field (proof35).
+            cell.clear();
+            cell_chars = 0;
             in_quotes = true;
             field_start = false;
             i += 1;
@@ -219,6 +234,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             );
             field_start = true;
             after_quote = false;
+            after_quote_pad.clear();
             i += 1;
             continue;
         }
@@ -238,6 +254,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             finish_row(&mut table, &mut row);
             field_start = true;
             after_quote = false;
+            after_quote_pad.clear();
             if table.rows.len() >= MAX_TABLE_ROWS && i < chars.len() {
                 // Only truncated when input actually remains
                 // (proof25: an exact-cap file ending in a
@@ -254,7 +271,12 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             }
             continue;
         }
-        if after_quote && !matches!(c, ' ' | '\t') {
+        if after_quote && matches!(c, ' ' | '\t') {
+            after_quote_pad.push(c);
+            i += 1;
+            continue;
+        }
+        if after_quote {
             let cur_row = table.rows.len();
             push_diag(
                 &mut table,
@@ -263,6 +285,9 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
                 "text after closing quote",
             );
             after_quote = false;
+            for pad in std::mem::take(&mut after_quote_pad).chars() {
+                push_char(&mut cell, &mut cell_chars, &mut cell_truncated, pad);
+            }
         }
         push_char(&mut cell, &mut cell_chars, &mut cell_truncated, c);
         field_start = false;

@@ -212,6 +212,24 @@ pub fn normalize_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
+    // Windows spellings of the same file must share an
+    // identity (proof35): a drive-letter path or a UNC
+    // `\\server\share` path uses backslash separators.
+    // A backslash elsewhere is a Unix filename character
+    // and stays distinct.
+    let b = path.as_bytes();
+    let windows = (b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\'))
+        || path.starts_with("\\\\");
+    let converted;
+    let path = if windows {
+        converted = path.replace('\\', "/");
+        converted.as_str()
+    } else {
+        path
+    };
     let absolute = path.starts_with('/');
     // A UNC path ("//server/share") is not the local
     // absolute path "/server/share": collapsing the double
