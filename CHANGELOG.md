@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: Boa hardening + :defined/styles 2026-12-26
+
+- Security: Boa contexts use IdleModuleLoader (default
+  SimpleModuleLoader read local files on import()), loop
+  limits set, external/dynamic scripts and fetch/XHR now
+  pass CSP/mixed-content/HSTS/nosniff/COEP-CORP/SRI/
+  truncation and CORS checks, eval/Function/string timers
+  obey 'unsafe-eval', and __cb_* host natives are captured
+  by the prelude and deleted from page globals.
+- Blank-page fixes: customElements.define() annotates
+  defined elements so :defined/:not(:defined) match,
+  JS-inserted/mutated styles refresh into the cascade
+  (template/noscript styles no longer leak), and
+  style.setProperty/camelCase serialize to the style attr.
 ### Chief residuals 2026-12-26: Store detail containment, Quick Settings tall cards
 
 - Store: detail button rows no longer overflow the header
