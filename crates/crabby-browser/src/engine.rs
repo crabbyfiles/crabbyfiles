@@ -728,6 +728,23 @@ impl Document {
         strip_csp_forbidden_attrs(&mut self.root, &self.csp);
     }
 
+    /// Rebuild inline stylesheets from the current DOM
+    /// (JS-inserted/mutated/removed <style>, shadow styles
+    /// flattened into the tree, adopted sheets materialized
+    /// as style nodes), preserving fetched external sheets.
+    pub fn refresh_inline_stylesheets(&mut self) {
+        let external: Vec<StyleSheet> = self
+            .stylesheets
+            .iter()
+            .filter(|sheet| sheet.base_url.is_some())
+            .cloned()
+            .collect();
+        let mut sheets = Vec::new();
+        collect_styles_csp(&self.root, &self.csp, &mut sheets);
+        sheets.extend(external);
+        self.stylesheets = sheets;
+    }
+
     /// All `@font-face` rules from inline + external sheets.
     pub fn font_faces(&self) -> Vec<crate::webfonts::FontFace> {
         self.stylesheets
@@ -1972,6 +1989,9 @@ pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
 /// policy forbids (style-src-elem, nonce/hash honored) never
 /// enter the cascade.
 pub(crate) fn collect_styles_csp(el: &Element, csp: &CspSet, out: &mut Vec<StyleSheet>) {
+    if el.tag == "template" || el.tag == "noscript" {
+        return;
+    }
     if el.tag == "style" {
         let css = el.text_content();
         if csp.allows_inline(ResourceKind::StyleElem, el.attr("nonce"), &css) {
@@ -2644,9 +2664,12 @@ impl SimpleSelector {
                 }
             }
             PseudoClass::Dir(rtl) => element_is_rtl(path) == *rtl,
-            // Built-in elements are defined; hyphenated custom
-            // elements have no registry in this engine.
-            PseudoClass::Defined => !el.tag.contains('-'),
+            // Built-ins are defined; custom elements are
+            // defined once the Boa registry defines them
+            // (annotated data-cb-defined on write-back).
+            PseudoClass::Defined => {
+                !el.tag.contains('-') || el.attr("data-cb-defined").is_some()
+            }
             PseudoClass::Open => {
                 matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some()
             }
