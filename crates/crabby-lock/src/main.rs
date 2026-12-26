@@ -28,7 +28,7 @@
 //! owns the real lock surface. See docs/LOCK_SCREEN.md.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
 
 use std::time::{Duration, Instant};
 
@@ -2213,8 +2213,8 @@ fn draw_lock_panel(
     p.shadow(
         field,
         radius_token(10.0),
-        Point::new(0.0, 3.0),
-        8.0,
+        elevation::FIELD.offset(),
+        elevation::FIELD.blur,
         Color::BLACK.with_alpha(36),
     );
     p.rounded_rect(field, radius_token(10.0), pal.paper);
@@ -3200,8 +3200,8 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     p.shadow(
         r,
         radius_token(14.0),
-        Point::new(0.0, 6.0),
-        16.0,
+        elevation::CARD_SM.offset(),
+        elevation::CARD_SM.blur,
         Color::BLACK.with_alpha(80),
     );
     p.rounded_rect(
@@ -4799,5 +4799,25 @@ mod lock6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::FIELD, 3.0, 8.0),
+            (elevation::CARD_SM, 6.0, 16.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
