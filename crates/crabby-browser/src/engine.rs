@@ -18197,6 +18197,19 @@ fn head_status(head: &str) -> Option<u16> {
     parse_status_line(head.lines().next()?).map(|(status, _)| status)
 }
 
+/// A head's line endings are CRLF only. `str::lines` also
+/// splits on a bare LF, which would promote bytes a
+/// CRLF-only recipient treats as one field's value into a
+/// field of their own here (a smuggled framing field).
+/// Bare CR is likewise not a line ending.
+fn head_has_bare_line_ending(head: &[u8]) -> bool {
+    head.iter().enumerate().any(|(i, &b)| match b {
+        b'\n' => i == 0 || head[i - 1] != b'\r',
+        b'\r' => head.get(i + 1) != Some(&b'\n'),
+        _ => false,
+    })
+}
+
 /// Informational responses (RFC 9110 section 15.2) precede the
 /// final response and carry no body; 101 is final because the
 /// upgrade takes over the connection.
@@ -18420,6 +18433,9 @@ fn response_complete(raw: &[u8]) -> bool {
         // Not lowercased: the status line's `HTTP` name is
         // case-sensitive, and the field-name checks below are
         // already case-insensitive.
+        if head_has_bare_line_ending(&raw[..split]) {
+            return true;
+        }
         let head = String::from_utf8_lossy(&raw[..split]).into_owned();
         // A malformed status line is decided by the head
         // alone, like a malformed field line below: stop
@@ -18528,6 +18544,11 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
         let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             break;
         };
+        if head_has_bare_line_ending(&raw[..split]) {
+            return Err(FetchError::Io(
+                "malformed HTTP response (bare line ending in head)".into(),
+            ));
+        }
         let head = String::from_utf8_lossy(&raw[..split]);
         match head_status(&head) {
             Some(status) if is_interim_status(status) => {
@@ -20051,6 +20072,56 @@ mod tests {
         assert_eq!(resp.header("x-empty"), Some(""));
         assert_eq!(resp.header("x-tab"), Some("value"));
         assert_eq!(resp.header("x-note"), Some("café"));
+        assert_eq!(resp.body, b"hello");
+    }
+
+    #[test]
+    fn http_response_rejects_bare_lf_line_endings_in_head() {
+        // The head ends only at CRLFCRLF, so a fully bare-LF
+        // response is not accepted at all; but splitting the
+        // head with `str::lines` also breaks on a bare LF
+        // inside it. That mixed shape promotes bytes a
+        // CRLF-only recipient treats as one field's value (or
+        // rejects) into a field of their own here -- a smuggled
+        // Transfer-Encoding/Content-Length acquiring framing
+        // this client alone honours. Bare CR in a value is
+        // already rejected as a control byte; bare LF must not
+        // be the one line ending that splits.
+        for raw in [
+            // Bare LF promotes a Transfer-Encoding field out
+            // of X-Note's value.
+            &b"HTTP/1.1 200 OK\r\nX-Note: a\nTransfer-Encoding: chunked\r\n\r\n\
+               5\r\nhello\r\n0\r\n\r\n"[..],
+            // Bare LF promotes a Content-Length field.
+            b"HTTP/1.1 200 OK\r\nX-Note: a\nContent-Length: 2\r\n\r\nhello",
+            // Bare LF in the reason phrase promotes a field
+            // out of the status line.
+            b"HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\nhello",
+            // Bare LF between two ordinary fields.
+            b"HTTP/1.1 200 OK\r\nX-Note: a\nX-Other: b\r\nContent-Length: 5\r\n\r\nhello",
+            // An interim head is held to the same grammar: its
+            // bare-LF field must not be silently skipped over.
+            b"HTTP/1.1 103 Early Hints\r\nX-Note: a\nSet-Cookie: x=1\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        ] {
+            assert!(
+                parse_http_response(raw).is_err(),
+                "accepted bare LF in head: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // The read loop must agree: a bare-LF head is decided
+        // by the head alone, so stop reading for the parser's
+        // rejection instead of waiting for a chunked body
+        // framed by the promoted field.
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nX-Note: a\nTransfer-Encoding: chunked\r\n\r\n"
+        ));
+        // Ordinary CRLF heads still parse.
+        let resp = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nX-Note: a\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
         assert_eq!(resp.body, b"hello");
     }
 
