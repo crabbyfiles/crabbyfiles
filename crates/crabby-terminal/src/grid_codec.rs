@@ -163,7 +163,22 @@ impl Grid {
                                     terminated = true;
                                     break;
                                 }
-                                if c == '\x18' || c == '\x1a' || c == '\u{9c}' {
+                                // Any C0/C1 control aborts
+                                // the CSI and is its own unit
+                                // (proof34, vt agreement):
+                                // consumed through, it and
+                                // the final byte both vanished
+                                // instead of landing as the
+                                // pinned control cell + text.
+                                // DEL is padding, ignored.
+                                if c < '\x20' || ('\u{80}'..='\u{9f}').contains(&c) {
+                                    // CAN/SUB/ST are consumed
+                                    // terminators (proof29/33
+                                    // pinned); other controls
+                                    // land as cells.
+                                    if !matches!(c, '\x18' | '\x1a' | '\u{9c}') {
+                                        pending = Some(c);
+                                    }
                                     terminated = true;
                                     break;
                                 }
@@ -241,7 +256,15 @@ impl Grid {
                             if examined >= 8192 && ('\x20'..='\x2f').contains(&c) {
                                 break 'row;
                             }
-                            if c == '\x1b' || is_c1_intro(c) {
+                            if c == '\x1b'
+                                || is_c1_intro(c)
+                                || (c.is_control() && !matches!(c, '\x18' | '\x1a'))
+                            {
+                                // A control aborting the
+                                // escape is its own cell
+                                // (proof34), not swallowed;
+                                // CAN/SUB stay consumed
+                                // terminators (proof29).
                                 pending = Some(c);
                             }
                         }
@@ -266,11 +289,14 @@ impl Grid {
                                 terminated = true;
                                 break;
                             }
-                            if c == '\x18'
-                                || c == '\x1a'
-                                || c == '\u{9c}'
-                                || ('\x40'..='\x7e').contains(&c)
-                            {
+                            if c < '\x20' || ('\u{80}'..='\u{9f}').contains(&c) {
+                                if !matches!(c, '\x18' | '\x1a' | '\u{9c}') {
+                                    pending = Some(c);
+                                }
+                                terminated = true;
+                                break;
+                            }
+                            if ('\x40'..='\x7e').contains(&c) {
                                 terminated = true;
                                 break;
                             }

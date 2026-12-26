@@ -899,7 +899,18 @@ impl AttrPatch {
     }
 
     /// Patch that applies `self` then `next` (next wins per field).
-    pub fn compose(self, next: AttrPatch) -> AttrPatch {
+    pub fn compose(mut self, next: AttrPatch) -> AttrPatch {
+        // A both-true `self` canonicalises like
+        // rendering (proof34, proof33's apply_to case):
+        // identity composition kept both sides, and a
+        // later patch turning the rendered side off
+        // resurrected the dropped sibling.
+        if self.blink == Some(true) && self.rapid_blink == Some(true) {
+            self.blink = Some(false);
+        }
+        if self.framed == Some(true) && self.encircled == Some(true) {
+            self.framed = Some(false);
+        }
         // Exclusive pairs compose as one slot (proof32):
         // `next` setting one side true forces the sibling
         // Some(false) (a base may carry it), instead of

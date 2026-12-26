@@ -650,7 +650,10 @@ impl Recorder {
                 // only accumulate once truncation latches,
                 // so dropped>0 with truncated=false is a
                 // false-ready complete cast.
-                self.truncated || self.pending_clipboard_drop || self.dropped_events > 0,
+                self.truncated
+                    || self.pending_clipboard_drop
+                    || self.dropped_events > 0
+                    || !self.pending_output.is_empty(),
                 self.dropped_events,
                 self.pending_output.len(),
                 self.pending_clipboard_drop
@@ -667,8 +670,13 @@ impl Recorder {
 
     pub fn summary(&self) -> CastSummary {
         let mut summary = summarize(&self.events);
-        summary.truncated =
-            self.truncated || self.pending_clipboard_drop || self.dropped_events > 0;
+        // A held tail is output the cast does not
+        // contain (proof34): pending folds into
+        // truncated like dropped/clipboard-drop.
+        summary.truncated = self.truncated
+            || self.pending_clipboard_drop
+            || self.dropped_events > 0
+            || !self.pending_output.is_empty();
         summary.dropped_events = self.dropped_events;
         summary.pending_bytes = self.pending_output.len();
         summary

@@ -189,7 +189,12 @@ impl PasteReport {
     /// findings list past any real report's size fails
     /// closed as Danger rather than being scanned whole.
     fn effective_risk(&self) -> PasteRisk {
-        if self.findings.len() > 4096 {
+        // A truncated tail was never analysed (proof34):
+        // it is Danger until proven otherwise, whatever
+        // the forged risk/findings claim. Bracketed
+        // honest truncation still does not confirm:
+        // should_confirm also requires submitting lines.
+        if self.truncated || self.findings.len() > 4096 {
             return PasteRisk::Danger;
         }
         self.findings

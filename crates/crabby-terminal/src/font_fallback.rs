@@ -466,28 +466,43 @@ pub fn default_chain() -> Vec<FontFace> {
 
 /// Counts-only summary; never includes the segmented text.
 pub fn summary(report: &SegmentReport) -> String {
+    // Cap forged counters/runs to the producer domain
+    // and fold inconsistency into truncated (proof34):
+    // clusters are bounded by the segment cap, cells by
+    // two per cluster, faces by the chain cap.
+    let runs = &report.runs[..report.runs.len().min(MAX_RUNS)];
     let faces_used = {
-        let mut v: Vec<usize> = report
-            .runs
+        let mut v: Vec<usize> = runs
             .iter()
             .filter_map(|r| match r.face {
-                Resolution::Face(i) => Some(i),
-                Resolution::Missing => None,
+                Resolution::Face(i) if i < MAX_FACES => Some(i),
+                _ => None,
             })
             .collect();
         v.sort_unstable();
         v.dedup();
         v.len()
     };
+    let forged = report.runs.len() > MAX_RUNS
+        || report.total_cells > 2 * MAX_SEGMENT_CHARS
+        || report.missing_clusters > MAX_SEGMENT_CHARS
+        || report.emoji_clusters > MAX_SEGMENT_CHARS
+        || report.shaping_clusters > MAX_SEGMENT_CHARS
+        || runs.iter().any(|r| {
+            matches!(r.face, Resolution::Face(i) if i >= MAX_FACES)
+                || r.end < r.start
+                || r.clusters > MAX_SEGMENT_CHARS
+                || r.cells > 2 * MAX_SEGMENT_CHARS
+        });
     format!(
         "font runs: {} run(s), {} cell(s), {} face(s) used, {} missing cluster(s), {} emoji cluster(s), {} shaping cluster(s), truncated={}",
-        report.runs.len(),
-        report.total_cells,
+        runs.len(),
+        report.total_cells.min(2 * MAX_SEGMENT_CHARS),
         faces_used,
-        report.missing_clusters,
-        report.emoji_clusters,
-        report.shaping_clusters,
-        report.truncated
+        report.missing_clusters.min(MAX_SEGMENT_CHARS),
+        report.emoji_clusters.min(MAX_SEGMENT_CHARS),
+        report.shaping_clusters.min(MAX_SEGMENT_CHARS),
+        report.truncated || forged
     )
 }
 

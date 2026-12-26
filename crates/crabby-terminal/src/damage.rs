@@ -717,15 +717,24 @@ pub fn estimate_plan(cols: usize, rows: usize, dirty_cells: usize) -> (String, u
 
 /// Counts-only summary of tracker lifetime stats.
 pub fn summary(tracker: &DamageTracker) -> String {
+    // Cap forged lifetime counters (proof34): full/
+    // scroll frames cannot exceed frames planned, and
+    // cells saved cannot exceed the grid area per
+    // scroll frame.
+    let frames = tracker.frames_planned;
+    let scroll = tracker.scroll_frames.min(frames);
+    let saved_cap = (tracker.cols() as u64)
+        .saturating_mul(tracker.rows() as u64)
+        .saturating_mul(scroll);
     format!(
         "damage: {}x{} grid, {} frame(s) planned, {} full, {} scroll-optimised, \
          {} cell(s) saved by scroll copies",
         tracker.cols(),
         tracker.rows(),
-        tracker.frames_planned,
-        tracker.full_frames,
-        tracker.scroll_frames,
-        tracker.cells_saved_by_scroll,
+        frames,
+        tracker.full_frames.min(frames),
+        scroll,
+        tracker.cells_saved_by_scroll.min(saved_cap),
     )
 }
 

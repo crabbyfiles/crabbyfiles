@@ -202,12 +202,15 @@ impl DropPlan {
     pub fn summary(&self) -> String {
         format!(
             "{} item(s) quoted for {}, {} refused, {} warning(s)",
-            self.items.len(),
+            // Cap forged vecs to the plan caps
+            // (proof34); refused_dropped stays exact/
+            // saturating (proof24 audit count).
+            self.items.len().min(MAX_DROP_ITEMS),
             self.dialect.name(),
-            // Forged refused_dropped overflowed this sum
-            // (proof24): saturate, never wrap to a small
-            // count.
-            self.refused.len().saturating_add(self.refused_dropped),
+            self.refused
+                .len()
+                .min(MAX_DROP_ITEMS)
+                .saturating_add(self.refused_dropped),
             self.warnings().len()
         )
     }

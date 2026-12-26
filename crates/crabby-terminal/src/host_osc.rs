@@ -414,17 +414,35 @@ impl NotificationAssembler {
                         // non-text chunk with no partial
                         // still completes nothing (proof32
                         // chief-call).
+                        // An empty non-text partial must
+                        // not evict text (proof34): evict
+                        // the oldest empty partial, and if
+                        // every slot holds text, drop the
+                        // icon chunk instead of a real
+                        // notification.
+                        let mut create = true;
                         if self.pending.len() >= MAX_ASSEMBLIES {
-                            self.pending.pop_front();
+                            match self
+                                .pending
+                                .iter()
+                                .position(|p| p.title.is_empty() && p.body.is_empty())
+                            {
+                                Some(idx) => {
+                                    self.pending.remove(idx);
+                                }
+                                None => create = false,
+                            }
                         }
-                        self.pending.push_back(PartialNotification {
-                            id: id.clone(),
-                            title: String::new(),
-                            body: String::new(),
-                            title_chars: 0,
-                            body_chars: 0,
-                            urgency: urgency.unwrap_or_default(),
-                        });
+                        if create {
+                            self.pending.push_back(PartialNotification {
+                                id: id.clone(),
+                                title: String::new(),
+                                body: String::new(),
+                                title_chars: 0,
+                                body_chars: 0,
+                                urgency: urgency.unwrap_or_default(),
+                            });
+                        }
                     }
                 }
                 if done && !id.is_empty() {
