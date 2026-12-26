@@ -30,8 +30,8 @@ use crabby_suite_ui::{
     wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, stroke,
-    HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
+    row_pitch_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -106,7 +106,7 @@ fn event_theme(kind: ThemeKind, accent: AccentChoice) -> Theme {
 }
 /// Density-scaled (was const 30.0 at 100%).
 fn row_h() -> f32 {
-    30.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::EVENT)
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn header_h() -> f32 {
@@ -116,11 +116,11 @@ fn header_h() -> f32 {
 }
 /// Density-scaled (was const 46.0 at 100%).
 fn source_row_h() -> f32 {
-    46.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::SOURCE)
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn level_row_h() -> f32 {
-    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::LEVEL)
 }
 
 /// Table shows HH:MM:SS when the full stamp has a date part.
@@ -3656,5 +3656,21 @@ mod panel_token_tests {
         assert_eq!(panel_size::NOTE_H, 70.0);
         assert_eq!(panel_size::STATE_W, 600.0);
         assert_eq!(panel_size::STATE_H, 220.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::EVENT, 30.0);
+        assert_eq!(row_pitch::SOURCE, 46.0);
+        assert_eq!(row_pitch::LEVEL, 34.0);
     }
 }
