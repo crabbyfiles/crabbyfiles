@@ -1205,17 +1205,23 @@ impl Provider for ClipboardProvider {
                 .map(|(i, _)| i)
                 .unwrap_or(entry.text.len());
             let prefix = &entry.text[..prefix_end];
-            let body_match = tokens.iter().all(|t| {
+            // Negated tokens (`-draft`) must exclude on body
+            // too: rank_hint bypasses generic scoring, whose
+            // negation only sees title/subtitle/keywords.
+            let contains = |t: &str| -> bool {
                 if t.is_ascii() {
-                    !t.is_empty()
-                        && prefix
-                            .as_bytes()
-                            .windows(t.len())
-                            .any(|w| w.eq_ignore_ascii_case(t.as_bytes()))
+                    contains_ascii_case_insensitive(prefix.as_bytes(), t.as_bytes())
                 } else {
-                    prefix.to_lowercase().contains(t.as_str())
+                    prefix.to_lowercase().contains(t)
                 }
-            });
+            };
+            let body_match = tokens.iter().all(|t| {
+                if let Some(neg) = t.strip_prefix('-').filter(|n| !n.is_empty()) {
+                    !contains(neg)
+                } else {
+                    contains(t)
+                }
+            }) && tokens.iter().any(|t| !t.starts_with('-'));
             // Judge title/keyword fuzzy on a probe item with
             // no copy payload: constructing the real item
             // (full CopyText clone + preview) for every
@@ -1261,6 +1267,21 @@ impl Provider for ClipboardProvider {
         }
         out
     }
+}
+
+/// Case-insensitive ASCII substring search anchored on
+/// first-byte candidates: the naive windows() scan is
+/// quadratic for a long near-match token over `aaaa…` text.
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    haystack
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| b.to_ascii_lowercase() == first && i + needle.len() <= haystack.len())
+        .any(|(i, _)| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
 /// Lightweight secret shape check, kept as a second net
@@ -1426,9 +1447,14 @@ pub fn looks_sensitive(text: &str) -> bool {
         while let Some(off) = lower[from..].find(keyword) {
             let pos = from + off;
             let rest = t[pos + keyword.len()..].trim_start_matches([' ', '\t', ':', '=']);
-            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            let (rest, explicit_is) = match rest.strip_prefix("is ") {
+                Some(r) => (r, true),
+                None => (rest, false),
+            };
             let value = rest.split_whitespace().next().unwrap_or("");
-            if value.len() >= 12 {
+            // `password is hunter2`: explicit credential
+            // assignment is sensitive at any value length.
+            if value.len() >= 12 || (explicit_is && !value.is_empty()) {
                 return true;
             }
             from = pos + keyword.len();
@@ -2791,5 +2817,25 @@ mod hardening_tests {
         let mut history = crabby_clipboard::History::default();
         history.entries = entries;
         history
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn password_is_short_value_sensitive() {
+        assert!(looks_sensitive("password is hunter2"));
+        assert!(!looks_sensitive("password policy document"));
+    }
+
+    #[test]
+    fn ascii_contains_near_match() {
+        assert!(contains_ascii_case_insensitive(b"xxAbCyy", b"abc"));
+        assert!(!contains_ascii_case_insensitive(
+            b"aaaaaaaaaaaaaaaaaaaa",
+            b"aaaaaaaaaaaaaaaaaaab"
+        ));
     }
 }

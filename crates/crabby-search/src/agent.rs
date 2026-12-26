@@ -913,8 +913,8 @@ enum Undo {
 }
 
 pub struct AgentApi {
-    pub engine: Engine,
-    pub permissions: AgentPermissions,
+    engine: Engine,
+    permissions: AgentPermissions,
     /// Shared saved-searches store, when the host wired one
     /// (same handle the provider renders). `None` = the
     /// saved-search verbs refuse as not wired.
@@ -924,6 +924,7 @@ pub struct AgentApi {
     mutations_done: u64,
     audit: Vec<AuditEntry>,
     undo_stack: Vec<Undo>,
+    max_seen_now: i64,
 }
 
 impl AgentApi {
@@ -937,7 +938,50 @@ impl AgentApi {
             mutations_done: 0,
             audit: Vec::new(),
             undo_stack: Vec::new(),
+            max_seen_now: i64::MIN,
         }
+    }
+
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+
+    /// Overlay/host read paths, permission-gated like query:
+    /// the engine itself is not exposed, so a holder cannot
+    /// bypass clipboard/sensitive filtering.
+    pub fn overlay_search(
+        &self,
+        query: &str,
+        filter: Option<Category>,
+        limit: usize,
+        now: i64,
+    ) -> Vec<ScoredItem> {
+        if !self.permissions.can_query {
+            return Vec::new();
+        }
+        self.engine.search_filtered(
+            query,
+            filter,
+            limit.min(MAX_QUERY_LIMIT * 10),
+            now,
+            !self.permissions.can_read_clipboard,
+            !self.permissions.can_read_sensitive,
+        )
+    }
+
+    pub fn suggestion_titles(&self, scope: Option<Category>) -> Vec<String> {
+        if !self.permissions.can_query {
+            return Vec::new();
+        }
+        self.engine.suggestion_titles(scope)
+    }
+
+    pub fn provider_notes(&self) -> Vec<(String, SourceStatus, String)> {
+        self.engine.provider_notes()
+    }
+
+    pub fn history_serialized(&self) -> String {
+        self.engine.history.serialize()
     }
 
     /// Tighten (or, with `SessionQuota::unlimited`, explicitly
@@ -968,6 +1012,10 @@ impl AgentApi {
     /// charge a request (probing the cap is not free), matching
     /// the core file facade.
     fn charge(&mut self, mutating: bool, now: i64) -> Result<(), String> {
+        // Caller-supplied time must not rewind past a grant
+        // expiry already observed.
+        self.max_seen_now = self.max_seen_now.max(now);
+        let now = self.max_seen_now;
         let verdict = self
             .quota
             .check(self.requests_done, self.mutations_done, mutating, now);
@@ -985,6 +1033,8 @@ impl AgentApi {
     /// operation needs. Call `commit_mutation` only once
     /// the mutation actually happened.
     fn charge_mutation_request(&mut self, now: i64) -> Result<(), String> {
+        self.max_seen_now = self.max_seen_now.max(now);
+        let now = self.max_seen_now;
         let verdict = self
             .quota
             .check(self.requests_done, self.mutations_done, true, now);
@@ -1052,10 +1102,9 @@ impl AgentApi {
         // normally excludes sensitive items entirely without
         // the permission; this is defence in depth.)
         let mask = (item.sensitive
-            || (item.category == Category::SavedSearch
-                && (crate::providers::looks_sensitive(&item.title)
-                    || crate::providers::looks_sensitive(&item.subtitle)
-                    || crate::providers::looks_sensitive(&item.id))))
+            || crate::providers::looks_sensitive(&item.title)
+            || crate::providers::looks_sensitive(&item.subtitle)
+            || crate::providers::looks_sensitive(&item.id))
             && !self.permissions.can_read_sensitive;
         ResultView {
             // Ids can be path-bearing (files:/…/credentials.json):

@@ -109,6 +109,11 @@ pub struct Manifest {
     pub entries: BTreeMap<String, ManifestEntry>,
     /// Lines skipped as malformed on load (honesty counter).
     pub skipped_lines: usize,
+    /// Load dropped data (skipped/duplicate/over-cap lines,
+    /// oversize or non-UTF8 tail): ordinary save refuses to
+    /// destroy the dropped tail until a complete rescan
+    /// rebuilds the manifest from disk truth.
+    pub incomplete: bool,
 }
 
 impl Manifest {
@@ -119,6 +124,7 @@ impl Manifest {
             schema_version: MANIFEST_VERSION,
             entries: BTreeMap::new(),
             skipped_lines: 0,
+            incomplete: false,
         }
     }
     /// The label as it is stored in the manifest header:
@@ -195,6 +201,7 @@ impl Manifest {
         };
         if !header_ok {
             m.skipped_lines = 1 + lines.count();
+            m.incomplete = true;
             return m;
         }
         // Bounded line scan: entries cap at MAX_SCAN_ENTRIES,
@@ -233,6 +240,7 @@ impl Manifest {
         if lines.peek().is_some() {
             m.skipped_lines += 1 + lines.count();
         }
+        m.incomplete = m.skipped_lines > 0;
         m
     }
     /// Atomic save: temp file in the same directory +
@@ -250,6 +258,18 @@ impl Manifest {
     /// the manifest path is internal state, and rebuilding
     /// over a corrupt manifest is the recovery path.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.incomplete
+            || self.entries.len() > MAX_SCAN_ENTRIES
+            || self
+                .entries
+                .values()
+                .any(|e| !valid_rel_path(&e.rel_path) || e.mtime_unix < 0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "manifest is incomplete or invalid; refusing to overwrite the unloaded tail",
+            ));
+        }
         crate::store_paths::atomic_write(path, self.to_text().as_bytes(), "manifest")
     }
     pub fn load(path: &Path) -> std::io::Result<Manifest> {
@@ -262,15 +282,26 @@ impl Manifest {
         // fails validation line by line.
         let mut bytes = Vec::new();
         crate::store_paths::open_regular_file(path)?
-            .take(256 * 1024 * 1024)
+            .take(256 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)?;
+        let oversize = bytes.len() > 256 * 1024 * 1024;
+        if oversize {
+            bytes.truncate(256 * 1024 * 1024);
+        }
         // Borrow, don't copy: a 256 MiB manifest must not
         // sit in memory twice at startup.
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t,
-            Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+        let (text, bad_utf8) = match std::str::from_utf8(&bytes) {
+            Ok(t) => (t, false),
+            Err(e) => (
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+                true,
+            ),
         };
-        Ok(Manifest::from_text(text))
+        let mut m = Manifest::from_text(text);
+        if oversize || bad_utf8 {
+            m.incomplete = true;
+        }
+        Ok(m)
     }
     pub fn total_bytes(&self) -> u64 {
         self.entries
@@ -1180,6 +1211,12 @@ pub fn run_maintenance(
             // freshness either: the next run would diff
             // against the in-memory manifest, call it fresh,
             // and never rewrite the disk manifest.
+            let prev_incomplete = root.manifest.incomplete;
+            if scan.is_complete() {
+                // Rebuilt/merged from a complete enumeration:
+                // dropped load tail is superseded by disk truth.
+                root.manifest.incomplete = false;
+            }
             let prev_built = root.manifest.built_at_unix;
             let prev_schema = root.manifest.schema_version;
             let prev_label = root.manifest.root_label.clone();
@@ -1203,6 +1240,7 @@ pub fn run_maintenance(
                     false
                 };
             if save_failed {
+                root.manifest.incomplete = prev_incomplete;
                 root.manifest.built_at_unix = prev_built;
                 root.manifest.schema_version = prev_schema;
                 root.manifest.root_label = prev_label;
@@ -1223,6 +1261,9 @@ pub struct IndexHit {
     pub size: u64,
     pub mtime_unix: i64,
     pub score: i64,
+    /// Credential-shaped path: consumers must mask/refuse
+    /// execution like file_search hits.
+    pub sensitive: bool,
 }
 
 /// Metadata query: whitespace terms must all match the path
@@ -1367,6 +1408,7 @@ pub fn query_manifests(
     hits.sort_by(|a, b| b.cmp(a));
     hits.into_iter()
         .map(|h| IndexHit {
+            sensitive: crabby_agent_types::is_sensitive_file_name(&h.rel_path),
             root_label: h.root_label,
             rel_path: h.rel_path,
             size: h.size,
@@ -3585,5 +3627,48 @@ mod hardening_tests {
         assert!(host.drain_after_run(2_000), "queued change was discarded");
         assert!(host.dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_manifest_save_refused() {
+        let text = "crabby-index-manifest\t1\t100\tDocs\n\
+                    3\t100\ta.txt\n\
+                    junk line\n";
+        let m = Manifest::from_text(text);
+        assert!(m.incomplete);
+        assert_eq!(m.skipped_lines, 1);
+        let path = std::env::temp_dir().join(format!(
+            "crabby-search6-manifest-{}.manifest",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(m.save(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn sensitive_hit_flagged() {
+        let mut root = ManagedRoot::open(
+            "Docs",
+            RootKind::Documents,
+            std::env::temp_dir(),
+            std::env::temp_dir().join("crabby-search6-none.manifest"),
+        );
+        root.manifest.entries.insert(
+            ".ssh/id_rsa".into(),
+            ManifestEntry {
+                rel_path: ".ssh/id_rsa".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        let hits = query_manifests(&[root], "id_rsa", 10, &[]);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].sensitive);
     }
 }

@@ -160,12 +160,13 @@ impl IndexedFilesProvider {
         // loader. On Unix the loader reads through
         // /dev/fd/<pinned>, the same regular file.
         let pinned_cache = crate::store_paths::open_regular_file(&cache_path);
-        let cache_is_regular = match &pinned_cache {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        };
-        if !cache_is_regular {
+        // NotFound at pin time means no cache: loading by
+        // name afterwards would reopen the FIFO-swap race
+        // the pin exists to close.
+        let cache_is_regular = pinned_cache.is_ok();
+        if !cache_is_regular
+            && !matches!(&pinned_cache, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
             warning = Some("cache path is not a regular file".to_string());
         }
         let loaded = if !cache_is_regular {
@@ -177,7 +178,7 @@ impl IndexedFilesProvider {
                     use std::os::unix::io::AsRawFd;
                     FileIndex::load(Path::new(&format!("/dev/fd/{}", file.as_raw_fd())))
                 }
-                Err(_) => FileIndex::load(&cache_path),
+                Err(e) => Err(IndexError::Io(std::io::Error::from(e.kind()))),
             };
             #[cfg(not(unix))]
             let load_result = FileIndex::load(&cache_path);
@@ -295,13 +296,14 @@ impl IndexedFilesProvider {
         // Bounded like every other query path: an agent or a
         // pasted megabyte must not turn into unbounded index
         // work. Limit clamps to 1..=1000.
-        let bounded: String = query
-            .chars()
-            .take(crate::model::MAX_SEARCH_QUERY_CHARS)
-            .collect();
-        let (hits, total) =
-            self.index
-                .search_ranked_limit(&bounded, limit.clamp(1, 1_000), now_unix);
+        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+            // Truncating could drop a trailing restrictive
+            // operator and widen results; refuse whole.
+            return (Vec::new(), 0);
+        }
+        let (hits, total) = self
+            .index
+            .search_ranked_limit(query, limit.clamp(1, 1_000), now_unix);
         (
             hits.into_iter()
                 .map(|h| {
@@ -506,11 +508,10 @@ impl Provider for IndexedFilesProvider {
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
         let now = crate::now_unix();
-        let bounded: String = query
-            .chars()
-            .take(crate::model::MAX_SEARCH_QUERY_CHARS)
-            .collect();
-        let query = bounded.trim();
+        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+            return Vec::new();
+        }
+        let query = query.trim();
         if query.is_empty() {
             // Most recently modified first, bounded: the empty
             // overlay is recents/suggestions, not a file dump.
@@ -558,7 +559,7 @@ impl Provider for IndexedFilesProvider {
         // queries are exact by design and skip this. Fuzzy hits
         // rank below every real substring/operator hit.
         let parsed = crabby_core::parse_query(query);
-        if !parsed.has_operators() && items.len() < 200 {
+        if !parsed.has_operators() && items.len() < 200 && query.split_whitespace().count() <= 8 {
             let mut fuzzy: Vec<(i32, &crabby_core::IndexedEntry)> = self
                 .index
                 .entries()
@@ -812,6 +813,7 @@ impl SavedSearchStore {
             }
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() != 5 || store.searches.len() >= MAX_SAVED_SEARCHES {
+                store.truncated = true;
                 continue;
             }
             // Canonical numerics and coherent run history:
@@ -822,12 +824,15 @@ impl SavedSearchStore {
                 .zip(crate::model::canonical_i64(parts[3]).filter(|t| *t >= 0))
                 .zip(crate::model::canonical_u64(parts[4]).and_then(|n| u32::try_from(n).ok()));
             let Some(((created, last_run), run_count)) = parsed else {
+                store.truncated = true;
                 continue;
             };
             if (run_count == 0) != (last_run == 0) || (run_count > 0 && last_run < created) {
+                store.truncated = true;
                 continue;
             }
             let (Some(name), Some(query)) = (unescape(parts[0]), unescape(parts[1])) else {
+                store.truncated = true;
                 continue;
             };
             if name.trim().is_empty()
@@ -847,6 +852,7 @@ impl SavedSearchStore {
                         || (c.is_whitespace() && c != ' ' && c != '\t')
                 })
             {
+                store.truncated = true;
                 continue;
             }
             // Conflicting duplicates poison the name whole:
@@ -854,11 +860,13 @@ impl SavedSearchStore {
             // the real saved query.
             let key = saved_name_key(&name);
             if poisoned.contains(&key) {
+                store.truncated = true;
                 continue;
             }
             if store.get(&name).is_some() {
                 store.searches.retain(|s| saved_name_key(&s.name) != key);
                 poisoned.insert(key);
+                store.truncated = true;
                 continue;
             }
             store.searches.push(SavedSearch {
@@ -1426,5 +1434,24 @@ mod sensitive_path_and_name_identity_tests {
             "restrictive mode must be preserved"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn dropped_saved_lines_mark_truncated_and_block_save() {
+        let text = "# crabby-search saved searches v1\n\
+                    Good\treport\t1\t0\t0\n\
+                    malformed line\n";
+        let store = SavedSearchStore::deserialize(text);
+        assert_eq!(store.len(), 1);
+        assert!(store.is_truncated());
+        let dup = "# crabby-search saved searches v1\n\
+                   A\treport\t1\t0\t0\n\
+                   a\tother\t1\t0\t0\n";
+        assert!(SavedSearchStore::deserialize(dup).is_truncated());
     }
 }

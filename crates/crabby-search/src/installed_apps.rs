@@ -136,12 +136,11 @@ fn desktop_unescape(value: &str) -> String {
 /// the entry shown), so these scan far more entries/chars.
 /// Still bounded against a hostile file.
 fn split_list_all(value: &str) -> Vec<String> {
+    // No cap that can drop the current desktop: stream all
+    // entries (value itself is bounded by the file read cap
+    // upstream), so NotShowIn past any count still applies.
     value
-        .chars()
-        .take(65_536)
-        .collect::<String>()
         .split(';')
-        .take(1024)
         .map(|v| sanitize(&desktop_unescape(v), 64))
         .filter(|v| !v.is_empty())
         .collect()
@@ -829,9 +828,9 @@ impl Scanner {
         depth: usize,
     ) -> bool {
         if depth > MAX_APP_SCAN_DEPTH || self.report.apps.len() >= MAX_INSTALLED_APPS {
-            if self.report.apps.len() >= MAX_INSTALLED_APPS {
-                self.report.truncated = true;
-            }
+            // Depth cut is truncation too: a deeper app is
+            // missing, the scan is not clean/complete.
+            self.report.truncated = true;
             return false;
         }
         if self.dirs_visited >= MAX_APP_DIRS_VISITED {
@@ -1573,5 +1572,22 @@ mod hidden_bundle_tests {
             report.apps
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn not_show_in_past_former_cap_still_applies() {
+        let fillers = (0..1100)
+            .map(|i| format!("Env{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn={fillers};GNOME;\n"
+        );
+        assert!(parse_desktop_entry(&text, Path::new("/tmp/x.desktop"), Some("GNOME")).is_none());
     }
 }

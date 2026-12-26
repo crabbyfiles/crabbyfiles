@@ -259,8 +259,7 @@ impl App {
 
     fn results(&self) -> Vec<ScoredItem> {
         self.api
-            .engine
-            .search(&self.query, self.filter, 60, self.now())
+            .overlay_search(&self.query, self.filter, 60, self.now())
     }
 
     /// Query-understanding chips + facet labels for the
@@ -284,7 +283,7 @@ impl App {
         let facet_base: &[ScoredItem] = if self.filter.is_none() {
             results
         } else {
-            unfiltered = self.api.engine.search(&self.query, None, 60, self.now());
+            unfiltered = self.api.overlay_search(&self.query, None, 60, self.now());
             &unfiltered
         };
         let facets = facet_chip_labels(facet_base, facet_base.len() >= 60);
@@ -292,7 +291,7 @@ impl App {
             // Non-clipboard, non-sensitive titles only: clipboard
             // text must never leak into a suggestion chip.
             let scope = crabby_search::parse_query(&self.query).scope;
-            self.api.engine.suggestion_titles(scope)
+            self.api.suggestion_titles(scope)
         } else {
             Vec::new()
         };
@@ -317,6 +316,11 @@ impl App {
     /// Apply actionable chip `index` (Alt+index+1 / click).
     /// Chips only rewrite the query or clear the filter;
     /// they never execute a result.
+    fn disarm(&mut self) {
+        self.pending_confirm = None;
+        self.pending_delete = None;
+    }
+
     fn apply_chip(&mut self, index: usize) {
         let Some(action) = self.chip_actions.get(index).cloned() else {
             return;
@@ -330,7 +334,7 @@ impl App {
                 self.filter = None;
                 self.selected = 0;
                 self.scroll = 0;
-                self.pending_confirm = None;
+                self.disarm();
                 self.status = "Showing all categories.".into();
             }
         }
@@ -348,7 +352,7 @@ impl App {
         let Some(loaded) = &self.history_loaded else {
             return;
         };
-        let current = self.api.engine.history.serialize();
+        let current = self.api.history_serialized();
         if current == *loaded {
             return;
         }
@@ -562,6 +566,7 @@ impl App {
 
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
+            self.disarm();
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
                 self.status = format!("{} theme", chrome::theme_name(k));
@@ -569,6 +574,7 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("chip:") {
+            self.disarm();
             if let Ok(i) = n.parse::<usize>() {
                 self.filter = CHIPS.get(i).copied().flatten();
                 self.selected = 0;
@@ -588,7 +594,7 @@ impl App {
                     self.execute_selected();
                 } else {
                     self.selected = i;
-                    self.pending_confirm = None;
+                    self.disarm();
                 }
             }
             return;
@@ -852,7 +858,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Provider strip: honest source labels, always visible.
     let strip: Vec<String> = app
         .api
-        .engine
         .provider_notes()
         .iter()
         .map(|(label, status, _)| format!("{label}: {}", status.label().to_lowercase()))
@@ -1420,7 +1425,6 @@ fn draw_preview(
     // Provider note: where this result really came from.
     let note = app
         .api
-        .engine
         .provider_notes()
         .into_iter()
         .find(|(label, _, _)| label == &item.provider)
@@ -1668,7 +1672,24 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                     continue;
                 };
                 let shown = sanitize_terminal_text(&resolved.display().to_string());
-                match std::process::Command::new(&resolved)
+                let mut command = std::process::Command::new(&resolved);
+                // Loader/interpreter injection vars must not
+                // ride into openers or launched apps.
+                for var in [
+                    "LD_PRELOAD",
+                    "LD_LIBRARY_PATH",
+                    "LD_AUDIT",
+                    "DYLD_INSERT_LIBRARIES",
+                    "DYLD_LIBRARY_PATH",
+                    "PYTHONPATH",
+                    "PYTHONSTARTUP",
+                    "RUBYOPT",
+                    "NODE_OPTIONS",
+                    "PERL5OPT",
+                ] {
+                    command.env_remove(var);
+                }
+                match command
                     .args(&argv[1..])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -1809,7 +1830,8 @@ fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
                     format!(
                         "Trash partially emptied: {removed} deleted, {errors} could not be removed."
                     ),
-                    removed > 0,
+                    // Partial: stay open so the failure is seen.
+                    false,
                 )
             }
         }
@@ -1901,6 +1923,12 @@ fn resolve_index_state_dir(
     env_value: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     if let Some(dir) = explicit {
+        if !dir.is_absolute() {
+            return Err(format!(
+                "--index-state must be an absolute path, got {:?}",
+                sanitize_terminal_text(&dir.display().to_string())
+            ));
+        }
         return Ok(dir);
     }
     if let Some(value) = env_value {
@@ -1928,7 +1956,9 @@ fn resolve_index_state_dir(
     if home.is_absolute() {
         return Ok(home.join(".local/share/crabby-search"));
     }
-    Ok(std::env::temp_dir().join("crabby-search-state"))
+    // No predictable shared-temp fallback: a pre-planted
+    // symlink there would receive index state.
+    Err("no absolute per-user data directory (set XDG_DATA_HOME, HOME, or --index-state)".into())
 }
 
 fn index_state_dir_or_exit(explicit: Option<PathBuf>) -> PathBuf {
@@ -1972,7 +2002,7 @@ struct Args {
     render: Option<String>,
     demo: bool,
     help: bool,
-    query: String,
+    query: Option<String>,
     select: usize,
     store: Option<PathBuf>,
     clipboard_store: Option<PathBuf>,
@@ -2034,7 +2064,7 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
         render: None,
         demo: false,
         help: false,
-        query: String::new(),
+        query: None,
         select: 0,
         store: None,
         clipboard_store: None,
@@ -2048,6 +2078,7 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
         index_maintain: false,
         index_state: None,
     };
+    let mut seen_singletons: std::collections::HashSet<String> = Default::default();
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
@@ -2066,11 +2097,34 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
             }
         };
         let value = |it: &mut std::vec::IntoIter<String>, name: &str| -> Result<String, String> {
-            inline
-                .clone()
-                .or_else(|| it.next())
-                .ok_or_else(|| format!("{name} needs a value"))
+            if let Some(v) = &inline {
+                return Ok(v.clone());
+            }
+            match it.next() {
+                // `--store --demo` must not persist to a file
+                // named `--demo`; use --store=--demo if meant.
+                Some(v) if v.starts_with("--") => {
+                    Err(format!("{name} needs a value (got flag {v:?})"))
+                }
+                Some(v) => Ok(v),
+                None => Err(format!("{name} needs a value")),
+            }
         };
+        if matches!(
+            key.as_str(),
+            "--theme"
+                | "--render"
+                | "--select"
+                | "--store"
+                | "--clipboard-store"
+                | "--scan-root"
+                | "--saved-searches"
+                | "--index-cache"
+                | "--index-state"
+        ) && !seen_singletons.insert(key.clone())
+        {
+            return Err(format!("duplicate {key}"));
+        }
         match key.as_str() {
             "--help" | "-h" => {
                 no_value("--help")?;
@@ -2088,7 +2142,12 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--query" => a.query = sanitize_query_text(&value(&mut it, "--query")?),
+            "--query" => {
+                if a.query.is_some() {
+                    return Err("duplicate --query".into());
+                }
+                a.query = Some(sanitize_query_text(&value(&mut it, "--query")?))
+            }
             "--select" => {
                 a.select = value(&mut it, "--select")?
                     .parse()
@@ -2124,6 +2183,7 @@ fn parse_args_from<I: IntoIterator<Item = std::ffi::OsString>>(
                 let name = value(&mut it, "--saved-add")?;
                 let query = it
                     .next()
+                    .filter(|q| !q.starts_with("--"))
                     .ok_or_else(|| "--saved-add needs NAME and QUERY".to_string())?;
                 a.saved_op = Some(SavedOp::Add { name, query });
             }
@@ -2338,11 +2398,23 @@ fn run_saved_op(op: &SavedOp, path: &PathBuf) -> i32 {
 
 /// Initial query from --query, else CRABBY_SEARCH_QUERY,
 /// sanitised either way (bidi/format stripped, capped).
-fn initial_query(arg_query: &str, env_query: Option<String>) -> String {
-    if arg_query.is_empty() {
-        sanitize_query_text(&env_query.unwrap_or_default())
-    } else {
-        sanitize_query_text(arg_query)
+fn initial_query(arg_query: Option<&str>, env_query: Option<String>) -> String {
+    // Explicit --query "" wins over the env query.
+    match arg_query {
+        Some(q) => sanitize_query_text(q),
+        None => sanitize_query_text(&env_query.unwrap_or_default()),
+    }
+}
+
+/// Present-but-invalid env is a usage error, never a
+/// silent fall-through to live/default behaviour.
+fn env_string(name: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(v) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| format!("{name} is not valid UTF-8")),
     }
 }
 
@@ -2370,13 +2442,17 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
         return Err("--render needs a non-empty path".into());
     }
     let shown = sanitize_terminal_text(path);
-    if let Some(parent) = PathBuf::from(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create directory for {shown}: {e}"))?;
-        }
+    let dest = PathBuf::from(path);
+    if !dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        return Err(format!("--render path must end in .png: {shown}"));
     }
-    std::fs::write(path, png).map_err(|e| format!("could not write {shown}: {e}"))
+    // Atomic writer refuses symlink/non-regular destinations:
+    // render must never write through a planted link.
+    crabby_search::store_paths::atomic_write(&dest, png, "render")
+        .map_err(|e| format!("could not write {shown}: {e}"))
 }
 
 fn main() {
@@ -2392,18 +2468,34 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    let env_theme = match env_string("CRABBY_SEARCH_THEME") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(v) = &env_theme {
+        if chrome::theme_from_str(v).is_none() {
+            eprintln!(
+                "crabby-search: unknown CRABBY_SEARCH_THEME {:?} (light|dark|glass)",
+                sanitize_terminal_text(v)
+            );
+            std::process::exit(2);
+        }
+    }
     let kind = args
         .theme
-        .or_else(|| {
-            std::env::var("CRABBY_SEARCH_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
+        .or_else(|| env_theme.as_deref().and_then(chrome::theme_from_str))
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_SEARCH_RENDER").ok());
+    let env_render = match env_string("CRABBY_SEARCH_RENDER") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    let render = args.render.clone().or(env_render);
     // Env render counts for the mode rules too: empty
     // CRABBY_SEARCH_RENDER and render+index-maintain are
     // usage errors, not a demo screenshot over real roots.
@@ -2412,7 +2504,14 @@ fn main() {
         std::process::exit(2);
     }
     let demo = args.demo || render.is_some();
-    let query = initial_query(&args.query, std::env::var("CRABBY_SEARCH_QUERY").ok());
+    let env_query = match env_string("CRABBY_SEARCH_QUERY") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    let query = initial_query(args.query.as_deref(), env_query);
     let store = if demo { None } else { args.store.clone() };
     // Demo/render never touch the real stores; a live launch
     // resolves the canonical defaults unless opted out.
@@ -2610,6 +2709,7 @@ fn main() {
                         app.set_query(String::new())
                     }
                     PKey::Char(c) if primary && ('1'..='9').contains(&c) => {
+                        app.disarm();
                         app.selected = c as usize - '1' as usize;
                         app.execute_selected();
                     }
@@ -2637,6 +2737,7 @@ fn main() {
                         }
                     }
                     PKey::Tab => {
+                        app.disarm();
                         let cur = CHIPS.iter().position(|c| *c == app.filter).unwrap_or(0);
                         let next = if modifiers.shift {
                             (cur + CHIPS.len() - 1) % CHIPS.len()
@@ -2800,9 +2901,11 @@ mod resume2_tests {
         std::fs::create_dir_all(&base).unwrap();
         // Writing over a directory is an error, not a panic,
         // and the hostile path is sanitised in the message.
-        let dir_path = base.to_string_lossy().into_owned();
-        let err = write_render_png(&dir_path, b"png").unwrap_err();
+        let dir_path = base.join("dir.png");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let err = write_render_png(dir_path.to_str().unwrap(), b"png").unwrap_err();
         assert!(err.contains("could not write"), "{err}");
+        assert!(write_render_png(base.join("notes.txt").to_str().unwrap(), b"png").is_err());
         let ok_path = base.join("sub/out.png");
         write_render_png(ok_path.to_str().unwrap(), b"png").unwrap();
         assert_eq!(std::fs::read(&ok_path).unwrap(), b"png");
@@ -2826,11 +2929,8 @@ mod resume2_tests {
             resolve_index_state_dir(None, Some(abs.into())).unwrap(),
             PathBuf::from(abs)
         );
-        // Explicit --index-state wins over a bad env value.
-        assert_eq!(
-            resolve_index_state_dir(Some(PathBuf::from("rel")), Some("".into())).unwrap(),
-            PathBuf::from("rel")
-        );
+        // Explicit relative --index-state is refused too.
+        assert!(resolve_index_state_dir(Some(PathBuf::from("rel")), Some("".into())).is_err());
     }
 
     #[test]
@@ -2964,10 +3064,45 @@ mod resume2_tests {
         // --query, env query, and paste all strip bidi/format
         // and cap.
         let args = parse(&["--query", "rep\u{202e}ort\u{2066}"]).unwrap();
-        assert_eq!(args.query, "report");
-        assert_eq!(initial_query("", Some("a\u{202e}b\nc".into())), "abc");
+        assert_eq!(args.query.as_deref(), Some("report"));
+        assert_eq!(initial_query(None, Some("a\u{202e}b\nc".into())), "abc");
         assert_eq!(append_query_input("rep", "\u{202e}ort\u{7}"), "report");
         let capped = append_query_input("", &"x".repeat(5_000));
         assert_eq!(capped.chars().count(), 1_024);
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args_from(argv.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn cli_flag_values_and_duplicates_refused() {
+        assert!(parse(&["--store", "--demo"]).is_err());
+        assert!(parse(&["--saved-add", "--demo", "q"]).is_err());
+        assert!(parse(&["--render", "a.png", "--render", "b.png"]).is_err());
+        assert!(parse(&["--store=a", "--store=b"]).is_err());
+        assert!(parse(&["--query", "a", "--query", "b"]).is_err());
+        // Explicit empty query wins over env.
+        assert_eq!(initial_query(Some(""), Some("env".into())), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_symlink_refused_victim_unchanged() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-search6-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("out.png")).unwrap();
+        assert!(write_render_png(base.join("out.png").to_str().unwrap(), b"png").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

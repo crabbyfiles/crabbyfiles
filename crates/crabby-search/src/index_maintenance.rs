@@ -135,7 +135,8 @@ impl RootState {
     }
     fn error_permille(&self) -> u32 {
         if self.indexed_files == 0 {
-            return 0;
+            // Errors with nothing indexed is maximal, not clean.
+            return if self.error_files > 0 { 1000 } else { 0 };
         }
         ((self.error_files.min(self.indexed_files) as u128 * 1000) / self.indexed_files as u128)
             as u32
@@ -321,34 +322,27 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
     /// (pattern, label) indices so multiple `**` cannot
     /// blow up combinatorially on a hostile pattern.
     fn anchored_matches(pattern: &[String], label: &[String]) -> bool {
-        fn go(
-            pattern: &[String],
-            label: &[String],
-            pi: usize,
-            li: usize,
-            memo: &mut std::collections::HashMap<(usize, usize), bool>,
-        ) -> bool {
-            if pi == pattern.len() {
-                // Pattern matched a prefix: the label is
-                // the excluded path or under it.
-                return true;
-            }
-            if let Some(hit) = memo.get(&(pi, li)) {
-                return *hit;
-            }
-            let result = if pattern[pi] == "**" {
-                // Zero components, or consume one and stay.
-                go(pattern, label, pi + 1, li, memo)
-                    || (li < label.len() && go(pattern, label, pi, li + 1, memo))
+        // Iterative DP over (pattern, label) suffixes: a
+        // hostile repeated-`**` pattern must not overflow
+        // the stack via recursion. dp[li] = pattern[pi..]
+        // matches a prefix of label[li..].
+        let mut dp = vec![true; label.len() + 1];
+        for pi in (0..pattern.len()).rev() {
+            let mut next = vec![false; label.len() + 1];
+            if pattern[pi] == "**" {
+                // Zero components (dp[li]) or consume one
+                // and stay (next[li+1]).
+                for li in (0..=label.len()).rev() {
+                    next[li] = dp[li] || (li < label.len() && next[li + 1]);
+                }
             } else {
-                li < label.len()
-                    && component_matches(&pattern[pi], &label[li])
-                    && go(pattern, label, pi + 1, li + 1, memo)
-            };
-            memo.insert((pi, li), result);
-            result
+                for li in 0..label.len() {
+                    next[li] = component_matches(&pattern[pi], &label[li]) && dp[li + 1];
+                }
+            }
+            dp = next;
         }
-        go(pattern, label, 0, 0, &mut Default::default())
+        dp[0]
     }
     let pattern = pattern.trim().replace('\\', "/");
     let pattern = pattern.trim_matches('/');
@@ -359,7 +353,15 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
     if label_parts.is_empty() {
         return false;
     }
-    let pattern_parts = components(pattern);
+    // Collapse consecutive `**`: semantically one, and a
+    // repeated-`**` flood must not inflate the DP table.
+    let mut pattern_parts: Vec<String> = Vec::new();
+    for part in components(pattern) {
+        if part == "**" && pattern_parts.last().is_some_and(|p| p == "**") {
+            continue;
+        }
+        pattern_parts.push(part);
+    }
     if pattern_parts.is_empty() {
         return false;
     }
@@ -1285,5 +1287,24 @@ mod exclusion_glob_tests {
         // in the executor is what protects a root itself).
         assert!(!pattern_matches("home/secret", "x/home/secret"));
         assert!(pattern_matches("home/secret", "home/secret"));
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_globstar_no_stack_overflow() {
+        assert!(pattern_matches(&"**/".repeat(100_000), "a/b"));
+        assert!(pattern_matches("a/**/b", "a/x/y/b"));
+        assert!(!pattern_matches("a/**/b", "a/x/y/c"));
+    }
+
+    #[test]
+    fn errors_with_nothing_indexed_not_clean() {
+        let mut r = RootState::new("fresh", RootKind::Documents);
+        r.error_files = 3;
+        assert_eq!(r.error_permille(), 1000);
     }
 }
