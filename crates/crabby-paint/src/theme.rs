@@ -26,7 +26,7 @@
 //! language. High-contrast palettes from the a11y layer are
 //! never overridden (see `PaintDesign::apply`).
 
-use crabby_suite_ui::chrome::{self as suite, Pal};
+use crabby_suite_ui::chrome::Pal;
 use foundation::{Color, Rect};
 use ui::ThemeKind;
 
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn high_contrast_base_palette_is_never_overridden() {
-        let base = suite::palette(ThemeKind::Light);
+        let base = crabby_suite_ui::chrome::palette(ThemeKind::Light);
         let d = PaintDesign::derive(ThemeKind::Light, DEFAULT_ACCENT, false, false);
         let pal = d.pal(base, true);
         assert_eq!(pal.ink, base.ink);
