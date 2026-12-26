@@ -12234,7 +12234,7 @@ fn render_state_is(app: &App, state: &str) -> bool {
 fn render_png(app: &mut App, text: &Text, path: &str) {
     // Bounded screenshot QA size (strict WxH, fail closed).
     let (w, h) = match std::env::var("CRABBY_CAL_RENDER_SIZE") {
-        Ok(v) => match design::parse_render_size(&v) {
+        Ok(v) => match suite::parse_render_size(&v) {
             Some(size) => size,
             None => {
                 eprintln!("crabby-calendar: invalid CRABBY_CAL_RENDER_SIZE {v:?} (want WxH)");
