@@ -72380,4 +72380,217 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "InterColorProfile photometric placement");
     }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Main entries state in
+    // IFD0; space states ColorSpace in the Exif
+    // IFD when present. Entries state (tag, type,
+    // value bytes), sorted within each IFD.
+    fn proof356_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+        space: Option<u16>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_at = 8
+            + size(main.len() + usize::from(space.is_some()) + usize::from(place == 3))
+            + external_len(main);
+        let second_at = exif_at + if space.is_some() { size(1) } else { 0 };
+        let mut ifd0 = main.to_vec();
+        if space.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        ifd0.sort_by_key(|e| e.0);
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if let Some(space) = space {
+            assert_eq!(d.len(), exif_at);
+            let exif = [(0xA001, 3, space.to_le_bytes().to_vec())];
+            let (stated_exif, _) = stated(&exif, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+        }
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof356_png_exif_color_space_intercolor_profile() {
+        // ColorSpace 1 (sRGB) and 2 (Adobe RGB)
+        // state the main image's colour space as an
+        // RGB space, and IFD0's InterColorProfile
+        // states that image's ICC profile, whose
+        // data colour space states its samples'
+        // colour model, so beside either stated
+        // colour space the profile states RGB,
+        // never GRAY or CMYK. Uncalibrated
+        // (0xFFFF) states no colour space, so any
+        // profile states beside it; either tag
+        // alone, and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |space: u16, profile: &[u8]| {
+            proof356_case(0, &[proof355_prof(profile)], &[], Some(space))
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(1, &rgb), true, "pin: sRGB ColorSpace RGB profile"),
+            (pair(2, &rgb), true, "pin: Adobe RGB ColorSpace RGB profile"),
+            (pair(0xFFFF, &gray), true, "pin: uncalibrated GRAY profile"),
+            (pair(0xFFFF, &cmyk), true, "pin: uncalibrated CMYK profile"),
+            (
+                proof356_case(0, &[], &[], Some(1)),
+                true,
+                "pin: sRGB ColorSpace alone",
+            ),
+            (
+                proof356_case(0, &[], &[], Some(2)),
+                true,
+                "pin: Adobe RGB ColorSpace alone",
+            ),
+            (
+                proof356_case(0, &[proof355_prof(&rgb)], &[], None),
+                true,
+                "pin: RGB profile no ColorSpace",
+            ),
+            (
+                proof356_case(0, &[proof355_prof(&gray)], &[], None),
+                true,
+                "pin: GRAY profile no ColorSpace",
+            ),
+            (
+                proof356_case(0, &[proof355_prof(&cmyk)], &[], None),
+                true,
+                "pin: CMYK profile no ColorSpace",
+            ),
+            (proof356_case(0, &[], &[], None), true, "pin: both absent"),
+            (pair(1, &gray), false, "sRGB ColorSpace GRAY profile"),
+            (pair(1, &cmyk), false, "sRGB ColorSpace CMYK profile"),
+            (pair(2, &gray), false, "Adobe RGB ColorSpace GRAY profile"),
+            (pair(2, &cmyk), false, "Adobe RGB ColorSpace CMYK profile"),
+        ];
+        proof351_run(&cases, "ColorSpace InterColorProfile");
+    }
+
+    #[test]
+    fn proof356_png_exif_color_space_intercolor_profile_placement() {
+        // ColorSpace and IFD0's InterColorProfile
+        // state the main image, so a thumbnail
+        // (IFD1) or SubIFD image's profile states
+        // that image's colour model and states as
+        // before beside the main ColorSpace, while
+        // an IFD0 profile denying the stated
+        // ColorSpace states against it however a
+        // second image's profile states.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof356_case(1, &[], &[proof355_prof(&gray)], Some(1)),
+                true,
+                "pin: sRGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof356_case(3, &[], &[proof355_prof(&gray)], Some(1)),
+                true,
+                "pin: sRGB beside SubIFD GRAY profile",
+            ),
+            (
+                proof356_case(1, &[], &[proof355_prof(&cmyk)], Some(2)),
+                true,
+                "pin: Adobe RGB beside IFD1 CMYK profile",
+            ),
+            (
+                proof356_case(1, &[proof355_prof(&rgb)], &[proof355_prof(&gray)], Some(1)),
+                true,
+                "pin: IFD0 RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof356_case(3, &[proof355_prof(&rgb)], &[proof355_prof(&cmyk)], Some(1)),
+                true,
+                "pin: IFD0 RGB beside SubIFD CMYK profile",
+            ),
+            (
+                proof356_case(1, &[proof355_prof(&gray)], &[proof355_prof(&rgb)], Some(1)),
+                false,
+                "IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                proof356_case(3, &[proof355_prof(&cmyk)], &[proof355_prof(&rgb)], Some(2)),
+                false,
+                "IFD0 CMYK beside SubIFD RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "ColorSpace InterColorProfile placement");
+    }
 }
