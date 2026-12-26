@@ -1013,7 +1013,7 @@ fn enforce_follow_caps(events: &mut Vec<LogEvent>) {
     }
 }
 
-// ---------- layout (shared by draw + click) ----------
+// ---------- layout_content (shared by draw + click) ----------
 struct Layout {
     accent_btn: Rect,
     theme_btns: [Rect; 3],
@@ -1032,15 +1032,15 @@ struct Layout {
     header: Rect,
     rows_area: Rect,
     detail: Rect,
-    footer: Rect,
+    status_bar: Rect,
     dialog: Rect,
     dialog_cancel: Rect,
     dialog_clear: Rect,
 }
 
-/// Navy rail fixed at 264; content caps at 1720 and centres
+/// Navy sidebar fixed at 264; content caps at 1720 and centres
 /// on desktop widths, full-frame on laptop.
-fn layout(w: f32, h: f32, source_count: usize) -> Layout {
+fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let levels_h = 30.0 + level_row_h() * 5.0;
     let note_h = 86.0;
@@ -1084,9 +1084,9 @@ fn layout(w: f32, h: f32, source_count: usize) -> Layout {
     ];
     let search = Rect::new(cx, 84.0, (fmt_x - 12.0 - cx).max(120.0), 38.0);
 
-    let footer = Rect::new(cx, h - 42.0, cw, 32.0);
+    let status_bar = Rect::new(cx, h - 42.0, cw, 32.0);
     let detail_h = 148.0;
-    let detail = Rect::new(cx, footer.y() - 12.0 - detail_h, cw, detail_h);
+    let detail = Rect::new(cx, status_bar.y() - 12.0 - detail_h, cw, detail_h);
     let analytics = Rect::new(cx, 136.0, cw, 64.0);
     let table_y = 214.0;
     let table = Rect::new(cx, table_y, cw, detail.y() - 14.0 - table_y);
@@ -1128,7 +1128,7 @@ fn layout(w: f32, h: f32, source_count: usize) -> Layout {
         header,
         rows_area,
         detail,
-        footer,
+        status_bar,
         dialog,
         dialog_cancel,
         dialog_clear,
@@ -1359,7 +1359,7 @@ fn draw_clipped(
 ) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
-    let l = layout(w, h, app.sources.len());
+    let l = layout_content(w, h, app.sources.len());
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     if let Some(c) = clip {
@@ -1367,7 +1367,7 @@ fn draw_clipped(
     }
     p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
 
-    // Deep navy rail in every theme (shared chrome tokens):
+    // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active sources.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill);
@@ -1424,14 +1424,14 @@ fn draw_clipped(
         13.0,
         pal.muted,
     );
-    draw_command_pill(app, text, &mut p, &l);
+    draw_command_bar(app, text, &mut p, &l);
     draw_main(app, text, &mut p, &l, &vis);
     if app.ui_state != UiState::Normal {
         draw_state(app, text, &mut p, &l);
     }
 
     // Footer status pill + hints.
-    let fr = l.footer;
+    let fr = l.status_bar;
     p.rounded_rect(fr, 16.0, pal.card);
     p.border(fr, 16.0, 1.0, pal.line);
     p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
@@ -1460,7 +1460,7 @@ fn draw_clipped(
     }
 }
 
-fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let pill_r = Rect::new(
@@ -1709,7 +1709,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
-    // Honest-clear note pinned to rail foot.
+    // Honest-clear note pinned to sidebar foot.
     let note = Rect::new(16.0, l.sidebar.bottom() - 86.0, 232.0, 70.0);
     p.rounded_rect(note, 12.0, pal.teal_soft);
     for (i, line) in text
@@ -2201,7 +2201,7 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
-    let l = layout(w, h, app.sources.len());
+    let l = layout_content(w, h, app.sources.len());
     if app.confirm_clear.is_some() {
         // Modal: only the dialog buttons act; expiry/binding is
         // rechecked before any clear.
@@ -2727,7 +2727,7 @@ struct PendingRedraw {
     full: bool,
 }
 impl PendingRedraw {
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     fn request_full(&mut self) {
@@ -2911,7 +2911,7 @@ fn main() {
                 w = width;
                 h = height;
                 retained = None;
-                let l = layout(w as f32, h as f32, app.sources.len());
+                let l = layout_content(w as f32, h as f32, app.sources.len());
                 app.scroll = app
                     .scroll
                     .min(app.visible().len().saturating_sub(visible_rows(&l)));
@@ -2932,7 +2932,7 @@ fn main() {
                             96,
                         ));
                     }
-                    pending.request_damage();
+                    pending.invalidate_region();
                 }
             }
             Some(Event::MouseDown {
@@ -2946,7 +2946,7 @@ fn main() {
             }
             Some(Event::Wheel { x, delta_y, .. }) => {
                 if app.confirm_clear.is_none() {
-                    let l = layout(w as f32, h as f32, app.sources.len());
+                    let l = layout_content(w as f32, h as f32, app.sources.len());
                     let step = (delta_y * 3.0).round() as i32;
                     if (x as f32) < l.sidebar.right() {
                         let page = visible_sources(&l);
@@ -3006,7 +3006,7 @@ fn main() {
                         _ => {}
                     }
                 } else {
-                    let page = visible_rows(&layout(w as f32, h as f32, app.sources.len()));
+                    let page = visible_rows(&layout_content(w as f32, h as f32, app.sources.len()));
                     let mut acted = true;
                     match key {
                         Key::Escape => {
@@ -3313,13 +3313,13 @@ mod audit_resume1_main_tests {
 
     #[test]
     fn layout_caps_content_and_fits_laptop() {
-        let d = layout(2560.0, 1440.0, 6);
+        let d = layout_content(2560.0, 1440.0, 6);
         assert!(d.content.width() <= 1720.0);
         assert!(d.content.x() > 264.0);
         assert!(d.refresh_btn.right() <= d.content.right() + 0.5);
         assert!(d.table.bottom() <= d.detail.y());
-        assert!(d.detail.bottom() <= d.footer.y());
-        let l = layout(1366.0, 768.0, 6);
+        assert!(d.detail.bottom() <= d.status_bar.y());
+        let l = layout_content(1366.0, 768.0, 6);
         assert!(l.content.right() <= 1366.0);
         assert!(l.search.width() >= 120.0);
         assert!(l.table.height() > 100.0);
@@ -3329,12 +3329,12 @@ mod audit_resume1_main_tests {
     #[test]
     fn full_redraw_survives_coalesced_hover_damage() {
         let mut pending = PendingRedraw::default();
-        pending.request_damage(); // hover, pacer not due
+        pending.invalidate_region(); // hover, pacer not due
         pending.request_full(); // click inside same interval
         assert!(pending.dirty && pending.full);
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
     }
 
