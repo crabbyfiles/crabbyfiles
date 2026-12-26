@@ -41,7 +41,7 @@ passes. See the [direct download links](#download) for the suite and
 individual apps.
 The agent API catalog carries **1,295 typed actions**; there are
 **51 crates** (50 workspace + quarantined `tls-rustls`) and
-**3,141 screenshots** in [`screenshots/`](screenshots/README.md), organized
+**3,210 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
 owed. Catalog and screenshot counts re-measured on `main` 2026-12-20.
@@ -97,7 +97,7 @@ and undo. See [Crabby OS](https://crabbyfiles.com/os) and
 
 A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry.
 
-![Crabby Files](screenshots/file-explorer/views-themes/explorer-home-light.png)
+![Crabby Files](screenshots/file-explorer/ui-overhaul-2026-12-26-light.png)
 
 - **Tabs and dual pane** — Pin tabs, reopen closed tabs and restore your session; put two folders side by side for copy and move workflows.
 - **Four views** — List, grid, columns (Miller) and gallery views with breadcrumbs, remembered between runs; folders with 100,000 files stay scrollable because only visible rows are drawn.
@@ -112,7 +112,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 A tabbed browser on Crabby's own pure-Rust engine — no webview, no Chromium, reader fallback built in.
 
-![Crabby Browser](screenshots/apps/browser/browser-light.png)
+![Crabby Browser](screenshots/apps/browser/ui-overhaul-2026-12-26-light.png)
 
 - **Tabs that remember** — Open, close, pin, duplicate and move tabs, restore any of the last 25 closed tabs, and keep per-tab history, scroll and per-site zoom across relaunch.
 - **Address bar with search fallback** — URL normalization for bare domains and local paths, DuckDuckGo/Google/Bing search fallback, history and bookmark suggestions, and HTTPS-only upgrade.
@@ -127,7 +127,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 A local-first, three-pane mail client — IMAP/SMTP over TLS with an offline outbox, in pure Rust.
 
-![Crabby Mail](screenshots/apps/mail/mail-light.png)
+![Crabby Mail](screenshots/apps/mail/ui-overhaul-2026-12-26-light.png)
 
 - **Three-pane, multi-account** — Folders, message list and reading pane in Light/Dark/Glass, with multiple accounts, a switcher panel and a persisted active account.
 - **IMAP/SMTP over TLS only** — STARTTLS or implicit TLS with no plaintext or downgrade path; incremental sync with CONDSTORE flag refresh, expunge reconciliation and IDLE-triggered resync.
@@ -187,7 +187,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 Lightweight raster drawing — brush, shapes, fill and layers on Crabby's own engine, in pure Rust.
 
-![Crabby Paint](screenshots/apps/paint/paint-light.png)
+![Crabby Paint](screenshots/apps/paint/ui-overhaul-2026-12-26-light.png)
 
 - **Drawing tools** — Pencil, soft and hard brush, spray, eraser with transparency on upper layers, flood fill with tolerance, gradient, and line, rectangle, rounded, ellipse, triangle and star shapes.
 - **Layers, masks and blend modes** — Named layers with visibility, opacity, 12 blend modes, paintable masks, merge-down and adjustment layers.
@@ -202,7 +202,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 Notebooks, tags and markdown notes that stay local — small, fast, no account, no telemetry.
 
-![Crabby Notes](screenshots/apps/notes/notes-light.png)
+![Crabby Notes](screenshots/apps/notes/ui-overhaul-2026-12-26-light.png)
 
 - **Notebooks, tags, pin, archive, trash** — A three-pane window with a navigation pane for Library, Notebooks, Tags, Archived and Trash, and a note-card list beside the editor.
 - **Markdown with checklists** — Headings, lists, fenced code, quotes, GFM tables and images render in the editor, and ticking a checkbox updates the markdown source.
@@ -232,7 +232,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 Writer, Sheets and Slides with real document, spreadsheet and presentation models — pure Rust, no webview.
 
-![Crabby Office](screenshots/apps/office/office-light.png)
+![Crabby Office](screenshots/apps/office/ui-overhaul-2026-12-26-light.png)
 
 - **Writer** — Rich-text paragraphs with bold/italic/underline/strike, size and colour, paragraph styles, alignment, bullet and numbered lists with restart, tables, find/replace and undo/redo.
 - **Sheets formula engine** — Sparse cells with refs, ranges and operators, 40+ functions including SUMIF/COUNTIFS family, VLOOKUP, XLOOKUP/XMATCH, TEXTJOIN and date functions on Excel 1900 serials, with cycle detection and spreadsheet error codes.
@@ -248,7 +248,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 Month, week, day and agenda views with recurrence, reminders and ICS import/export.
 
-![Crabby Calendar](screenshots/apps/calendar/calendar-light.png)
+![Crabby Calendar](screenshots/apps/calendar/ui-overhaul-2026-12-26-light.png)
 
 - **Five views** — Month, week, day, agenda and year views, with week/day timelines that lay out overlapping events in columns.
 - **Real recurrence** — DAILY/WEEKLY/MONTHLY/YEARLY rules with INTERVAL, COUNT, UNTIL, BYDAY (including ordinal forms like 2TU and -1FR), BYMONTHDAY, BYMONTH, BYYEARDAY, BYWEEKNO, BYSETPOS, exception dates and per-occurrence detach/cancel/restore.
@@ -305,7 +305,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 CPU, memory and process management in one small pure-Rust task manager.
 
-![Crabby Tasks](screenshots/apps/task-manager/task-manager-light.png)
+![Crabby Tasks](screenshots/apps/task-manager/ui-overhaul-2026-12-26-light.png)
 
 - **Live system view** — Total CPU with a 60-sample history graph and per-core bars, memory/swap used vs total, load average, uptime, and process/thread counts.
 - **Process table** — Name and command line, PID, user, state, per-core CPU %, RSS memory, thread count and total CPU time, with heat-tinted CPU/memory cells.
@@ -343,7 +343,7 @@ Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS b
 
 The Crabby suite catalog and updater — signed manifests and verified install staging.
 
-![Crabby Store](screenshots/apps/store/store-light.png)
+![Crabby Store](screenshots/apps/store/ui-overhaul-2026-12-26-light.png)
 
 - **Suite catalog** — All 19 core apps plus Shell and Widgets in a scrollable grid with category filter and multi-token search, showing version, availability and install state.
 - **Signed-manifest updates** — Ed25519 signature verified against a host-pinned key, with channel acceptance, freshness, anti-rollback and publisher-expiry gates before any offer is shown; a replayed older manifest is refused even after the cache is deleted.
@@ -547,7 +547,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 3,141 screenshots organized by OS function
+- `screenshots/README.md` — 3,210 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine

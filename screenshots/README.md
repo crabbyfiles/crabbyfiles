@@ -2,7 +2,8 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**3141 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
+**3210 screenshots.** UI overhaul 2026-12-26 added 69 Light/Dark/Glass hero captures (23 surfaces: Files, Browser, Mail, Notes, Paint, Calendar, Store, Tasks, Shell, Quick Settings, Office, Device Manager, Disk Manager, Event Viewer, Firewall, Launcher, Lock, Login, Notifications, Recovery, Search, Security Center, Services), palette-quantized from the crate renders; index recounted against disk (header == refs == disk == 3210).
+Previously **3141 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
 Previously **3135 screenshots.** Arabic and German Files and Settings → About QA added 12 Light/Dark/Glass captures on 2026-12-24 ([#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)).
 
 Previously **3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
@@ -1285,6 +1286,17 @@ Crabby Browser engine, reader and JavaScript pages. Suite polish round 2: `brows
 ### suite-backends-layout-light.png
 <img src="apps/browser/suite-backends-layout-light.png" width="720" alt="suite-backends-layout-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/browser/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/browser/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/browser/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/calculator
 
 Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh calculator`.
@@ -1904,6 +1916,17 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 
 
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/calendar/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/calendar/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/calendar/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/clipboard
 
 Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clipboard`. Keyboard-focus shots regenerate with `CRABBY_CLIPBOARD_RENDER_STATE=a11y-focus crabby-clipboard --demo --theme <theme> --render <out>`.
@@ -2378,6 +2401,17 @@ Crabby Device Manager. Suite polish round 2: `devmgr-light/dark/glass.png` regen
 ### devmgr-problems-light.png
 <img src="apps/devmgr/devmgr-problems-light.png" width="720" alt="devmgr-problems-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/devmgr/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/devmgr/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/devmgr/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/diskmgr
 
 Crabby Disk Management. Suite polish round 2: `diskmgr-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh diskmgr`.
@@ -2411,6 +2445,17 @@ Crabby Disk Management. Suite polish round 2: `diskmgr-light/dark/glass.png` reg
 ### diskmgr-bundle-light.png
 
 <img src="apps/diskmgr/diskmgr-bundle-light.png" width="720" alt="diskmgr-bundle-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/diskmgr/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/diskmgr/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/diskmgr/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/eventviewer
 
@@ -2480,6 +2525,17 @@ Crabby Event Viewer. Suite polish round 2: `eventviewer-light/dark/glass.png` re
 <img src="apps/eventviewer/eventviewer-views-light.png" width="720" alt="eventviewer-views-light.png">
 
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/eventviewer/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/eventviewer/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/eventviewer/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/firewall
 
 Crabby Firewall. Suite polish round 2: `firewall-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh firewall`. Firewall bundle (2026-12-17) added new-rule/delete-confirm/unavailable/locale-fr Light/Dark/Glass trios (+12, Firewall 6 to 18).
@@ -2537,6 +2593,17 @@ Crabby Firewall. Suite polish round 2: `firewall-light/dark/glass.png` regenerat
 
 ### morning5-firewall-light.png
 <img src="apps/firewall/morning5-firewall-light.png" width="720" alt="morning5-firewall-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/firewall/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/firewall/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/firewall/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/image-viewer
 
@@ -2917,6 +2984,17 @@ Crabby Launcher. Suite polish round 2: `launcher-light/dark/glass.png` regenerat
 ### launcher-light.png
 <img src="apps/launcher/launcher-light.png" width="720" alt="launcher-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/launcher/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/launcher/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/launcher/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/lock
 
 Crabby Lock screen. Suite polish round 2: `lock-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh lock`.
@@ -2930,6 +3008,17 @@ Crabby Lock screen. Suite polish round 2: `lock-light/dark/glass.png` regenerate
 ### lock-light.png
 <img src="apps/lock/lock-light.png" width="720" alt="lock-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/lock/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/lock/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/lock/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/login
 
 Crabby Login greeter. Suite polish round 2: `login-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh login`.
@@ -2942,6 +3031,17 @@ Crabby Login greeter. Suite polish round 2: `login-light/dark/glass.png` regener
 
 ### login-light.png
 <img src="apps/login/login-light.png" width="720" alt="login-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/login/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/login/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/login/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/mail
 
@@ -3392,6 +3492,17 @@ The fractional-scale captures show the demo inbox at its default window size on 
 
 
 
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/mail/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/mail/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/mail/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/media
 
@@ -3907,6 +4018,17 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 ### notes-reminders-light.png
 <img src="apps/notes/notes-reminders-light.png" width="720" alt="notes-reminders-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/notes/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/notes/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/notes/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/notifications
 
 Crabby Notifications center. Suite polish round 2: `notifications-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh notifications`.
@@ -3964,6 +4086,17 @@ Crabby Notifications center. Suite polish round 2: `notifications-light/dark/gla
 
 ### overnight4-notifications-light.png
 <img src="apps/notifications/overnight4-notifications-light.png" width="720" alt="overnight4-notifications-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/notifications/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/notifications/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/notifications/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/office
 
@@ -4579,6 +4712,17 @@ Apps Office screenshots.
 <img src="apps/office/office-pdf-options-light.png" width="720" alt="office-pdf-options-light.png">
 
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/office/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/office/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/office/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/paint
 
 Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh paint`.
@@ -4833,6 +4977,17 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 ### paint-zoom-light.png
 <img src="apps/paint/paint-zoom-light.png" width="720" alt="paint-zoom-light.png">
 
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/paint/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/paint/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/paint/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/pdf
 
@@ -5142,6 +5297,17 @@ Crabby Quick Settings. Suite polish round 2: `quicksettings-light/dark/glass.png
 ### quicksettings-tray-light.png
 <img src="apps/quicksettings/quicksettings-tray-light.png" width="720" alt="quicksettings-tray-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/quicksettings/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/quicksettings/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/quicksettings/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/recovery
 
 Crabby Recovery. Suite polish round 2: `recovery-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh recovery`.
@@ -5182,6 +5348,17 @@ Crabby Recovery. Suite polish round 2: `recovery-light/dark/glass.png` regenerat
 ### recovery-fr-light.png
 <img src="apps/recovery/recovery-fr-light.png" width="720" alt="recovery-fr-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/recovery/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/recovery/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/recovery/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/search
 
 Crabby Search. Suite polish round 2: `search-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh search`.
@@ -5194,6 +5371,17 @@ Crabby Search. Suite polish round 2: `search-light/dark/glass.png` regenerate wi
 
 ### search-light.png
 <img src="apps/search/search-light.png" width="720" alt="search-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/search/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/search/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/search/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/security
 
@@ -5243,6 +5431,17 @@ Crabby Security Center. Suite polish round 2: `security-light/dark/glass.png` re
 
 ### security-vault-light.png
 <img src="apps/security/security-vault-light.png" width="720" alt="security-vault-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/security/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/security/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/security/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/services
 
@@ -5311,6 +5510,17 @@ Crabby Services. Suite polish round 2: `services-light/dark/glass.png` regenerat
 ### services-offline-light.png
 <img src="apps/services/services-offline-light.png" width="720" alt="services-offline-light.png">
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/services/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/services/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/services/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/shell
 
 Crabby Shell desktop. Suite polish round 2: `shell-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh shell`.
@@ -5323,6 +5533,17 @@ Crabby Shell desktop. Suite polish round 2: `shell-light/dark/glass.png` regener
 
 ### shell-light.png
 <img src="apps/shell/shell-light.png" width="720" alt="shell-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/shell/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/shell/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/shell/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/store
 
@@ -5755,6 +5976,17 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 <img src="apps/store/store-compat-light.png" width="720" alt="store-compat-light.png">
 
 
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/store/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/store/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/store/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
+
 ## apps/system-tools
 
 Apps System Tools screenshots.
@@ -6068,6 +6300,17 @@ Crabby Task Manager. Suite polish round 2: `task-manager-light/dark/glass.png` r
 
 ### task-manager-paused-light.png
 <img src="apps/task-manager/task-manager-paused-light.png" width="720" alt="task-manager-paused-light.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="apps/task-manager/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="apps/task-manager/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="apps/task-manager/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## apps/terminal
 
@@ -7247,6 +7490,17 @@ File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handler
 
 ### selected.png
 <img src="file-explorer/views-themes/selected.png" width="720" alt="selected.png">
+
+UI overhaul 2026-12-26 (unified Crabby design, shared `app_palette`; headless renders, palette-quantized for the gallery):
+
+### ui-overhaul-2026-12-26-light.png
+<img src="file-explorer/ui-overhaul-2026-12-26-light.png" width="720" alt="ui-overhaul-2026-12-26-light.png">
+
+### ui-overhaul-2026-12-26-dark.png
+<img src="file-explorer/ui-overhaul-2026-12-26-dark.png" width="720" alt="ui-overhaul-2026-12-26-dark.png">
+
+### ui-overhaul-2026-12-26-glass.png
+<img src="file-explorer/ui-overhaul-2026-12-26-glass.png" width="720" alt="ui-overhaul-2026-12-26-glass.png">
 
 ## history
 

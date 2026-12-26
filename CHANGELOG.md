@@ -6,6 +6,73 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### UI overhaul integrator sync 2026-12-26: gallery, catalog, changelog
+
+- Gallery: 69 new Light/Dark/Glass hero captures
+  (`ui-overhaul-2026-12-26-{light,dark,glass}.png`) for 23
+  overhauled surfaces, palette-quantized from the crate
+  renders; index recounted exact (header == refs == disk
+  == 3,210). README hero images for Files, Browser, Mail,
+  Paint, Notes, Office, Calendar, Tasks and Store now show
+  the unified design. Media/PDF/Archive/Viewer/Clipboard/
+  Backup/Installer/Widgets overhauls landed without
+  committed crate screenshots, so their gallery heroes are
+  unchanged until renders are committed.
+- Catalog: 11 app manifests (Backup, Browser, Calendar,
+  Clipboard, Mail, Notes, Paint, PDF, Store, Tasks, Viewer)
+  note the 2026-12-26 unified UI in their long
+  descriptions; generated website/listing JSON regenerated
+  (`app_manifest.py check`: 19 manifests, 0 errors).
+  Editor/Terminal/Calculator/Clock remain in their lane and
+  are not claimed overhauled here.
+
+### Unified UI overhaul 2026-12-26: remaining surfaces
+
+- Shared foundation: one `app_palette`/`AppPalette` owner
+  in suite-ui (with the `app_pal` bridge; high-contrast and
+  reduced-transparency palettes win verbatim), additive
+  `DamageRect`/`DamageSet`/`FramePacer` region invalidation,
+  and render painter/framebuffer performance work with
+  identical checksums (gradient+glass -20%, 100-cards -50%,
+  text-list -59%, corners+polygon -87% at 1280 in release
+  bench medians; shadow-only -45%, glass-edge-grid -32%).
+  No more per-app palette copies; Disk Manager's local
+  token fork migrated to the shared palette, followed by
+  Device Manager and Firewall migrations and a shared
+  token naming audit.
+- Browser: vertical tab rail (slim rail and strip
+  fallbacks, RTL mirroring, drag reorder/group/tear-off),
+  Ctrl+K tab search, floating command/address pill,
+  bookmarks chips, rounded clipped content card, anchored
+  find/menu/omnibox/autofill; hover damage 38x38 px.
+  Honest limit: damage bounds presentation, chrome/content
+  still repaint into the framebuffer on dirty frames.
+- Paint: region modules (theme/chrome/command_bar/sidebar/
+  content/dialogs), navy/coral/teal unified design,
+  DamageSet/FramePacer pickup, 32 screenshots.
+- Media, PDF, Archive, Image Viewer, Clipboard, Backup,
+  Installer, Widgets: command-pill headers, Light/Dark/
+  Glass segmented pills, floating status pills, strict
+  bounded render-size QA, shared palette throughout.
+  Backup also gained the retention/coverage projection fix
+  (at-cap input still projects; a real point carrying the
+  projected sentinel id no longer merges or borrows
+  credit) and layout-projection fixes.
+- System surfaces (Disk Manager, Device Manager, Firewall,
+  Security Center, Event Viewer, Recovery, Services,
+  Search, Login, Lock, Notifications, Launcher): navy
+  rail/command pill, coral active pill, rounded cards,
+  damage pacing, Light/Dark/Glass desktop+laptop plus
+  dialog/empty/error/loading screenshots. Search federation
+  scans bounded (shell mirror sequenced in the shell lane);
+  Firewall/Security hover-damage repaint bugs found in
+  cross-review and fixed (`PendingRedraw` persistence).
+- WM eighth hardening: workarea/strut/foreground bounds
+  from cross-review.
+- All of the above: headless screenshot proof only; real
+  Windows/macOS retest still owed. Unsigned pre-release
+  status unchanged.
+
 ### Nearby UI overhaul 2026-12-26: unified Crabby design
 
 - Share-nearby dialog + incoming-transfer prompt: floating navy
