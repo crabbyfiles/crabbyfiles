@@ -3417,10 +3417,20 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 _ => {
-                    // Re-decode one UTF-8 char starting at byte.
+                    // Decode only the one UTF-8 char starting at
+                    // byte (width from the leading byte).
+                    // Validating the whole remaining input per
+                    // char made parsing quadratic in string
+                    // length despite the size cap.
                     let start = self.pos - 1;
-                    let rest = &self.bytes[start..];
-                    let text = std::str::from_utf8(rest)
+                    let width = match self.bytes[start] {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let end = (start + width).min(self.bytes.len());
+                    let text = std::str::from_utf8(&self.bytes[start..end])
                         .map_err(|_| format!("invalid UTF-8 at byte {start}"))?;
                     let c = text.chars().next().ok_or("unterminated string")?;
                     if (c as u32) < 0x20 {
@@ -6453,6 +6463,10 @@ mod tests {
         assert!(import_theme_json(&deep).is_err());
         let big = format!("{{\"theme\": \"{}\"}}", "x".repeat(MAX_JSON_BYTES));
         assert!(import_theme_json(&big).is_err());
+        // Long unknown-field string just under the cap parses
+        // (linear decode; was quadratic per char).
+        let long = format!("{{\"future\": \"{}\"}}", "a".repeat(200 * 1024));
+        assert!(import_theme_json(&long).is_ok());
         // Unicode escapes incl. surrogate pairs.
         let s =
             import_theme_json("{\"font\": {\"family\": \"Noto \\u00e9 \\ud83e\\udd80\"}}").unwrap();
