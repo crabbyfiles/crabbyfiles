@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use platform::dbus::Value;
 #[cfg(unix)]
-use platform::dbus_client::{parse_bus_addresses, session_bus_addresses};
+use platform::dbus_client::parse_bus_addresses;
 
 /// D-Bus connection handle for the MPRIS/logind calls below.
 /// On Unix this is the real `platform::dbus_client` connection;
@@ -181,7 +181,12 @@ fn is_login_shell(shell: &str) -> bool {
     for component in shell.split('/').skip(1) {
         // Suffixed builds are the same wrapper (proof24,
         // mirroring crabby-login): env.static is env.
-        let check = component.strip_suffix(".static").unwrap_or(component);
+        // Repeated suffixes are the same wrapper (lock7):
+        // env.static.static is env.
+        let mut check = component;
+        while let Some(stripped) = check.strip_suffix(".static") {
+            check = stripped;
+        }
         if component.is_empty()
             || component == "."
             || component == ".."
@@ -200,6 +205,8 @@ fn is_login_shell(shell: &str) -> bool {
                     // mirroring crabby-login's denylist).
                     | "env"
                     | "sudo"
+                    | "sudo-rs"
+                    | "run0"
                     | "sudoedit"
                     | "doas"
                     | "pkexec"
@@ -861,6 +868,11 @@ pub fn read_battery() -> (BatteryStatus, String) {
 
 /// Default-route interface from `/proc/net/route` text.
 pub fn parse_default_route(content: &str) -> Option<String> {
+    // Public parser cap parity with its file reader
+    // (lock7): a multi-MB single line is not split whole.
+    if content.len() > 1024 * 1024 {
+        return None;
+    }
     // Canonical kernel spellings only, judged whole: the exact
     // header, one row shape matching it, fixed-width uppercase
     // hex destination/gateway/flags/mask, canonical decimal
@@ -943,6 +955,7 @@ pub fn parse_default_route(content: &str) -> Option<String> {
         let f: Vec<&str> = line
             .split(|c| c == ' ' || c == '\t')
             .filter(|x| !x.is_empty())
+            .take(64)
             .collect();
         if f.len() != header_len
             || !is_valid_iface(f[0])
@@ -1011,6 +1024,9 @@ fn is_valid_iface(name: &str) -> bool {
 /// Wireless link quality per interface from `/proc/net/wireless`.
 /// The file carries no SSID, so none is ever produced here.
 pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
+    if content.len() > 1024 * 1024 {
+        return Vec::new();
+    }
     // Canonical /proc row judged whole: optional leading-space
     // alignment before the iface, then status (4 hex), link,
     // level, noise and discarded counters in kernel spellings.
@@ -1057,6 +1073,7 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
         let fields: Vec<&str> = rest
             .split(|c| c == ' ' || c == '\t')
             .filter(|x| !x.is_empty())
+            .take(64)
             .collect();
         if fields.len() < 7
             || fields[0].len() != 4
@@ -1539,6 +1556,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             // even when the newer row wins display.
             let sensitive = out[slot].sensitive || note.sensitive;
             if created > out[slot].at_unix {
+                // Wipe replaced body (lock7), never drop a
+                // sensitive body unwiped.
+                wipe_bytes(unsafe { out[slot].body.as_bytes_mut() });
+                wipe_bytes(unsafe { out[slot].title.as_bytes_mut() });
                 out[slot] = note;
                 out[slot].sensitive = sensitive;
             } else if created == out[slot].at_unix
@@ -1569,6 +1590,14 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             seen_ids.insert(id);
             out_index.insert(id, out.len());
             out.push(note);
+        }
+    }
+    // Wipe tombstoned bodies before retain drops them
+    // (lock7): read/conflicted sensitive rows included.
+    for n in &mut out {
+        if read_ids.contains(&n.id) || conflicted_ids.contains(&n.id) {
+            wipe_bytes(unsafe { n.body.as_bytes_mut() });
+            wipe_bytes(unsafe { n.title.as_bytes_mut() });
         }
     }
     out.retain(|n| !read_ids.contains(&n.id) && !conflicted_ids.contains(&n.id));
@@ -1626,13 +1655,22 @@ fn read_notifications_from(path: &Path) -> (Vec<LockNotification>, String) {
                 }
             }
             if let Some(parent) = path.parent() {
-                if let Ok(pmd) = std::fs::symlink_metadata(parent) {
-                    if pmd.file_type().is_symlink()
-                        || !pmd.is_dir()
-                        || (pmd.mode() & 0o002 != 0 && pmd.mode() & 0o1000 == 0)
-                    {
-                        return false;
+                // Parent swap is the attack (lock7): a
+                // group/world-writable or other-owned parent
+                // lets another user replace the checked file
+                // before open. Refuse; metadata error refuses
+                // too (was silently trusted).
+                match std::fs::symlink_metadata(parent) {
+                    Ok(pmd) => {
+                        if pmd.file_type().is_symlink()
+                            || !pmd.is_dir()
+                            || pmd.mode() & 0o022 != 0
+                            || current_uid().is_some_and(|uid| pmd.uid() != uid && pmd.uid() != 0)
+                        {
+                            return false;
+                        }
                     }
+                    Err(_) => return false,
                 }
             }
         }
@@ -1656,14 +1694,14 @@ fn read_notifications_from(path: &Path) -> (Vec<LockNotification>, String) {
 pub const UNIX_CHKPWD_PATH: &str = "/usr/sbin/unix_chkpwd";
 
 /// Exit-code verdict. `unix_chkpwd` returns PAM codes: 0 is
-/// success, 7 (`PAM_AUTH_ERR`) / 10 (`PAM_USER_UNKNOWN`) are a
-/// rejected credential; anything else (including a timeout or a
-/// signal, `None`) is a backend failure — fail closed with no
-/// lockout penalty.
+/// success, 7 (`PAM_AUTH_ERR`) is a rejected credential;
+/// 10 (`PAM_USER_UNKNOWN`) and anything else (timeout,
+/// signal) is a backend failure — fail closed, no lockout
+/// penalty for a check that was never the user's (lock7).
 pub fn chkpwd_verdict(exit_code: Option<i32>) -> AuthOutcome {
     match exit_code {
         Some(0) => AuthOutcome::Accepted,
-        Some(7) | Some(10) => AuthOutcome::Rejected,
+        Some(7) => AuthOutcome::Rejected,
         _ => AuthOutcome::BackendUnavailable,
     }
 }
@@ -1758,7 +1796,8 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
         // The helper can only verify the invoking user; refusing
         // anyone else here keeps a switched-to account from being
         // checked against the wrong password (or penalised).
-        if ctx.user_id != self.current_user
+        if ctx.kind != crate::model::CredentialKind::Password
+            || ctx.user_id != self.current_user
             || !production_helper_trusted(&self.helper)
             || !self.helper.is_absolute()
             || !is_valid_username(&self.current_user)
@@ -1791,7 +1830,11 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
         if !user_ok
             || secret.is_empty()
             || secret.len() > 1024
-            || secret.iter().any(|b| *b == 0 || b.is_ascii_control())
+            // Tab is a legitimate password byte (lock7);
+            // NUL/CR/LF/DEL/other controls still refuse.
+            || secret
+                .iter()
+                .any(|b| *b == 0 || (*b != b'\t' && b.is_ascii_control()) || *b == 0x7f)
             || ctx.entry_len > 256
         {
             return AuthOutcome::BackendUnavailable;
@@ -2000,6 +2043,10 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         // must not crowd the real one out of the list.
         Some(Value::Array { items, .. }) => items
             .iter()
+            // Bounded examination (lock7): 100k junk artists
+            // must not stall extraction; 256 is far past the
+            // proof16 crowd-out case.
+            .take(256)
             .filter_map(|v| as_str(Some(v)))
             .filter(|a| !a.is_empty())
             .take(4)
@@ -2196,11 +2243,12 @@ pub fn mpris_control_allowed(session: &MediaSession, method: &str) -> bool {
 #[cfg(not(unix))]
 pub fn mpris_control(
     _conn: &mut Connection,
-    bus_name: &str,
-    session: &MediaSession,
+    player: &MprisPlayer,
     method: &str,
 ) -> Result<(), String> {
-    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+    // Bus+session bound together (lock7): capabilities
+    // from player A cannot authorise driving player B.
+    if !valid_mpris_bus_name(&player.bus_name) || !mpris_control_allowed(&player.session, method) {
         return Err("refused: transport not advertised by this player".into());
     }
     Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
@@ -2208,15 +2256,14 @@ pub fn mpris_control(
 #[cfg(unix)]
 pub fn mpris_control(
     conn: &mut Connection,
-    bus_name: &str,
-    session: &MediaSession,
+    player: &MprisPlayer,
     method: &str,
 ) -> Result<(), String> {
-    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+    if !valid_mpris_bus_name(&player.bus_name) || !mpris_control_allowed(&player.session, method) {
         return Err("refused: transport not advertised by this player".into());
     }
     conn.call_timeout(
-        Some(bus_name),
+        Some(&player.bus_name),
         "/org/mpris/MediaPlayer2",
         Some("org.mpris.MediaPlayer2.Player"),
         method,
@@ -2232,13 +2279,12 @@ pub fn mpris_control(
 #[cfg(not(unix))]
 pub fn mpris_set_volume(
     _conn: &mut Connection,
-    bus_name: &str,
-    session: &MediaSession,
+    player: &MprisPlayer,
     percent: u8,
 ) -> Result<(), String> {
-    if !valid_mpris_bus_name(bus_name)
-        || !session.can_control
-        || session.volume.is_none()
+    if !valid_mpris_bus_name(&player.bus_name)
+        || !player.session.can_control
+        || player.session.volume.is_none()
         || percent > 100
     {
         return Err("refused: volume not controllable on this player".into());
@@ -2248,13 +2294,12 @@ pub fn mpris_set_volume(
 #[cfg(unix)]
 pub fn mpris_set_volume(
     conn: &mut Connection,
-    bus_name: &str,
-    session: &MediaSession,
+    player: &MprisPlayer,
     percent: u8,
 ) -> Result<(), String> {
-    if !valid_mpris_bus_name(bus_name)
-        || !session.can_control
-        || session.volume.is_none()
+    if !valid_mpris_bus_name(&player.bus_name)
+        || !player.session.can_control
+        || player.session.volume.is_none()
         || percent > 100
     {
         return Err("refused: volume not controllable on this player".into());
@@ -2262,7 +2307,7 @@ pub fn mpris_set_volume(
     let value =
         Value::variant(Value::Double(percent as f64 / 100.0)).map_err(|e| clean_error(&e))?;
     conn.call_timeout(
-        Some(bus_name),
+        Some(&player.bus_name),
         "/org/mpris/MediaPlayer2",
         Some("org.freedesktop.DBus.Properties"),
         "Set",
@@ -2283,7 +2328,13 @@ pub fn session_bus() -> Result<Connection, String> {
 }
 #[cfg(unix)]
 pub fn session_bus() -> Result<Connection, String> {
-    let addresses = session_bus_addresses().map_err(|e| clean_error(&e))?;
+    // Pin to the invoking user's runtime bus (lock7),
+    // parity with system_bus: a spoofed
+    // DBUS_SESSION_BUS_ADDRESS must not point MPRIS at a
+    // fake bus with spoofed metadata/transport targets.
+    let uid = current_uid().ok_or("session bus unavailable: no uid")?;
+    let address = format!("unix:path=/run/user/{uid}/bus");
+    let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
 }
 
@@ -2724,7 +2775,7 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
     fn chkpwd_verdict_mapping() {
         assert_eq!(chkpwd_verdict(Some(0)), AuthOutcome::Accepted);
         assert_eq!(chkpwd_verdict(Some(7)), AuthOutcome::Rejected);
-        assert_eq!(chkpwd_verdict(Some(10)), AuthOutcome::Rejected);
+        assert_eq!(chkpwd_verdict(Some(10)), AuthOutcome::BackendUnavailable);
         assert_eq!(chkpwd_verdict(Some(1)), AuthOutcome::BackendUnavailable);
         assert_eq!(chkpwd_verdict(None), AuthOutcome::BackendUnavailable);
     }
@@ -4735,6 +4786,7 @@ mod lock6_tests {
         let dir = std::env::temp_dir().join(format!("crabby-lock6-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let real = dir.join("notifications.txt");
         std::fs::write(
             &real,
@@ -4753,6 +4805,10 @@ mod lock6_tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let (items, _) = read_notifications_from(&link);
         assert!(items.is_empty(), "symlinked history refused");
+        // Group-writable parent: swap attack (lock7).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let (items, _) = read_notifications_from(&real);
+        assert!(items.is_empty(), "group-writable parent refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
