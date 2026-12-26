@@ -53,6 +53,7 @@ use platform::{create_window, Event as WindowEvent, Key, Modifiers, MouseButton,
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
+mod design;
 mod leap29_gui;
 mod leap30_gui;
 mod leap31_gui;
@@ -67,8 +68,76 @@ use leap33_gui::*;
 use leap34_gui::*;
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
-const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
-const NAVY_2: Color = Color::rgb(0x1e, 0x3a, 0x5f);
+/// Resolved unified surfaces for one frame: shared
+/// `app_palette` unless accessibility resolved a different
+/// palette (high contrast / reduced transparency wins verbatim).
+#[derive(Clone, Copy)]
+struct CalendarDesign {
+    canvas: Color,
+    canvas_bottom: Color,
+    chrome: Color,
+    chrome_bottom: Color,
+    sidebar: Color,
+    sidebar_bottom: Color,
+    content: Color,
+    card: Color,
+    ink: Color,
+    muted: Color,
+    line: Color,
+    active_pill: Color,
+    on_accent: Color,
+    teal: Color,
+    teal_soft: Color,
+    shadow: Color,
+    on_chrome: Color,
+    on_chrome_muted: Color,
+}
+fn design_from(kind: ThemeKind, pal: suite::Pal) -> CalendarDesign {
+    let base = suite::palette(kind);
+    if pal.chrome != base.chrome || pal.ink != base.ink || pal.bg != base.bg {
+        return CalendarDesign {
+            canvas: pal.bg_top,
+            canvas_bottom: pal.bg_bottom,
+            chrome: pal.chrome,
+            chrome_bottom: pal.chrome_bottom,
+            sidebar: pal.sidebar,
+            sidebar_bottom: pal.sidebar_bottom,
+            content: pal.paper,
+            card: pal.card,
+            ink: pal.ink,
+            muted: pal.muted,
+            line: pal.border,
+            active_pill: design::active_pill(pal.accent),
+            on_accent: pal.on_accent,
+            teal: pal.info,
+            teal_soft: pal.accent_soft,
+            shadow: pal.shadow,
+            on_chrome: pal.on_chrome,
+            on_chrome_muted: pal.on_chrome_muted,
+        };
+    }
+    let app = crabby_suite_ui::app_palette(kind);
+    CalendarDesign {
+        canvas: app.bg_top,
+        canvas_bottom: app.bg_bottom,
+        chrome: app.chrome,
+        chrome_bottom: app.chrome_bottom,
+        sidebar: app.sidebar,
+        sidebar_bottom: app.chrome_bottom,
+        content: app.content,
+        card: app.card,
+        ink: app.ink,
+        muted: app.muted,
+        line: app.line,
+        active_pill: design::active_pill(app.accent),
+        on_accent: app.on_accent,
+        teal: app.teal,
+        teal_soft: app.teal_soft,
+        shadow: app.shadow,
+        on_chrome: Color::WHITE,
+        on_chrome_muted: Color::WHITE.lerp(app.sidebar, 0.38),
+    }
+}
 const DAY_START_HOUR: i64 = 6;
 const DAY_END_HOUR: i64 = 22;
 
@@ -4874,42 +4943,38 @@ fn caldav_rects(r: Rect) -> ([Rect; 5], [Rect; 3], [Rect; 3]) {
 
 // ---------- drawing helpers ----------
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
-    let t = app.theme;
-    if t.is_glass() {
-        p.shadow(
-            r,
-            radius,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(90),
-        );
-        p.glass_panel(r, radius, t.content, 6.0);
+    let d = design_from(app.theme.kind, app.a11y.palette(app.theme.kind));
+    p.shadow(r, radius, Point::new(0.0, 3.0), 10.0, d.shadow);
+    if app.theme.is_glass() {
+        p.glass_panel(r, radius, d.content, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.rounded_rect(r, radius, d.content);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, d.line);
 }
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary: bool) {
-    let t = app.theme;
+    let d = design_from(app.theme.kind, app.a11y.palette(app.theme.kind));
     let hovered = r.contains(app.hover);
-    let pal = app.a11y.palette(t.kind);
-    let style = if primary {
-        suite::Btn::Accent
+    if primary {
+        p.rounded_rect(
+            r,
+            design::RADIUS_PILL,
+            if hovered {
+                d.active_pill.lerp(Color::WHITE, 0.12)
+            } else {
+                d.active_pill
+            },
+        );
     } else {
-        suite::Btn::Normal
-    };
-    suite::button_surface(
-        p,
-        r,
-        style,
-        &pal,
-        suite::BtnState {
-            hover: hovered,
-            ..Default::default()
-        },
-    );
-    let col = if primary { Color::WHITE } else { t.text };
+        p.rounded_rect(
+            r,
+            design::RADIUS_PILL,
+            if hovered { d.teal_soft } else { d.card },
+        );
+        p.border(r, design::RADIUS_PILL, 1.0, d.line);
+    }
+    let col = if primary { d.on_accent } else { d.ink };
     text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, col);
 }
 
@@ -4928,25 +4993,18 @@ fn segmented(
         btns.iter().map(|b| b.width()).sum(),
         btns[0].height(),
     );
-    p.rounded_rect(track, 10.0, t.control);
-    p.border(track, 10.0, 1.0, t.border);
+    let d = design_from(t.kind, app.a11y.palette(t.kind));
+    p.rounded_rect(track, design::RADIUS_PILL, d.card);
+    p.border(track, design::RADIUS_PILL, 1.0, d.line);
     for (i, r) in btns.iter().enumerate() {
         if i == selected {
-            suite::button_surface(
-                p,
+            p.rounded_rect(
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &app.a11y.palette(t.kind),
-                suite::BtnState::default(),
+                design::RADIUS_PILL,
+                d.active_pill,
             );
         }
-        let col = if i == selected {
-            Color::WHITE
-        } else if t.is_glass() {
-            Color::WHITE.with_alpha(200)
-        } else {
-            t.text_muted
-        };
+        let col = if i == selected { d.on_accent } else { d.muted };
         text.draw_center(p, labels[i], r.center().x, r.center().y + 5.0, 13.0, col);
     }
 }
@@ -4988,7 +5046,7 @@ fn chip(app: &App, text: &Text, p: &mut Painter, r: Rect, occ: &Occurrence, show
     } else {
         color
     };
-    p.rounded_rect(r, 4.5, fill);
+    p.rounded_rect(r, design::RADIUS_ROW / 2.0, fill);
     let label = if occ.all_day || !show_time {
         occ.title.clone()
     } else {
@@ -5098,7 +5156,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    suite::draw_background(&mut p, w, h, t.kind, &app.a11y.palette(t.kind));
+    let d = design_from(t.kind, app.a11y.palette(t.kind));
+    // Unified canvas, whole frame clipped to window radius:
+    // no square background corners in a rounded host window.
+    p.push_rounded_clip(
+        Rect::new(0.0, 0.0, w, h),
+        render::CornerRadii::uniform(design::WINDOW_RADIUS),
+    );
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        design::WINDOW_RADIUS,
+        d.canvas,
+        d.canvas_bottom,
+    );
+    if t.is_glass() {
+        p.circle(Point::new(w * 0.92, h * 0.05), 150.0, d.teal.with_alpha(26));
+        p.circle(Point::new(w * 0.03, h * 0.97), 120.0, BRAND.with_alpha(18));
+    }
 
     let sub = format!(
         "{}  ·  {}  ·  {}{}  ·  {}",
@@ -5118,37 +5192,91 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         },
         app.sync_label()
     );
-    // Navy OS header band (shared suite chrome); the search field
-    // sits on the band, so title fitting stops at its left edge.
-    suite::draw_os_header_ex(
-        &mut p,
-        w,
-        "Crabby Calendar",
-        &sub,
-        t.kind,
-        &app.a11y.palette(t.kind),
-        l.theme_btns,
-        l.search.x() - 12.0,
-        None,
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+    // Floating navy command pill (unified Crabby chrome):
+    // small crab mark, title/subtitle, search + theme inside
+    // the same pill geometry the hit rects already occupy.
+    let pill = Rect::new(8.0, 6.0, w - 16.0, 62.0);
+    p.shadow(
+        pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 3.0),
+        10.0,
+        d.shadow,
     );
+    p.rounded_rect_gradient(pill, design::RADIUS_PILL, d.chrome, d.chrome_bottom);
+    p.border(pill, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(36));
+    suite::crab_mark(&mut p, Point::new(38.0, 37.0), design::LOGO_PX / 2.0, BRAND);
+    let title_max = (l.search.x() - 12.0 - 64.0).max(0.0);
+    text.draw(
+        &mut p,
+        &text.fit("Crabby Calendar", 20.0, title_max),
+        64.0,
+        34.0,
+        20.0,
+        d.on_chrome,
+    );
+    text.draw(
+        &mut p,
+        &text.fit(&sub, 12.5, title_max),
+        65.0,
+        55.0,
+        12.5,
+        d.on_chrome_muted,
+    );
+    // Theme segmented track inside the pill.
+    let seg = Rect::new(
+        l.theme_btns[0].x(),
+        l.theme_btns[0].y(),
+        l.theme_btns[2].right() - l.theme_btns[0].x(),
+        l.theme_btns[0].height(),
+    );
+    p.rounded_rect(seg, design::RADIUS_PILL, Color::WHITE.with_alpha(18));
+    p.border(seg, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(36));
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = l.theme_btns[i];
+        let active = t.kind == *kind;
+        if active {
+            let inner = Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0);
+            p.rounded_rect(inner, design::RADIUS_PILL, d.active_pill);
+        }
+        text.draw_center(
+            &mut p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            13.0,
+            if active {
+                d.on_accent
+            } else {
+                d.on_chrome_muted
+            },
+        );
+    }
     if app.demo {
         let badge = Rect::new(
-            76.0 + text.width("Crabby Calendar", 20.0) + 12.0,
+            64.0 + text.width("Crabby Calendar", 20.0) + 12.0,
             16.0,
             text.width(DEMO_BADGE, 11.5) + 18.0,
             22.0,
         );
-        p.rounded_rect(badge, 11.0, BRAND);
-        text.draw_center(
-            &mut p,
-            DEMO_BADGE,
-            badge.center().x,
-            badge.center().y + 4.0,
-            11.5,
-            Color::WHITE,
-        );
+        if badge.right() < l.search.x() - 8.0 {
+            p.rounded_rect(badge, design::RADIUS_PILL, d.active_pill);
+            text.draw_center(
+                &mut p,
+                DEMO_BADGE,
+                badge.center().x,
+                badge.center().y + 4.0,
+                11.5,
+                d.on_accent,
+            );
+        }
     }
 
     if !modal {
@@ -5186,17 +5314,22 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     // Search box.
     let s = l.search;
-    suite::field_surface(
-        &mut p,
+    p.rounded_rect(s, design::RADIUS_PILL, Color::WHITE.with_alpha(22));
+    p.border(
         s,
-        &app.a11y.palette(t.kind),
-        app.a11y.is_focused("search"),
+        design::RADIUS_PILL,
+        1.0,
+        if app.a11y.is_focused("search") {
+            d.teal
+        } else {
+            Color::WHITE.with_alpha(48)
+        },
     );
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
         1.8,
-        t.text_faint,
+        d.on_chrome_muted,
     );
     p.line(
         Point::new(s.x() + 24.5, s.center().y + 2.5),
@@ -5211,7 +5344,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
-            t.text_faint,
+            d.on_chrome_muted,
         );
     } else {
         text.draw(
@@ -5220,7 +5353,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
-            t.text,
+            d.on_chrome,
         );
     }
 
@@ -5229,14 +5362,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     for (btn, dir) in [(l.prev_btn, -1.0), (l.next_btn, 1.0)] {
         p.rounded_rect(
             btn,
-            9.0,
+            design::RADIUS_PILL,
             if btn.contains(app.hover) {
-                t.control_hover
+                d.teal_soft
             } else {
-                t.control
+                d.card
             },
         );
-        p.border(btn, 9.0, 1.0, t.border);
+        p.border(btn, design::RADIUS_PILL, 1.0, d.line);
         chevron(&mut p, btn.center().x, btn.center().y, dir, t.text_muted);
     }
     let period_x = l.next_btn.right() + 16.0;
@@ -5252,7 +5385,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             period_x,
             l.today_btn.center().y + 7.0,
             19.0,
-            t.text,
+            d.ink,
         );
     }
     let view_idx = ViewKind::ALL
@@ -5283,13 +5416,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     // New event (brand) with a drawn plus.
     let nb = l.new_btn;
+    p.shadow(nb, design::RADIUS_PILL, Point::new(0.0, 2.0), 8.0, d.shadow);
     p.rounded_rect(
         nb,
-        9.0,
+        design::RADIUS_PILL,
         if nb.contains(app.hover) {
-            BRAND.lerp(Color::WHITE, 0.12)
+            d.active_pill.lerp(Color::WHITE, 0.12)
         } else {
-            BRAND
+            d.active_pill
         },
     );
     p.line(
@@ -5393,7 +5527,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_leap34_doors(app, text, &mut p, &l, modal);
     draw_leap33_doors(app, text, &mut p, &l, modal);
     draw_leap32_doors(app, text, &mut p, &l, modal);
-    panel(app, &mut p, l.main, t.radius_lg);
+    panel(app, &mut p, l.main, design::RADIUS_CARD);
     match app.view {
         ViewKind::Month => draw_month(app, text, &mut p, &l),
         ViewKind::Week => draw_week(app, text, &mut p, &l),
@@ -5456,6 +5590,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         app.a11y_shared.set(node);
     }
+    p.pop_clip();
 }
 
 fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
@@ -5470,7 +5605,8 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         22.0,
         Color::BLACK.with_alpha(120),
     );
-    p.rounded_rect(card, 14.0, NAVY);
+    let d = design_from(app.theme.kind, app.a11y.palette(app.theme.kind));
+    p.rounded_rect_gradient(card, design::RADIUS_CARD, d.chrome, d.chrome_bottom);
     p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(48));
     bell_icon(p, card.x() + 28.0, card.center().y, BRAND);
     text.draw(
@@ -5561,35 +5697,31 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn sidebar_colors(app: &App) -> (Color, Color, Color) {
     // (text, muted, faint) on the sidebar surface.
-    if app.theme.kind == ThemeKind::Light {
-        (
-            Color::WHITE,
-            Color::rgb(0xb9, 0xc8, 0xdd),
-            Color::rgb(0x8f, 0xa5, 0xbf),
-        )
-    } else {
-        (app.theme.text, app.theme.text_muted, app.theme.text_faint)
-    }
+    let d = design_from(app.theme.kind, app.a11y.palette(app.theme.kind));
+    (
+        d.on_chrome,
+        d.on_chrome_muted,
+        d.on_chrome_muted.lerp(d.sidebar, 0.35),
+    )
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = app.theme;
     let sb = l.sidebar;
+    let d = design_from(t.kind, app.a11y.palette(t.kind));
+    p.shadow(
+        sb,
+        design::RADIUS_CARD,
+        Point::new(0.0, 3.0),
+        10.0,
+        d.shadow,
+    );
     if t.is_glass() {
-        p.shadow(
-            sb,
-            t.radius_lg,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(90),
-        );
-        p.glass_panel(sb, t.radius_lg, NAVY_2.with_alpha(170), 6.0);
-    } else if t.kind == ThemeKind::Light {
-        p.rounded_rect(sb, t.radius_lg, NAVY);
+        p.glass_panel(sb, design::RADIUS_CARD, d.sidebar, 6.0);
     } else {
-        p.rounded_rect(sb, t.radius_lg, t.surface);
+        p.rounded_rect_gradient(sb, design::RADIUS_CARD, d.sidebar, d.sidebar_bottom);
     }
-    p.border(sb, t.radius_lg, 1.0, t.border);
+    p.border(sb, design::RADIUS_CARD, 1.0, Color::WHITE.with_alpha(36));
     let (fg, muted, faint) = sidebar_colors(app);
     let geom = sidebar_geom(sb, app.store.calendars.len());
     let modal = app.dialog.is_some();
@@ -12165,7 +12297,17 @@ fn render_state_is(app: &App, state: &str) -> bool {
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
-    let (w, h) = (1280u32, 800u32);
+    // Bounded screenshot QA size (strict WxH, fail closed).
+    let (w, h) = match std::env::var("CRABBY_CAL_RENDER_SIZE") {
+        Ok(v) => match design::parse_render_size(&v) {
+            Some(size) => size,
+            None => {
+                eprintln!("crabby-calendar: invalid CRABBY_CAL_RENDER_SIZE {v:?} (want WxH)");
+                std::process::exit(2);
+            }
+        },
+        Err(_) => (1280u32, 800u32),
+    };
     let mut fb = Framebuffer::new(w, h);
     if render_state_is(app, "detail-invite") {
         // Open the demo event with attendees so the Invite
