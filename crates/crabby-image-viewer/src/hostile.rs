@@ -3926,6 +3926,60 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
     report
 }
 
+/// [`audit_webp`] as the still-decoder gate judges it
+/// (proof35): WebP joins PNG/JPEG as a metadata-
+/// payload format under the audit, so metadata-
+/// payload errors are exempt -- bad, duplicated,
+/// empty or misplaced EXIF/XMP (before the image,
+/// between animation frames) keep decoding while
+/// the audit and the metadata readers name them --
+/// and so is the whole ICC family (bad, duplicated,
+/// empty or late ICCP: shapes real encoders produce,
+/// whose verdict the colour reader owns). Everything
+/// else the audit errors on refuses: VP8X header
+/// claims (reserved flags/bytes, placement,
+/// duplication, canvas/alpha/flag-vs-chunk
+/// disagreement in either direction -- the flags
+/// claim what the chunk stream contains, which is
+/// header, not payload), chunk discipline (second
+/// image, unknown first chunk, nonzero padding,
+/// non-printable FourCC, extended chunks with no
+/// VP8X), ALPH shape/placement, animation structure
+/// (duplicate ANIM, still beside frames, ANMF
+/// geometry/flags/sub-chunks), RIFF accounting, and
+/// the pixel claim. RIFF size 0 stays the streaming
+/// placeholder (proof27). Suppressed errors past the
+/// findings cap stay errors: which findings they
+/// were is unknown.
+pub(crate) fn audit_webp_still(data: &[u8]) -> AuditReport {
+    fn exempt(finding: &Finding) -> bool {
+        match finding.code {
+            "webp-exif-subaudit"
+            | "webp-xmp-subaudit"
+            | "webp-iccp-not-exact"
+            | "webp-empty-metadata-chunk"
+            | "webp-metadata-before-image"
+            | "webp-iccp-after-image"
+            | "webp-metadata-between-frames" => true,
+            // The duplicated chunk decides: EXIF/XMP/
+            // ICCP duplicates are metadata payload,
+            // VP8X/VP8/VP8L/ANIM/ALPH duplicates are
+            // container structure.
+            "webp-duplicate-chunk" => {
+                finding.message.contains("EXIF")
+                    || finding.message.contains("XMP")
+                    || finding.message.contains("ICCP")
+            }
+            _ => false,
+        }
+    }
+    let mut report = audit_webp(data);
+    report
+        .findings
+        .retain(|finding| finding.severity != Severity::Error || !exempt(finding));
+    report
+}
+
 // ----------------------------------------------------------------- GIF
 
 fn gif_sub_blocks(data: &[u8], mut pos: usize, report: &mut AuditReport) -> Option<usize> {
