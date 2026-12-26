@@ -71549,4 +71549,185 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "TIFF CFA pattern placement");
     }
+
+    // Place: 0 CFA entries in IFD0, 1 in IFD1,
+    // 3 in a SubIFD, 5 absent. SensingMethod, when
+    // stated, states in the Exif IFD. Every value
+    // here fits inline. Entries state (tag, type,
+    // value bytes), sorted.
+    fn proof353_case(place: u8, entries: &[(u16, u16, Vec<u8>)], sensing: Option<u16>) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)]| -> Vec<Vec<u8>> {
+            entries
+                .iter()
+                .map(|(tag, ty, value)| {
+                    assert!(value.len() <= 4);
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    let unit = if *ty == 3 { 2 } else { 1 };
+                    entry(*tag, *ty, (value.len() / unit) as u32, field)
+                })
+                .collect()
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let exif_entries = sensing.map(|v| stated(&[(0xA217, 3, v.to_le_bytes().to_vec())]));
+        let main = stated(entries);
+        // IFD0 first, then the CFA-bearing IFD (when
+        // it is not IFD0), then the Exif IFD.
+        let ifd0_count = match place {
+            0 => entries.len() + usize::from(sensing.is_some()),
+            3 => 1 + usize::from(sensing.is_some()),
+            _ => usize::from(sensing.is_some()),
+        };
+        let second_at = 8 + size(ifd0_count);
+        let exif_at = match place {
+            1 | 3 => second_at + size(entries.len()),
+            _ => second_at,
+        };
+        let mut ifd0: Vec<Vec<u8>> = Vec::new();
+        if place == 3 {
+            ifd0.push(entry(0x014A, 4, 1, (second_at as u32).to_le_bytes()));
+        }
+        if place == 0 {
+            ifd0.extend(main.iter().cloned());
+        }
+        if sensing.is_some() {
+            ifd0.push(entry(0x8769, 4, 1, (exif_at as u32).to_le_bytes()));
+        }
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        d.extend_from_slice(&ifd(&ifd0, if place == 1 { second_at as u32 } else { 0 }));
+        if matches!(place, 1 | 3) {
+            assert_eq!(d.len(), second_at);
+            d.extend_from_slice(&ifd(&main, 0));
+        }
+        if let Some(exif) = &exif_entries {
+            assert_eq!(d.len(), exif_at);
+            d.extend_from_slice(&ifd(exif, 0));
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    fn proof353_pair() -> Vec<(u16, u16, Vec<u8>)> {
+        vec![proof352_dim(2, 2), proof352_pat(&[0, 1, 1, 2])]
+    }
+
+    #[test]
+    fn proof353_png_exif_tiff_cfa_sensing_method() {
+        // CFARepeatPatternDim/CFAPattern in IFD0
+        // state the main image sensor's colour
+        // filter array, as Exif CFAPattern states
+        // it in the Exif IFD: the pattern of a
+        // one-chip colour area sensor. Beside a
+        // stated SensingMethod naming another
+        // sensor (two-chip, three-chip, colour-
+        // sequential, or trilinear) either tag
+        // states a pattern for a sensor the other
+        // tag denies. Beside the one-chip value,
+        // beside not defined, and either side
+        // alone, they state as before.
+        let pair = |sensing: Option<u16>| proof353_case(0, &proof353_pair(), sensing);
+        let dim = |sensing: Option<u16>| proof353_case(0, &[proof352_dim(2, 2)], sensing);
+        let pat = |sensing: Option<u16>| proof353_case(0, &[proof352_pat(&[0, 1, 1, 2])], sensing);
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(Some(2)), true, "pin: TIFF CFA pair one-chip"),
+            (
+                pair(Some(1)),
+                true,
+                "pin: TIFF CFA pair sensing not defined",
+            ),
+            (pair(None), true, "pin: TIFF CFA pair alone"),
+            (dim(Some(2)), true, "pin: CFARepeatPatternDim one-chip"),
+            (pat(Some(1)), true, "pin: CFAPattern sensing not defined"),
+            (
+                proof353_case(5, &[], Some(3)),
+                true,
+                "pin: SensingMethod two-chip alone",
+            ),
+            (
+                proof353_case(5, &[], None),
+                true,
+                "pin: CFA and sensing absent",
+            ),
+            (pair(Some(3)), false, "TIFF CFA pair two-chip"),
+            (pair(Some(4)), false, "TIFF CFA pair three-chip"),
+            (pair(Some(5)), false, "TIFF CFA pair colour-sequential area"),
+            (pair(Some(7)), false, "TIFF CFA pair trilinear"),
+            (
+                pair(Some(8)),
+                false,
+                "TIFF CFA pair colour-sequential linear",
+            ),
+            (dim(Some(3)), false, "CFARepeatPatternDim two-chip"),
+            (pat(Some(7)), false, "CFAPattern trilinear"),
+        ];
+        proof351_run(&cases, "TIFF CFA sensing method");
+    }
+
+    #[test]
+    fn proof353_png_exif_tiff_cfa_sensing_placement() {
+        // SensingMethod states the main image's
+        // sensor, so only IFD0's TIFF CFA tags
+        // answer to it: a thumbnail (IFD1) or
+        // SubIFD image's CFA tags state that
+        // image's own pattern and state as before
+        // beside any stated SensingMethod.
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof353_case(0, &proof353_pair(), Some(2)),
+                true,
+                "pin: IFD0 CFA pair one-chip",
+            ),
+            (
+                proof353_case(1, &proof353_pair(), Some(3)),
+                true,
+                "pin: IFD1 CFA pair beside two-chip",
+            ),
+            (
+                proof353_case(1, &[proof352_dim(2, 2)], Some(7)),
+                true,
+                "pin: IFD1 CFARepeatPatternDim beside trilinear",
+            ),
+            (
+                proof353_case(3, &proof353_pair(), Some(3)),
+                true,
+                "pin: SubIFD CFA pair beside two-chip",
+            ),
+            (
+                proof353_case(3, &[proof352_pat(&[0, 1, 1, 2])], Some(8)),
+                true,
+                "pin: SubIFD CFAPattern beside colour-sequential linear",
+            ),
+            (
+                proof353_case(0, &proof353_pair(), Some(3)),
+                false,
+                "IFD0 CFA pair two-chip",
+            ),
+            (
+                proof353_case(0, &[proof352_pat(&[0, 1, 1, 2])], Some(4)),
+                false,
+                "IFD0 CFAPattern three-chip",
+            ),
+        ];
+        proof351_run(&cases, "TIFF CFA sensing placement");
+    }
 }
