@@ -350,7 +350,7 @@ pub fn acquire_digest_daemon_lock(store: &Path) -> Result<DigestDaemonLock, Stri
 /// newlines or megabytes must not forge or flood log lines.
 fn bounded_log_text(v: &str) -> String {
     let capped: String = v.chars().take(256).collect();
-    if v.chars().count() > 256 {
+    if v.chars().nth(256).is_some() {
         format!("{capped:?}...")
     } else {
         format!("{capped:?}")
@@ -368,10 +368,11 @@ struct ErrorLogGate {
 
 impl ErrorLogGate {
     fn should_log(&mut self, error: &str) -> bool {
-        if self.seen.iter().any(|e| e == error) || self.seen.len() >= 8 {
+        let bounded: String = error.chars().take(256).collect();
+        if self.seen.iter().any(|e| e == &bounded) || self.seen.len() >= 8 {
             return false;
         }
-        self.seen.push(error.to_string());
+        self.seen.push(bounded);
         true
     }
     fn clear(&mut self) {

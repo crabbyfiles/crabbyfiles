@@ -172,7 +172,9 @@ pub(crate) fn path_label(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::new();
     for c in raw.chars().take(160) {
-        if c.is_control() {
+        if c.is_control()
+            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -946,12 +948,12 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     // merge to the more restrictive row.
     let mut schedules = ScheduleSet::new();
     let mut deduped_schedules: Vec<FocusSchedule> = Vec::new();
+    let mut schedule_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for row in schedule_rows {
         let key = crate::schedule::schedule_name_key(&row.name);
-        if let Some(existing) = deduped_schedules
-            .iter_mut()
-            .find(|e| crate::schedule::schedule_name_key(&e.name) == key)
-        {
+        if let Some(&idx) = schedule_index.get(&key) {
+            let existing = &mut deduped_schedules[idx];
             if existing.days == row.days
                 && existing.start_min == row.start_min
                 && existing.end_min == row.end_min
@@ -974,16 +976,20 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         .take(60usize.saturating_sub(suffix.len()))
                         .collect();
                     renamed.name = format!("{base}{suffix}");
-                    if !deduped_schedules.iter().any(|e| {
-                        crate::schedule::schedule_name_key(&e.name)
-                            == crate::schedule::schedule_name_key(&renamed.name)
-                    }) {
+                    if !schedule_index
+                        .contains_key(&crate::schedule::schedule_name_key(&renamed.name))
+                    {
                         break;
                     }
                 }
+                schedule_index.insert(
+                    crate::schedule::schedule_name_key(&renamed.name),
+                    deduped_schedules.len(),
+                );
                 deduped_schedules.push(renamed);
             }
         } else {
+            schedule_index.insert(key, deduped_schedules.len());
             deduped_schedules.push(row);
         }
     }
@@ -991,6 +997,9 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     for row in deduped_schedules {
         let _ = schedules.add(row);
     }
+    // Transient rows are live-only and never written; a
+    // crafted store row claiming transient must not load.
+    items.retain(|n| !n.transient);
     let mut center = Center::default();
     center.restore(items, history, permissions, focus, quiet);
     center.schedules = schedules;
@@ -1139,7 +1148,12 @@ fn ensure_parent_dir(parent: &Path) -> Result<(), String> {
         for dir in missing.iter().rev() {
             match std::fs::DirBuilder::new().mode(0o700).create(dir) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Raced creation: verify this component
+                    // before descending through it (a planted
+                    // symlink must not be followed).
+                    check_parent_components(dir)?;
+                }
                 Err(e) => {
                     return Err(format!("could not create {}: {e}", path_label(dir)));
                 }
@@ -1310,7 +1324,9 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         if n.id == 0 || n.id > MAX_NOTIFICATION_ID || !ids.insert(n.id) {
             return Err("center has invalid/duplicate item ids; refusing to save".into());
         }
-        if sanitize_text(&n.app_id, 128, false).is_empty()
+        if sanitize_text(&n.app_id, 128, false) != n.app_id
+            || sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false) != n.title
+            || sanitize_text(&n.app_id, 128, false).is_empty()
             || sanitize_text(&n.app_name, 60, false).is_empty()
             || sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false).is_empty()
             || n.expires_unix.is_some_and(|exp| exp < n.created_unix)
@@ -1344,6 +1360,19 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
             || sanitize_text(&h.app_name, 60, false).is_empty()
             || sanitize_text(&h.title, crate::model::MAX_TITLE_CHARS, false).is_empty()
             || h.closed_unix < h.created_unix
+            || h.created_unix != crate::model::clamp_timestamp(h.created_unix)
+            || h.closed_unix != crate::model::clamp_timestamp(h.closed_unix)
+            || sanitize_text(&h.app_id, 128, false) != h.app_id
+            || sanitize_text(&h.title, crate::model::MAX_TITLE_CHARS, false) != h.title
+            || match &h.reason {
+                CloseReason::ActionInvoked(id) => {
+                    id.is_empty() || sanitize_text(id, 64, false) != *id
+                }
+                CloseReason::Suppressed(why) => {
+                    why.is_empty() || sanitize_text(why, 128, false) != *why
+                }
+                _ => false,
+            }
         {
             return Err("center has a history row load would drop; refusing to save".into());
         }
@@ -1368,10 +1397,14 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         }
     }
     let mut digest_ids = std::collections::HashSet::new();
+    if center.digest.len() > crate::digest::MAX_DIGEST_ENTRIES {
+        return Err("center digest exceeds store cap; refusing to save".into());
+    }
     for entry in center.digest.entries() {
         if entry.notification_id == 0
             || entry.notification_id > MAX_NOTIFICATION_ID
             || !digest_ids.insert(entry.notification_id)
+            || entry.clone().sanitized(entry.queued_unix).as_ref() != Some(entry)
         {
             return Err("center has invalid/duplicate digest entries; refusing to save".into());
         }
@@ -2045,13 +2078,29 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                     == crate::schedule::schedule_name_key(&d.name)
                     && (l.days != d.days || l.start_min != d.start_min || l.end_min != d.end_min)
             }) {
-                let suffix = " (2)";
-                let base_name: String = d
-                    .name
-                    .chars()
-                    .take(60usize.saturating_sub(suffix.len()))
-                    .collect();
-                d.name = format!("{base_name}{suffix}");
+                // Rename to a suffix unused on either side:
+                // landing on a genuine local "Work (2)" would
+                // merge distinct windows and drop one.
+                for n in 2..=99 {
+                    let suffix = format!(" ({n})");
+                    let base_name: String = d
+                        .name
+                        .chars()
+                        .take(60usize.saturating_sub(suffix.len()))
+                        .collect();
+                    let candidate = format!("{base_name}{suffix}");
+                    let key = crate::schedule::schedule_name_key(&candidate);
+                    let taken = local
+                        .schedules
+                        .schedules()
+                        .iter()
+                        .chain(disk.schedules.schedules().iter())
+                        .any(|s| crate::schedule::schedule_name_key(&s.name) == key);
+                    if !taken {
+                        d.name = candidate;
+                        break;
+                    }
+                }
             }
             d
         })

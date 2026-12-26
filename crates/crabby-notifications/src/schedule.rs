@@ -423,10 +423,14 @@ pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
 /// fallback when no timezone data is available; the
 /// DST-aware path is `crate::tz::discover_local_clock`.
 pub fn discover_offset_min() -> i32 {
-    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Some(min) = parse_env_offset_secs(&v) {
-            return min;
+    match std::env::var("CRABBY_TZ_OFFSET_SECS") {
+        Ok(v) => {
+            // Set-but-invalid must not silently shift quiet
+            // hours to the host offset; fail closed to UTC.
+            return parse_env_offset_secs(&v).unwrap_or(0);
         }
+        Err(std::env::VarError::NotUnicode(_)) => return 0,
+        Err(std::env::VarError::NotPresent) => {}
     }
     #[cfg(unix)]
     {
