@@ -29,6 +29,12 @@
 //!   native watcher (inotify/ReadDirectoryChangesW/FSEvents, polling fallback) + next_run_at arming (see index_executor).
 //!   crabby-search --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_SEARCH_THEME / _RENDER / _QUERY.
+//! CRABBY_SEARCH_RENDER_SIZE=2560x1440 sizes the render frame;
+//! CRABBY_SEARCH_STATE=empty|error|loading|dialog forces that
+//! state in-frame (render only; search is synchronous, so
+//! loading never claims async progress live);
+//! CRABBY_SEARCH_ACCENT=coral|teal|navy picks the accent token
+//! (command-pill dot cycles it live). All strict-validated.
 //!
 //! Keyboard-first: type to search, Up/Down select, Enter
 //! executes, Tab cycles category, Ctrl+1..9 quick-executes,
@@ -45,9 +51,9 @@
 use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB};
+use chrome::{Btn, Hits, Pal, Text};
 use crabby_search::index_executor::{manifest_path_for_root, HostTick, IndexHost, ManagedRoot};
 use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
@@ -60,8 +66,10 @@ use crabby_search::{
     resolve_clipboard_store_path, resolve_saved_searches_path, sanitize_query_text,
     sanitize_terminal_text, AgentApi, AgentPermissions, HostPlan, SavedSearches,
 };
+use crabby_suite_ui::{app_palette, AppPalette};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -77,8 +85,223 @@ const CHIPS: [Option<Category>; 8] = [
     Some(Category::SavedSearch),
 ];
 
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent resolves from the shared
+// `AppPalette` (`color.*`, bridged into `Pal` for the chrome
+// helpers) plus suite `Pal` semantic tokens;
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            AccentChoice::Coral => AccentChoice::Teal,
+            AccentChoice::Teal => AccentChoice::Navy,
+            AccentChoice::Navy => AccentChoice::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AccentChoice::Coral => "coral",
+            AccentChoice::Teal => "teal",
+            AccentChoice::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(AccentChoice::Coral),
+            "teal" => Some(AccentChoice::Teal),
+            "navy" => Some(AccentChoice::Navy),
+            _ => None,
+        }
+    }
+    /// (fill, ink) from shared tokens only. Navy ink is the
+    /// palette ink, not the rail colour (invisible on the rail).
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            AccentChoice::Coral => (pal.accent, pal.accent_ink),
+            AccentChoice::Teal => (pal.teal, pal.teal),
+            AccentChoice::Navy => (pal.sidebar, pal.ink),
+        }
+    }
+}
+
+/// Render-only forced UI state (search is synchronous, so
+/// loading never claims async progress in the live app;
+/// dialog arms the real confirmation card for visual QA and
+/// never executes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+    Dialog,
+}
+
+/// Shared `AppPalette` bridged into `Pal`, accent choice
+/// applied to the accent roles only; semantic good/warn/
+/// danger/info stay suite tokens in every accent.
+fn search_pal(kind: ThemeKind, accent: AccentChoice) -> Pal {
+    let app = app_palette(kind);
+    let mut pal = Pal::from_app_palette(&app, &chrome::palette(kind));
+    let (fill, ink) = accent.tokens(&app);
+    pal.accent = fill;
+    pal.accent_ink = ink;
+    pal.focus = ink;
+    pal
+}
+
+fn accent_fill(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.kind)).0
+}
+
+/// Density-scaled result row pitch (was const 60 at 100%).
+fn row_pitch() -> f32 {
+    60.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+
+/// Pending redraw flags hoisted outside the event loop: hover
+/// damage can never downgrade a pending full redraw, and a
+/// click/key coalescing inside one pacer interval cannot lose
+/// its full frame (e.g. an opened confirmation dialog).
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+impl PendingRedraw {
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
+    }
+}
+
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_SEARCH_ACCENT is not valid UTF-8".to_string())?;
+            AccentChoice::from_name(&v)
+                .map(Some)
+                .ok_or_else(|| format!("unknown CRABBY_SEARCH_ACCENT {v:?} (coral|teal|navy)"))
+        }
+    }
+}
+
+fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_SEARCH_STATE is not valid UTF-8".to_string())?;
+            match v.as_str() {
+                "empty" => Ok(Some(UiState::Empty)),
+                "error" => Ok(Some(UiState::Error)),
+                "loading" => Ok(Some(UiState::Loading)),
+                "dialog" => Ok(Some(UiState::Dialog)),
+                _ => Err(format!(
+                    "unknown CRABBY_SEARCH_STATE {v:?} (empty|error|loading|dialog)"
+                )),
+            }
+        }
+    }
+}
+
+fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    if w.is_empty()
+        || h.is_empty()
+        || !w.bytes().all(|b| b.is_ascii_digit())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (1000..=3840)
+        .contains(&w)
+        .then_some(())
+        .and((720..=2160).contains(&h).then_some((w, h)))
+}
+
+fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_SEARCH_RENDER_SIZE is not valid UTF-8".to_string())?;
+            parse_render_size(&v).map(Some).ok_or_else(|| {
+                format!("invalid CRABBY_SEARCH_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+            })
+        }
+    }
+}
+
+/// Frame geometry shared by draw and tests: deep navy rail
+/// (264) on wide windows, collapsing to a category chip row
+/// below 980px; content capped at 1720 and centred on
+/// desktop widths, full-frame on laptop widths.
+struct Layout {
+    rail: Option<Rect>,
+    nav: [Rect; 8],
+    content_x: f32,
+    content_w: f32,
+    accent_btn: Rect,
+    theme_btns: [Rect; 3],
+    clear_btn: Rect,
+    footer: Rect,
+}
+
+fn layout(w: f32, h: f32) -> Layout {
+    let rail_w = if w >= 980.0 { 264.0 } else { 0.0 };
+    let rail = (rail_w > 0.0).then(|| Rect::new(0.0, 0.0, rail_w, h));
+    let mut nav = [Rect::ZERO; 8];
+    for (i, r) in nav.iter_mut().enumerate() {
+        *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, 232.0, 42.0);
+    }
+    let avail = (w - rail_w - 48.0).max(320.0);
+    let content_w = avail.min(1720.0);
+    let content_x = rail_w + 24.0 + (avail - content_w) / 2.0;
+    let clear_btn = Rect::new(content_x + content_w - 76.0, 20.0, 76.0, 36.0);
+    let tx = clear_btn.x() - 12.0 - 192.0;
+    let theme_btns = [
+        Rect::new(tx, 20.0, 64.0, 36.0),
+        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
+        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+    ];
+    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let footer = Rect::new(content_x, h - 48.0, content_w, 36.0);
+    Layout {
+        rail,
+        nav,
+        content_x,
+        content_w,
+        accent_btn,
+        theme_btns,
+        clear_btn,
+        footer,
+    }
+}
+
 struct App {
     kind: ThemeKind,
+    accent: AccentChoice,
+    ui_state: UiState,
     hover: Point,
     hits: Hits,
     status: String,
@@ -117,6 +340,15 @@ struct App {
     /// Actionable chips from the last drawn frame, in
     /// Alt+1.. order, for click/shortcut resolution.
     chip_actions: Vec<ChipAction>,
+    /// Draw-path results cache (query, filter, fetched-at,
+    /// rows): hover/selection redraws reuse it instead of
+    /// re-running the full overlay search every frame. Short
+    /// TTL so clipboard/saved-store refresh still lands;
+    /// execute/delete always search fresh.
+    results_cache: Option<(String, Option<Category>, Instant, Vec<ScoredItem>)>,
+    /// Provider notes cache, same TTL reasoning; drawn twice
+    /// per frame (strip + preview source) before this.
+    provider_cache: Option<(Instant, Vec<(String, SourceStatus, String)>)>,
 }
 
 struct ChipCache {
@@ -229,6 +461,8 @@ impl App {
         };
         Self {
             kind,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
             status,
@@ -250,6 +484,8 @@ impl App {
             index_host: None,
             chip_cache: None,
             chip_actions: Vec::new(),
+            results_cache: None,
+            provider_cache: None,
         }
     }
 
@@ -260,6 +496,40 @@ impl App {
     fn results(&self) -> Vec<ScoredItem> {
         self.api
             .overlay_search(&self.query, self.filter, 60, self.now())
+    }
+
+    fn invalidate_results(&mut self) {
+        self.results_cache = None;
+        self.provider_cache = None;
+    }
+
+    /// Results for drawing: cached per (query, filter) for
+    /// 750ms so hover damage repaints do not re-search.
+    fn cached_results(&mut self) -> Vec<ScoredItem> {
+        if let Some((q, f, at, rows)) = &self.results_cache {
+            if *q == self.query && *f == self.filter && at.elapsed() < Duration::from_millis(750) {
+                return rows.clone();
+            }
+        }
+        let rows = self.results();
+        self.results_cache = Some((
+            self.query.clone(),
+            self.filter,
+            Instant::now(),
+            rows.clone(),
+        ));
+        rows
+    }
+
+    fn provider_notes(&mut self) -> Vec<(String, SourceStatus, String)> {
+        if let Some((at, notes)) = &self.provider_cache {
+            if at.elapsed() < Duration::from_millis(750) {
+                return notes.clone();
+            }
+        }
+        let notes = self.api.provider_notes();
+        self.provider_cache = Some((Instant::now(), notes.clone()));
+        notes
     }
 
     /// Query-understanding chips + facet labels for the
@@ -546,6 +816,7 @@ impl App {
     }
 
     fn set_query(&mut self, query: String) {
+        self.invalidate_results();
         // Every query entry path (typing, paste, chips,
         // saved searches) goes through the same sanitiser:
         // bidi/format/control characters stripped, length
@@ -561,7 +832,19 @@ impl App {
         let Some(id) = self.hits.hit(pt).map(str::to_string) else {
             return;
         };
+        // Confirmation dialog is modal for the pointer: only
+        // its own buttons act while it is open.
+        if (self.pending_confirm.is_some() || self.pending_delete.is_some())
+            && id != "execute"
+            && id != "cancel-confirm"
+        {
+            return;
+        }
         self.activate(&id);
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.pending_confirm.is_some() || self.pending_delete.is_some()
     }
 
     fn activate(&mut self, id: &str) {
@@ -579,6 +862,7 @@ impl App {
                 self.filter = CHIPS.get(i).copied().flatten();
                 self.selected = 0;
                 self.scroll = 0;
+                self.invalidate_results();
             }
             return;
         }
@@ -600,9 +884,30 @@ impl App {
             return;
         }
         match id {
-            "execute" => self.execute_selected(),
-            "undo" => self.undo(),
-            "clear-query" => self.set_query(String::new()),
+            "execute" => {
+                if self.pending_delete.is_some() {
+                    self.delete_selected_saved();
+                } else {
+                    self.execute_selected();
+                }
+                self.invalidate_results();
+            }
+            "undo" => {
+                self.undo();
+                self.invalidate_results();
+            }
+            "clear-query" => {
+                self.filter = None;
+                self.set_query(String::new());
+            }
+            "accent" => {
+                self.accent = self.accent.next();
+                self.status = format!("Accent: {}", self.accent.name());
+            }
+            "cancel-confirm" => {
+                self.disarm();
+                self.status = "Cancelled.".into();
+            }
             _ => {}
         }
     }
@@ -747,19 +1052,15 @@ fn item_icon(
     p.circle(
         c,
         size / 2.0,
-        if selected {
-            CRAB.with_alpha(40)
-        } else {
-            pal.chip
-        },
+        if selected { pal.selected } else { pal.chip },
     );
-    category_icon(p, item.category, c, CRAB);
+    category_icon(p, item.category, c, pal.accent_ink);
 }
 
 fn status_color(status: SourceStatus, pal: &Pal) -> Color {
     match status {
         SourceStatus::Live => pal.good,
-        SourceStatus::Demo => CRAB,
+        SourceStatus::Demo => pal.accent_ink,
         SourceStatus::Catalog => pal.warn,
         SourceStatus::NotWired => pal.danger,
     }
@@ -768,43 +1069,86 @@ fn status_color(status: SourceStatus, pal: &Pal) -> Color {
 // ---------- drawing ----------
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    draw_clipped(app, text, fb, w, h, scale, None)
+}
+
+/// Full frame, optionally clipped to a damage rect (hover
+/// repaint into the retained framebuffer).
+fn draw_clipped(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
+    let app_pal = app_palette(app.kind);
+    let pal = search_pal(app.kind, app.accent);
     let glass = app.kind == ThemeKind::Glass;
+    let l = layout(w, h);
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Search",
-        "Apps, files, settings, actions, calculator and clipboard in one place",
-        app.kind,
-        &pal,
-        &mut app.hits,
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        app_pal.bg_top,
+        app_pal.bg_bottom,
     );
 
-    let x = 28.0;
-    let width = w - 56.0;
-    let mut y = chrome::title_h() + 18.0;
+    // Results first: rail facet counts and the
+    // query-understanding chips describe this exact list.
+    let results = app.cached_results();
+    if app.selected >= results.len() {
+        app.selected = results.len().saturating_sub(1);
+    }
+    let (chips, facets) = app.chips(&results);
+    app.chip_actions = chips.actions();
+    let notes = app.provider_notes();
 
+    if let Some(rail) = l.rail {
+        draw_sidebar(app, text, &mut p, &l, rail, &facets, &notes);
+    }
+
+    let x = l.content_x;
+    let width = l.content_w;
+    // Header: title/subtitle clamped so text never underlaps
+    // the command pill.
+    let title_max = (l.accent_btn.x() - x - 24.0).max(80.0);
+    text.draw(
+        &mut p,
+        &text.fit("Crabby Search", 26.0, title_max),
+        x,
+        44.0,
+        26.0,
+        app_pal.ink,
+    );
+    let sub = "Apps, files, settings, actions, calculator and clipboard in one place";
+    text.draw(
+        &mut p,
+        &text.fit(sub, 13.0, title_max),
+        x,
+        66.0,
+        13.0,
+        app_pal.muted,
+    );
+    draw_command_pill(app, text, &mut p, &l);
+
+    let mut y = 88.0;
     // Search field (keyboard focus is always here).
     let field = Rect::new(x, y, width, 62.0);
     if glass {
-        p.glass_panel(field, 14.0, pal.field, 7.0);
+        p.glass_panel(field, 16.0, pal.field, 7.0);
     } else {
-        p.shadow(
-            field,
-            14.0,
-            Point::new(0.0, 3.0),
-            8.0,
-            Color::BLACK.with_alpha(22),
-        );
-        p.rounded_rect(field, 14.0, pal.field);
+        p.shadow(field, 16.0, Point::new(0.0, 3.0), 8.0, app_pal.shadow);
+        p.rounded_rect(field, 16.0, app_pal.content.with_alpha(255));
     }
-    p.border(field, 14.0, 1.8, CRAB);
-    search_icon(&mut p, Point::new(x + 34.0, y + 31.0), CRAB);
+    p.border(field, 16.0, 1.8, pal.accent);
+    search_icon(&mut p, Point::new(x + 34.0, y + 31.0), pal.accent_ink);
     // Name-entry mode (Ctrl+S) edits the saved-search name
     // in the same field; the query stays aside and the
     // status line says what Enter/Esc do.
@@ -812,13 +1156,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let placeholder = app.query.is_empty() && app.save_name.is_none();
     let shown: &str = if let Some(name) = &app.save_name {
         save_label = if name.is_empty() {
-            "Name this saved search…".to_string()
+            "Name this saved search\u{2026}".to_string()
         } else {
             format!("Save as: {name}")
         };
         &save_label
     } else if placeholder {
-        "Search apps, files, settings, actions…  try  terminal,  file:report,  saved:,  128*46"
+        "Search apps, files, settings, actions\u{2026}  try  terminal,  file:report,  saved:,  128*46"
     } else {
         &app.query
     };
@@ -837,34 +1181,31 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if placeholder { pal.faint } else { pal.ink },
     );
     if !placeholder {
-        // Caret after the query (or the name being typed).
         let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
-        p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), CRAB);
+        p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), pal.accent);
     }
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
-    p.rounded_rect(badge_r, 12.0, CRAB.with_alpha(64));
-    p.border(badge_r, 12.0, 1.0, CRAB.with_alpha(140));
+    p.rounded_rect(badge_r, 12.0, pal.accent_soft);
+    p.border(badge_r, 12.0, 1.0, pal.accent.with_alpha(160));
     text.draw_center(
         &mut p,
         badge,
         badge_r.x() + badge_w / 2.0,
         y + 35.0,
         11.0,
-        CRAB,
+        pal.accent_ink,
         true,
     );
     y += 74.0;
 
     // Provider strip: honest source labels, always visible.
-    let strip: Vec<String> = app
-        .api
-        .provider_notes()
+    let strip: Vec<String> = notes
         .iter()
         .map(|(label, status, _)| format!("{label}: {}", status.label().to_lowercase()))
         .collect();
     text.draw(
         &mut p,
-        &text.fit(&strip.join("   ·   "), 12.0, width),
+        &text.fit(&strip.join("   \u{b7}   "), 12.0, width),
         x + 2.0,
         y + 12.0,
         12.0,
@@ -872,73 +1213,43 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 26.0;
 
-    // Results first: category facet counts and the
-    // query-understanding chips describe this exact list.
-    let results = app.results();
-    if app.selected >= results.len() {
-        app.selected = results.len().saturating_sub(1);
-    }
-    let (chips, facets) = app.chips(&results);
-    app.chip_actions = chips.actions();
-
-    // Category chips, with facet counts for a non-empty query
-    // (zero-count categories render disabled but stay
-    // clickable for scope browsing). Empty query keeps plain
-    // labels: recents counts would misdescribe the catalog.
-    let mut cx = x;
-    for (i, chip) in CHIPS.iter().enumerate() {
-        let (label, enabled) = if app.query.trim().is_empty() {
-            (chip.map(|c| c.label()).unwrap_or("All").to_string(), true)
-        } else {
-            facets
-                .iter()
-                .find(|(cat, _, _)| cat == chip)
-                .map(|(_, label, enabled)| (label.clone(), *enabled))
-                .unwrap_or_else(|| (chip.map(|c| c.label()).unwrap_or("All").to_string(), true))
-        };
-        let cw = text.width(&label, 13.0) + 30.0;
-        let r = Rect::new(cx, y, cw, 32.0);
-        let active = app.filter == *chip;
-        if active {
-            chrome::button_surface(
-                &mut p,
-                r,
-                chrome::Btn::Accent,
-                &pal,
-                chrome::BtnState::default(),
-            );
-        } else {
-            p.rounded_rect(r, 16.0, pal.chip);
-            p.border(r, 16.0, 1.0, pal.border);
-        }
-        text.draw_center(
-            &mut p,
-            &label,
-            cx + cw / 2.0,
-            y + 21.0,
-            13.0,
+    // Category chips only when the rail has collapsed.
+    if l.rail.is_none() {
+        let mut cx = x;
+        for (i, chip) in CHIPS.iter().enumerate() {
+            let (label, enabled) = facet_label(app, &facets, chip);
+            let cw = text.width(&label, 13.0) + 30.0;
+            if cx + cw > x + width {
+                break;
+            }
+            let r = Rect::new(cx, y, cw, 32.0);
+            let active = app.filter == *chip;
             if active {
-                Color::WHITE
-            } else if enabled {
-                pal.muted
+                p.rounded_rect(r, 16.0, accent_fill(app));
             } else {
-                pal.disabled_ink
-            },
-            active,
-        );
-        app.hits.push(r, format!("chip:{i}"));
-        cx += cw + 8.0;
+                p.rounded_rect(r, 16.0, pal.chip);
+                p.border(r, 16.0, 1.0, pal.border);
+            }
+            text.draw_center(
+                &mut p,
+                &label,
+                cx + cw / 2.0,
+                y + 21.0,
+                13.0,
+                if active {
+                    app_pal.on_accent
+                } else if enabled {
+                    pal.muted
+                } else {
+                    pal.disabled_ink
+                },
+                active,
+            );
+            app.hits.push(r, format!("chip:{i}"));
+            cx += cw + 8.0;
+        }
+        y += 46.0;
     }
-    text.draw_right(
-        &mut p,
-        "Tab cycles category",
-        x + width,
-        y + 21.0,
-        12.0,
-        pal.faint,
-        false,
-    );
-    y += 46.0;
 
     // Query-understanding row: how the query was parsed, plus
     // diagnostics and clickable fixes. Recovery chips live in
@@ -963,8 +1274,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut action_index,
         );
         if let Some(headline) = &chips.headline {
-            // On zero results the empty-state panel carries
-            // the headline; do not repeat it here.
             if !chips.diagnostics.is_empty() && !results.is_empty() {
                 text.draw(
                     &mut p,
@@ -979,8 +1288,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
     }
 
-    let list_w = (width * 0.545).min(660.0);
-    let main_h = h - chrome::status_h() - y - 16.0;
+    let list_w = (width * 0.545).min(760.0);
+    let main_h = (l.footer.y() - 12.0 - y).max(80.0);
     draw_list(
         app,
         text,
@@ -1000,6 +1309,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text,
         &mut p,
         results.get(app.selected),
+        &notes,
         x + list_w + 16.0,
         y,
         width - list_w - 16.0,
@@ -1008,16 +1318,376 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         glass,
     );
 
-    chrome::draw_statusbar(
-        text,
-        &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        "Up/Down select  ·  Enter run  ·  Ctrl+S save search  ·  Ctrl+1-9 quick  ·  Alt+1-8 fix/try  ·  Esc clear/close",
-        app.kind,
-        &pal,
+    draw_footer(app, text, &mut p, &l, &pal);
+    if app.ui_state != UiState::Normal && app.ui_state != UiState::Dialog {
+        draw_state(app, text, &mut p, &l);
+    }
+    if app.dialog_open() {
+        draw_confirm_dialog(app, text, &mut p, w, h, results.get(app.selected), &pal);
+    }
+}
+
+/// Facet label + enabled for one category chip (plain label
+/// on empty query: recents counts would misdescribe).
+fn facet_label(
+    app: &App,
+    facets: &[(Option<Category>, String, bool)],
+    chip: &Option<Category>,
+) -> (String, bool) {
+    if app.query.trim().is_empty() {
+        (chip.map(|c| c.label()).unwrap_or("All").to_string(), true)
+    } else {
+        facets
+            .iter()
+            .find(|(cat, _, _)| cat == chip)
+            .map(|(_, label, enabled)| (label.clone(), *enabled))
+            .unwrap_or_else(|| (chip.map(|c| c.label()).unwrap_or("All").to_string(), true))
+    }
+}
+
+fn draw_sidebar(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    rail: Rect,
+    facets: &[(Option<Category>, String, bool)],
+    notes: &[(String, SourceStatus, String)],
+) {
+    let app_pal = app_palette(app.kind);
+    let pal = search_pal(app.kind, app.accent);
+    // Deep navy rail in every theme (shared chrome tokens):
+    // small 18px crab mark, no tile, coral-active categories.
+    p.rounded_rect_gradient(rail, 0.0, app_pal.chrome, app_pal.chrome_bottom);
+    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    text.draw(p, "Search", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        p,
+        "Crabby unified search",
+        28.0,
+        72.0,
+        12.5,
+        Color::WHITE.with_alpha(200),
     );
+    let white_a = Color::WHITE.with_alpha(200);
+    text.draw(p, "CATEGORIES", 28.0, 112.0, 12.0, white_a);
+    for (i, chip) in CHIPS.iter().enumerate() {
+        let r = l.nav[i];
+        let active = app.filter == *chip;
+        if active {
+            p.rounded_rect(r, 12.0, accent_fill(app));
+        } else if r.contains(app.hover) && !app.dialog_open() {
+            p.rounded_rect(r, 12.0, app_pal.teal_soft);
+        }
+        let fg = if active {
+            app_pal.on_accent
+        } else {
+            Color::WHITE
+        };
+        match chip {
+            Some(cat) => category_icon(p, *cat, Point::new(r.x() + 26.0, r.center().y), fg),
+            None => search_icon(p, Point::new(r.x() + 26.0, r.center().y), fg),
+        }
+        let (label, enabled) = facet_label(app, facets, chip);
+        // Facet labels carry a trailing count ("Files 12",
+        // "Files 60+"); show it right-aligned, name plain.
+        let (name, count) = match label.rsplit_once(' ') {
+            Some((name, count))
+                if !app.query.trim().is_empty()
+                    && count
+                        .trim_end_matches('+')
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                    && !count.is_empty() =>
+            {
+                (name.to_string(), Some(count.to_string()))
+            }
+            _ => (label, None),
+        };
+        text.draw(
+            p,
+            &text.fit(&name, 14.0, 150.0),
+            r.x() + 48.0,
+            r.center().y + 5.0,
+            14.0,
+            if enabled || active { fg } else { white_a },
+        );
+        if let Some(count) = count {
+            text.draw_right(
+                p,
+                &count,
+                r.right() - 16.0,
+                r.center().y + 5.0,
+                13.0,
+                if active { fg } else { white_a },
+                false,
+            );
+        }
+        app.hits.push(r, format!("chip:{i}"));
+    }
+    // Provider mini-list pinned to the rail foot: honest
+    // source status, always visible.
+    let shown = notes.len().min(8);
+    let base = rail.bottom() - 24.0 - shown as f32 * 18.0 - 22.0;
+    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    for (i, (label, status, _)) in notes.iter().take(8).enumerate() {
+        let ry = base + 20.0 + i as f32 * 18.0;
+        p.circle(Point::new(34.0, ry - 4.0), 4.0, status_color(*status, &pal));
+        text.draw(
+            p,
+            &text.fit(
+                &format!("{label}: {}", status.label().to_lowercase()),
+                12.0,
+                200.0,
+            ),
+            48.0,
+            ry,
+            12.0,
+            Color::WHITE,
+        );
+    }
+}
+
+fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
+    let app_pal = app_palette(app.kind);
+    let pill_r = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.clear_btn.right() - l.accent_btn.x() + 16.0,
+        44.0,
+    );
+    p.rounded_rect(pill_r, 22.0, app_pal.content.with_alpha(255));
+    p.border(pill_r, 22.0, 1.0, app_pal.line);
+    p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
+    app.hits.push(l.accent_btn, "accent");
+    for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
+        let r = l.theme_btns[i];
+        let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        let active = app.kind == kind;
+        if active {
+            p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
+        } else if r.contains(app.hover) && !app.dialog_open() {
+            p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
+        }
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if active {
+                app_pal.on_accent
+            } else {
+                app_pal.ink
+            },
+            active,
+        );
+        app.hits.push(r, format!("theme:{}", name.to_lowercase()));
+    }
+    let r = l.clear_btn;
+    if r.contains(app.hover) && !app.dialog_open() {
+        p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
+    }
+    text.draw_center(
+        p,
+        "Clear",
+        r.center().x,
+        r.center().y + 5.0,
+        13.0,
+        app_pal.ink,
+        false,
+    );
+    app.hits.push(r, "clear-query");
+}
+
+fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+    let app_pal = app_palette(app.kind);
+    p.rounded_rect(l.footer, 18.0, app_pal.content.with_alpha(255));
+    p.border(l.footer, 18.0, 1.0, app_pal.line);
+    p.circle(
+        Point::new(l.footer.x() + 20.0, l.footer.center().y),
+        4.0,
+        accent_fill(app),
+    );
+    let hint = "Up/Down select  \u{b7}  Enter run  \u{b7}  Tab category  \u{b7}  Ctrl+S save  \u{b7}  Alt+1-8 fix  \u{b7}  Esc clear/close";
+    let hint_w = text.width(hint, 12.0);
+    let show_hint = l.footer.width() > hint_w + 420.0;
+    let status_max = if show_hint {
+        l.footer.width() - hint_w - 64.0
+    } else {
+        l.footer.width() - 48.0
+    };
+    text.draw(
+        p,
+        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        l.footer.x() + 34.0,
+        l.footer.center().y + 4.5,
+        12.5,
+        pal.muted,
+    );
+    if show_hint {
+        text.draw_right(
+            p,
+            hint,
+            l.footer.right() - 18.0,
+            l.footer.center().y + 4.5,
+            12.0,
+            pal.faint,
+            false,
+        );
+    }
+}
+
+/// Empty/error/loading overlay card (render-only forced;
+/// search is synchronous so loading is never claimed live).
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let app_pal = app_palette(app.kind);
+    let cx = l.content_x + l.content_w / 2.0;
+    let card = Rect::new(cx - 300.0, 300.0, 600.0, 220.0);
+    p.rounded_rect(card, 18.0, app_pal.content.with_alpha(255));
+    p.border(card, 18.0, 1.0, app_pal.line);
+    chrome::crab_mark(
+        p,
+        Point::new(card.center().x, card.y() + 52.0),
+        13.0,
+        accent_fill(app),
+    );
+    let (title, body) = match app.ui_state {
+        UiState::Empty => (
+            "No results to show",
+            "Nothing matched across apps, files, settings and actions. Try fewer letters or a category prefix like file: or saved:.",
+        ),
+        UiState::Error => (
+            "Search sources could not be read",
+            "A provider could not be enumerated. Its honest status stays in the source list; press Clear and try again.",
+        ),
+        UiState::Loading => (
+            "Searching\u{2026}",
+            "Ranking apps, files, settings, actions and clipboard. Large indexes can take a moment.",
+        ),
+        UiState::Normal | UiState::Dialog => return,
+    };
+    text.draw_center(
+        p,
+        title,
+        card.center().x,
+        card.y() + 104.0,
+        19.0,
+        app_pal.ink,
+        true,
+    );
+    for (i, line) in text
+        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw_center(
+            p,
+            line,
+            card.center().x,
+            card.y() + 134.0 + i as f32 * 19.0,
+            13.5,
+            app_pal.muted,
+            false,
+        );
+    }
+    if app.ui_state == UiState::Loading {
+        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        p.rounded_rect(bar, 3.0, app_pal.line);
+        p.rounded_rect(
+            Rect::new(bar.x(), bar.y(), 88.0, 6.0),
+            3.0,
+            accent_fill(app),
+        );
+    }
+}
+
+/// Opaque confirmation card for a destructive action or a
+/// saved-search delete. Enter/Delete still confirm from the
+/// keyboard; the buttons are the pointer path. Never
+/// executes by itself.
+fn draw_confirm_dialog(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    selected: Option<&ScoredItem>,
+    pal: &Pal,
+) {
+    let app_pal = app_palette(app.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
+    let dw = 540.0_f32.min(w - 48.0);
+    let dh = 260.0;
+    let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.rounded_rect(panel, 18.0, app_pal.content.with_alpha(255));
+    p.border(panel, 18.0, 1.0, app_pal.line);
+    let (title, body, verb) = if let Some(name) = &app.pending_delete {
+        (
+            format!("Delete saved search {name:?}?"),
+            "The saved query is removed from the store. Ctrl+Z undoes it.".to_string(),
+            "Delete".to_string(),
+        )
+    } else if let Some(scored) = selected {
+        (
+            format!("{}?", scored.item.action.verb()),
+            format!(
+                "{} \u{2014} this is a destructive action{}. Press Enter again or Confirm to run it; Esc cancels.",
+                scored.item.title,
+                if app.demo { " (demo dry-runs it)" } else { "" }
+            ),
+            format!("Confirm: {}", scored.item.action.verb().to_lowercase()),
+        )
+    } else {
+        (
+            "Confirm?".to_string(),
+            "Press Enter again to confirm; Esc cancels.".to_string(),
+            "Confirm".to_string(),
+        )
+    };
+    text.draw_bold(
+        p,
+        &text.fit(&title, 19.0, dw - 48.0),
+        panel.x() + 24.0,
+        panel.y() + 44.0,
+        19.0,
+        app_pal.ink,
+    );
+    let mut cy = panel.y() + 76.0;
+    for line in text.wrap(&body, 14.0, dw - 48.0, 4) {
+        text.draw(p, &line, panel.x() + 24.0, cy, 14.0, app_pal.muted);
+        cy += 21.0;
+    }
+    let confirm = Rect::new(
+        panel.right() - 24.0 - 190.0,
+        panel.bottom() - 66.0,
+        190.0,
+        42.0,
+    );
+    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    chrome::button(
+        text,
+        p,
+        cancel,
+        "Cancel",
+        Btn::Normal,
+        pal,
+        cancel.contains(app.hover),
+        14.0,
+    );
+    chrome::button(
+        text,
+        p,
+        confirm,
+        &text.fit(&verb, 14.0, 170.0),
+        Btn::Danger,
+        pal,
+        confirm.contains(app.hover),
+        14.0,
+    );
+    app.hits.push(cancel, "cancel-confirm");
+    app.hits.push(confirm, "execute");
 }
 
 /// Chip colours by tone: (fill, border, ink). Actionable
@@ -1026,7 +1696,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 /// severity colour; the rest stay quiet chrome.
 fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
     match tone {
-        ChipTone::Scope => (CRAB.with_alpha(36), CRAB.with_alpha(140), pal.accent_ink),
+        ChipTone::Scope => (pal.accent_soft, pal.accent.with_alpha(160), pal.accent_ink),
         ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
         ChipTone::Exclusion => (
             pal.danger.with_alpha(28),
@@ -1185,7 +1855,7 @@ fn draw_list(
         }
         return;
     }
-    let row_h = 60.0;
+    let row_h = row_pitch();
     let visible_rows = ((h - 28.0) / row_h).floor().max(1.0) as usize;
     if app.selected < app.scroll {
         app.scroll = app.selected;
@@ -1204,11 +1874,19 @@ fn draw_list(
         let r = Rect::new(x, cy, w, row_h - 8.0);
         let selected = i == app.selected;
         if selected {
-            chrome::card_selected(p, r, pal, glass);
+            // Teal-soft wash + accent edge (shared selection
+            // ideology), clipped to the rounded card.
+            p.rounded_rect(r, 12.0, pal.selected);
+            p.border(r, 12.0, 1.0, pal.accent.with_alpha(160));
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 8.0, 4.0, r.height() - 16.0),
+                2.0,
+                pal.accent,
+            );
         } else {
             chrome::card(p, r, pal, glass);
-            if r.contains(app.hover) {
-                p.border(r, 11.0, 1.0, pal.faint);
+            if r.contains(app.hover) && !app.dialog_open() {
+                p.border(r, 12.0, 1.0, pal.border_strong);
             }
         }
         // Quick-select number for the first nine rows.
@@ -1319,7 +1997,7 @@ fn draw_highlighted(
     for (i, ch) in title.chars().enumerate() {
         let s = ch.to_string();
         if matched.contains(&i) {
-            text.draw_bold(p, &s, pen, baseline, size, CRAB);
+            text.draw_bold(p, &s, pen, baseline, size, pal.accent_ink);
         } else {
             text.draw_bold(p, &s, pen, baseline, size, pal.ink);
         }
@@ -1333,6 +2011,7 @@ fn draw_preview(
     text: &Text,
     p: &mut Painter,
     scored: Option<&ScoredItem>,
+    notes: &[(String, SourceStatus, String)],
     x: f32,
     y: f32,
     w: f32,
@@ -1423,14 +2102,12 @@ fn draw_preview(
     }
 
     // Provider note: where this result really came from.
-    let note = app
-        .api
-        .provider_notes()
-        .into_iter()
+    let note = notes
+        .iter()
         .find(|(label, _, _)| label == &item.provider)
-        .map(|(_, _, note)| note)
+        .map(|(_, _, note)| note.clone())
         .unwrap_or_default();
-    if !note.is_empty() && cy < y + h - 230.0 {
+    if !note.is_empty() && cy < y + h - 300.0 {
         cy += 10.0;
         chrome::heading(text, p, "Source", x + 22.0, cy, pal);
         cy += 22.0;
@@ -2323,7 +3000,12 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --index-state <p> Directory for index manifests (default:
                    $XDG_DATA_HOME/crabby-search)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (env CRABBY_SEARCH_RENDER works too)
+                   (env CRABBY_SEARCH_RENDER works too;
+                   CRABBY_SEARCH_RENDER_SIZE=WxH sizes it,
+                   CRABBY_SEARCH_STATE=empty|error|loading|dialog
+                   forces that state, render only;
+                   CRABBY_SEARCH_ACCENT=coral|teal|navy picks
+                   the accent, command-pill dot cycles it)
   --help           This text
 
 Type to search. Prefixes scope results: app: file: set: act:
@@ -2482,6 +3164,9 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
 
 fn main() {
     platform::enable_dpi_awareness();
+    // Shared density/scale/text settings (Shell/Explorer
+    // sliders), picked up not forked.
+    crabby_suite_ui::load_and_publish_density();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -2529,6 +3214,37 @@ fn main() {
         std::process::exit(2);
     }
     let demo = args.demo || render.is_some();
+    // Accent/state/size env, strict, parsed exactly once.
+    // State/size fabricate a screenshot frame, so they
+    // require render; accent is gui-or-render.
+    let env_accent_choice = match env_accent(std::env::var_os("CRABBY_SEARCH_ACCENT")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_state = match env_ui_state(std::env::var_os("CRABBY_SEARCH_STATE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_size = match env_render_size(std::env::var_os("CRABBY_SEARCH_RENDER_SIZE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    if render.is_none() && (env_state.is_some() || env_size.is_some()) {
+        eprintln!(
+            "crabby-search: CRABBY_SEARCH_STATE/RENDER_SIZE require --render: \
+             they must not fabricate a screenshot state/size in the live app"
+        );
+        std::process::exit(2);
+    }
     let env_query = match env_string("CRABBY_SEARCH_QUERY") {
         Ok(v) => v,
         Err(e) => {
@@ -2626,10 +3342,36 @@ fn main() {
         let state_dir = index_state_dir_or_exit(args.index_state.clone());
         app.index_host = Some(build_index_host(args.scan_root.clone(), state_dir));
     }
+    if let Some(accent) = env_accent_choice {
+        app.accent = accent;
+    }
+    if let Some(state) = env_state {
+        app.ui_state = state;
+    }
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        if app.ui_state == UiState::Dialog {
+            // Arm (never execute) the confirmation card on
+            // the first destructive result for visual QA.
+            let results = app.results();
+            match results.iter().position(|r| r.item.action.is_destructive()) {
+                Some(i) => {
+                    app.selected = i;
+                    app.pending_confirm = Some(results[i].item.id.clone());
+                    app.status =
+                        "Destructive action: press Enter again to confirm, Esc to cancel.".into();
+                }
+                None => {
+                    eprintln!(
+                        "crabby-search: CRABBY_SEARCH_STATE=dialog found no destructive \
+                         result to arm; not rendering a dialog that is not there"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        let (w, h) = env_size.unwrap_or((1280, 820));
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -2658,18 +3400,48 @@ fn main() {
     // layout degrades without overlap down to there.
     window.set_min_size(640, 400);
     let (mut w, mut h) = window.size();
-    let mut dirty = true;
+    // Shared frame pacing + damage: hover moves repaint/
+    // present only the damaged region into a retained
+    // framebuffer; everything else is a full frame. Pending
+    // flags live outside the loop (see PendingRedraw). The
+    // 250ms tick cap keeps the index host watcher/arming
+    // live without the old 100ms full-repaint wakeups.
+    let mut pacer = chrome::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut retained: Option<Framebuffer> = None;
+    let mut pending = PendingRedraw::default();
+    pending.request_full();
+    // Index conditions (battery probe reads /sys) cached 5s
+    // instead of per-event/per-tick.
+    let mut conditions_cache: Option<(Instant, MaintenanceConditions)> = None;
     loop {
-        match window.next_event(Duration::from_millis(100)) {
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
+        match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
-                dirty = true;
+                retained = None;
+                pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
                 app.hover = Point::new(x as f32, y as f32);
-                dirty = true;
+                if !app.dialog_open() {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 280.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            560,
+                            96,
+                        ));
+                    }
+                    pending.request_damage();
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -2678,11 +3450,11 @@ fn main() {
                 ..
             }) => {
                 app.click(Point::new(x as f32, y as f32));
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::Wheel { delta_y, .. }) => {
                 app.move_selection(if delta_y > 0.0 { 1 } else { -1 });
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::PasteText(s)) => {
                 if let Some(name) = &mut app.save_name {
@@ -2691,7 +3463,7 @@ fn main() {
                     let q = append_query_input(&app.query, &s);
                     app.set_query(q);
                 }
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::Text(s)) => {
                 if let Some(name) = &mut app.save_name {
@@ -2702,7 +3474,7 @@ fn main() {
                         app.set_query(q);
                     }
                 }
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::Key {
                 key,
@@ -2783,19 +3555,31 @@ fn main() {
                     PKey::PageUp => app.move_selection(-8),
                     _ => {}
                 }
-                dirty = true;
+                pending.request_full();
             }
             _ => {}
         }
         if app.close_requested {
             break;
         }
-        // Index host tick on the existing 100ms loop timeout:
-        // drains the watcher, runs maintenance when the armed
-        // time passes or a change settles, re-arms itself.
+        // Index host tick on the loop timeout: drains the
+        // watcher, runs maintenance when the armed time
+        // passes or a change settles, re-arms itself.
         let tick_status = if let Some(host) = &mut app.index_host {
             let now = crabby_search::now_unix();
-            match host.tick(now, index_conditions(now)) {
+            let conditions = match &conditions_cache {
+                Some((at, c)) if at.elapsed() < Duration::from_secs(5) => {
+                    let mut c = *c;
+                    c.now = now;
+                    c
+                }
+                _ => {
+                    let c = index_conditions(now);
+                    conditions_cache = Some((Instant::now(), c));
+                    c
+                }
+            };
+            match host.tick(now, conditions) {
                 HostTick::Ran { .. } | HostTick::ChangeDetected { .. } => {
                     Some(host.status_line(now))
                 }
@@ -2806,7 +3590,7 @@ fn main() {
         };
         if let Some(status) = tick_status {
             app.note_index_tick(status);
-            dirty = true;
+            pending.request_full();
         }
         if let Some(copy) = app.pending_copy.take() {
             // Demo never writes the real clipboard (the
@@ -2816,16 +3600,157 @@ fn main() {
                 window.set_clipboard_text(copy);
             }
         }
-        if dirty {
+        if pending.dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) && pending.dirty {
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
-            dirty = false;
+            let scale = if scale.is_finite() {
+                scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).clamp(1, 8192),
+                ((h as f32 * scale) as u32).clamp(1, 8192),
+            );
+            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+                pending.full = true;
+            }
+            if pending.full || damage.is_empty() {
+                draw(&mut app, &text, fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(&mut app, &text, fb, w as f32, h as f32, scale, Some(clip));
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
+            pending.clear_after_present();
         }
     }
     app.persist();
+}
+
+#[cfg(test)]
+mod search_ui_tests {
+    use super::*;
+
+    #[test]
+    fn accent_state_and_render_size_strict() {
+        assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));
+        assert_eq!(AccentChoice::from_name("amber"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next(),
+            AccentChoice::Coral
+        );
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        for bad in [
+            "999x768", "1366x719", "3841x768", "1366", "x768", "1366x", "13a6x768", "",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad}");
+        }
+        assert!(env_accent(Some("".into())).is_err());
+        assert!(env_ui_state(Some("bogus".into())).is_err());
+        assert_eq!(
+            env_ui_state(Some("dialog".into())).unwrap(),
+            Some(UiState::Dialog)
+        );
+        assert!(env_render_size(Some("10x10".into())).is_err());
+    }
+
+    #[test]
+    fn shared_palette_mapping_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let app = app_palette(kind);
+            let pal = search_pal(kind, AccentChoice::Coral);
+            assert_eq!(pal.accent, app.accent);
+            assert_eq!(pal.accent_ink, app.accent_ink);
+            assert_eq!(pal.ink, app.ink);
+            assert_eq!(pal.border, app.line);
+            assert_eq!(pal.selected, app.teal_soft);
+            // Navy accent ink is palette ink, never the rail.
+            let navy = search_pal(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, app.sidebar);
+            assert_eq!(navy.accent_ink, app.ink);
+            let teal = search_pal(kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, app.teal);
+        }
+    }
+
+    #[test]
+    fn layout_caps_content_rail_and_collapse() {
+        let desktop = layout(2560.0, 1440.0);
+        assert!(desktop.rail.is_some());
+        assert!(desktop.content_w <= 1720.0);
+        assert!(desktop.content_x >= 264.0);
+        assert!(desktop.clear_btn.right() <= desktop.content_x + desktop.content_w + 0.5);
+        let laptop = layout(1366.0, 768.0);
+        assert!(laptop.rail.is_some());
+        assert!(laptop.content_w > 1000.0);
+        assert!(laptop.footer.bottom() <= 768.0);
+        for r in laptop.nav {
+            assert!(r.right() <= 264.0);
+        }
+        let narrow = layout(800.0, 600.0);
+        assert!(narrow.rail.is_none());
+        assert!(narrow.content_w <= 800.0);
+    }
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
+        pending.request_full();
+        pending.request_damage();
+        assert!(
+            pending.dirty && pending.full,
+            "hover must not downgrade full"
+        );
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+    }
+
+    #[test]
+    fn results_cache_invalidation() {
+        let mut app = App::new(
+            ThemeKind::Dark,
+            true,
+            None,
+            None,
+            None,
+            None,
+            SavedSearches::demo(DEMO_NOW_UNIX),
+            "terminal".into(),
+            0,
+        );
+        let first = app.cached_results();
+        assert!(!first.is_empty());
+        assert!(app.results_cache.is_some());
+        app.set_query("files".into());
+        assert!(app.results_cache.is_none(), "query change invalidates");
+        let _ = app.cached_results();
+        app.invalidate_results();
+        assert!(app.results_cache.is_none() && app.provider_cache.is_none());
+    }
 }
 
 #[cfg(all(test, unix))]
