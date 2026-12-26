@@ -337,6 +337,22 @@ fn fold_for_sensitivity(text: &str) -> String {
             'χ' | 'Χ' => 'x',
             'ω' | 'Ω' => 'w',
             '\u{251}' => 'a',
+            // Greek sigma / Cyrillic ghe spell s/r (lock6).
+            '\u{3c2}' | '\u{3c3}' | '\u{3a3}' => 's',
+            '\u{433}' | '\u{413}' => 'r',
+            // Letterlike symbols (lock6): script l, e, o, g.
+            '\u{2113}' => 'l',
+            '\u{212f}' => 'e',
+            '\u{2134}' => 'o',
+            '\u{210a}' => 'g',
+            // Roman numerals that spell keyword letters.
+            '\u{2160}' | '\u{2170}' => 'i',
+            '\u{2164}' | '\u{2174}' => 'v',
+            '\u{2169}' | '\u{2179}' => 'x',
+            '\u{216c}' | '\u{217c}' => 'l',
+            '\u{216d}' | '\u{217d}' => 'c',
+            '\u{216e}' | '\u{217e}' => 'd',
+            '\u{216f}' | '\u{217f}' => 'm',
             '\u{585}' => 'o',
             _ => c,
         };
@@ -619,6 +635,17 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // keywords ("Your code! 1234" -> "codei") and leaked
     // the code under HideBody.
     let chars: Vec<char> = folded.chars().collect();
+    // One reverse pass (lock6): the per-symbol forward scan
+    // was quadratic on a field of `!`/`@`/`$`.
+    let mut followed = vec![false; chars.len()];
+    let mut next_is_letter = false;
+    for i in (0..chars.len()).rev() {
+        followed[i] = next_is_letter;
+        let c = chars[i];
+        if !matches!(c, '@' | '$' | '!') && !c.is_ascii_digit() {
+            next_is_letter = c.is_alphabetic();
+        }
+    }
     let folded: String = chars
         .iter()
         .enumerate()
@@ -629,14 +656,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 '!' => 'i',
                 _ => return c,
             };
-            // Followed by a letter, possibly through a
-            // digit-leet run ("p@55w0rd"); a trailing digit
-            // run ("code!1234") is a code, not a letter.
-            let followed_by_letter = chars[i + 1..]
-                .iter()
-                .find(|n| !matches!(n, '@' | '$' | '!') && !n.is_ascii_digit())
-                .is_some_and(|n| n.is_alphabetic());
-            if followed_by_letter {
+            if followed[i] {
                 leet
             } else {
                 c
@@ -712,6 +732,69 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "resets",
     ];
     if words.iter().any(|w| WORD_TERMS.contains(&w.as_str())) {
+        return true;
+    }
+    // `1` also spells `l` (lock6: "1ogin"): try that fold too.
+    if words.iter().any(|w| w.contains('1') || w.contains('i'))
+        && folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .any(|w| {
+                let alt: String = w
+                    .chars()
+                    .map(|c| match c {
+                        '0' => 'o',
+                        '1' => 'l',
+                        '3' => 'e',
+                        '4' => 'a',
+                        '5' => 's',
+                        '7' => 't',
+                        '8' => 'b',
+                        _ => c,
+                    })
+                    .collect();
+                WORD_TERMS.contains(&alt.as_str())
+            })
+    {
+        return true;
+    }
+    // Spaced/split short keywords (lock6): "s e c r e t",
+    // "t.o.k.e.n", "p-i-n" — join runs of single-letter
+    // words and check the joined run (and its prefixes, so
+    // a trailing single letter cannot hide the term).
+    {
+        let raw_words: Vec<&str> = folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut run = String::new();
+        for w in raw_words.iter().chain(std::iter::once(&"")) {
+            if w.chars().count() == 1 {
+                run.push_str(w);
+                if WORD_TERMS.contains(&run.as_str()) {
+                    return true;
+                }
+            } else {
+                run.clear();
+            }
+        }
+    }
+    // Bare alphanumeric one-time code (lock6): a standalone
+    // token of >=6 alphanumerics mixing >=2 letters and
+    // >=2 digits (X7K9P2, ABC123) is a code shape even
+    // with no keyword. Hiding an order id is fail-closed.
+    if folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+            let digits = w.chars().filter(|c| c.is_ascii_digit()).count();
+            w.chars().count() >= 6
+                && letters >= 2
+                && digits >= 2
+                && letters + digits == w.chars().count()
+        })
+    {
         return true;
     }
     // Keyword glued to a short code (PIN1234, code1234,
@@ -1570,13 +1653,15 @@ fn cap_users(mut users: Vec<UserAccount>) -> Vec<UserAccount> {
     const MAX_CONTROLLER_USERS: usize = 512;
     users.truncate(MAX_CONTROLLER_USERS);
     for u in &mut users {
-        if u.id.chars().count() > 256 {
+        // Bounded scan (lock6): count at most limit+1, a
+        // hostile multi-megabyte field is not walked whole.
+        if u.id.chars().take(257).count() > 256 {
             u.id = u.id.chars().take(256).collect();
         }
-        if u.display_name.chars().count() > 512 {
+        if u.display_name.chars().take(513).count() > 512 {
             u.display_name = u.display_name.chars().take(512).collect();
         }
-        if u.session_hint.chars().count() > 512 {
+        if u.session_hint.chars().take(513).count() > 512 {
             u.session_hint = u.session_hint.chars().take(512).collect();
         }
     }
@@ -1595,6 +1680,14 @@ pub struct LockController {
     /// length-only mirror the UI draws; characters live here and
     /// nowhere else.
     secure_entry: Option<SecureEntry>,
+    /// Identity the current entry was typed for (lock6):
+    /// (user id, sample, signed_in, kind) bound at the
+    /// first keystroke. The controller's public fields let
+    /// a caller move `selected` (or flip a row) directly
+    /// without the clearing `select_user`/`reconcile_users`
+    /// paths; submit refuses and wipes on any mismatch so
+    /// a secret is never presented under another identity.
+    entry_binding: Option<(String, bool, bool, CredentialKind)>,
     pub policy: LockoutPolicy,
     pub phase: LockPhase,
     lockouts: Vec<(String, LockoutState)>,
@@ -1625,6 +1718,7 @@ impl LockController {
             selected: 0,
             entry: CredentialEntry::new(kind),
             secure_entry: None,
+            entry_binding: None,
             policy: LockoutPolicy::default(),
             phase: LockPhase::Locked,
             lockouts: Vec::new(),
@@ -1676,6 +1770,16 @@ impl LockController {
     }
 
     fn locked_announcement(&self) -> String {
+        // Secure mode verifies passwords only (lock6): a
+        // PIN-only policy there must not announce a PIN
+        // field that can never collect or verify.
+        if self.secure_entry.is_some()
+            && matches!(self.configured_methods, Some(m) if m.pin && !m.password)
+        {
+            return "Locked. PIN entry is not available with the real backend; \
+                    use password entry."
+                .into();
+        }
         match self.configured_methods {
             None => "Locked. Enter your PIN or password.".into(),
             Some(m) => match (m.pin, m.password) {
@@ -1699,12 +1803,12 @@ impl LockController {
             return self.locked_announcement();
         }
         match self.current_user() {
-            Some(u) => format!(
+            Some(_) => format!(
                 "Locked. Signing in as {}.",
-                // Display names are other-people-influenced
-                // text: never announce them raw (bidi/ESC
-                // spoofing).
-                crate::shell::sanitize_display_text(&u.display_name, 64)
+                // Disambiguated, sanitised, non-empty (lock6):
+                // duplicate/empty names must not announce
+                // identically (or as nobody).
+                crate::shell::unique_user_label(&self.users, self.selected, 64)
             ),
             None => "Locked.".into(),
         }
@@ -1731,6 +1835,13 @@ impl LockController {
     /// counted and discarded; with it, it enters the secure
     /// buffer and only its length reaches the UI mirror.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // No-time route must not collect a real secret
+        // (lock6): without `now` the lockout/family parking
+        // gates cannot run, so secure collection refuses;
+        // length-only demo entry is unaffected.
+        if self.secure_entry.is_some() {
+            return false;
+        }
         self.entry_push_inner(c, None)
     }
 
@@ -1744,6 +1855,21 @@ impl LockController {
     }
 
     fn entry_push_inner(&mut self, c: char, now_unix: Option<i64>) -> bool {
+        // Mirror/secure desync (direct `entry.clear()` /
+        // `set_kind` on the public mirror): wipe both and
+        // refuse, never park a secret behind a lying mirror.
+        if let Some(secure) = &self.secure_entry {
+            if secure.char_len() != self.entry.len() {
+                self.entry_clear();
+                return false;
+            }
+        }
+        // Binding drift since the first keystroke (direct
+        // `selected` assignment / row flip): wipe, refuse.
+        if self.entry_binding.is_some() && !self.entry_binding_matches() {
+            self.entry_clear();
+            return false;
+        }
         // Entry only while locked with a user to authenticate
         // (proof24): after unlock, or with nobody selected,
         // a typed secret must not park in the buffer.
@@ -1780,7 +1906,7 @@ impl LockController {
         if !self.method_allowed(self.entry.kind()) {
             return false;
         }
-        match &mut self.secure_entry {
+        let pushed = match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind(), c) {
                     return false;
@@ -1792,19 +1918,43 @@ impl LockController {
                 true
             }
             None => self.entry.push(c),
+        };
+        if pushed && self.entry_binding.is_none() {
+            if let Some(u) = self.current_user() {
+                self.entry_binding = Some((u.id.clone(), u.sample, u.signed_in, self.entry.kind()));
+            }
+        }
+        pushed
+    }
+
+    fn entry_binding_matches(&self) -> bool {
+        match (&self.entry_binding, self.current_user()) {
+            (Some((id, sample, signed_in, kind)), Some(u)) => {
+                *id == u.id
+                    && *sample == u.sample
+                    && *signed_in == u.signed_in
+                    && *kind == self.entry.kind()
+            }
+            (None, _) => true,
+            (Some(_), None) => false,
         }
     }
     pub fn entry_backspace(&mut self) -> bool {
         if let Some(secure) = &mut self.secure_entry {
             secure.backspace();
         }
-        self.entry.backspace()
+        let removed = self.entry.backspace();
+        if self.entry.is_empty() {
+            self.entry_binding = None;
+        }
+        removed
     }
     pub fn entry_clear(&mut self) {
         if let Some(secure) = &mut self.secure_entry {
             secure.clear();
         }
         self.entry.clear();
+        self.entry_binding = None;
     }
     pub fn entry_set_kind(&mut self, kind: CredentialKind) {
         // Switching credential kind discards the typed entry
@@ -1812,6 +1962,16 @@ impl LockController {
         // mirror length (and, without secure entry, a PIN
         // typed as a password) submittable under the new kind.
         self.entry_clear();
+        if self.secure_entry.is_some() && kind == CredentialKind::Pin {
+            // Honest field (lock6): secure mode can never
+            // collect/verify a PIN, so refuse the switch
+            // itself instead of presenting a dead field.
+            self.announcement = "PIN entry is not available with the real backend, \
+                                 which verifies a password for a real user only. \
+                                 Use password entry."
+                .into();
+            return;
+        }
         if !self.method_allowed(kind) {
             // Refuse the switch itself, not just the submit:
             // presenting an unconfigured field invites typing
@@ -1867,8 +2027,11 @@ impl LockController {
         // the recorded error, but still drops any gate the
         // caller says is no longer valid.
         self.family_gate = None;
-        if error.is_some() {
-            self.family_gate_error = error;
+        if let Some(error) = error {
+            // Bounded, sanitised retention (lock6): a
+            // corrupt-file error embedding file content is
+            // not kept verbatim for the controller's life.
+            self.family_gate_error = Some(crate::shell::sanitize_display_text(&error, 256));
         }
         self.announcement = self.locked_announcement();
         // Clamp to real timezone offsets (-12h..=+14h): an
@@ -1990,8 +2153,11 @@ impl LockController {
             (Some(id), Some(u)) => {
                 u.id == *id
                     && selected_flags.map(|f| f.0) == Some(u.sample)
-                    && (self.phase == LockPhase::Locked
-                        || selected_flags.map(|f| f.1) == Some(u.signed_in))
+                    // signed_in flip is an identity change
+                    // even while locked (lock6): a secret
+                    // typed against one session state must
+                    // not submit against another.
+                    && selected_flags.map(|f| f.1) == Some(u.signed_in)
             }
             _ => false,
         };
@@ -2028,23 +2194,20 @@ impl LockController {
         if let Some(pos) = self.lockouts.iter().position(|(id, _)| id == user_id) {
             return &mut self.lockouts[pos].1;
         }
-        // Soft cap: idle entries are evictable, and so are
-        // entries still within the free allowance with no
-        // active lockout (lock5): evicting one only resets
-        // free attempts, while never evicting them let 128
-        // cycled identities with one failure each deny
-        // every later identity forever. An entry past the
-        // free allowance or actively locked out is never
-        // evicted. If none is evictable the new user is
-        // still tracked past the cap (submit's hard cap
-        // check is what fails closed).
+        // Soft cap: only truly idle entries evict (lock6).
+        // Lock5 also evicted free-allowance entries, but
+        // repeated eviction made the free allowance
+        // renewable: 3 guesses, cycle 128 identities to
+        // evict the victim, repeat — throttling never
+        // engages. Failure-bearing entries are never
+        // evicted; new identities fail closed at the cap
+        // (submit's hard-cap check).
         const MAX_LOCKOUT_ENTRIES: usize = 128;
         if self.lockouts.len() >= MAX_LOCKOUT_ENTRIES {
-            let free = self.policy.free_attempts.min(20);
             if let Some(pos) = self
                 .lockouts
                 .iter()
-                .position(|(_, s)| s.consecutive_failures <= free && s.locked_until_unix.is_none())
+                .position(|(_, s)| s.consecutive_failures() == 0 && s.locked_until_unix().is_none())
             {
                 self.lockouts.remove(pos);
             }
@@ -2076,10 +2239,9 @@ impl LockController {
     /// bound; submit fails closed instead.
     fn lockout_trackable(&self, user_id: &str) -> bool {
         const MAX_LOCKOUT_ENTRIES: usize = 128;
-        let free = self.policy.free_attempts.min(20);
         self.lockouts.len() < MAX_LOCKOUT_ENTRIES
             || self.lockouts.iter().any(|(id, s)| {
-                id == user_id || (s.consecutive_failures <= free && s.locked_until_unix.is_none())
+                id == user_id || (s.consecutive_failures() == 0 && s.locked_until_unix().is_none())
             })
     }
 
@@ -2092,17 +2254,17 @@ impl LockController {
                 remaining_secs: remaining,
             };
         }
-        if state.consecutive_failures == 0 {
+        if state.consecutive_failures() == 0 {
             return EntryFeedback::Ready;
         }
         EntryFeedback::WrongEntry {
-            failures: state.consecutive_failures,
+            failures: state.consecutive_failures(),
             attempts_before_lockout: self
                 .policy
                 .free_attempts
                 .min(20)
                 .saturating_add(1)
-                .saturating_sub(state.consecutive_failures),
+                .saturating_sub(state.consecutive_failures()),
         }
     }
 
@@ -2183,6 +2345,12 @@ impl LockController {
                 "Unlock unavailable: the selected account identity is ambiguous.".into();
             return SubmitResult::BackendUnavailable;
         }
+        if !self.entry_binding_matches() {
+            self.entry_clear();
+            self.announcement =
+                "Unlock unavailable: the entry was typed for a different account.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         if self.entry.kind() == CredentialKind::Pin {
             self.entry_clear();
             self.announcement = "PIN entry is not available with the real backend, \
@@ -2260,6 +2428,22 @@ impl LockController {
             self.announcement = reason.to_string();
             return SubmitResult::MethodNotConfigured;
         }
+        // Ambiguous identity / binding drift refuse before
+        // family/lockout (lock6, parity with secure path):
+        // a countdown keyed by an id two rows share, or a
+        // secret typed for another row, is wrong-target.
+        if user_id.is_empty() || self.users.iter().filter(|u| u.id == user_id).count() > 1 {
+            self.entry_clear();
+            self.announcement =
+                "Unlock unavailable: the selected account identity is ambiguous.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        if !self.entry_binding_matches() {
+            self.entry_clear();
+            self.announcement =
+                "Unlock unavailable: the entry was typed for a different account.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         // Family limits refuse before lockout/authenticator:
         // not a wrong credential, so no penalty, and the entry
         // is cleared rather than left sitting in the field.
@@ -2281,12 +2465,6 @@ impl LockController {
             return SubmitResult::LockedOut {
                 remaining_secs: remaining,
             };
-        }
-        if user_id.is_empty() || self.users.iter().filter(|u| u.id == user_id).count() > 1 {
-            self.entry_clear();
-            self.announcement =
-                "Unlock unavailable: the selected account identity is ambiguous.".into();
-            return SubmitResult::BackendUnavailable;
         }
         if !self.lockout_trackable(&user_id) {
             self.entry_clear();
@@ -2316,7 +2494,7 @@ impl LockController {
                     let policy = self.policy;
                     let state = self.lockout_mut(&user_id);
                     let lockout_secs = state.record_failure(&policy, now_unix);
-                    let failures = state.consecutive_failures;
+                    let failures = state.consecutive_failures();
                     self.announcement = "Unlock unavailable: authentication backend failed.".into();
                     return SubmitResult::Rejected {
                         failures,
@@ -2347,7 +2525,7 @@ impl LockController {
                 let policy = self.policy;
                 let state = self.lockout_mut(&user_id);
                 let lockout_secs = state.record_failure(&policy, now_unix);
-                let failures = state.consecutive_failures;
+                let failures = state.consecutive_failures();
                 self.announcement = if lockout_secs > 0 {
                     format!(
                         "Incorrect {}. Try again in {}.",
@@ -2712,8 +2890,8 @@ mod tests {
             c.submit(&mut auth, t0 + 12),
             SubmitResult::LockedOut { remaining_secs: 3 }
         );
-        assert_eq!(c.current_lockout().consecutive_failures, 4);
-        assert_eq!(c.current_lockout().locked_until_unix, Some(t0 + 15));
+        assert_eq!(c.current_lockout().consecutive_failures(), 4);
+        assert_eq!(c.current_lockout().locked_until_unix(), Some(t0 + 15));
         // After the deadline the next failure doubles to 10 s.
         c.entry.clear();
         type_pin(&mut c, "1234");
@@ -2745,7 +2923,7 @@ mod tests {
         }
         assert_eq!(c.phase, LockPhase::Locked, "never unlocks");
         assert_eq!(
-            c.current_lockout().consecutive_failures,
+            c.current_lockout().consecutive_failures(),
             0,
             "unavailable backend is not the user's fault"
         );
@@ -2767,13 +2945,13 @@ mod tests {
         assert!(c.select_user(1));
         assert_eq!(c.entry.len(), 0, "switch clears entry");
         assert_eq!(
-            c.current_lockout().consecutive_failures,
+            c.current_lockout().consecutive_failures(),
             0,
             "guest has a clean counter"
         );
         assert!(c.select_user(0));
         assert_eq!(
-            c.current_lockout().consecutive_failures,
+            c.current_lockout().consecutive_failures(),
             4,
             "switching back does not reset throttling"
         );
@@ -3126,8 +3304,10 @@ mod family_gate_tests {
     // now = 0 at offset 0 is 1970-01-01 hour 0.
     fn gate(child: &str, date: &str, hour: u8, decision: &str, rest: &str) -> FamilyGate {
         parse_family_gate(&format!(
-            "crabby-family-gate 1\nchild\t{child}\ndate\t{date}\nhour\t{hour}\n\
-             decision\t{decision}\n{rest}"
+            // Stamped v2 (Auth6): legacy v1 allowed/no-profile
+            // verdicts no longer lift limits.
+            "crabby-family-gate 2\nchild\t{child}\ndate\t{date}\nhour\t{hour}\n\
+             decision\t{decision}\n{rest}writer-pid\t4242\nupdated-epoch-secs\t0\n"
         ))
         .unwrap()
     }
@@ -3186,7 +3366,7 @@ mod family_gate_tests {
             assert!(c.announcement.contains(needle));
             assert!(c.announcement.contains("does not lock your session"));
             assert_eq!(c.entry.len(), 0, "entry cleared");
-            assert_eq!(c.current_lockout().consecutive_failures, 0, "no penalty");
+            assert_eq!(c.current_lockout().consecutive_failures(), 0, "no penalty");
             assert_eq!(c.phase, LockPhase::Locked);
         }
     }
@@ -3208,7 +3388,7 @@ mod family_gate_tests {
     }
 
     #[test]
-    fn allowed_stale_allowed_no_gate_and_other_child_unchanged() {
+    fn allowed_stale_blocks_no_gate_and_other_child_unchanged() {
         let mut demo = DemoAuthenticator::new(false, "demo");
         for rest in [
             "remaining-mins\t30\ncategory\tnone\n",
@@ -3226,7 +3406,10 @@ mod family_gate_tests {
             "remaining-mins\t30\ncategory\tnone\n",
         );
         let mut c = controller_with(Some(stale));
-        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        // Auth6: a stale verdict blocks even if it said
+        // allowed; only a fresh verdict lifts limits.
+        assert!(c.family_blocked_reason(0).is_some());
+        assert_ne!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
         let mut c = controller_with(None);
         assert_eq!(c.family_verdict(0), None);
         assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
@@ -3423,7 +3606,7 @@ mod hostile_submit_tests {
         assert!(!c.secure_entry_enabled());
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            assert!(c.entry_push(ch));
+            assert!(c.entry_push_at(ch, 0));
         }
         assert_eq!(c.entry.len(), 7);
         // Length-only submit refuses and wipes in secure mode.
@@ -3431,13 +3614,13 @@ mod hostile_submit_tests {
         assert_eq!(c.submit(&mut demo, 0), SubmitResult::BackendUnavailable);
         assert_eq!(c.entry.len(), 0);
         for ch in "hunter2".chars() {
-            c.entry_push(ch);
+            c.entry_push_at(ch, 0);
         }
         assert!(c.select_user(1), "switch wipes the buffer");
         assert_eq!(c.entry.len(), 0);
         assert!(c.select_user(0));
         for ch in "hunter2".chars() {
-            c.entry_push(ch);
+            c.entry_push_at(ch, 0);
         }
         assert_eq!(c.submit_secure(&mut Accept, 0), SubmitResult::Accepted);
         assert_eq!(c.phase, LockPhase::UnlockedVerified);
@@ -3558,7 +3741,7 @@ mod proof3_tests {
         let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Password);
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            c.entry_push(ch);
+            c.entry_push_at(ch, 0);
         }
         assert_eq!(c.entry.len(), 7);
         c.entry_set_kind(CredentialKind::Pin);
@@ -3613,7 +3796,7 @@ mod proof4_tests {
         let mut c = LockController::new(vec![alice, bob.clone()], CredentialKind::Password);
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            c.entry_push(ch);
+            c.entry_push_at(ch, 0);
         }
         c.phase = LockPhase::UnlockedVerified;
         // Alice disappears from passwd; Bob must not inherit
@@ -3633,10 +3816,12 @@ mod proof4_tests {
             c2.entry_push(ch);
         }
         let refreshed = UserAccount::new("alice", "Alice A.", "Not signed in", false);
-        assert!(!c2.reconcile_users(vec![refreshed]));
+        // Lock6: signed_in flip is an identity change even
+        // while locked; typed entry does not carry over.
+        assert!(c2.reconcile_users(vec![refreshed]));
         assert_eq!(c2.current_user().unwrap().display_name, "Alice A.");
         assert!(!c2.current_user().unwrap().signed_in);
-        assert_eq!(c2.entry.len(), 7);
+        assert_eq!(c2.entry.len(), 0);
     }
 
     #[test]
@@ -4380,7 +4565,7 @@ mod resume1_tests {
             assert!(!c.entry_push('x'), "unconfigured kind collects nothing");
             assert_eq!(c.entry.len(), 0);
             assert_eq!(c.submit(&mut Never, 0), SubmitResult::MethodNotConfigured);
-            assert_eq!(c.current_lockout().consecutive_failures, 0);
+            assert_eq!(c.current_lockout().consecutive_failures(), 0);
             assert_eq!(c.phase, LockPhase::Locked);
         }
 
@@ -4498,7 +4683,7 @@ mod audit_lock3_tests {
         let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            assert!(c.entry_push(ch));
+            assert!(c.entry_push_at(ch, 0));
         }
         c.phase = LockPhase::UnlockedVerified;
         assert!(c.reconcile_users(vec![real("alice", "Alice"), real("alice", "Alice Two")]));
@@ -4564,7 +4749,7 @@ mod audit_lock3_tests {
             "{}",
             c.announcement
         );
-        assert_eq!(c.current_lockout().consecutive_failures, 0, "no penalty");
+        assert_eq!(c.current_lockout().consecutive_failures(), 0, "no penalty");
     }
 
     #[test]
@@ -4604,8 +4789,7 @@ mod audit_lock3_tests {
         let mut c = LockController::new(vec![real("roshan", "Roshan")], CredentialKind::Password);
         c.enable_secure_entry();
         let state = c.lockout_mut("roshan");
-        state.consecutive_failures = 4;
-        state.locked_until_unix = Some(100);
+        *state = LockoutState::restored(4, Some(100), 0);
         assert_eq!(
             c.submit_secure(&mut NeverSecure, 0),
             SubmitResult::LockedOut {
@@ -4650,7 +4834,7 @@ mod audit_lock3_tests {
         let mut c = LockController::new(vec![real("roshan", "Roshan")], CredentialKind::Password);
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            assert!(c.entry_push(ch));
+            assert!(c.entry_push_at(ch, 0));
         }
         assert_eq!(c.submit_secure(&mut Accept, 0), SubmitResult::Accepted);
         assert_eq!(c.phase, LockPhase::UnlockedVerified);
@@ -4732,12 +4916,16 @@ mod audit_lock3_tests {
         }
         assert!(c.lockouts.len() <= 128, "idle entries evicted at cap");
         for (_, state) in c.lockouts.iter_mut() {
-            state.consecutive_failures = 1;
+            *state = LockoutState::restored(1, None, 0);
         }
         let before = c.lockouts.len();
-        c.lockout_mut("newcomer").consecutive_failures = 1;
-        assert_eq!(c.lockouts.len(), before, "free-allowance entry evicted");
-        assert_eq!(c.lockout_state("newcomer").consecutive_failures, 1);
+        *c.lockout_mut("newcomer") = LockoutState::restored(1, None, 0);
+        // Lock6: failure-bearing entries never evict (the
+        // free allowance must not be renewable by cycling
+        // identities); the newcomer is tracked past the cap
+        // here, and submit's hard cap fails closed instead.
+        assert_eq!(c.lockouts.len(), before + 1);
+        assert_eq!(c.lockout_state("newcomer").consecutive_failures(), 1);
     }
 }
 
@@ -4799,12 +4987,16 @@ mod lock4_tests {
         c.phase = LockPhase::UnlockedVerified;
         c.set_family_gate_load_error(Some("corrupt".into()), 0);
         assert_eq!(c.phase, LockPhase::Locked);
+        // Entry typed under no gate is cleared by a gate
+        // change / load error (collection itself is refused
+        // while the corrupt-state block stands).
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
         c.enable_secure_entry();
         for ch in "hunter2".chars() {
-            c.entry_push(ch);
+            assert!(c.entry_push_at(ch, 0));
         }
         assert!(c.entry.len() > 0);
-        c.set_family_gate(None, 0);
+        c.set_family_gate_load_error(Some("corrupt".into()), 0);
         assert_eq!(c.entry.len(), 0);
     }
 
@@ -4851,8 +5043,7 @@ mod lock4_tests {
             // Past the free allowance and actively locked:
             // never evictable (lock5 evicts only free/idle).
             let state = c.lockout_mut(&format!("user{i}"));
-            state.consecutive_failures = 4;
-            state.locked_until_unix = Some(100);
+            *state = LockoutState::restored(4, Some(100), 0);
         }
         assert!(!c.lockout_trackable("alice"));
         assert!(c.lockout_trackable("user0"));
@@ -4927,22 +5118,26 @@ mod lock4_tests {
 
     #[test]
     fn lock5_free_allowance_lockouts_evict_for_new_identity() {
+        // Superseded by lock6: one-failure entries must NOT
+        // evict, or cycling identities renews the victim's
+        // free allowance forever. New identities fail
+        // closed at the cap instead.
         let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
         for i in 0..128 {
-            c.lockout_mut(&format!("user{i}")).consecutive_failures = 1;
+            *c.lockout_mut(&format!("user{i}")) = LockoutState::restored(1, None, 0);
         }
         assert!(
-            c.lockout_trackable("alice"),
-            "one-failure entries must evict"
+            !c.lockout_trackable("alice"),
+            "one-failure entries must not evict"
         );
+        assert!(c.lockout_trackable("user0"));
     }
 
     #[test]
     fn lock5_entry_refused_during_lockout_and_for_sample_secure() {
         let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
         let state = c.lockout_mut("alice");
-        state.consecutive_failures = 4;
-        state.locked_until_unix = Some(1_000);
+        *state = LockoutState::restored(4, Some(1_000), 0);
         assert!(!c.entry_push_at('x', 900), "no parking during lockout");
         assert!(c.entry_push_at('x', 1_001));
         let mut sample = UserAccount::new("demo", "Demo", "Sample", true);
@@ -4966,7 +5161,7 @@ mod lock4_tests {
         let mut c = LockController::new(users, CredentialKind::Password);
         assert_eq!(c.users.len(), 512);
         c.policy.free_attempts = 100;
-        c.lockout_mut("user0").consecutive_failures = 10;
+        *c.lockout_mut("user0") = LockoutState::restored(10, None, 0);
         match c.feedback(0) {
             EntryFeedback::WrongEntry {
                 attempts_before_lockout,
@@ -4974,5 +5169,112 @@ mod lock4_tests {
             } => assert_eq!(attempts_before_lockout, 11),
             other => panic!("expected WrongEntry, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod lock6_tests {
+    use super::*;
+
+    fn real(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    struct NeverSecure;
+    impl SecureAuthenticator for NeverSecure {
+        fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _s: &[u8]) -> AuthOutcome {
+            panic!("refused submit must not reach backend")
+        }
+        fn backend_label(&self) -> &'static str {
+            "never"
+        }
+    }
+
+    #[test]
+    fn direct_selection_swap_never_submits_typed_secret() {
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        // Forged/host-bug selection change bypassing
+        // select_user: binding refuses and wipes.
+        c.selected = 1;
+        assert_eq!(
+            c.submit_secure(&mut NeverSecure, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.phase, LockPhase::Locked);
+        // Typing after a swap also refuses (desync/binding).
+        c.selected = 0;
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        c.selected = 1;
+        assert!(!c.entry_push_at('x', 0));
+        assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn entry_push_no_time_refuses_secure_mode() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        assert!(c.entry_push('x'), "length-only demo unaffected");
+        c.entry_clear();
+        c.enable_secure_entry();
+        assert!(!c.entry_push('x'));
+        assert_eq!(c.entry.len(), 0);
+        assert!(c.entry_push_at('x', 0));
+    }
+
+    #[test]
+    fn sensitivity_spaced_homoglyph_and_bare_codes() {
+        for title in [
+            "s e c r e t",
+            "t.o.k.e.n",
+            "p-i-n",
+            "1ogin code",
+            "Your code X7K9P2",
+            "ABC123",
+            "123ABC",
+            "ѕecret", // Cyrillic ѕ
+            "seсret", // Cyrillic с
+        ] {
+            assert!(
+                notification_is_sensitive("Mail", title, "", ""),
+                "{title:?} must be sensitive"
+            );
+        }
+        for title in [
+            "shipping update",
+            "author talk",
+            "codec pack",
+            "secretary",
+            "Room 404",
+            "Meeting in 2026",
+        ] {
+            assert!(
+                !notification_is_sensitive("Mail", title, "", ""),
+                "{title:?} must stay clean"
+            );
+        }
+    }
+
+    #[test]
+    fn secure_pin_switch_refused_and_announced() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.kind(), CredentialKind::Password);
+        assert!(c.announcement.contains("PIN"), "{}", c.announcement);
+    }
+
+    #[test]
+    fn gate_error_retention_capped() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.set_family_gate_load_error(Some("x".repeat(10_000)), 0);
+        assert!(c.family_gate_error().unwrap().chars().count() <= 256);
     }
 }

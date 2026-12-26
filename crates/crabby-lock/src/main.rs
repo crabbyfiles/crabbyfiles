@@ -60,7 +60,8 @@ fn family_gate_from_env_quiet() -> (Option<FamilyGate>, Option<String>) {
 /// Pure core: an explicitly configured gate path is honoured
 /// even when it is not valid UTF-8 (`env::var` would error
 /// and silently disable the gate -- fail-open). Only an unset
-/// or empty value means "no gate".
+/// unset value means "no gate"; present-but-empty
+/// fails closed (lock6).
 fn family_gate_from_path(
     configured: Option<std::ffi::OsString>,
 ) -> (Option<FamilyGate>, Option<String>) {
@@ -71,9 +72,19 @@ fn family_gate_from_path_quiet(
     configured: Option<std::ffi::OsString>,
     warn: bool,
 ) -> (Option<FamilyGate>, Option<String>) {
-    let Some(path) = configured.filter(|p| !p.is_empty()) else {
+    let Some(path) = configured else {
         return (None, None);
     };
+    if path.is_empty() {
+        // Present-but-empty explicit config (lock6) is
+        // invalid, not "no gate": fail closed like a
+        // corrupt file rather than silently disabling
+        // family limits.
+        if warn {
+            eprintln!("crabby-lock: warning: CRABBY_FAMILY_GATE_FILE is empty; failing closed");
+        }
+        return (None, Some("family gate path is empty".into()));
+    }
     let path = std::path::PathBuf::from(path);
     if !path.is_absolute() {
         // Relative env path resolves against cwd (lock4):
@@ -199,6 +210,14 @@ struct App {
     /// (set on an authorized change, cleared on save).
     /// `persist_prefs` writes only this, never live state.
     prefs_pending: Option<LockPrefs>,
+    /// Entry idle wipe (lock6): (entry len, since) — a
+    /// typed credential left unattended is wiped after
+    /// 60 s unchanged instead of parking for a passerby.
+    entry_idle: Option<(usize, Instant)>,
+    /// Enforced Settings policy currently in force: its
+    /// fields (idle/suspend/privacy/media) refuse toggles
+    /// and never ratify into prefs (lock6).
+    enforced_policy: bool,
 }
 
 impl App {
@@ -451,6 +470,8 @@ impl App {
             prefs_path: if demo { None } else { prefs_path },
             prefs_authorized: LockPrefs::default(),
             prefs_pending: None,
+            entry_idle: None,
+            enforced_policy: enforced.from_file,
         };
         if !app.demo {
             app.refresh_media();
@@ -599,6 +620,23 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // Entry idle wipe (lock6).
+        let entry_len = self.controller.entry.len();
+        if entry_len == 0 {
+            self.entry_idle = None;
+        } else {
+            match self.entry_idle {
+                Some((len, since)) if len == entry_len => {
+                    if since.elapsed() >= Duration::from_secs(60) {
+                        self.controller.entry_clear();
+                        self.entry_idle = None;
+                        self.status =
+                            "Entry cleared after 60 seconds idle; nothing was submitted.".into();
+                    }
+                }
+                _ => self.entry_idle = Some((entry_len, Instant::now())),
+            }
+        }
         let now = self.time.now_unix();
         if now > self.last_media_tick {
             if let Some(media) = &mut self.media {
@@ -633,6 +671,7 @@ impl App {
         // while the window is open must take effect.
         // Unchanged values are no-ops (no entry wipe).
         let enforced = crabby_auth::lock_policy::load_enforced();
+        self.enforced_policy = enforced.from_file;
         let methods =
             ConfiguredMethods::from_tokens(enforced.configured_methods.iter().map(String::as_str));
         if self.controller.configured_methods() != Some(methods) {
@@ -735,6 +774,26 @@ impl App {
     }
 
     fn media_control(&mut self, method: &str) {
+        // Policy + capability gates (lock6): a stale hit
+        // from before an enforced-policy refresh, or a
+        // demo player that cannot skip, must not act.
+        if !self.policy.show_media_controls {
+            self.status = "Media controls are turned off by policy.".into();
+            return;
+        }
+        if let Some(media) = &self.media {
+            let capable = media.can_control
+                && match method {
+                    "PlayPause" => media.can_play_pause,
+                    "Next" => media.can_next,
+                    "Previous" => media.can_previous,
+                    _ => false,
+                };
+            if !capable {
+                self.status = "This player does not offer that control.".into();
+                return;
+            }
+        }
         if self.demo {
             if let Some(media) = &mut self.media {
                 match method {
@@ -768,6 +827,14 @@ impl App {
     }
 
     fn media_volume(&mut self, delta: i32) {
+        if !self.policy.show_media_controls {
+            self.status = "Media controls are turned off by policy.".into();
+            return;
+        }
+        if self.media.as_ref().is_some_and(|m| !m.can_control) {
+            self.status = "This player does not offer volume control.".into();
+            return;
+        }
         let Some(current) = self.media.as_ref().and_then(|m| m.volume) else {
             self.status = "This player does not report a volume.".into();
             return;
@@ -852,7 +919,7 @@ impl App {
             return;
         }
         let now = self.time.now_unix();
-        for c in text.chars().take(256) {
+        for c in text.chars().take(max) {
             if !self.controller.entry_push_at(c, now) {
                 // A refused character must not silently
                 // transform the credential (lock5): paste
@@ -872,6 +939,14 @@ impl App {
                     EntryFeedback::LockedOut { .. }
                 ) {
                     self.status = "Entry refused while locked out.".into();
+                } else if let Some(reason) = self.controller.family_blocked_reason(now) {
+                    self.status = format!("Entry refused: family limits ({reason}).");
+                } else if let Some(reason) = self.controller.method_refusal() {
+                    self.status = format!("Entry refused: {reason}");
+                } else if self.controller.current_user().is_none() {
+                    self.status = "Entry refused: no user selected.".into();
+                } else {
+                    self.status = "Entry refused for the selected user.".into();
                 }
                 return;
             }
@@ -1054,6 +1129,19 @@ impl App {
         );
         if policy_id && !self.demo && self.controller.phase == LockPhase::Locked {
             self.status = "Lock settings cannot be changed while locked.".into();
+            return;
+        }
+        // Enforced fields (lock6): toggling one must not
+        // persist the weakened value into prefs, where it
+        // would survive removal of the enforced file.
+        if self.enforced_policy
+            && !self.demo
+            && matches!(
+                id,
+                "privacy-cycle" | "idle-prev" | "idle-next" | "toggle-suspend" | "toggle-media"
+            )
+        {
+            self.status = "That setting is enforced by Settings policy.".into();
             return;
         }
         if let Some(name) = id.strip_prefix("theme:") {
@@ -2642,7 +2730,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--prefs" => {
                 dup(a.prefs.is_some(), "--prefs")?;
-                a.prefs = Some(value(&mut it, "--prefs", false)?);
+                let v = value(&mut it, "--prefs", false)?;
+                // Absolute only (lock6, parity with env):
+                // a relative/whitespace prefs path resolving
+                // against cwd (or silently falling through
+                // to defaults) is explicit-config fail-open.
+                if v.trim().is_empty() || !std::path::Path::new(&v).is_absolute() {
+                    return Err("--prefs must be an absolute path".into());
+                }
+                a.prefs = Some(v);
             }
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
@@ -2674,6 +2770,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         // A frozen clock would freeze family-gate evaluation
         // and lockout timing against the real backend.
         return Err("--now cannot be combined with --auth=unix-chkpwd".into());
+    }
+    if !a.demo && a.render.is_none() && a.now.is_some() {
+        // Frozen clock in live mode (lock6) freezes
+        // family-gate/lockout timing even without real
+        // auth; --now is a demo/QA clock only.
+        return Err("--now requires --demo/--state/--render".into());
+    }
+    if !a.demo && a.render.is_none() && a.offset_min.is_some() {
+        return Err("--offset-min requires --demo/--state/--render".into());
     }
     if a.auth_chkpwd && a.offset_min.is_some() {
         // An explicit offset likewise shifts family-gate
@@ -2825,7 +2930,10 @@ fn write_render_png(dest: &std::path::Path, png: &[u8]) -> Result<(), String> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
-                check_render_destination(dest)?;
+                if let Err(e) = check_render_destination(dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
                 if let Err(e) = std::fs::rename(&tmp, dest) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(format!("write screenshot png: {e}"));
@@ -2912,6 +3020,19 @@ fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
     (pw, ph, scale as f32)
 }
 
+/// `CRABBY_LOCK_THEME`: unset = none; present must name a
+/// theme (non-UTF-8/empty/unknown is an error, lock6).
+fn theme_from_env(v: Option<std::ffi::OsString>) -> Result<Option<ThemeKind>, String> {
+    match v {
+        None => Ok(None),
+        Some(v) => v
+            .to_str()
+            .and_then(chrome::theme_from_str)
+            .map(Some)
+            .ok_or_else(|| "CRABBY_LOCK_THEME must be light|dark|glass".to_string()),
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let argv = match utf8_args(std::env::args_os().skip(1)) {
@@ -2932,14 +3053,16 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_LOCK_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
+    // Present-but-invalid theme env is explicit-config
+    // error (lock6), validated even when --theme wins.
+    let env_theme = match theme_from_env(std::env::var_os("CRABBY_LOCK_THEME")) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-lock: {e}");
+            std::process::exit(2);
+        }
+    };
+    let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
     let render = match args.render.clone() {
         Some(p) => Some(p),
         None => match render_path_from_env(std::env::var_os("CRABBY_LOCK_RENDER")) {
@@ -3074,8 +3197,8 @@ fn main() {
                 PKey::Tab => {
                     if app.controller.phase == LockPhase::Locked && app.policy.allow_user_switching
                     {
-                        let next =
-                            (app.controller.selected + 1) % app.controller.users.len().max(1);
+                        let next = app.controller.selected.saturating_add(1)
+                            % app.controller.users.len().max(1);
                         app.activate(&format!("user:{next}"));
                     }
                 }
@@ -3108,7 +3231,7 @@ mod args_tests {
         assert!(p(&["--state", "pin"]).is_ok());
         assert!(p(&["--auth=unix-chkpwd"]).is_ok());
         assert!(p(&["--auth", "unix-chkpwd"]).is_ok());
-        assert!(p(&["--offset-min", "-300", "--now", "0"]).is_ok());
+        assert!(p(&["--demo", "--offset-min", "-300", "--now", "0"]).is_ok());
         for bad in [
             vec!["--theme", "dark", "--theme", "light"],
             vec!["--render", "a.png", "--render", "b.png"],
@@ -3405,10 +3528,10 @@ mod proof17_tests {
         // Canonical forms stay accepted.
         for good in [
             vec!["--render=x.png"],
-            vec!["--offset-min=60"],
-            vec!["--offset-min=-60"],
-            vec!["--offset-min=0"],
-            vec!["--now=1"],
+            vec!["--demo", "--offset-min=60"],
+            vec!["--demo", "--offset-min=-60"],
+            vec!["--demo", "--offset-min=0"],
+            vec!["--demo", "--now=1"],
             vec!["--state=locked"],
         ] {
             assert!(p(&good).is_ok(), "canonical {good:?} refused");
@@ -3444,8 +3567,8 @@ mod proof23_tests {
     fn proof23_offset_below_minus_twelve_hours_refused() {
         let p = |v: &[&str]| super::parse_args(v.iter().map(|s| s.to_string()).collect());
         assert!(p(&["--offset-min", "-800"]).is_err());
-        assert!(p(&["--offset-min", "-720"]).is_ok());
-        assert!(p(&["--offset-min", "840"]).is_ok());
+        assert!(p(&["--demo", "--offset-min", "-720"]).is_ok());
+        assert!(p(&["--demo", "--offset-min", "840"]).is_ok());
     }
 }
 
@@ -3485,7 +3608,10 @@ mod audit_fix_tests {
         assert!(p(&["--auth=unix-chkpwd", "--offset-min", "60"]).is_err());
         assert!(p(&["--offset-min=60", "--auth=unix-chkpwd"]).is_err());
         assert!(p(&["--auth=unix-chkpwd"]).is_ok());
-        assert!(p(&["--offset-min", "60"]).is_ok());
+        assert!(p(&["--demo", "--offset-min", "60"]).is_ok());
+        // Lock6: frozen clock/offset refused in live mode.
+        assert!(p(&["--offset-min", "60"]).is_err());
+        assert!(p(&["--now", "0"]).is_err());
         use std::ffi::OsStr;
         assert!(super::auth_offset_env_refused(
             true,
@@ -3647,5 +3773,25 @@ mod lock4_tests {
         super::write_render_png(&dest, b"png").unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"png");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lock6_tests {
+    #[test]
+    fn explicit_config_fails_closed() {
+        let p = |v: &[&str]| super::parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--prefs", "relative/prefs.txt"]).is_err());
+        assert!(p(&["--prefs", "   "]).is_err());
+        assert!(p(&["--prefs", "/tmp/prefs.txt"]).is_ok());
+        assert!(super::theme_from_env(Some("bogus".into())).is_err());
+        assert!(super::theme_from_env(Some("".into())).is_err());
+        assert!(super::theme_from_env(None).unwrap().is_none());
+        let (gate, err) =
+            super::family_gate_from_path_quiet(Some(std::ffi::OsString::new()), false);
+        assert!(
+            gate.is_none() && err.is_some(),
+            "empty gate path fails closed"
+        );
     }
 }

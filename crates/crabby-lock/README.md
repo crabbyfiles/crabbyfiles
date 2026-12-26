@@ -37,7 +37,10 @@ webview, no new dependencies, no emojis).
   - notifications from the Crabby Shell history file
     (`notifications.txt`, unread only, capped/hostile-safe
     parsing; privacy filter still applies, sensitive categories
-    never show a body). Absent history is an empty honest state;
+    never show a body). The history file must be a regular,
+    non-symlinked file owned by you (or root) and not
+    group/world-writable, or it is refused as untrusted.
+    Absent/refused history is an empty honest state;
   - media from MPRIS players on the session D-Bus
     (`org.mpris.MediaPlayer2.*`, `GetAll` player properties).
     Play/pause/next/previous and volume (only when the player
@@ -74,7 +77,7 @@ cargo run --manifest-path crates/crabby-lock/Cargo.toml -- --theme glass --state
 ```
 
 States for QA: `locked`, `pin`, `password`, `lockout`,
-`unlocked` (implies `--demo`).
+`unlocked`, `error` (implies `--demo`).
 
 ## Window
 
@@ -88,12 +91,22 @@ status with feed source labels and the logind lock-request
 button, auto-lock policy (idle timeout, suspend/lid, grace
 period, media/user-switch toggles) and accessibility toggles
 (large text, high contrast, reduce motion, announcements).
-Tab switches user, Enter submits, Escape clears/relocks.
+Tab switches user (when switching is allowed), Enter submits,
+Escape clears/relocks. A typed entry left unchanged for 60
+seconds is wiped. Settings-enforced policy fields refuse
+toggles and are never written into prefs. User chips show the
+first few accounts; duplicate/empty display names are
+disambiguated in announcements and the accessibility tree.
 
 Local offset discovery follows the Crabby Shell precedent:
 `--offset-min`, else `CRABBY_TZ_OFFSET_SECS`, else
 `date +%z` on Unix, else UTC — and the window labels which
-source was used.
+source was used. `--now`/`--offset-min` are demo/QA-only and
+refused in live mode; `--prefs` must be an absolute path; a
+present-but-invalid `CRABBY_LOCK_THEME` or empty
+`CRABBY_FAMILY_GATE_FILE` is an error, never a silent
+fallback. Selecting another user in `--auth=unix-chkpwd`
+mode is refused (current user only).
 
 ## Honest limits
 
@@ -138,9 +151,10 @@ source was used.
 - `shell` — accessibility/focus-order tree (notification
   count only, media state only, network kind only, credential
   node never reveals entry length), display-text sanitisation
-  and validation diagnostics. Prefs parsing is fail-safe:
-  corrupt values keep safe defaults instead of disabling
-  auto-lock, and idle inhibitors are capped and expiring.
+  and validation diagnostics.
+- `persist` — prefs load/save: corrupt/refused prefs fall
+  back to secure defaults instead of disabling auto-lock;
+  fd-relative, symlink-refusing writes on Linux/macOS.
 - `time` — civil date/time conversion, fixed-offset
   formatting, offset discovery, countdown formatting.
 - `png` — dependency-free PNG writer for screenshot QA.
