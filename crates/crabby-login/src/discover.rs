@@ -106,7 +106,7 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
                 m.is_file() && m.nlink() == 1 && session_file_trusted(dir, m.mode(), m.uid())
             }
             FdTrust::Passwd { owner } => {
-                m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o022 == 0
+                m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o7022 == 0
             }
         };
         if !trusted {
@@ -500,7 +500,7 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         if gid == 0 || username == "root" {
             continue;
         }
-        // Locked (`!`/`!$6$...`) and passwordless (empty) rows
+        // Locked (`!`-prefixed) and passwordless (empty) rows
         // are not sign-in targets a greeter may offer as ready
         // (proof14); control/format/space in the field is not
         // passwd shape.
@@ -1148,7 +1148,7 @@ fn desktop_session_is_hidden(content: &str) -> bool {
 /// per-user dirs) group-writable by the owner's own group
 /// (umask 002) is ordinary and allowed.
 fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
-    if mode & 0o002 != 0 {
+    if mode & 0o7002 != 0 {
         return false;
     }
     // Judged on the canonical/normalised dir, never the
@@ -1545,9 +1545,8 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
     }
 
     #[test]
-    fn hash_bearing_passwd_row_refused() {
-        let users =
-            parse_passwd("alice:$6$rounds=5000$salt$hash:1000:1000:Alice:/home/alice:/bin/bash\n");
+    fn non_x_passwd_field_refused() {
+        let users = parse_passwd("alice:legacy-not-x:1000:1000:Alice:/home/alice:/bin/bash\n");
         assert!(users.is_empty());
     }
 
@@ -2138,7 +2137,7 @@ mod proof57_tests {
         let content = "\
 good:x:1000:1000:Good:/home/good:/bin/bash
 locked:!:1001:1001:Locked:/home/locked:/bin/bash
-lockedhash:!$6$abc:1002:1002:LH:/home/lh:/bin/bash
+lockedhash:!legacy:1002:1002:LH:/home/lh:/bin/bash
 nopass::1003:1003:NP:/home/np:/bin/bash
 dotdot:x:1004:1004:DD:/home/../etc:/bin/bash
 dblslash:x:1005:1005:DS://home/ds:/bin/bash

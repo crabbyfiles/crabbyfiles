@@ -266,6 +266,22 @@ fn disambiguated_label(clean: &str, index: usize) -> String {
 /// Preview vs greetd labelling follows
 /// `controller.secure_entry_enabled()`: secure entry means
 /// the real greetd/PAM path, not the preview.
+fn redacted_announcement(text: &str) -> String {
+    // "Signing in as Alice (alice2). ..." -> drop "(alice2)".
+    if let Some(rest) = text.strip_prefix("Signing in as ") {
+        if let Some(open) = rest.find(" (") {
+            if let Some(close) = rest[open..].find(").") {
+                return format!(
+                    "Signing in as {}{}",
+                    &rest[..open],
+                    &rest[open + close + 1..]
+                );
+            }
+        }
+    }
+    text.to_string()
+}
+
 pub fn accessibility_tree(
     controller: &GreeterController,
     locale: &LocalePicker,
@@ -297,7 +313,9 @@ pub fn accessibility_tree(
         } else {
             "Waiting for a credential"
         },
-        &controller.announcement,
+        // Agent tree must not leak username via announcement
+        // duplicate-label parenthetical (login6).
+        &redacted_announcement(&controller.announcement),
         bg,
         false,
     )];
@@ -1709,5 +1727,35 @@ mod login5_tests {
             .collect();
         assert_eq!(same.len(), 2, "{same:?}");
         assert_ne!(same[0], same[1]);
+    }
+}
+
+#[cfg(test)]
+mod login6_tests {
+    use super::*;
+    use crate::model::{sample_sessions, LoginUser};
+    #[test]
+    fn login6_tree_announcement_no_username() {
+        let users = vec![
+            LoginUser::new("alice2", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("alice3", "Alice", 1001, "/bin/bash", "", false),
+        ];
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        c.select_user(0);
+        assert!(
+            c.announcement.contains("alice2"),
+            "local announcement disambiguates"
+        );
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        assert!(
+            !format!("{tree:?}").contains("alice2"),
+            "agent tree leaked username"
+        );
     }
 }
