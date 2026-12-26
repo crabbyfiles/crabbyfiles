@@ -22,6 +22,8 @@ use foundation::{Color, Point, Rect};
 use render::Painter;
 use ui::{ThemeKind, UiScaleSettings};
 
+use crate::palette::AppPalette;
+
 pub const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 #[allow(dead_code)]
 pub const NAVY: Color = Color::rgb(0x10, 0x24, 0x3e);
@@ -542,7 +544,7 @@ impl Text {
 /// theme); `accent_ink` is the same hue as *text* on resting
 /// surfaces (also AA) — conflating the two made dark-theme
 /// accent text and light-theme button labels fail contrast.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct Pal {
     pub chrome: Color,
@@ -757,6 +759,105 @@ pub fn palette(kind: ThemeKind) -> Pal {
             stroke_strong: Color::WHITE.with_alpha(96),
             acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(210),
         },
+    }
+}
+
+impl Pal {
+    /// Bridge the unified teal-glass [`AppPalette`] into the
+    /// `Pal` token set the shared chrome helpers draw from, so
+    /// an app whose surface is built on `Pal`/`Btn`/`Hits`
+    /// (Clipboard) gets the same surfaces as the overhauled
+    /// `AppPalette` apps without a per-app palette fork or a
+    /// mass rename. Prefer [`crate::palette::app_pal`], which
+    /// also honours high contrast / reduced transparency;
+    /// this is the pure mapping underneath it.
+    ///
+    /// Mapping: `chrome`/`chrome_bottom`/`sidebar`/`bg_top`/
+    /// `bg_bottom`/`card`/`ink`/`muted`/`accent`/`accent_ink`/
+    /// `on_accent`/`shadow` are the `AppPalette` tokens
+    /// verbatim, `border` is its `line`, `info` its `teal`,
+    /// and `selected`/`accent_soft`/`card_sel` its
+    /// `teal_soft` wash (the unified selection language).
+    /// `paper` is `content` composited opaque over the
+    /// background (dialogs/reading surfaces stay opaque in
+    /// Glass); `bg` is `bg_top` (Light/Dark draw flat, Glass
+    /// gradients `bg_top`→`bg_bottom`). Tokens `AppPalette`
+    /// does not carry derive from it: `faint` (base faint
+    /// tinted toward `muted`), `hover`/`pressed` (teal
+    /// washes), `chip` (ink wash), `field`/`key` (`card`),
+    /// `divider`/`border_strong`/`stroke_strong` (ink/line
+    /// steps), `focus` (accent lightened so the ring reads
+    /// ≥3:1 on both paper content and the navy chrome in
+    /// Light), and the chrome-context fills `key_op`/
+    /// `surface3` (white washes: the title-bar theme-switcher
+    /// track/active segment on the always-dark chrome, with
+    /// `on_chrome` white and `on_chrome_muted` white tinted
+    /// toward `teal`). Only the semantic inks with no app
+    /// token — `accent_top`, `good`, `warn`, `danger`,
+    /// `disabled_ink` — come from `base` (the same theme's
+    /// [`palette`]); they meet AA on the app content surface
+    /// in every theme.
+    ///
+    /// Caveats: `on_chrome`/`on_chrome_muted` are for
+    /// chrome/sidebar only (never the Light paper `bg`), and
+    /// `accent_ink`/`info` are content-surface inks — on the
+    /// Light navy chrome they are decorative-only (e.g. the
+    /// status-bar dot), never text. `key_op` is a chrome
+    /// track fill here, so `Btn::Op` (which pairs `key_op`
+    /// with content `ink`) does not read on the bridged
+    /// Light palette; no current `Pal` app but Calculator
+    /// uses `Btn::Op`, and it does not use this bridge.
+    pub fn from_app_palette(app: &AppPalette, base: &Pal) -> Pal {
+        let bg_solid = app.bg_bottom.with_alpha(255);
+        let content_solid = app.content.blend_over(bg_solid);
+        Pal {
+            chrome: app.chrome,
+            chrome_top: app.chrome,
+            chrome_bottom: app.chrome_bottom,
+            sidebar: app.sidebar,
+            sidebar_top: app.sidebar,
+            sidebar_bottom: app.sidebar.lerp(app.chrome_bottom, 0.5),
+            bg: app.bg_top,
+            bg_top: app.bg_top,
+            bg_bottom: app.bg_bottom,
+            card: app.card,
+            card_top: app.card,
+            card_sel: app.teal_soft,
+            paper: content_solid,
+            ink: app.ink,
+            muted: app.muted,
+            faint: base.faint.lerp(app.muted, 0.5),
+            border: app.line,
+            border_strong: app.line.lerp(app.ink, 0.35),
+            chip: app.ink.with_alpha(18),
+            field: app.card,
+            key: app.card,
+            key_op: Color::WHITE.with_alpha(20),
+            hover: app.teal_soft.scale_alpha(0.65),
+            pressed: app.teal.with_alpha(48),
+            accent: app.accent,
+            accent_top: base.accent_top,
+            accent_soft: app.teal_soft,
+            on_accent: app.on_accent,
+            accent_ink: app.accent_ink,
+            focus: app.accent.lerp(Color::WHITE, 0.2),
+            divider: app.ink.with_alpha(30),
+            disabled_ink: base.disabled_ink,
+            shadow: app.shadow,
+            info: app.teal,
+            on_chrome: Color::WHITE,
+            on_chrome_muted: Color::WHITE.lerp(app.teal, 0.4),
+            good: base.good,
+            warn: base.warn,
+            danger: base.danger,
+            surface0: app.bg_top,
+            surface1: app.sidebar,
+            surface2: app.content,
+            surface3: Color::WHITE.with_alpha(46),
+            selected: app.teal_soft,
+            stroke_strong: app.line.lerp(app.ink, 0.35),
+            acrylic: app.chrome_bottom.with_alpha(232),
+        }
     }
 }
 
