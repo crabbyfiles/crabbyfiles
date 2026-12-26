@@ -2926,6 +2926,13 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             app.settings.theme_id = id;
         }
     }
+    // Density must reach the app theme (row height), not only the
+    // design resolve, or compact screenshots render comfortable.
+    app.settings.density = match std::env::var("CRABBY_DENSITY").as_deref() {
+        Ok("compact") => crate::settings::Density::Compact,
+        Ok("spacious") => crate::settings::Density::Spacious,
+        _ => crate::settings::Density::Comfortable,
+    };
     // Accessibility screenshot variants: deterministic settings
     // regardless of the persisted record.
     app.settings.high_contrast = theme_name == "high-contrast";
