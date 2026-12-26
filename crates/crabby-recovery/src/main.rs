@@ -31,8 +31,8 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, stroke,
-    HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
+    row_pitch_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -686,7 +686,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 5];
     for i in 0..5 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * row_pitch::NAV_WIDE, 232.0, 48.0);
     }
     let avail = (w - 264.0 - 48.0).max(320.0);
     let cw = avail.min(content::STANDARD);
@@ -751,7 +751,7 @@ fn detail_panel(content: Rect) -> Rect {
 
 /// Density-scaled (was const 46.0 at 100%).
 fn row_h() -> f32 {
-    46.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::POINT)
 }
 /// Density-scaled (was const 36.0 at 100%).
 fn table_header_h() -> f32 {
@@ -767,7 +767,7 @@ fn visible_rows(table: Rect) -> usize {
 fn list_row(content: Rect, i: usize, top: f32, row_h: f32) -> Rect {
     Rect::new(
         content.x(),
-        top + i as f32 * (row_h + 10.0),
+        top + i as f32 * (row_h + row_pitch::LIST_GAP),
         content.width(),
         row_h,
     )
@@ -1442,7 +1442,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Providers mini-list pinned to the sidebar foot.
-    let base = l.sidebar.bottom() - 16.0 - app.state.providers.len() as f32 * 34.0 - 28.0;
+    let base =
+        l.sidebar.bottom() - 16.0 - app.state.providers.len() as f32 * row_pitch::PROVIDER - 28.0;
     text.draw(
         p,
         tr(app.locale, I18nKey::Providers),
@@ -1452,7 +1453,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         white_a,
     );
     for (i, provider) in app.state.providers.iter().enumerate() {
-        let y = base + 22.0 + i as f32 * 34.0;
+        let y = base + 22.0 + i as f32 * row_pitch::PROVIDER;
         p.circle(
             Point::new(34.0, y - 4.0),
             4.5,
@@ -1948,7 +1949,7 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let top = l.content.y() + 72.0;
     for (i, backup) in app.state.backups.iter().enumerate() {
-        let r = list_row(l.content, i, top, 92.0);
+        let r = list_row(l.content, i, top, row_pitch::LIST_BACKUP_H);
         if r.bottom() > l.content.bottom() {
             break;
         }
@@ -2009,7 +2010,8 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
-    let rows_bottom = top + app.state.backups.len() as f32 * 102.0;
+    let rows_bottom =
+        top + app.state.backups.len() as f32 * (row_pitch::LIST_BACKUP_H + row_pitch::LIST_GAP);
     if l.content.bottom() - rows_bottom > 120.0 {
         let (score, reasons) = (app.derived.score, &app.derived.reasons);
         // Structured checks, not string prefixes: a stale or
@@ -2078,7 +2080,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let top = l.content.y() + 72.0;
     for (i, opt) in app.state.boot_options.iter().enumerate() {
-        let r = list_row(l.content, i, top, 84.0);
+        let r = list_row(l.content, i, top, row_pitch::LIST_STARTUP_H);
         if r.bottom() > l.content.bottom() {
             break;
         }
@@ -2162,7 +2164,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let top = banner.bottom() + 14.0;
     for (i, opt) in app.state.reset_options.iter().enumerate() {
-        let r = list_row(l.content, i, top, 104.0);
+        let r = list_row(l.content, i, top, row_pitch::LIST_RESET_H);
         if r.bottom() > l.content.bottom() {
             break;
         }
@@ -2221,7 +2223,8 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
-    let rows_bottom = top + app.state.reset_options.len() as f32 * 114.0;
+    let rows_bottom = top
+        + app.state.reset_options.len() as f32 * (row_pitch::LIST_RESET_H + row_pitch::LIST_GAP);
     if l.content.bottom() - rows_bottom > 110.0 {
         checklist_panel(
             app,
@@ -2299,7 +2302,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ("Writable", "No — disabled".into()),
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
-        let y = left.y() + 86.0 + i as f32 * 34.0;
+        let y = left.y() + 86.0 + i as f32 * row_pitch::PLAN;
         text.draw(p, k, left.x() + 20.0, y, 13.0, t.text_muted);
         text.draw(
             p,
@@ -2319,7 +2322,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text_faint,
     );
     for (i, step) in plan.steps.iter().enumerate() {
-        let y = left.y() + 264.0 + i as f32 * 44.0;
+        let y = left.y() + 264.0 + i as f32 * row_pitch::STEP;
         p.circle(
             Point::new(left.x() + 30.0, y - 4.0),
             10.0,
@@ -3112,7 +3115,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             let banner_bottom = l.content.y() + 68.0 + panel_size::BANNER_H;
             let top = banner_bottom + 14.0;
             for (i, opt) in app.state.reset_options.iter().enumerate() {
-                let r = list_row(l.content, i, top, 104.0);
+                let r = list_row(l.content, i, top, row_pitch::LIST_RESET_H);
                 // Same bound as drawing: rows past the
                 // content bottom are invisible and must not
                 // be clickable through the status_bar.
@@ -4933,5 +4936,27 @@ mod panel_token_tests {
         assert_eq!(panel_size::DETAIL_H_SM, 84.0);
         assert_eq!(panel_size::BANNER_H, 56.0);
         assert_eq!(panel_size::STATE_H, 220.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV_WIDE, 54.0);
+        assert_eq!(row_pitch::POINT, 46.0);
+        assert_eq!(row_pitch::PROVIDER, 34.0);
+        assert_eq!(row_pitch::PLAN, 34.0);
+        assert_eq!(row_pitch::STEP, 44.0);
+        assert_eq!(row_pitch::LIST_GAP, 10.0);
+        assert_eq!(row_pitch::LIST_BACKUP_H, 92.0);
+        assert_eq!(row_pitch::LIST_STARTUP_H, 84.0);
+        assert_eq!(row_pitch::LIST_RESET_H, 104.0);
     }
 }
