@@ -22,11 +22,14 @@ app, the testing still owed before the app can be called done.
       clip, address outline must not draw over search.
       Headless renders (950 Dark / 610 Light / 400 Glass,
       `address-edit` scene) were inspected during the fix.
-- [ ] Still owed from #1333, not in that fix: a minimum
-      window size enforced by the platform backends
-      (Windows WM_GETMINMAXINFO, X11 size hints, Wayland
-      set_min_size, macOS minSize — WindowConfig has no
-      min-size field yet), sidebar collapse at very narrow
+- [ ] Minimum window size: `Window::set_min_size` landed
+      2026-12-25 20:41 EST chief cycle with Windows
+      WM_GETMINMAXINFO enforcement; Files requests 600x400.
+      Still owed: real-Windows proof the drag stops there,
+      X11 size hints / Wayland set_min_size / macOS minSize
+      backends (trait default is a no-op), and set_min_size
+      calls from the other 18 apps. Also still owed from
+      #1333: sidebar collapse at very narrow
       widths (sidebar is a fixed 232px; at 400px it covers
       most of the list), list-header/Hidden-pill overlap at
       very narrow widths, and an overflow menu for the top

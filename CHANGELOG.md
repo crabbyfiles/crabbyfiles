@@ -29,10 +29,16 @@ version (currently 0.2.0, pre-release).
 - Shell: `lock_screen.show_badges=false` now
   suppresses badge updates for locked requests in
   `evaluate()`; unlocked badges are unaffected.
-- Platform (#1333): Windows enforces an 800x500
+- Platform (#1333): Windows enforces a 600x400
   minimum Files window size
-  (`WM_GETMINMAXINFO`); other backends ignore
-  `set_min_size` for now.
+  (`WM_GETMINMAXINFO`) so it cannot shrink to a
+  bare title bar while the narrow layout stays
+  reachable; other backends ignore `set_min_size`
+  for now, and real-Windows proof is owed.
+- Browser: the Content-Length agreement test now
+  matches the malformed-status-line grammar (a
+  version token spelled like a field is rejected
+  by the head alone); it was failing on main.
 
 ### Chief cycle 2026-12-25 20:11 EST: tester-reported Files fixes
 

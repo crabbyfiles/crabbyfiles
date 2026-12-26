@@ -19990,22 +19990,20 @@ mod tests {
             assert!(parse_http_response(raw).is_err(), "{raw:?}");
             assert!(response_complete(raw), "{raw:?}");
         }
-        // The status line is not a field line: a version token
-        // spelled like a Transfer-Encoding field must not make
-        // the read loop stop early (unsupported coding) on a
-        // response the parser frames by Content-Length, or a
-        // still-arriving body is delivered truncated.
-        assert!(!response_complete(
+        // The status line is not a field line, and since the
+        // malformed-status-line rejection a version token
+        // spelled like a Transfer-Encoding field is not a
+        // status line at all: the head alone decides it, so
+        // the read loop stops for the parser's rejection
+        // instead of framing a body by the Content-Length
+        // under a status the parser will not honour.
+        assert!(response_complete(
             b"Transfer-Encoding:chunked 200 OK\r\nContent-Length: 5\r\n\r\nhel"
         ));
-        let resp = parse_http_response(
+        assert!(parse_http_response(
             b"Transfer-Encoding:chunked 200 OK\r\nContent-Length: 5\r\n\r\nhello",
         )
-        .unwrap();
-        assert_eq!(resp.body, b"hello");
-        assert!(response_complete(
-            b"Transfer-Encoding:chunked 200 OK\r\nContent-Length: 5\r\n\r\nhello"
-        ));
+        .is_err());
     }
 
     #[test]
