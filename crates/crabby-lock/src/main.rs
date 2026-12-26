@@ -30,7 +30,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -364,7 +364,12 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 4];
     for (i, r) in nav.iter_mut().enumerate() {
-        *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, sidebar_w - 32.0, 42.0);
+        *r = Rect::new(
+            16.0,
+            124.0 + i as f32 * row_pitch::NAV,
+            sidebar_w - 32.0,
+            42.0,
+        );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
@@ -2731,7 +2736,7 @@ fn draw_side_cards(
                     false,
                 );
             }
-            ry += 50.0 * sc;
+            ry += row_pitch::PREVIEW * sc;
         }
     }
 
@@ -3103,7 +3108,7 @@ fn draw_side_cards(
         pal.ink,
         true,
     );
-    ry += 36.0 * sc;
+    ry += row_pitch::POLICY * sc;
     for (label, on, id) in [
         (
             "Lock on suspend",
@@ -3136,7 +3141,7 @@ fn draw_side_cards(
         );
         app.hits
             .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
-        ry += 32.0 * sc;
+        ry += row_pitch::TOGGLE * sc;
     }
     text.draw(p, "Require credential", px, ry + 21.0, 13.0, pal.muted);
     let grace_label = app.policy.grace_label();
@@ -4997,5 +5002,22 @@ mod panel_token_tests {
         assert_eq!(panel_size::CREDENTIAL_W_MAX, 540.0);
         assert_eq!(panel_size::PIN_PANEL_W, 328.0);
         assert_eq!(panel_size::STATE_H, 220.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV, 48.0);
+        assert_eq!(row_pitch::PREVIEW, 50.0);
+        assert_eq!(row_pitch::POLICY, 36.0);
+        assert_eq!(row_pitch::TOGGLE, 32.0);
     }
 }
