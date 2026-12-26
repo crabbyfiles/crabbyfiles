@@ -42,16 +42,18 @@ use ui::{Theme, ThemeKind};
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `motion.*` adoption: this app has no hover or
-/// transition animation (hover is instant), so the
-/// shared duration tokens (`ui::motion`) have no
-/// literal to replace here. The
-/// event-loop sleep cap below is a wakeup bound — how
-/// long the loop may sleep before rechecking tick/
-/// expiry state with no following event — not a
-/// transition duration, so it stays a named local
-/// constant rather than borrowing a motion token
-/// with the wrong meaning.
+/// `motion.*` adoption: sidebar/command hover now
+/// fades via the shared `ui::HoverMap`
+/// (`motion.hover-in` 120ms / `motion.hover-out`
+/// 180ms; reduced motion snaps). The event-loop sleep
+/// cap below remains a wakeup bound — how long the
+/// loop may sleep before rechecking tick/expiry state
+/// with no following event — not a transition
+/// duration, so it stays a named local constant rather
+/// than borrowing a motion token with the wrong
+/// meaning; while a fade animates the wait is
+/// additionally capped at the frame interval
+/// (`motion.frame-interval`).
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
 
 /// `radius.*` token-plus-offset helper: this app's corner
@@ -81,6 +83,24 @@ fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
         (m.radius_sm, 4.0)
     };
     (token + (nominal - base) * (token / base)).max(0.0)
+}
+
+/// Per-element sidebar/command hover fade for `slot`
+/// (category 0 = sidebar, 1 = command bar): register
+/// this frame's hover state with the shared
+/// `ui::HoverMap` and return its current opacity.
+/// Called unconditionally every frame for each element
+/// so fade-out progresses after the pointer leaves.
+fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
+    app.hover_fades.borrow_mut().set(slot, hovered)
+}
+
+/// Hover fill colour at fade opacity `fade`: the
+/// existing hover colour with its alpha scaled, so a
+/// settled fade is pixel-identical to the old instant
+/// hover fill.
+fn hover_fill(color: Color, fade: f32) -> Color {
+    color.scale_alpha(fade)
 }
 
 /// Render/demo forced UI state (reload is synchronous, so
@@ -356,6 +376,13 @@ struct App {
     scroll: usize,
     source_scroll: usize,
     hover: Point,
+    /// Per-element sidebar/command hover fades, keyed
+    /// by (category, index) — 0 = sidebar, 1 = command
+    /// bar — via the shared `ui::HoverMap`
+    /// (`motion.hover-in` 120ms / `motion.hover-out`
+    /// 180ms; reduced motion snaps). Interior
+    /// mutability: draw takes `&App`.
+    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     status: String,
     confirm_clear: Option<ConfirmClear>,
     export_format: ExportFormat,
@@ -470,6 +497,9 @@ impl App {
             scroll: 0,
             source_scroll: 0,
             hover: Point::new(-100.0, -100.0),
+            hover_fades: RefCell::new(ui::HoverMap::new(
+                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
+            )),
             status: String::new(),
             confirm_clear: None,
             export_format: args.export.unwrap_or(ExportFormat::Csv),
@@ -1517,10 +1547,15 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        let fade = hover_fade(
+            app,
+            (1, i),
+            !active && r.contains(app.hover) && app.confirm_clear.is_none(),
+        );
         if active {
             p.rounded_rect(r, r.height() / 2.0, accent_fill);
-        } else if r.contains(app.hover) && app.confirm_clear.is_none() {
-            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+        } else if fade > 0.001 {
+            p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
         }
         text.draw_center(
             p,
@@ -1532,8 +1567,13 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     let r = l.refresh_btn;
-    if r.contains(app.hover) && app.confirm_clear.is_none() {
-        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+    let fade = hover_fade(
+        app,
+        (1, 16),
+        r.contains(app.hover) && app.confirm_clear.is_none(),
+    );
+    if fade > 0.001 {
+        p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
     }
     text.draw_center(
         p,
@@ -1619,10 +1659,15 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             source_row_h() - 4.0,
         );
         let selected = src.id == app.current;
+        let fade = hover_fade(
+            app,
+            (0, app.source_scroll + i),
+            !selected && r.contains(app.hover) && app.confirm_clear.is_none(),
+        );
         if selected {
             p.rounded_rect(r, radius_token(12.0), accent_fill);
-        } else if r.contains(app.hover) && app.confirm_clear.is_none() {
-            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
+        } else if fade > 0.001 {
+            p.rounded_rect(r, radius_token(12.0), hover_fill(pal.teal_soft, fade));
         }
         let fg = if selected {
             pal.on_accent
@@ -2949,12 +2994,37 @@ fn main() {
     let mut retained: Option<Framebuffer> = None;
     let mut pending = PendingRedraw::default();
     pending.request_full();
+    let mut hover_last_tick = Instant::now();
+    let mut hover_prev = app.hover;
     loop {
         // 200ms cap keeps follow polling + confirm expiry live.
-        let wait = pacer
+        // Advance hover fades; while one animates,
+        // repaint around the previous/current hover
+        // points (same damage rect as MouseMove) and
+        // cap the wait at the frame interval below.
+        // invalidate_region never downgrades a pending
+        // full redraw.
+        let hover_now = Instant::now();
+        let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
+        hover_last_tick = hover_now;
+        if app.hover_fades.borrow_mut().tick(hover_dt) {
+            for pt in [hover_prev, app.hover] {
+                damage.add_rect(DamageRect::new(
+                    (pt.x - 280.0) as i32,
+                    (pt.y - 48.0) as i32,
+                    560,
+                    96,
+                ));
+            }
+            pending.invalidate_region();
+        }
+        let mut wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
+        if app.hover_fades.borrow().animating() {
+            wait = wait.min(suite::motion::FRAME_INTERVAL);
+        }
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -2972,6 +3042,7 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
+                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
                 if app.confirm_clear.is_none() {
                     for pt in [old, app.hover] {
@@ -3407,6 +3478,30 @@ mod audit_resume1_main_tests {
         let (counts, ..) = app.analytics();
         assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), 0);
     }
+
+    #[test]
+    fn hover_fade_fill_alpha_and_slot_behaviour() {
+        // hover_fill scales alpha only.
+        let c = Color::rgba(10, 20, 30, 200);
+        assert_eq!(hover_fill(c, 0.0).a, 0);
+        assert_eq!(hover_fill(c, 0.5).a, 100);
+        assert_eq!(hover_fill(c, 1.0), c);
+        // Slot fade via the app helper: partial tick
+        // lands strictly between 0 and 1.
+        let mut app = sample_app();
+        app.hover_fades = RefCell::new(ui::HoverMap::new(false));
+        assert_eq!(hover_fade(&app, (0, 1), true), 0.0);
+        assert!(app.hover_fades.borrow_mut().tick(0.06));
+        let mid = hover_fade(&app, (0, 1), true);
+        assert!(mid > 0.0 && mid < 1.0, "{mid}");
+        // A different slot is independent.
+        assert_eq!(hover_fade(&app, (1, 16), false), 0.0);
+        // Reduced motion snaps straight to settled.
+        app.hover_fades = RefCell::new(ui::HoverMap::new(true));
+        assert_eq!(hover_fade(&app, (0, 1), true), 1.0);
+        assert!(!app.hover_fades.borrow().animating());
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
