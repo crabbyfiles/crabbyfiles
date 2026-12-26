@@ -6,6 +6,19 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Calendar UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, pill search,
+  coral theme/view segmented pills), navy sidebar card,
+  warm cream Light canvas (navy Dark, sea Glass), rounded
+  main card and event chips, whole frame clipped to the
+  window radius. Colours resolve through the shared
+  `app_palette` single owner (no per-app copy);
+  accessibility high-contrast/reduced-transparency palettes
+  still win verbatim. Geometry/hit-testing unchanged.
+  Bounded `CRABBY_CAL_RENDER_SIZE` QA. Headless screenshot
+  proof only; real Windows/macOS retest owed.
+
 ### Notes UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill, navy sidebar card with coral
