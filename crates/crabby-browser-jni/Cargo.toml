@@ -1,0 +1,13 @@
+[package]
+name = "crabby-browser-jni"
+version = "0.2.0"
+edition = "2021"
+description = "Android JNI bridge for Crabby Browser: runs the desktop pure-Rust engine's HTML parser (crabby-browser engine::parse_html) so the Kotlin shell never reimplements parsing. No external dependencies; JNI byte-array functions are called through the stable JNINativeInterface vtable."
+license = "MIT"
+
+[lib]
+name = "crabby_browser_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crabby-browser = { path = "../crabby-browser" }

@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Android Crabby Browser first shell 2026-12-26
+
+- New `android/browser/` app (Browser is the Android priority):
+  Kotlin framework-Material shell, Material You dynamic colors,
+  regular black dark surfaces, no AndroidX/third-party deps,
+  no WebView. Omnibox, tabs, back/forward, bookmarks, history,
+  share, VIEW/SEND intents, bounded fetch (2 MiB, timeouts).
+- New `crates/crabby-browser-jni`: pure-Rust engine over JNI —
+  the desktop `engine::parse_html` returns a reader extraction
+  (title/blocks/links) plus omnibox normalization. Honest
+  limit stated in-app: reader slice, no JavaScript on Android
+  yet. Distribution F-Droid + direct APK; release keystore
+  maintainer-held, never in repo.
+
 ### Chief 0811 cycle 2026-12-26: Mail store / Office package / Notes lock bounded reads
 
 - Mail: `MailStore::load_from_path` replaces the metadata

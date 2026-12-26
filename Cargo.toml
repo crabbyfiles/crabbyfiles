@@ -49,6 +49,7 @@ members = [
     "crates/crabby-login",
     "crates/crabby-widgets",
     "crates/crabby-nearby-jni",
+    "crates/crabby-browser-jni",
     "crates/crabby-compat",
     "crates/crabby-office",
 ]

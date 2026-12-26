@@ -1,0 +1,502 @@
+package com.crabbyfiles.browser
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.concurrent.thread
+
+/**
+ * Crabby Browser for Android — first shell.
+ *
+ * Native Android feel (framework Material theme, Material You
+ * dynamic color on Android 12+, regular black dark surfaces),
+ * own pure-Rust engine underneath (JNI reader extraction).
+ * Honest limit, shown in-app: pages render as a reader view;
+ * JavaScript and full CSS layout are not on Android yet.
+ * No WebView, no telemetry, no account.
+ */
+class MainActivity : Activity() {
+
+    private data class Tab(var url: String, var title: String = "New tab")
+
+    private val tabs = mutableListOf(Tab(HOME))
+    private var current = 0
+    private val backStack = mutableListOf<String>()
+    private val forwardStack = mutableListOf<String>()
+
+    private lateinit var omnibox: EditText
+    private lateinit var content: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var progress: ProgressBar
+    private lateinit var tabButton: TextView
+
+    private val dark: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+    // Material You dynamic color (API 31+) with neutral fallbacks.
+    // Dark surfaces are regular black, per product direction.
+    private fun dynamicColor(resId: Int, fallback: Int): Int =
+        if (Build.VERSION.SDK_INT >= 31) getColor(resId) else fallback
+
+    private val bg: Int get() = if (dark) Color.BLACK else Color.WHITE
+    private val surface: Int
+        get() = if (dark) Color.rgb(18, 18, 18)
+        else dynamicColor(android.R.color.system_neutral1_50, Color.rgb(246, 246, 246))
+    private val ink: Int get() = if (dark) Color.WHITE else Color.rgb(20, 20, 20)
+    private val muted: Int get() = if (dark) Color.rgb(170, 170, 170) else Color.rgb(100, 100, 100)
+    private val accent: Int
+        get() = dynamicColor(
+            if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600,
+            Color.rgb(234, 88, 12)
+        )
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun pill(fill: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(28).toFloat()
+        setColor(fill)
+    }
+
+    private fun barButton(label: String, desc: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            contentDescription = desc
+            textSize = 20f
+            setTextColor(ink)
+            gravity = Gravity.CENTER
+            minWidth = dp(52)
+            minHeight = dp(52)
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+        }
+
+        // Top bar: omnibox pill.
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(6))
+            setBackgroundColor(bg)
+        }
+        omnibox = EditText(this).apply {
+            hint = "Search or type a URL"
+            setHintTextColor(muted)
+            setTextColor(ink)
+            textSize = 16f
+            background = pill(surface)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            isSingleLine = true
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_GO ||
+                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER)
+                ) {
+                    navigate(text.toString(), pushHistory = true)
+                    true
+                } else false
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topBar.addView(omnibox)
+        topBar.addView(barButton("⋮", "Menu") { showMenu() })
+        root.addView(topBar)
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
+        root.addView(progress)
+
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(24))
+        }
+        scroll = ScrollView(this).apply {
+            addView(content)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        root.addView(scroll)
+
+        // Bottom bar: back / forward / home / tabs / bookmark.
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(surface)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        bottomBar.addView(barButton("←", "Back") { goBack() })
+        bottomBar.addView(barButton("→", "Forward") { goForward() })
+        bottomBar.addView(barButton("⌂", "Home") { navigate(HOME, pushHistory = true) })
+        tabButton = barButton("1", "Tabs") { showTabs() }
+        bottomBar.addView(tabButton)
+        bottomBar.addView(barButton("☆", "Bookmark") { toggleBookmark() })
+        root.addView(bottomBar)
+
+        setContentView(root)
+
+        val incoming = intentUrl(intent)
+        if (incoming != null) navigate(incoming, pushHistory = false)
+        else showHome()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intentUrl(intent)?.let { navigate(it, pushHistory = true) }
+    }
+
+    private fun intentUrl(intent: Intent?): String? = when (intent?.action) {
+        Intent.ACTION_VIEW -> intent.dataString
+        Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+        else -> null
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (backStack.isNotEmpty()) goBack() else super.onBackPressed()
+    }
+
+    // ------------------------------------------------------------ pages
+
+    private fun heading(text: String, size: Float = 26f): TextView = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(ink)
+        setPadding(0, dp(8), 0, dp(8))
+    }
+
+    private fun bodyText(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 17f
+        setLineSpacing(0f, 1.35f)
+        setTextColor(ink)
+        setPadding(0, dp(6), 0, dp(6))
+        setTextIsSelectable(true)
+    }
+
+    private fun linkRow(text: String, url: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 16f
+        setTextColor(accent)
+        setPadding(0, dp(10), 0, dp(10))
+        isClickable = true
+        setOnClickListener { navigate(url, pushHistory = true) }
+    }
+
+    private fun showHome() {
+        tabs[current] = Tab(HOME, "Home")
+        omnibox.setText("")
+        content.removeAllViews()
+        content.addView(heading("Crabby Browser", 30f))
+        content.addView(bodyText(
+            "Your own Rust engine, now on Android. No WebView, no telemetry, no account.\n\n" +
+                "First slice: pages open in a clean reader view. JavaScript and full " +
+                "page layout are coming — they are not here yet, and this app will not " +
+                "pretend otherwise."
+        ))
+        val bookmarks = prefs().getStringSet(KEY_BOOKMARKS, emptySet())!!.sorted()
+        if (bookmarks.isNotEmpty()) {
+            content.addView(heading("Bookmarks", 20f))
+            bookmarks.forEach { url -> content.addView(linkRow(url, url)) }
+        }
+        val history = prefs().getString(KEY_HISTORY, "")!!.split("\n").filter { it.isNotBlank() }
+        if (history.isNotEmpty()) {
+            content.addView(heading("Recent", 20f))
+            history.take(10).forEach { url -> content.addView(linkRow(url, url)) }
+        }
+        content.addView(bodyText(NativeEngine.version()))
+        scroll.scrollTo(0, 0)
+    }
+
+    private fun showMessage(title: String, message: String) {
+        content.removeAllViews()
+        content.addView(heading(title, 24f))
+        content.addView(bodyText(message))
+        scroll.scrollTo(0, 0)
+    }
+
+    private fun showReader(title: String, body: String, links: List<Pair<String, String>>) {
+        content.removeAllViews()
+        content.addView(heading(title, 26f))
+        body.split("\n\n").filter { it.isNotBlank() }.forEach { block ->
+            when {
+                block.startsWith("# ") -> content.addView(heading(block.drop(2), 24f))
+                block.startsWith("## ") -> content.addView(heading(block.drop(3), 21f))
+                block.startsWith("### ") -> content.addView(heading(block.drop(4), 19f))
+                else -> content.addView(bodyText(block))
+            }
+        }
+        if (links.isNotEmpty()) {
+            content.addView(heading("Links", 20f))
+            links.forEach { (text, url) -> content.addView(linkRow(text, url)) }
+        }
+        scroll.scrollTo(0, 0)
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    private fun navigate(input: String, pushHistory: Boolean) {
+        val raw = input.trim()
+        if (raw.isEmpty() || raw == HOME) {
+            if (pushHistory) pushBack()
+            showHome()
+            return
+        }
+        val url = NativeEngine.normalize(raw) ?: raw
+        if (pushHistory) pushBack()
+        forwardStack.clear()
+        load(url)
+    }
+
+    private fun pushBack() {
+        val here = tabs[current].url
+        if (here != HOME) backStack.add(here)
+    }
+
+    private fun goBack() {
+        val prev = backStack.removeLastOrNull() ?: return
+        forwardStack.add(tabs[current].url)
+        load(prev)
+    }
+
+    private fun goForward() {
+        val next = forwardStack.removeLastOrNull() ?: return
+        backStack.add(tabs[current].url)
+        load(next)
+    }
+
+    private fun load(url: String) {
+        tabs[current].url = url
+        omnibox.setText(url)
+        progress.visibility = View.VISIBLE
+        showMessage("Loading…", url)
+        thread(name = "crabby-fetch") {
+            val result = fetch(url)
+            runOnUiThread {
+                progress.visibility = View.GONE
+                when (result) {
+                    is FetchResult.Ok -> {
+                        tabs[current].url = result.finalUrl
+                        omnibox.setText(result.finalUrl)
+                        recordHistory(result.finalUrl)
+                        val extracted = NativeEngine.reader(result.finalUrl, result.html)
+                        if (extracted == null) {
+                            showMessage(
+                                "Engine unavailable",
+                                "The Rust engine library did not load, so this page " +
+                                    "cannot be parsed. This build is incomplete."
+                            )
+                        } else {
+                            val parts = extracted.split("\n\u0001LINKS\u0001\n", limit = 2)
+                            val head = parts[0]
+                            val title = head.substringBefore("\n")
+                            val body = head.substringAfter("\n", "")
+                            val links = (parts.getOrNull(1) ?: "")
+                                .lines().filter { it.contains('\t') }
+                                .map { it.substringBefore('\t') to it.substringAfter('\t') }
+                            tabs[current].title = title
+                            if (body.isBlank()) {
+                                showMessage(
+                                    title,
+                                    "This page gave the reader engine no readable text. " +
+                                        "It likely needs JavaScript, which is not on " +
+                                        "Android yet."
+                                )
+                            } else showReader(title, body, links)
+                        }
+                    }
+                    is FetchResult.Err -> showMessage("Could not load page", result.message)
+                }
+            }
+        }
+    }
+
+    private sealed class FetchResult {
+        data class Ok(val finalUrl: String, val html: String) : FetchResult()
+        data class Err(val message: String) : FetchResult()
+    }
+
+    /** Bounded fetch: 2 MiB cap, 15 s timeouts, http/https only. */
+    private fun fetch(url: String): FetchResult {
+        var currentUrl = url
+        repeat(6) {
+            val conn = try {
+                URL(currentUrl).openConnection() as HttpURLConnection
+            } catch (e: Exception) {
+                return FetchResult.Err("Bad address: ${e.message}")
+            }
+            try {
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 15_000
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("User-Agent", "CrabbyBrowser/0.1 (Android; own Rust engine)")
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                        ?: return FetchResult.Err("Redirect without a destination (HTTP $code).")
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    return@repeat
+                }
+                if (code !in 200..299) return FetchResult.Err("HTTP $code from $currentUrl")
+                val bytes = conn.inputStream.use { input ->
+                    val buf = ByteArray(MAX_FETCH_BYTES + 1)
+                    var total = 0
+                    while (total <= MAX_FETCH_BYTES) {
+                        val n = input.read(buf, total, buf.size - total)
+                        if (n < 0) break
+                        total += n
+                    }
+                    if (total > MAX_FETCH_BYTES) {
+                        return FetchResult.Err("Page is larger than 2 MiB; refused.")
+                    }
+                    buf.copyOf(total)
+                }
+                val charset = conn.contentType
+                    ?.substringAfter("charset=", "")?.trim()?.ifEmpty { null } ?: "UTF-8"
+                val html = try {
+                    String(bytes, charset(charset))
+                } catch (_: Exception) {
+                    String(bytes, Charsets.UTF_8)
+                }
+                return FetchResult.Ok(currentUrl, html)
+            } catch (e: Exception) {
+                return FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return FetchResult.Err("Too many redirects.")
+    }
+
+    // ------------------------------------------------------------ tabs/menu/store
+
+    private fun showTabs() {
+        val labels = tabs.mapIndexed { i, t ->
+            (if (i == current) "● " else "○ ") + t.title + "\n" + t.url
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Tabs")
+            .setItems(labels) { _, which ->
+                current = which
+                val tab = tabs[current]
+                if (tab.url == HOME) showHome() else load(tab.url)
+                updateTabButton()
+            }
+            .setPositiveButton("New tab") { _, _ ->
+                tabs.add(Tab(HOME))
+                current = tabs.lastIndex
+                showHome()
+                updateTabButton()
+            }
+            .setNegativeButton("Close tab") { _, _ ->
+                if (tabs.size > 1) {
+                    tabs.removeAt(current)
+                    current = current.coerceAtMost(tabs.lastIndex)
+                    val tab = tabs[current]
+                    if (tab.url == HOME) showHome() else load(tab.url)
+                    updateTabButton()
+                }
+            }
+            .show()
+    }
+
+    private fun updateTabButton() {
+        tabButton.text = tabs.size.toString()
+    }
+
+    private fun showMenu() {
+        val items = arrayOf("Reload", "Share page", "Open in other browser", "About")
+        AlertDialog.Builder(this)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> if (tabs[current].url != HOME) load(tabs[current].url)
+                    1 -> {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, tabs[current].url)
+                        }
+                        startActivity(Intent.createChooser(send, "Share page"))
+                    }
+                    2 -> try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tabs[current].url)))
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "No other browser found", Toast.LENGTH_SHORT).show()
+                    }
+                    3 -> showMessage(
+                        "About Crabby Browser",
+                        NativeEngine.version() + "\n\n" +
+                            "Pure-Rust engine, Kotlin Android shell, Material You colors, " +
+                            "regular black dark mode. Reader slice first: no JavaScript " +
+                            "on Android yet. No WebView, no telemetry, no account.\n\n" +
+                            "Free and open source (MIT). F-Droid + direct APK."
+                    )
+                }
+            }
+            .show()
+    }
+
+    private fun prefs() = getSharedPreferences("crabby-browser", MODE_PRIVATE)
+
+    private fun toggleBookmark() {
+        val url = tabs[current].url
+        if (url == HOME) return
+        val set = prefs().getStringSet(KEY_BOOKMARKS, emptySet())!!.toMutableSet()
+        val added = if (set.contains(url)) {
+            set.remove(url); false
+        } else {
+            set.add(url); true
+        }
+        prefs().edit().putStringSet(KEY_BOOKMARKS, set).apply()
+        Toast.makeText(
+            this,
+            if (added) "Bookmarked" else "Bookmark removed",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun recordHistory(url: String) {
+        val old = prefs().getString(KEY_HISTORY, "")!!.split("\n").filter { it.isNotBlank() }
+        val next = (listOf(url) + old.filter { it != url }).take(100)
+        prefs().edit().putString(KEY_HISTORY, next.joinToString("\n")).apply()
+    }
+
+    companion object {
+        private const val HOME = "about:home"
+        private const val KEY_BOOKMARKS = "bookmarks"
+        private const val KEY_HISTORY = "history"
+        private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
+    }
+}

@@ -475,6 +475,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabby-browser-jni"
+version = "0.2.0"
+dependencies = [
+ "crabby-browser",
+]
+
+[[package]]
 name = "crabby-calculator"
 version = "0.2.0"
 dependencies = [

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Framework Material theme; the activity applies Material You
+         dynamic colors at runtime on Android 12+ and regular black
+         surfaces in dark mode. No AndroidX dependency. -->
+    <style name="Theme.CrabbyBrowser" parent="@android:style/Theme.Material.NoActionBar" />
+</resources>
