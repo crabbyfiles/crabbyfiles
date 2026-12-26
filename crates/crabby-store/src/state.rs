@@ -29,6 +29,9 @@ use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::Version;
 
 pub const STATE_FILE: &str = "store-state.txt";
+/// Load cap for the state file; saves refuse past it rather
+/// than bricking the next load.
+pub const MAX_STATE_BYTES: usize = 1024 * 1024;
 
 /// Most journal entries kept (oldest dropped first). The
 /// journal is a local activity record for the user/support,
@@ -996,25 +999,48 @@ impl StoreState {
 
     /// Advance the anti-rollback clock and bind it to the
     /// accepted manifest's digest (64 lowercase hex).
-    pub fn note_accepted_manifest_digest(&mut self, epoch: i64, digest: &str) {
+    /// Fallible: a rollback epoch, a same-epoch different
+    /// digest (replay variant), or a malformed epoch/digest
+    /// is an error, never a silent no-op or rebind. A legacy
+    /// epoch-only record binds its digest once.
+    pub fn try_note_accepted_manifest_digest(
+        &mut self,
+        epoch: i64,
+        digest: &str,
+    ) -> Result<(), String> {
         if !(0..=MAX_STATE_EPOCH).contains(&epoch)
             || digest.len() != 64
             || !digest
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return;
+            return Err("manifest epoch/digest is malformed; refusing".into());
         }
         match self.last_seen_manifest_epoch {
-            Some(last) if epoch < last => {}
-            Some(last) if epoch == last => {
-                self.last_seen_manifest_digest = Some(digest.to_string());
-            }
+            Some(last) if epoch < last => Err(format!(
+                "manifest epoch {epoch} is older than the accepted {last}; refusing rollback"
+            )),
+            Some(last) if epoch == last => match &self.last_seen_manifest_digest {
+                Some(existing) if existing != digest => Err(
+                    "a different manifest with the same generated_at as the accepted manifest; refusing replay variant"
+                        .into(),
+                ),
+                _ => {
+                    self.last_seen_manifest_digest = Some(digest.to_string());
+                    Ok(())
+                }
+            },
             _ => {
                 self.last_seen_manifest_epoch = Some(epoch);
                 self.last_seen_manifest_digest = Some(digest.to_string());
+                Ok(())
             }
         }
+    }
+
+    /// Infallible wrapper: never rebinds, never moves back.
+    pub fn note_accepted_manifest_digest(&mut self, epoch: i64, digest: &str) {
+        let _ = self.try_note_accepted_manifest_digest(epoch, digest);
     }
 
     /// Natural rollback target for an installed app, if history
@@ -1099,10 +1125,10 @@ pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
     let text = {
         use std::io::Read as _;
         let mut buf = Vec::new();
-        file.take(1024 * 1024 + 1)
+        file.take(MAX_STATE_BYTES as u64 + 1)
             .read_to_end(&mut buf)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if buf.len() > 1024 * 1024 {
+        if buf.len() > MAX_STATE_BYTES {
             return Err(format!("store state file {} is too large", path.display()));
         }
         String::from_utf8(buf)
@@ -1117,12 +1143,84 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
     // record injection (a newline in device_id minting an
     // installed: line) into the file.
     let encoded = state.encode();
+    if encoded.len() > MAX_STATE_BYTES {
+        return Err(format!(
+            "store state encodes to {} bytes, over the {MAX_STATE_BYTES} load cap; refusing to save",
+            encoded.len()
+        ));
+    }
     match StoreState::decode(&encoded) {
         Ok(round_trip) if round_trip == *state => {}
         Ok(_) => return Err("store state does not round-trip; refusing to save".into()),
         Err(e) => return Err(format!("store state is invalid; refusing to save: {e}")),
     }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    // Serialize cooperating writers and re-read inside the
+    // lock: a stale snapshot must not regress the
+    // anti-rollback clock or rebind/erase its digest.
+    let lock_path = home.join(".store-state.lock");
+    let lock_file = {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            options.custom_flags(0x0100); // O_NOFOLLOW (BSD)
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            )))]
+            options.custom_flags(0o400_000); // O_NOFOLLOW (Linux)
+        }
+        options
+            .open(&lock_path)
+            .map_err(|e| format!("cannot lock store state: {e}"))?
+    };
+    if !lock_file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("store state lock is not a regular file; refusing".into());
+    }
+    lock_file
+        .lock()
+        .map_err(|e| format!("cannot lock store state: {e}"))?;
+    if let Some(existing) = load_state(home)? {
+        match (
+            existing.last_seen_manifest_epoch,
+            state.last_seen_manifest_epoch,
+        ) {
+            (Some(old), Some(new)) if new < old => {
+                return Err(format!(
+                    "store state save would regress the anti-rollback clock {old} -> {new}; refusing (stale snapshot)"
+                ));
+            }
+            (Some(old), None) => {
+                return Err(format!(
+                    "store state save would erase the anti-rollback clock at {old}; refusing (stale snapshot)"
+                ));
+            }
+            (Some(old), Some(new)) if new == old => {
+                if let Some(old_digest) = &existing.last_seen_manifest_digest {
+                    if state.last_seen_manifest_digest.as_ref() != Some(old_digest) {
+                        return Err(
+                            "store state save would rebind or erase the accepted manifest digest; refusing (stale snapshot)"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let path = state_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1148,8 +1246,11 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(encoded.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
     }
     match fs::rename(&tmp, &path) {
         Ok(()) => {
