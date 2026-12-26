@@ -530,6 +530,27 @@ impl Timeline {
         let mut actions = Vec::new();
         let (mut copy_count, mut delete_count, mut unchanged_count, mut copy_bytes) =
             (0usize, 0usize, 0usize, 0u64);
+        // backup6: current keys become Delete targets verbatim;
+        // validate them and refuse case-fold collisions.
+        if current.len() > 1_000_000 {
+            return Err(BackupError::Invalid(
+                "current-state map over 1000000 entries; refusing".into(),
+            ));
+        }
+        {
+            let folded: std::collections::HashSet<String> =
+                m.files.iter().map(|f| f.rel_path.to_lowercase()).collect();
+            for path in current.keys() {
+                crate::check_rel_path(path)?;
+                if !m.files.iter().any(|f| &f.rel_path == path)
+                    && folded.contains(&path.to_lowercase())
+                {
+                    return Err(BackupError::Invalid(format!(
+                        "current path {path:?} case-collides with a target path; refusing ambiguous delete"
+                    )));
+                }
+            }
+        }
         let target: HashMap<&str, &FileEntry> =
             m.files.iter().map(|f| (f.rel_path.as_str(), f)).collect();
         for f in &m.files {

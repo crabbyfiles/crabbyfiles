@@ -113,6 +113,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("target health {what} holds control characters"));
     }
+    if crate::looks_like_secret_material(text) {
+        return Err(format!(
+            "target health {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     Ok(())
 }
 
