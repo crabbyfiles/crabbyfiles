@@ -4255,7 +4255,19 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        // Bounded QA size CRABBY_OFFICE_RENDER_SIZE=WxH,
+        // strict digits, clamped range, exit 2 on invalid
+        // (same spelling as the other suite apps).
+        let (mut w, mut h) = (1280u32, 820u32);
+        if let Ok(v) = std::env::var("CRABBY_OFFICE_RENDER_SIZE") {
+            match crabby_office::office_ui::parse_render_size(&v) {
+                Some(size) => (w, h) = size,
+                None => {
+                    eprintln!("invalid CRABBY_OFFICE_RENDER_SIZE");
+                    std::process::exit(2);
+                }
+            }
+        }
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = crabby_suite_ui::encode_png_argb(fb.pixels(), w, h);

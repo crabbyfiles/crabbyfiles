@@ -44,7 +44,12 @@ which reopen in-app; `.md`/`.txt`/`.csv` open too.
 Run: `crabby-office [--app writer|sheets|slides]
 [--theme light|dark|glass] [--demo] [--open <file>] [file]`;
 `--help` lists keys, `--version` prints the version,
-`--render <path>` renders one frame headlessly (screenshot QA).
+`--render <path>` renders one frame headlessly (screenshot QA;
+`CRABBY_OFFICE_RENDER_SIZE=WxH` bounded 640x480..5120x2880).
+UI: `src/office_ui.rs` is the special Office UI library
+(ribbon/gallery/status/sheet-tab/ruler planners + tokens
+from the shared `app_palette`); screenshots in
+`screenshots/`.
 
 Agent surface: 11 typed `office.*` verbs on the crabby-agent bus
 (summaries, find, cell read/write, append paragraph/slide,

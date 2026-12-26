@@ -6,6 +6,19 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Office UI overhaul 2026-12-26: special Office UI library
+
+- New `office_ui` library layer for Writer/Sheets/Slides:
+  design tokens from the shared `app_palette` (no per-app
+  copy), ribbon layout planner (full → scaled → compact →
+  named overflow chips instead of buttons silently falling
+  off the panel), gallery/status/sheet-tab/ruler planners,
+  and per-region damage declarations. Floating ribbon card
+  with navy command band, coral active pills, white active
+  ribbon tab, group cards, teal hover/selection accents.
+  Bounded `CRABBY_OFFICE_RENDER_SIZE` QA. Headless
+  screenshot proof only; real Windows/macOS retest owed.
+
 ### Mail UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill, navy sidebar card with coral

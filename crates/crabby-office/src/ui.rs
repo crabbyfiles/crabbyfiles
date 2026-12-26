@@ -34,6 +34,7 @@ use crate::inspector::{DocumentInspector, InspectorCategory};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
 use crate::master_document::MasterDocumentBook;
+use crate::office_ui::{layout_ribbon, OfficeDesign, RibbonGroupMode};
 use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::presenter_view::PresenterViewBook;
@@ -4671,6 +4672,12 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some(group) = id.strip_prefix("ribbon-overflow:") {
+            self.status = format!(
+                "{group} tools are collapsed at this width — widen the window to show them."
+            );
+            return;
+        }
         if let Some(name) = id.strip_prefix("app:") {
             if let Some(m) = AppMode::from_str(name) {
                 self.mode = m;
@@ -6952,34 +6959,62 @@ fn draw_ribbon(
     text: &Text,
     p: &mut Painter,
     w: f32,
-    pal: &Pal,
+    _pal: &Pal,
     glass: bool,
 ) -> f32 {
+    let design = OfficeDesign::resolve(app.kind);
     let top = chrome::title_h();
-    let ribbon_h = 122.0;
+    let ribbon_h = 126.0;
     let panel = Rect::new(10.0, top + 8.0, w - 20.0, ribbon_h);
-    chrome::card(p, panel, pal, glass);
+    // Floating ribbon card on the shared app palette: shadow,
+    // rounded card, navy command band across the top holding
+    // the app switcher and ribbon tabs (one ideology with
+    // Files/Mail/Media command pills, Office-sized).
+    p.shadow(
+        panel,
+        design.radius_card,
+        foundation::Point::new(0.0, 6.0),
+        18.0,
+        design.palette.shadow,
+    );
+    if glass {
+        p.glass_panel(panel, design.radius_card, design.ribbon, 7.0);
+    } else {
+        p.rounded_rect(panel, design.radius_card, design.ribbon);
+    }
+    p.border(panel, design.radius_card, 1.0, design.palette.line);
+    let band = Rect::new(panel.x() + 6.0, panel.y() + 6.0, panel.width() - 12.0, 42.0);
+    p.rounded_rect_gradient(
+        band,
+        design.radius_control + 4.0,
+        design.palette.sidebar,
+        design.palette.chrome_bottom,
+    );
 
     // App switcher (segmented, crab accent for the active app).
     let apps = [AppMode::Writer, AppMode::Sheets, AppMode::Slides];
     let mut x = panel.x() + 14.0;
-    let tab_y = panel.y() + 10.0;
+    let tab_y = panel.y() + 11.0;
     for mode in apps {
         let bw = text.width(mode.name(), 13.0) + 34.0;
         let r = Rect::new(x, tab_y, bw, 32.0);
         let active = mode == app.mode;
         if active {
-            p.rounded_rect_gradient(r, 9.0, pal.accent_top, pal.accent);
-            p.border(r, 9.0, 1.0, Color::WHITE.with_alpha(70));
+            p.rounded_rect(r, design.radius_pill.min(16.0), design.active_pill);
+            p.border(r, 16.0, 1.0, Color::WHITE.with_alpha(90));
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 9.0, pal.hover);
+            p.rounded_rect(r, 16.0, Color::WHITE.with_alpha(28));
         } else {
-            p.rounded_rect(r, 9.0, pal.chip);
-            p.border(r, 9.0, 1.0, pal.border);
+            p.rounded_rect(r, 16.0, Color::WHITE.with_alpha(14));
+            p.border(r, 16.0, 1.0, Color::WHITE.with_alpha(36));
         }
         // Tiny app mark: page / grid / slide.
         let (mx, my) = (r.x() + 15.0, r.center().y);
-        let mark = if active { Color::WHITE } else { pal.muted };
+        let mark = if active {
+            Color::WHITE
+        } else {
+            design.on_band_muted
+        };
         match mode {
             AppMode::Writer => {
                 p.border(Rect::new(mx - 5.0, my - 7.0, 10.0, 14.0), 1.5, 1.5, mark);
@@ -7029,7 +7064,7 @@ fn draw_ribbon(
             r.x() + 26.0,
             r.center().y + 4.5,
             13.0,
-            if active { Color::WHITE } else { pal.ink },
+            if active { Color::WHITE } else { design.on_band },
         );
         app.hits.push_semantic(
             r,
@@ -7050,14 +7085,14 @@ fn draw_ribbon(
         let bw = text.width(label, 13.0) + 26.0;
         let r = Rect::new(tx, tab_y + 2.0, bw, 28.0);
         if i == app.ribbon_tab {
-            p.rounded_rect(r, 8.0, pal.accent_soft);
+            p.rounded_rect(r, 14.0, Color::WHITE);
             p.rounded_rect(
-                Rect::new(r.x() + 10.0, r.bottom() - 4.0, bw - 20.0, 3.0),
+                Rect::new(r.x() + 12.0, r.bottom() - 5.0, bw - 24.0, 3.0),
                 1.5,
-                CRAB,
+                design.active_pill,
             );
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, pal.hover);
+            p.rounded_rect(r, 14.0, Color::WHITE.with_alpha(28));
         }
         text.draw_center(
             p,
@@ -7066,9 +7101,9 @@ fn draw_ribbon(
             r.center().y + 4.5,
             13.0,
             if i == app.ribbon_tab {
-                pal.ink
+                design.palette.sidebar
             } else {
-                pal.muted
+                design.on_band_muted
             },
             i == app.ribbon_tab,
         );
@@ -7093,8 +7128,8 @@ fn draw_ribbon(
     if let Some(label) = badge {
         let cw = text.width(label, 11.0) + 26.0;
         let r = Rect::new(panel.right() - cw - 14.0, tab_y + 5.0, cw, 22.0);
-        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
-        p.border(r, 11.0, 1.0, CRAB.with_alpha(150));
+        p.rounded_rect(r, 11.0, Color::WHITE.with_alpha(22));
+        p.border(r, 11.0, 1.0, Color::WHITE.with_alpha(90));
         p.circle(Point::new(r.x() + 11.0, r.center().y), 3.0, CRAB);
         text.draw(
             p,
@@ -7102,69 +7137,131 @@ fn draw_ribbon(
             r.x() + 19.0,
             r.center().y + 4.0,
             11.0,
-            if pal.paper.luminance() > 0.6 {
-                pal.accent
-            } else {
-                CRAB
-            },
+            Color::WHITE,
         );
     }
 
-    // Groups row.
+    // Groups row: planned by the Office UI library — full,
+    // compact, then trailing groups collapse to named
+    // overflow chips instead of buttons silently falling
+    // off the panel edge at laptop widths.
     let groups = ribbon_groups(app.mode, app.ribbon_tab);
-    let gy = panel.y() + 50.0;
+    let sizes: Vec<usize> = groups.iter().map(|g| g.buttons.len()).collect();
+    let layout = layout_ribbon(&sizes, panel.width() - 28.0, &design);
+    let gy = panel.y() + 56.0;
     let mut gx = panel.x() + 14.0;
     for (gi, group) in groups.iter().enumerate() {
-        let group_w = group.buttons.len() as f32 * 62.0;
-        if gx > panel.right() - 12.0 {
-            break;
-        }
-        // Partial groups still draw the buttons that fit:
-        // dropping a whole group hid Data actions (Freeze)
-        // once the Formulas group grew.
-        for (bi, btn) in group.buttons.iter().enumerate() {
-            let r = Rect::new(gx + bi as f32 * 62.0, gy, 58.0, 52.0);
-            if r.right() > panel.right() - 12.0 {
-                continue;
+        let mode = layout.modes[gi];
+        if mode == RibbonGroupMode::Overflow {
+            let chip_w = 76.0;
+            let r = Rect::new(gx, gy + 6.0, chip_w - 6.0, 40.0);
+            if r.right() <= panel.right() - 8.0 {
+                p.rounded_rect(r, design.radius_control, design.palette.teal_soft);
+                p.border(
+                    r,
+                    design.radius_control,
+                    1.0,
+                    design.teal_ink.with_alpha(140),
+                );
+                let label = text.fit(app.locale.chrome(group.label), 10.5, chip_w - 22.0);
+                text.draw_center(
+                    p,
+                    &label,
+                    r.center().x,
+                    r.center().y - 1.0,
+                    10.5,
+                    design.palette.ink,
+                    true,
+                );
+                text.draw_center(
+                    p,
+                    &format!("+{} tools", group.buttons.len()),
+                    r.center().x,
+                    r.center().y + 13.0,
+                    9.5,
+                    design.palette.muted,
+                    false,
+                );
+                app.hits.push_semantic(
+                    r,
+                    format!("ribbon-overflow:{}", group.label),
+                    HitMeta::button(format!(
+                        "{} group collapsed, {} tools",
+                        app.locale.chrome(group.label),
+                        group.buttons.len()
+                    ))
+                    .group(app.locale.chrome(group.label).to_string()),
+                );
             }
-            if r.contains(app.hover) {
-                p.rounded_rect(r, 9.0, pal.hover);
-                p.border(r, 9.0, 1.0, pal.border);
+            gx += chip_w;
+        } else {
+            let bw = layout.button_w;
+            let group_w = group.buttons.len() as f32 * bw;
+            // Group card behind the buttons.
+            let card = Rect::new(gx - 3.0, gy - 3.0, group_w + 2.0, 58.0);
+            p.rounded_rect(card, design.radius_control, design.group);
+            p.border(card, design.radius_control, 1.0, design.palette.line);
+            for (bi, btn) in group.buttons.iter().enumerate() {
+                let r = Rect::new(gx + bi as f32 * bw, gy, bw - 4.0, 52.0);
+                if r.contains(app.hover) {
+                    p.rounded_rect(r, design.radius_control, design.palette.teal_soft);
+                    p.border(
+                        r,
+                        design.radius_control,
+                        1.0,
+                        design.teal_ink.with_alpha(120),
+                    );
+                }
+                glyph(
+                    p,
+                    text,
+                    btn.glyph,
+                    r.center().x,
+                    r.y() + 17.0,
+                    design.palette.ink,
+                );
+                let label = text.fit(app.locale.chrome(btn.label), 10.5, bw - 6.0);
+                text.draw_center(
+                    p,
+                    &label,
+                    r.center().x,
+                    r.y() + 43.0,
+                    10.5,
+                    design.palette.muted,
+                    false,
+                );
+                app.hits.push_semantic(
+                    r,
+                    btn.id,
+                    HitMeta::button(format!(
+                        "{}: {}",
+                        app.locale.chrome(group.label),
+                        app.locale.chrome(btn.label)
+                    ))
+                    .group(app.locale.chrome(group.label).to_string()),
+                );
             }
-            glyph(p, text, btn.glyph, r.center().x, r.y() + 17.0, pal.ink);
-            let label = text.fit(app.locale.chrome(btn.label), 10.5, 56.0);
-            text.draw_center(
-                p,
-                &label,
-                r.center().x,
-                r.y() + 43.0,
-                10.5,
-                pal.muted,
-                false,
-            );
-            app.hits.push_semantic(
-                r,
-                btn.id,
-                HitMeta::button(format!(
-                    "{}: {}",
-                    app.locale.chrome(group.label),
-                    app.locale.chrome(btn.label)
-                ))
-                .group(app.locale.chrome(group.label).to_string()),
-            );
+            gx += group_w;
         }
         text.draw_center(
             p,
             app.locale.chrome(group.label),
-            gx + group_w / 2.0 - 2.0,
+            gx - (if mode == RibbonGroupMode::Overflow {
+                38.0
+            } else {
+                group.buttons.len() as f32 * layout.button_w / 2.0
+            }),
             panel.bottom() - 7.0,
             10.0,
-            pal.faint,
+            design.palette.muted,
             false,
         );
-        gx += group_w + 6.0;
+        gx += 6.0;
         if gi + 1 < groups.len() {
-            p.fill_rect(Rect::new(gx - 4.0, gy + 4.0, 1.0, 52.0), pal.border);
+            p.fill_rect(
+                Rect::new(gx - 4.0, gy + 4.0, 1.0, 52.0),
+                design.palette.line,
+            );
             gx += 8.0;
         }
     }
@@ -11977,7 +12074,15 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    // Canvas from the shared app palette (warm paper Light,
+    // deep navy Dark, sea Glass) — same tokens as Media/PDF.
+    let design = OfficeDesign::resolve(app.kind);
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        crate::office_ui::WINDOW_RADIUS,
+        design.palette.bg_top,
+        design.palette.bg_bottom,
+    );
     let title = app.title();
     chrome::draw_titlebar(
         text,
@@ -12118,6 +12223,13 @@ mod tests {
         write_payload_atomic(&target, b"payload v2").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"payload v2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ribbon_overflow_chip_reports_collapsed_group() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        app.activate("ribbon-overflow:Arrange");
+        assert!(app.status.contains("Arrange tools are collapsed"));
     }
 
     #[test]
