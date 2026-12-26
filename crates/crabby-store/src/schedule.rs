@@ -469,10 +469,13 @@ impl AutoUpdatePolicy {
         if let Some(free) = c.free_disk_bytes {
             // Download + unpack headroom for this update plus
             // everything already planned this session.
+            // Checked, not saturating: download+unpack
+            // headroom that overflows u64 exceeds any real
+            // free space, including a reported u64::MAX.
             let needed = session_bytes
-                .saturating_add(u.download_bytes)
-                .saturating_mul(2);
-            if free < needed {
+                .checked_add(u.download_bytes)
+                .and_then(|n| n.checked_mul(2));
+            if needed.is_none_or(|needed| free < needed) {
                 return (UpdateAction::Defer(DeferReason::InsufficientDisk), None);
             }
         }
@@ -525,9 +528,11 @@ impl AutoUpdatePolicy {
         {
             return (UpdateAction::Defer(DeferReason::SessionByteCap), None);
         }
-        if self.mode == AutoUpdateMode::DownloadOnly
-            || (self.defer_while_active && c.user_active && !past_deadline)
-        {
+        // The security deadline overrides window/metered/
+        // battery deferral, never defer-while-active: an
+        // automatic install must not restart under an
+        // active user; past-deadline bytes still download.
+        if self.mode == AutoUpdateMode::DownloadOnly || (self.defer_while_active && c.user_active) {
             // Download now, install later. When the user is
             // active this is the honest middle state, not a
             // defer: bytes land, nothing restarts under them.

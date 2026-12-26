@@ -119,7 +119,7 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         let mount = format!("{}\\", v.letter);
         let usage = v.usage.and_then(valid_usage);
         let size = usage.map(|u| u.total_bytes).unwrap_or(0);
-        let label = clean_text(&v.label).then(|| v.label.clone());
+        let label = clean_text(&v.label).then(|| crate::redact_path_secrets(&v.label));
         let filesystem = clean_text(&v.filesystem).then(|| v.filesystem.clone());
         // Only known writable types (removable 2, fixed 3) are
         // writable; CD-ROM, remote, RAM, unknown/no-root and
@@ -608,7 +608,10 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
         // wherever it appears and whatever canonical rows say.
         let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace());
         let lower = trimmed.to_ascii_lowercase();
-        let presents_read_only = lower.starts_with("read-only") || lower.starts_with("read only");
+        let presents_read_only = lower.starts_with("read-only")
+            || lower.starts_with("read only")
+            || lower.contains("read-only")
+            || lower.contains("read only");
         // Canonical shape (proof131): three-space indent with the
         // value aligned at column 30, or the unindented `Key: value`
         // shorthand. Padded keys, tabs, and unspaced separators are
@@ -815,7 +818,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 part.filesystem = Some(fs.to_string());
             }
             if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
-                part.label = Some(label.to_string());
+                part.label = Some(crate::redact_path_secrets(label));
             }
             part.uuid = match info.uuid.as_deref() {
                 Some(uuid) if canonical_uuid(uuid) && !duplicated(&uuid_claims, uuid) => {
@@ -888,7 +891,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                     disk.filesystem = Some(fs.to_string());
                 }
                 if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
-                    disk.label = Some(label.to_string());
+                    disk.label = Some(crate::redact_path_secrets(label));
                 }
                 if let Some(uuid) = info
                     .uuid
@@ -1055,7 +1058,9 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(windows)]
 fn wide_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
+    // Strict: unpaired surrogates are corrupt identity, not a
+    // repaired label containing U+FFFD.
+    String::from_utf16(&buf[..len]).unwrap_or_default()
 }
 
 #[cfg(windows)]

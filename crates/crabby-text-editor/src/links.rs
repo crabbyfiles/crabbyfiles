@@ -421,7 +421,10 @@ pub fn classify_target(target: &str) -> TargetKind {
         if valid_scheme {
             return match scheme.to_ascii_lowercase().as_str() {
                 "http" | "https" | "ftp" => TargetKind::Web,
-                "mailto" => TargetKind::Email,
+                // `mailto:` with no (or a non-) address is
+                // not a ready email link (proof35).
+                "mailto" if mailto_has_address(&t[colon + 1..]) => TargetKind::Email,
+                "mailto" => TargetKind::OtherScheme,
                 "javascript" | "data" | "vbscript" | "file" => TargetKind::UnsafeScheme,
                 _ => TargetKind::OtherScheme,
             };
@@ -431,6 +434,13 @@ pub fn classify_target(target: &str) -> TargetKind {
         return TargetKind::Email;
     }
     TargetKind::RelativePath
+}
+
+/// A mailto body names at least one real address:
+/// comma-separated recipients, optional `?query`.
+fn mailto_has_address(body: &str) -> bool {
+    let addrs = body.split('?').next().unwrap_or("");
+    !addrs.is_empty() && addrs.split(',').all(|addr| looks_like_email(addr.trim()))
 }
 
 /// Conservative email shape check: one `@`, non-empty local

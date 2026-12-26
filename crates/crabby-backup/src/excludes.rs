@@ -625,7 +625,17 @@ impl ExcludePattern {
     /// pruning (or re-inclusion) governs the entry.
     fn matches_entry_detail(&self, segments: &[&str], is_dir: bool) -> Option<Option<usize>> {
         // Ancestor prefixes first, then the entry itself.
+        // Anchored non-`**` patterns match exactly one prefix
+        // length; skip the rest (backup6 work bound).
+        let anchored_fixed = self.anchored
+            && !self
+                .segments
+                .iter()
+                .any(|s| matches!(s, Segment::DoubleStar));
         for end in 1..segments.len() {
+            if anchored_fixed && end != self.segments.len() {
+                continue;
+            }
             if self.matches_path(&segments[..end]) {
                 return Some(Some(end));
             }
@@ -651,7 +661,17 @@ impl ExcludePattern {
         if self.anchored {
             return segments_match(&self.segments, path);
         }
-        // Unanchored path pattern: may start at any depth.
+        // Unanchored: may start at any depth. Without `**` the
+        // match length is fixed, so only one start can align
+        // to the path end (backup6 work bound).
+        if !self
+            .segments
+            .iter()
+            .any(|s| matches!(s, Segment::DoubleStar))
+        {
+            return path.len() >= self.segments.len()
+                && segments_match(&self.segments, &path[path.len() - self.segments.len()..]);
+        }
         (0..path.len()).any(|start| segments_match(&self.segments, &path[start..]))
     }
 

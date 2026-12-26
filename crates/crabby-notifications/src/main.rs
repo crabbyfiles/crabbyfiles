@@ -2795,8 +2795,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     // GUI-only modifiers must not be silently ignored by
     // headless modes.
-    let gui_modifiers =
-        a.tab.is_some() || a.dialog.is_some() || a.theme.is_some() || a.locale.is_some();
+    let gui_modifiers = a.tab.is_some()
+        || a.dialog.is_some()
+        || a.theme.is_some()
+        || (a.locale.is_some() && !a.dump_a11y);
     let non_gui = a.serve_dbus
         || a.post.is_some()
         || a.summary
@@ -3497,11 +3499,19 @@ fn main() {
         }
     };
     // Explicit --store/env wins everywhere, serve included.
-    let explicit_store: Option<PathBuf> = args.store.clone().or_else(|| {
-        std::env::var_os("CRABBY_NOTIFICATIONS_STORE")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-    });
+    let explicit_store: Option<PathBuf> = match args.store.clone() {
+        Some(p) => Some(p),
+        None => match std::env::var_os("CRABBY_NOTIFICATIONS_STORE") {
+            Some(p) if p.is_empty() => {
+                eprintln!(
+                    "crabby-notifications: CRABBY_NOTIFICATIONS_STORE is set but empty; refusing to fall back to the default store"
+                );
+                std::process::exit(2);
+            }
+            Some(p) => Some(PathBuf::from(p)),
+            None => None,
+        },
+    };
     if args.serve_dbus {
         std::process::exit(run_serve_dbus(
             explicit_store.clone(),
@@ -3894,22 +3904,30 @@ fn main() {
                             app.toast = None;
                         }
                     }
-                    PKey::Tab => {
+                    PKey::Tab if w >= 720 && h >= 520 => {
                         if app.dialog == Dialog::None {
                             app.tab = (app.tab + 1) % TABS.len();
                             app.scroll = 0.0;
                         }
                     }
-                    PKey::Down if app.dialog == Dialog::None => app.move_selection(1),
-                    PKey::Up if app.dialog == Dialog::None => app.move_selection(-1),
-                    PKey::Delete | PKey::Backspace => {
+                    PKey::Down
+                        if app.dialog == Dialog::None && app.tab == 0 && w >= 720 && h >= 520 =>
+                    {
+                        app.move_selection(1)
+                    }
+                    PKey::Up
+                        if app.dialog == Dialog::None && app.tab == 0 && w >= 720 && h >= 520 =>
+                    {
+                        app.move_selection(-1)
+                    }
+                    PKey::Delete | PKey::Backspace if w >= 720 && h >= 520 && app.tab == 0 => {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
                                 app.activate(&format!("dismiss:{id}"));
                             }
                         }
                     }
-                    PKey::Enter => {
+                    PKey::Enter if w >= 720 && h >= 520 && app.tab == 0 => {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
                                 app.dialog = Dialog::Details(id);

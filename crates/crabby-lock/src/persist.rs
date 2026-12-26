@@ -1127,6 +1127,13 @@ impl LockPrefs {
         prefs.policy.show_media_controls = false;
         prefs.policy.allow_user_switching = false;
         prefs.policy.privacy = NotificationPrivacy::HideAll;
+        // Every security field explicit (lock7): corrupting
+        // a stricter file must not relax idle/suspend/lid/
+        // grace to defaults either.
+        prefs.policy.idle_minutes = Some(5);
+        prefs.policy.lock_on_suspend = true;
+        prefs.policy.lock_on_lid_close = true;
+        prefs.policy.grace_secs = 0;
         prefs
     }
 

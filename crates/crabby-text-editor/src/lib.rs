@@ -113,6 +113,8 @@ mod proof32;
 mod proof33;
 #[cfg(test)]
 mod proof34;
+#[cfg(test)]
+mod proof35;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
@@ -476,6 +478,9 @@ pub enum Language {
     Go,
     Html,
     Css,
+    Scss,
+    Less,
+    Sass,
     Yaml,
 }
 
@@ -513,7 +518,13 @@ impl Language {
             Some("cpp" | "cc" | "cxx" | "hpp" | "hh") => Language::Cpp,
             Some("go") => Language::Go,
             Some("html" | "htm" | "xml" | "svg") => Language::Html,
-            Some("css" | "scss") => Language::Css,
+            Some("css") => Language::Css,
+            // SCSS/LESS/Sass have `//` line comments;
+            // plain CSS does not (proof35: `.scss` as Css
+            // lost them, `.less`/`.sass` were Plain).
+            Some("scss") => Language::Scss,
+            Some("less") => Language::Less,
+            Some("sass") => Language::Sass,
             Some("yaml" | "yml") => Language::Yaml,
             Some("txt" | "text" | "log") => Language::Plain,
             _ => Language::Plain,
@@ -536,6 +547,9 @@ impl Language {
             Language::Go => "Go",
             Language::Html => "HTML",
             Language::Css => "CSS",
+            Language::Scss => "SCSS",
+            Language::Less => "LESS",
+            Language::Sass => "Sass",
             Language::Yaml => "YAML",
         }
     }
@@ -551,6 +565,9 @@ impl Language {
             | Language::TypeScript
             | Language::C
             | Language::Cpp
+            | Language::Scss
+            | Language::Less
+            | Language::Sass
             | Language::Go => Some("//"),
             Language::Python | Language::Shell | Language::Toml | Language::Yaml => Some("#"),
             _ => None,
@@ -713,7 +730,7 @@ impl Language {
             ],
             Language::Toml | Language::Yaml => &["true", "false"],
             Language::Json => &["true", "false", "null"],
-            Language::Css => &[
+            Language::Css | Language::Scss | Language::Less | Language::Sass => &[
                 "important",
                 "media",
                 "keyframes",
@@ -733,11 +750,12 @@ impl Language {
         )
     }
 
-    /// `//` line comments. CSS is absent: it has only
-    /// block comments, and painting `//` as a comment in
-    /// a stylesheet hid live rules (proof34, cf. the
-    /// proof33 toggle-comment fix). JSON stays for the
-    /// `.jsonc` files that share the variant.
+    /// `//` line comments. Plain CSS is absent: it has
+    /// only block comments, and painting `//` as a comment
+    /// in a stylesheet hid live rules (proof34, cf. the
+    /// proof33 toggle-comment fix). SCSS/LESS/Sass do have
+    /// them (proof35). JSON stays for the `.jsonc` files
+    /// that share the variant.
     fn slash_line_comments(self) -> bool {
         matches!(
             self,
@@ -747,6 +765,9 @@ impl Language {
                 | Language::C
                 | Language::Cpp
                 | Language::Go
+                | Language::Scss
+                | Language::Less
+                | Language::Sass
                 | Language::Json
         )
     }
@@ -934,7 +955,11 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
                 if ch.is_alphanumeric()
                     || ch == '_'
                     || ch == '$'
-                    || ch == '-' && lang == Language::Css
+                    || ch == '-'
+                        && matches!(
+                            lang,
+                            Language::Css | Language::Scss | Language::Less | Language::Sass
+                        )
                 {
                     i += ch.len_utf8();
                 } else {
@@ -945,8 +970,15 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
             let after = line[i..].trim_start();
             let kind = if lang.keywords().contains(&word) {
                 TokenKind::Keyword
-            } else if matches!(lang, Language::Toml | Language::Yaml | Language::Css)
-                && (after.starts_with('=') || after.starts_with(':'))
+            } else if matches!(
+                lang,
+                Language::Toml
+                    | Language::Yaml
+                    | Language::Css
+                    | Language::Scss
+                    | Language::Less
+                    | Language::Sass
+            ) && (after.starts_with('=') || after.starts_with(':'))
             {
                 TokenKind::Property
             } else if after.starts_with('(') || after.starts_with('!') {
@@ -1626,6 +1658,12 @@ impl Document {
         // "10 : 5" parses instead of splitting on the first
         // space and leaving ": 5" as the column (proof34).
         let (line, col) = if let Some((l, c)) = text.split_once([':', ',']) {
+            // A trailing separator ("42:") is a mistyped
+            // entry, not line 42 with the column dropped
+            // (proof35).
+            if c.trim().is_empty() {
+                return None;
+            }
             (l.trim(), Some(c.trim()))
         } else {
             let mut parts = text.split_whitespace();
@@ -1635,10 +1673,18 @@ impl Document {
                 _ => return None,
             }
         };
-        let line: usize = line.parse().ok().filter(|n| *n >= 1)?;
+        // Digits only: "+42" is not a line number a user
+        // typed into Go-to-Line (proof35).
+        let parse_pos = |s: &str| -> Option<usize> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok().filter(|n| *n >= 1)
+        };
+        let line: usize = parse_pos(line)?;
         let col = match col {
-            Some(c) if !c.is_empty() => Some(c.parse().ok().filter(|n| *n >= 1)?),
-            _ => None,
+            Some(c) => Some(parse_pos(c)?),
+            None => None,
         };
         Some((line, col))
     }

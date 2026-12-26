@@ -187,6 +187,21 @@ impl Device {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
+    /// Unique-or-refuse lookup for identity keys: duplicate rows
+    /// with differing values poison the key, never first-wins.
+    pub fn property_unique(&self, key: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for (k, v) in &self.properties {
+            if k == key {
+                match found {
+                    None => found = Some(v.as_str()),
+                    Some(prev) if prev == v.as_str() => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        found
+    }
     /// Every whitespace-separated query token must appear somewhere in
     /// the device's searchable text (case-insensitive).
     pub fn matches(&self, query: &str) -> bool {
@@ -229,8 +244,8 @@ impl Device {
         // Every field is serial-redacted, not just id/name: a
         // manufacturer/location/property quoting the serial must
         // not confirm it either.
-        let redact =
-            |f: &str| crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(f, 512));
+        let redactor = device_redactor(self);
+        let redact = |f: &str| redactor.redact(&sanitize_untrusted(f, 512));
         let fields = [
             redact(&self.id),
             redact(&self.name),
@@ -255,9 +270,23 @@ impl Device {
         }
         q.split_whitespace().all(|tok| hay.contains(tok))
     }
+    /// Name/id/driver with serials, sensitive values and
+    /// secret-shaped tokens masked, for labels/status/stdout.
+    pub fn display_name(&self) -> String {
+        redact_device_field(self, &sanitize_untrusted(&self.name, 256))
+    }
+    pub fn display_id(&self) -> String {
+        redact_device_field(self, &self.id)
+    }
+    pub fn display_driver(&self) -> String {
+        redact_device_field(
+            self,
+            &sanitize_untrusted(self.driver.as_deref().unwrap_or("none"), 256),
+        )
+    }
     pub fn summary(&self) -> String {
-        let clean =
-            |f: &str| crate::inventory::redact_win_field(&self.id, &sanitize_untrusted(f, 512));
+        let redactor = device_redactor(self);
+        let clean = |f: &str| redactor.redact(&sanitize_untrusted(f, 512));
         format!(
             "{} [{}] {} — driver: {}",
             clean(&self.name),
@@ -266,6 +295,67 @@ impl Device {
             clean(self.driver.as_deref().unwrap_or("none"))
         )
     }
+}
+
+/// Redact a display/export/search field for one device: the
+/// `win:` instance serial AND every sensitive-property value
+/// (serial/MAC/UUID/...) the record carries, wherever the field
+/// quotes it. Non-`win:` devices previously leaked their serial
+/// through name/location/manufacturer/search/audit/export
+/// because only the win segment was ever masked.
+pub(crate) fn device_redactor(d: &Device) -> crate::inventory::FieldRedactor {
+    crate::inventory::FieldRedactor::from_values(
+        crate::inventory::win_serial_segment(&d.id)
+            .into_iter()
+            .chain(
+                d.properties
+                    .iter()
+                    .filter(|(k, _)| is_sensitive_property(k))
+                    .map(|(_, v)| v.as_str()),
+            ),
+    )
+}
+
+/// Redactor over every device in a batch: a field quoting a
+/// peer device's serial/MAC must redact in multi-device export,
+/// not just the row's own.
+pub(crate) fn devices_redactor<'a>(
+    devices: impl Iterator<Item = &'a Device>,
+) -> crate::inventory::FieldRedactor {
+    let devices: Vec<&Device> = devices.collect();
+    crate::inventory::FieldRedactor::from_values(devices.iter().flat_map(|d| {
+        crate::inventory::win_serial_segment(&d.id)
+            .into_iter()
+            .chain(
+                d.properties
+                    .iter()
+                    .filter(|(k, _)| is_sensitive_property(k))
+                    .map(|(_, v)| v.as_str()),
+            )
+            .collect::<Vec<_>>()
+    }))
+}
+
+pub(crate) fn redact_device_field(d: &Device, field: &str) -> String {
+    // No property-count or value-length gate: a serial past row
+    // 256 or longer than 512 chars previously disabled redaction
+    // entirely (Remy #1351). The AC scan is linear in the field.
+    if field == d.id {
+        return device_redactor(d).redact_id(field);
+    }
+    device_redactor(d).redact(field)
+}
+
+/// Redact a bare attempted id / free text with no device record:
+/// win segment + secret shapes.
+pub(crate) fn redact_bare_id(id: &str) -> String {
+    crate::inventory::FieldRedactor::from_values(
+        crate::inventory::win_serial_segment(id).into_iter(),
+    )
+    .redact_id(id)
+}
+pub(crate) fn redact_bare_text(text: &str) -> String {
+    crate::inventory::redact_secret_shapes(text)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1403,11 +1493,11 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
     match action {
         Action::Enable if device.status != Status::Disabled => Err(format!(
             "{} is not disabled",
-            sanitize_untrusted(&device.name, 256)
+            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
         )),
         Action::Disable if device.status == Status::Disabled => Err(format!(
             "{} is already disabled",
-            sanitize_untrusted(&device.name, 256)
+            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
         )),
         Action::Disable
             if matches!(
@@ -1433,7 +1523,7 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
         }
         Action::Uninstall if !matches!(device.bus.as_str(), "pci" | "usb") => Err(format!(
             "uninstall is only supported for PCI/USB devices, not {} devices",
-            sanitize_untrusted(&device.bus, 64)
+            redact_device_field(device, &sanitize_untrusted(&device.bus, 64))
         )),
         Action::Enable
             if matches!(
@@ -1720,7 +1810,7 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
             // Bind to the displayed identity: the node now at this
             // address must be the vendor/device the record claims.
             verify_vendor_identity(
-                device.property("Vendor / device ID"),
+                device.property_unique("Vendor / device ID"),
                 vendor.as_deref(),
                 dev_id.as_deref(),
             )
@@ -1743,7 +1833,7 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
             let vendor = read_trim(&base, &base.join("idVendor"));
             let product = read_trim(&base, &base.join("idProduct"));
             verify_vendor_identity(
-                device.property("Vendor / product ID"),
+                device.property_unique("Vendor / product ID"),
                 vendor.as_deref(),
                 product.as_deref(),
             )
@@ -1756,7 +1846,7 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
             // Identical-model swap at the same port: when either
             // side reports a serial, both must agree exactly.
             let sysfs_serial = read_trim(&base, &base.join("serial"));
-            if device.property("Serial") != sysfs_serial.as_deref() {
+            if device.property_unique("Serial") != sysfs_serial.as_deref() {
                 return Err(ActionError::Failed(format!(
                     "refusing sysfs control write for {}: serial identity does not match the device now at this port",
                     device.id
@@ -1809,16 +1899,35 @@ fn device_identity(d: &Device) -> String {
     // disable unbinds the driver and must not void undo. Serial /
     // MAC / unique-id properties are included so an identical-
     // model swap does not match.
+    // Every value of each identity key counts: a duplicate row
+    // with a differing serial/MAC changes identity instead of
+    // hiding behind the first copy.
+    let all = |key: &str| {
+        let mut vals: Vec<&str> = d
+            .properties
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        vals.sort();
+        vals.join("\u{1}")
+    };
+    let vendor_dev = all("Vendor / device ID");
+    let vendor_prod = all("Vendor / product ID");
+    let serial = all("Serial");
+    let mac = all("MAC address");
+    let addr = all("Address");
+    let unique = all("Unique ID");
     let fields = [
         d.bus.as_str(),
         d.location.as_str(),
-        d.property("Vendor / device ID").unwrap_or(""),
-        d.property("Vendor / product ID").unwrap_or(""),
+        vendor_dev.as_str(),
+        vendor_prod.as_str(),
         d.sysfs_path.as_deref().unwrap_or(""),
-        d.property("Serial").unwrap_or(""),
-        d.property("MAC address").unwrap_or(""),
-        d.property("Address").unwrap_or(""),
-        d.property("Unique ID").unwrap_or(""),
+        serial.as_str(),
+        mac.as_str(),
+        addr.as_str(),
+        unique.as_str(),
     ];
     let mut out = String::new();
     for f in fields {
@@ -1924,13 +2033,35 @@ impl DeviceManager {
         device: Option<&Device>,
         result: &Result<String, ActionError>,
     ) {
+        // Pre-redact against the full record (sensitive-property
+        // values included); record_attempt only sees id/name.
+        let name = device.map(|d| redact_device_field(d, &d.name));
+        let result = result
+            .clone()
+            .map(|m| device.map_or(m.clone(), |d| redact_device_field(d, &m)))
+            .map_err(|e| {
+                // ActionError text embeds device name/bus; rebuild the
+                // free-text variants redacted, keep typed ones as-is.
+                match (device, e) {
+                    (Some(d), ActionError::NotApplicable(m)) => {
+                        ActionError::NotApplicable(redact_device_field(d, &m))
+                    }
+                    (Some(d), ActionError::Failed(m)) => {
+                        ActionError::Failed(redact_device_field(d, &m))
+                    }
+                    (Some(d), ActionError::NotImplemented(m)) => {
+                        ActionError::NotImplemented(redact_device_field(d, &m))
+                    }
+                    (_, e) => e,
+                }
+            });
         self.record_attempt(
             actor,
             permission,
             action,
             device.map(|d| d.id.as_str()),
-            device.map(|d| d.name.as_str()),
-            result,
+            name.as_deref(),
+            &result,
         );
     }
 
@@ -1953,29 +2084,28 @@ impl DeviceManager {
             actor: cap_audit_field(actor),
             permission,
             action,
-            device_id: device_id
-                .map(|id| cap_audit_field(&crate::inventory::redact_win_field(id, id))),
+            device_id: device_id.map(|id| cap_audit_field(&redact_bare_id(id))),
             device_name: device_name.map(|n| {
-                cap_audit_field(&crate::inventory::redact_win_field(
+                cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
                     device_id.unwrap_or(""),
                     &cap_audit_field(n),
-                ))
+                )))
             }),
             // The result text embeds attempted ids/names; redact
             // it like the id/name fields beside it.
             result: result
                 .clone()
                 .map(|m| {
-                    cap_audit_field(&crate::inventory::redact_win_field(
+                    cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
                         device_id.unwrap_or(""),
                         &m,
-                    ))
+                    )))
                 })
                 .map_err(|e| {
-                    cap_audit_field(&crate::inventory::redact_win_field(
+                    cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
                         device_id.unwrap_or(""),
                         &e.to_string(),
-                    ))
+                    )))
                 }),
         });
         if self.audit.len() > AUDIT_CAP {
@@ -2049,7 +2179,10 @@ impl DeviceManager {
         }
         if let Some(id) = device_id {
             if self.devices.iter().filter(|d| d.id == id).count() > 1 {
-                let err = ActionError::NotApplicable(format!("ambiguous device id {id}: multiple records; refusing to act on an arbitrary one"));
+                let err = ActionError::NotApplicable(format!(
+                    "ambiguous device id {}: multiple records; refusing to act on an arbitrary one",
+                    redact_bare_id(id)
+                ));
                 self.record_attempt(actor, permission, action, Some(id), None, &Err(err.clone()));
                 return Err(err);
             }
@@ -2058,7 +2191,7 @@ impl DeviceManager {
             Some(id) => match self.get_device(id).cloned() {
                 Some(d) => Some(d),
                 None => {
-                    let err = ActionError::NotFound(id.to_string());
+                    let err = ActionError::NotFound(redact_bare_id(id));
                     self.record_attempt(
                         actor,
                         permission,
@@ -2131,18 +2264,28 @@ impl DeviceManager {
                         inverse,
                         original_permission: action.required_permission(),
                         identity: device.as_ref().map(device_identity),
-                        device_name: device.as_ref().map(|d| d.name.clone()),
-                        description: cap_audit_field(&crate::inventory::redact_win_field(
-                            device_id.unwrap_or(""),
-                            &format!(
+                        device_name: device
+                            .as_ref()
+                            .map(|d| redact_device_field(d, &sanitize_untrusted(&d.name, 256))),
+                        description: {
+                            let raw = format!(
                                 "undo {} {}",
                                 action.label(),
                                 device
                                     .as_ref()
                                     .map(|d| sanitize_untrusted(&d.name, 256))
                                     .unwrap_or_else(|| "(global)".into())
-                            ),
-                        )),
+                            );
+                            cap_audit_field(&device.as_ref().map_or_else(
+                                || {
+                                    crate::inventory::redact_win_field(
+                                        device_id.unwrap_or(""),
+                                        &raw,
+                                    )
+                                },
+                                |d| redact_device_field(d, &raw),
+                            ))
+                        },
                     });
                 }
             }
@@ -2184,14 +2327,40 @@ impl DeviceManager {
                 )))
             }
         }
-        let message = self.executor.execute(device, action)?;
-        let message = cap_audit_field(&crate::inventory::redact_win_field(
-            device.map(|d| d.id.as_str()).unwrap_or(""),
-            &message,
+        let message = self.executor.execute(device, action).map_err(|e| {
+            // Returned errors embed raw name/id/path from the
+            // executor; redact like the Ok message and audit copy.
+            match (device, e) {
+                (Some(d), ActionError::NotApplicable(m)) => {
+                    ActionError::NotApplicable(redact_device_field(d, &m))
+                }
+                (Some(d), ActionError::Failed(m)) => {
+                    ActionError::Failed(redact_device_field(d, &m))
+                }
+                (Some(d), ActionError::NotImplemented(m)) => {
+                    ActionError::NotImplemented(redact_device_field(d, &m))
+                }
+                (Some(d), ActionError::NotFound(m)) => {
+                    ActionError::NotFound(redact_device_field(d, &m))
+                }
+                (None, ActionError::Failed(m)) => ActionError::Failed(redact_bare_text(&m)),
+                (None, ActionError::NotApplicable(m)) => {
+                    ActionError::NotApplicable(redact_bare_text(&m))
+                }
+                (None, ActionError::NotImplemented(m)) => {
+                    ActionError::NotImplemented(redact_bare_text(&m))
+                }
+                (None, ActionError::NotFound(m)) => ActionError::NotFound(redact_bare_id(&m)),
+                (_, e) => e,
+            }
+        })?;
+        let message = cap_audit_field(&device.map_or_else(
+            || redact_bare_text(&message),
+            |d| redact_device_field(d, &message),
         ));
         Ok(ActionOutcome {
             action,
-            device_id: device.map(|d| d.id.clone()),
+            device_id: device.map(|d| redact_device_field(d, &d.id)),
             message,
             undoable: action.inverse().is_some(),
         })
@@ -2260,7 +2429,9 @@ impl DeviceManager {
                         // Replacement/gone device: drop the record
                         // (pushing it back would poison the stack).
                         let err = ActionError::NotApplicable(format!(
-                            "undo target {id} no longer matches the device that was acted on; refusing to act on a replacement"));
+                            "undo target {} no longer matches the device that was acted on; refusing to act on a replacement",
+                            redact_bare_id(id)
+                        ));
                         self.record_attempt(
                             actor,
                             permission,
@@ -2375,6 +2546,40 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "eui64",
         "bssid",
         "wwn",
+        "ethernetmac",
+        "physicaladdress",
+        "imsi",
+        "iccid",
+        "wwpn",
+        "wwnn",
+        "esn",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "secret",
+        "apikey",
+        "privatekey",
+        "credential",
+        "authkey",
+        "wwid",
+        "machineid",
+        "hostid",
+        "chipid",
+        "psid",
+        "eui48",
+        "macaddr",
+        "hwaddr",
+        "permanentaddress",
+        "currentaddress",
+        "deviceaddress",
+        "wifiaddress",
+        "ipaddress",
+        "nodename",
+        "portname",
+        "disksignature",
+        "fingerprint",
+        "thumbprint",
     ];
     let mut norm = String::new(); // capped; exact-match forms only
     let mut flat_tail = String::new();
@@ -2383,24 +2588,7 @@ pub fn is_sensitive_property(key: &str) -> bool {
         if is_untrusted_format_char(c) {
             continue;
         }
-        let c = match c {
-            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c),
-            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
-            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c),
-            '\u{0456}' | '\u{0454}' => 'i',
-            '\u{0430}' | '\u{03b1}' => 'a',
-            '\u{0435}' => 'e',
-            '\u{043e}' | '\u{03bf}' => 'o',
-            '\u{0440}' => 'p',
-            '\u{0441}' => 'c',
-            '\u{0445}' => 'x',
-            '\u{0443}' => 'y',
-            '\u{0455}' => 's',
-            '\u{03c9}' => 'w',
-            other => other,
-        };
-        if c.is_ascii_alphanumeric() {
-            let lc = c.to_ascii_lowercase();
+        if let Some(lc) = crate::inventory::fold_alnum(c) {
             if norm.len() < 64 {
                 norm.push(lc);
             }
@@ -2409,7 +2597,12 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 flat_tail.drain(..flat_tail.len() - 32);
             }
             flat_len += 1;
-            if PATTERNS.iter().any(|p| flat_tail.ends_with(p)) {
+            // Only patterns ending in this char can newly match.
+            if PATTERNS
+                .iter()
+                .filter(|p| p.ends_with(lc))
+                .any(|p| flat_tail.ends_with(p))
+            {
                 return true;
             }
         } else if norm.len() < 64 && !norm.ends_with(' ') && !norm.is_empty() {
@@ -2437,74 +2630,84 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 | "meid"
                 | "eui 64"
                 | "bssid"
+                | "device id"
+                | "physical address"
+                | "ethernet mac"
+                | "imsi"
+                | "iccid"
+                | "pin"
+                | "psk"
+                | "iqn"
         )
 }
 pub fn device_to_json(d: &Device) -> String {
+    device_to_json_redacted(d, &device_redactor(d))
+}
+
+fn device_to_json_redacted(d: &Device, redactor: &crate::inventory::FieldRedactor) -> String {
     // Duplicate keys: first wins (matching Device::property), never
     // last-wins ambiguity for JSON consumers. Serials redacted.
     // Every field is capped: a hostile record must not emit an
     // unbounded JSON document through any single field.
     let mut seen: HashSet<String> = HashSet::new();
-    let props: Vec<String> = d
+    let mut props: Vec<String> = d
         .properties
         .iter()
         .take(128)
         .filter_map(|(k, v)| {
             // Sensitivity is judged on the full key, before capping.
             let sensitive = is_sensitive_property(k);
-            let k = crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(k, 256));
+            let k = redactor.redact(&sanitize_untrusted(k, 256));
             if !seen.insert(k.clone()) {
                 return None;
             }
             let v = if sensitive {
                 "[redacted]".to_string()
             } else {
-                crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(v, 512))
+                redactor.redact(&sanitize_untrusted(v, 512))
             };
             Some(format!("\"{}\":\"{}\"", json_escape(&k), json_escape(&v)))
         })
         .collect();
+    if d.properties.len() > 128 {
+        // Disclosed, not silent: evidence past the cap (a problem
+        // code, a sensitive row) is not examined here.
+        props.push(format!(
+            "\"properties-truncated\":\"omitted {}\"",
+            d.properties.len() - 128
+        ));
+    }
     format!(
         "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"status\":\"{}\",\
          \"manufacturer\":{},\"driver\":{},\"bus\":\"{}\",\"location\":\"{}\",\
          \"properties\":{{{}}}}}",
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.id, 512),
-        )),
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.name, 512),
-        )),
+        json_escape(&redactor.redact_id(&sanitize_untrusted(&d.id, 512))),
+        json_escape(&redactor.redact(&sanitize_untrusted(&d.name, 512))),
         d.category.label(),
         d.status.label(),
         json_opt(
             &d.manufacturer
                 .as_deref()
-                .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
+                .map(|m| redactor.redact(&sanitize_untrusted(m, 512))),
         ),
         json_opt(
             &d.driver
                 .as_deref()
-                .map(|m| crate::inventory::redact_win_field(&d.id, &sanitize_untrusted(m, 512))),
+                .map(|m| redactor.redact(&sanitize_untrusted(m, 512))),
         ),
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.bus, 64),
-        )),
-        json_escape(&crate::inventory::redact_win_field(
-            &d.id,
-            &sanitize_untrusted(&d.location, 512),
-        )),
+        json_escape(&redactor.redact(&sanitize_untrusted(&d.bus, 64))),
+        json_escape(&redactor.redact(&sanitize_untrusted(&d.location, 512))),
         props.join(",")
     )
 }
 
 pub fn devices_to_json(devices: &[&Device]) -> String {
+    // One batch redactor: peer-quoting fields redact too.
+    let redactor = devices_redactor(devices.iter().copied());
     let mut items: Vec<String> = devices
         .iter()
         .take(crate::inventory::EXPORT_MAX_ROWS)
-        .map(|d| device_to_json(d))
+        .map(|d| device_to_json_redacted(d, &redactor))
         .collect();
     if devices.len() > crate::inventory::EXPORT_MAX_ROWS {
         items.push(format!(
@@ -2782,7 +2985,9 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc_o_nonblock());
+        // No-follow: a symlink swap must not redirect this read
+        // to a credential file outside the intended tree.
+        opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2848,12 +3053,17 @@ pub(crate) struct BoundedOutput {
     pub status: std::process::ExitStatus,
     pub timed_out: bool,
     pub truncated: bool,
+    /// Capture was lost entirely (pipe held past grace), as
+    /// opposed to capped truncation of a complete drain.
+    pub capture_lost: bool,
 }
 
 #[allow(dead_code)]
 impl BoundedOutput {
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status.success()
+        // Truncated/lost capture is not success: a grandchild
+        // holding the pipes must not read as a clean run.
+        !self.timed_out && !self.capture_lost && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -2937,7 +3147,9 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     let mut child = cmd.spawn()?;
     let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
     let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -2960,16 +3172,18 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     // Bounded join: a grandchild inheriting the pipes must not hang
     // us past the deadline; held pipe = truncated capture.
     let grace = std::time::Duration::from_secs(2);
-    let (stdout, t1) = match out_thread {
-        Some(rx) => rx
-            .recv_timeout(grace)
-            .unwrap_or_else(|_| (Vec::new(), true)),
+    let (stdout, t1, lost1) = match out_thread {
+        Some(rx) => match rx.recv_timeout(grace) {
+            Ok((buf, t)) => (buf, t, false),
+            Err(_) => (Vec::new(), true, true),
+        },
         None => Default::default(),
     };
-    let (stderr, t2) = match err_thread {
-        Some(rx) => rx
-            .recv_timeout(grace)
-            .unwrap_or_else(|_| (Vec::new(), true)),
+    let (stderr, t2, lost2) = match err_thread {
+        Some(rx) => match rx.recv_timeout(grace) {
+            Ok((buf, t)) => (buf, t, false),
+            Err(_) => (Vec::new(), true, true),
+        },
         None => Default::default(),
     };
     Ok(BoundedOutput {
@@ -2978,6 +3192,7 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
         status,
         timed_out,
         truncated: t1 || t2,
+        capture_lost: lost1 || lost2,
     })
 }
 
@@ -4661,5 +4876,231 @@ mod devmgr5_tests {
         let devs = crate::winmac::parse_system_profiler(text);
         assert_eq!(devs.len(), 1, "{devs:?}");
         assert_eq!(devs[0].name, "Keyboard");
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    fn usb() -> Device {
+        Device {
+            id: "usb:1-1".into(),
+            name: "SECRET123".into(),
+            category: Category::Other,
+            status: Status::Working,
+            manufacturer: Some("SECRET123 corp".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "port SECRET123".into(),
+            sysfs_path: None,
+            properties: vec![
+                ("Serial".into(), "SECRET123".into()),
+                ("Ethernet MAC".into(), "aa:bb:cc:dd:ee:ff".into()),
+            ],
+        }
+    }
+    #[test]
+    fn non_win_serial_redacted_everywhere() {
+        let d = usb();
+        assert!(!d.matches("SECRET123"));
+        assert!(!d.summary().contains("SECRET123"));
+        let json = device_to_json(&d);
+        assert!(!json.contains("SECRET123"), "{json}");
+        assert!(!json.contains("aa:bb"), "{json}");
+        let err = can_perform(&d, Action::Enable).unwrap_err();
+        assert!(!err.contains("SECRET123"), "{err}");
+    }
+    #[test]
+    fn sensitive_key_variants() {
+        for k in [
+            "Ethernet MAC",
+            "Physical address",
+            "Device ID",
+            "IMSI",
+            "ICCID",
+            "WWPN",
+            "SERI\u{0410}L",
+        ] {
+            assert!(is_sensitive_property(k), "{k}");
+        }
+        assert!(!is_sensitive_property("PCI address"));
+        assert!(!is_sensitive_property("Vendor ID"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_refuses_symlink() {
+        let base = std::env::temp_dir().join(format!("devmgr6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("victim"), b"secret").unwrap();
+        std::os::unix::fs::symlink(base.join("victim"), base.join("link")).unwrap();
+        assert!(read_bounded_bytes(&base.join("link"), 64).is_none());
+        assert_eq!(
+            read_bounded_bytes(&base.join("victim"), 64).unwrap(),
+            b"secret"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod devmgr7_tests {
+    use super::*;
+    fn dev(id: &str, name: &str, props: Vec<(String, String)>) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "port 1".into(),
+            sysfs_path: None,
+            properties: props,
+        }
+    }
+    #[test]
+    fn serial_past_256_and_over_512_redacts_everywhere() {
+        let mut props: Vec<(String, String)> =
+            (0..300).map(|i| (format!("k{i}"), "v".into())).collect();
+        props.push(("Serial".into(), "SECRET123".into()));
+        let d = dev("usb:1-1", "SECRET123 hub", props);
+        assert!(!device_to_json(&d).contains("SECRET123"));
+        assert!(!d.matches("SECRET123"));
+        assert!(!d.summary().contains("SECRET123"));
+        // >512-char sensitive value: prefix in a capped field masks.
+        let long = "A".repeat(600);
+        let d2 = dev(
+            "usb:1-2",
+            &format!("hub {}", &long[..512]),
+            vec![("Serial".into(), long)],
+        );
+        assert!(!device_to_json(&d2).contains(&"A".repeat(64)));
+        // Homoglyph respelling.
+        let d3 = dev(
+            "usb:1-3",
+            "S\u{0415}CRET123 hub",
+            vec![("Serial".into(), "SECRET123".into())],
+        );
+        assert!(!device_to_json(&d3).contains("CRET123"));
+    }
+    #[test]
+    fn diff_labels_and_peer_export_redact() {
+        let victim = dev(
+            "usb:1-1",
+            "Victim",
+            vec![
+                ("Serial".into(), "SECRET123".into()),
+                ("MAC address".into(), "AA:BB:CC:DD:EE:FF".into()),
+            ],
+        );
+        let mut peer = dev("usb:1-2", "Dock SECRET123 AA-BB-CC-DD-EE-FF", vec![]);
+        peer.location = "near SECRET123".into();
+        let diff = inventory::diff_inventories(&[], &[victim.clone(), peer.clone()]);
+        assert!(!format!("{diff:?}").contains("SECRET123"), "{diff:?}");
+        let devices = vec![victim, peer];
+        for out in [
+            inventory::export_inventory_csv(&devices),
+            inventory::export_inventory_json(&devices),
+            bundle::export_csv(&devices),
+            bundle::export_text(&devices),
+            devices_to_json(&devices.iter().collect::<Vec<_>>()),
+        ] {
+            assert!(!out.contains("SECRET123"), "{out}");
+            assert!(!out.contains("AA-BB-CC-DD-EE-FF"), "{out}");
+        }
+        let tree = bundle::accessibility_tree(&devices, None, None, bundle::Locale::En);
+        assert!(!format!("{tree:?}").contains("SECRET123"));
+    }
+    #[test]
+    fn secret_keys_and_shapes_masked_and_unsearchable() {
+        let d = dev(
+            "usb:2",
+            "Hub",
+            vec![
+                ("Wi-Fi Password".into(), "hunter2secret".into()),
+                ("API token".into(), "tok-abcdef".into()),
+                ("Notes".into(), "aa:bb:cc:dd:ee:ff here".into()),
+            ],
+        );
+        let json = device_to_json(&d);
+        assert!(!json.contains("hunter2secret"), "{json}");
+        assert!(!json.contains("tok-abcdef"), "{json}");
+        assert!(!json.contains("aa:bb:cc:dd:ee:ff"), "{json}");
+        assert!(!d.matches("hunter2secret"));
+        assert!(is_sensitive_property("Wi-Fi Password"));
+        assert!(is_sensitive_property("\u{043c}ac address"));
+    }
+    #[test]
+    fn diagnose_assess_not_false_ready() {
+        let conflict = dev(
+            "pci:1",
+            "Dev",
+            vec![
+                ("Driver signed".into(), "yes".into()),
+                ("Driver signed".into(), "no".into()),
+            ],
+        );
+        assert_ne!(
+            diagnosis::diagnose(&conflict).severity,
+            diagnosis::Severity::Ok
+        );
+        assert_ne!(
+            problem::assess_device(&conflict).severity,
+            diagnosis::Severity::Ok
+        );
+        let absent = dev("pci:2", "Dev", vec![("Connected".into(), "No".into())]);
+        assert_eq!(
+            diagnosis::diagnose(&absent).severity,
+            diagnosis::Severity::Warning
+        );
+        assert_eq!(
+            problem::assess_device(&absent).severity,
+            diagnosis::Severity::Warning
+        );
+        let mut props: Vec<(String, String)> =
+            (0..8193).map(|i| (format!("k{i}"), "v".into())).collect();
+        props.insert(0, ("Problem code".into(), "0".into()));
+        let truncated = dev("pci:3", "Dev", props);
+        assert_ne!(
+            problem::assess_device(&truncated).severity,
+            diagnosis::Severity::Ok
+        );
+        assert_ne!(
+            diagnosis::diagnose(&truncated).severity,
+            diagnosis::Severity::Ok
+        );
+        let garbage = dev(
+            "pci:4",
+            "Dev",
+            vec![("Problem code".into(), "43-ish".into())],
+        );
+        assert_ne!(
+            problem::assess_device(&garbage).severity,
+            diagnosis::Severity::Ok
+        );
+    }
+    #[test]
+    fn profiler_many_sensitive_values_linear_and_redacted() {
+        // 2000 entries x (7 serials + 7 ordinary): the old
+        // leaks() was ~14k x 14k substring scans with allocs.
+        let mut text = String::from("USB:\n");
+        for i in 0..2000 {
+            text.push_str(&format!("\n    Device {i}:\n\n"));
+            for j in 0..7 {
+                text.push_str(&format!("      Serial Number: SERIAL{i:05}-{j}\n"));
+            }
+            for j in 0..7 {
+                text.push_str(&format!("      Note{j}: peer SERIAL00000-{j} end\n"));
+            }
+        }
+        let devices = parse_system_profiler(&text);
+        assert!(!devices.is_empty());
+        assert!(!format!(
+            "{:?}",
+            devices.iter().map(|d| &d.properties).collect::<Vec<_>>()
+        )
+        .contains("SERIAL00000"),);
     }
 }

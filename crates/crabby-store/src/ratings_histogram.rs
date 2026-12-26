@@ -191,7 +191,17 @@ impl RatingsHistogramBook {
         Ok(())
     }
     pub fn record_entry(&mut self, spec: &str) -> Result<String, String> {
+        self.record_entry_inner(spec, false)
+    }
+
+    fn record_entry_inner(&mut self, spec: &str, historical: bool) -> Result<String, String> {
         let e = RatingsHistogram::parse_spec(spec)?;
+        if !historical && e.state != "current" {
+            return Err(format!(
+                "ratings_histogram {} is new; record it current first (refusing born-{})",
+                e.app, e.state
+            ));
+        }
         if self.entries.len() >= MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
@@ -216,7 +226,7 @@ impl RatingsHistogramBook {
         }
         if !entries.is_empty() {
             for p in entries.split(';') {
-                b.record_entry(p)?;
+                b.record_entry_inner(p, true)?;
             }
         }
         b.validate()?;
@@ -368,7 +378,7 @@ impl RatingsHistogramBook {
             } else if let Some(r) = line.strip_prefix("entry: ") {
                 book.as_mut()
                     .ok_or("entry before book")?
-                    .record_entry(&unesc(r)?)?;
+                    .record_entry_inner(&unesc(r)?, true)?;
             } else {
                 return Err(format!("unknown record {line:?}"));
             }

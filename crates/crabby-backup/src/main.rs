@@ -4345,7 +4345,20 @@ impl App {
                 lines.push(self.zone_tick_note.clone());
             }
         }
-        match plan_service(self.service_kind(), &exe, &jobs, self.service_interval()) {
+        // Expand ~/ for the plan: service files need absolute
+        // paths (backup6); display above keeps the short form.
+        let jobs_abs = match jobs.to_str().and_then(|j| j.strip_prefix("~/")) {
+            Some(rest) => std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|| jobs.clone()),
+            None => jobs.clone(),
+        };
+        match plan_service(
+            self.service_kind(),
+            &exe,
+            &jobs_abs,
+            self.service_interval(),
+        ) {
             Ok(plan) => {
                 for f in &plan.files {
                     lines.push(format!("File: {}", f.path.display()));
@@ -10683,6 +10696,11 @@ fn orch_policy(args: &Args, now: u64) -> OrchestrationPolicy {
     }
 }
 
+/// POSIX shell single-quote for printed rerun commands.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn main() {
     // args_os: non-UTF-8 argv must refuse cleanly, not panic
     // inside env::args().
@@ -11786,9 +11804,8 @@ fn main() {
                             println!("{line}");
                         }
                         println!(
-                            "nothing deleted; execute with --shared-gc-execute {}:{} {}",
-                            shared_dir,
-                            plan.fingerprint,
+                            "nothing deleted; execute with --shared-gc-execute {} {}",
+                            shell_quote(&format!("{shared_dir}:{}", plan.fingerprint)),
                             args.shared_jobs
                                 .iter()
                                 .map(|id| format!("--shared-job {id}"))
@@ -11837,9 +11854,8 @@ fn main() {
                     }
                     if plan.verdict == SharedStoreVerdict::Recommend {
                         println!(
-                            "nothing copied or repointed; execute with --shared-store-execute {}:{} {}",
-                            shared_dir,
-                            plan.fingerprint,
+                            "nothing copied or repointed; execute with --shared-store-execute {} {}",
+                            shell_quote(&format!("{shared_dir}:{}", plan.fingerprint)),
                             args.shared_jobs
                                 .iter()
                                 .map(|id| format!("--shared-job {id}"))
@@ -13434,6 +13450,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window must not shrink to a bare title bar
+    // (#1333): 720x450 keeps job list and detail pane on screen; the
+    // layout degrades without overlap down to there.
+    window.set_min_size(720, 450);
     let (mut w, mut h) = window.size();
     // AT-SPI bridge (issue #9); CRABBY_A11Y_DISABLE=1 opts out.
     #[cfg(unix)]

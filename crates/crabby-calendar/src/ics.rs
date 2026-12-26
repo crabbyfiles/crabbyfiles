@@ -2553,7 +2553,7 @@ fn parse_trigger(
                 secs
             };
             let minutes_before = -offset_secs / 60;
-            if minutes_before.abs() > crate::model::MAX_REMINDER_LEAD_MINUTES {
+            if minutes_before.unsigned_abs() > crate::model::MAX_REMINDER_LEAD_MINUTES as u64 {
                 push_warning(warnings, format!(
                     "line {}: TRIGGER lead of {minutes_before} minutes exceeds the {}-minute bound; reminder skipped",
                     trigger.line,
@@ -2740,7 +2740,10 @@ fn cn_param(name: &str) -> String {
 fn trigger_prop(reminder: &Reminder) -> String {
     match &reminder.trigger {
         ReminderTrigger::Relative { minutes_before } => {
-            format!("TRIGGER:{}", format_ics_duration(-minutes_before * 60))
+            format!(
+                "TRIGGER:{}",
+                format_ics_duration(minutes_before.saturating_neg().saturating_mul(60))
+            )
         }
         ReminderTrigger::Absolute { at, timezone } => match timezone.kind {
             TzKind::Utc => format!("TRIGGER;VALUE=DATE-TIME:{}", format_ics_datetime(*at, true)),

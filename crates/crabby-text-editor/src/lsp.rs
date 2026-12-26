@@ -2403,6 +2403,9 @@ pub fn language_id(language: Language) -> &'static str {
         Language::Go => "go",
         Language::Html => "html",
         Language::Css => "css",
+        Language::Scss => "scss",
+        Language::Less => "less",
+        Language::Sass => "sass",
         Language::Yaml => "yaml",
     }
 }

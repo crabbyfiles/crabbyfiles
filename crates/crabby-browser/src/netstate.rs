@@ -2512,6 +2512,27 @@ fn disk_path_for(dir: &Path, entry: &CacheEntry) -> PathBuf {
     dir.join(format!("{hash:016x}.entry"))
 }
 
+/// Owner-only atomic write for credential-bearing state (cookies,
+/// HSTS pins, cache entries): create_new tmp at 0o600 on Unix so a
+/// planted symlink is never followed and other local users cannot
+/// read session material, fsync, then rename over the target.
+pub(crate) fn write_private_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, target)
+}
+
 fn write_entry_file(dir: &Path, entry: &CacheEntry) -> std::io::Result<()> {
     let path = disk_path_for(dir, entry);
     // Containment: the final path must sit directly in `dir`.
@@ -2526,8 +2547,7 @@ fn write_entry_file(dir: &Path, entry: &CacheEntry) -> std::io::Result<()> {
         path.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id()
     ));
-    std::fs::write(&tmp, encode_entry(entry))?;
-    std::fs::rename(&tmp, &path)
+    write_private_atomic(&tmp, &path, &encode_entry(entry))
 }
 
 fn put_u32(out: &mut Vec<u8>, n: u32) {
@@ -2811,9 +2831,8 @@ impl NetState {
         if let Some(path) = &self.cookie_file {
             if let Some(parent) = path.parent() {
                 let tmp = parent.join(format!(".cookies.tmp{}", std::process::id()));
-                if std::fs::write(&tmp, self.cookies.serialize(now_unix())).is_ok() {
-                    let _ = std::fs::rename(&tmp, path);
-                }
+                let _ =
+                    write_private_atomic(&tmp, path, self.cookies.serialize(now_unix()).as_bytes());
             }
         }
     }
@@ -2824,9 +2843,8 @@ impl NetState {
         if let Some(path) = &self.hsts_file {
             if let Some(parent) = path.parent() {
                 let tmp = parent.join(format!(".hsts.tmp{}", std::process::id()));
-                if std::fs::write(&tmp, self.hsts.serialize(now_unix())).is_ok() {
-                    let _ = std::fs::rename(&tmp, path);
-                }
+                let _ =
+                    write_private_atomic(&tmp, path, self.hsts.serialize(now_unix()).as_bytes());
             }
         }
     }

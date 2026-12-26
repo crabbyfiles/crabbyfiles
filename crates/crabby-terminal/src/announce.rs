@@ -391,11 +391,16 @@ pub fn command_finished(
         ),
     };
     // A secret-bearing command is never spoken verbatim
-    // (proof27): generic label only.
-    if crate::command_analytics::contains_secret_marker(command) {
+    // (proof27): generic label only. Check the stripped
+    // text too (proof35): a marker split by an escape
+    // sequence reassembles when the sequence is removed
+    // for speaking, so the raw check alone voiced it.
+    let stripped = bounded_strip(command);
+    if crate::command_analytics::contains_secret_marker(command)
+        || crate::command_analytics::contains_secret_marker(&stripped)
+    {
         return (format!("Command{suffix}"), politeness);
     }
-    let stripped = bounded_strip(command);
     let name_budget = MAX_ANNOUNCE_CHARS.saturating_sub(suffix.chars().count());
     let name = sanitize_host_text(&stripped, name_budget);
     let name = if name.is_empty() {
@@ -423,6 +428,15 @@ pub fn search_results(current: Option<usize>, total: usize) -> String {
 /// Background-tab bell/activity announcement.
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
     let stripped = bounded_strip(title);
+    // A secret-bearing title is never spoken verbatim
+    // either (proof35, same split-marker reassembly).
+    let stripped = if crate::command_analytics::contains_secret_marker(title)
+        || crate::command_analytics::contains_secret_marker(&stripped)
+    {
+        String::new()
+    } else {
+        stripped
+    };
     // Leave room for the actual prefix: the non-bell one
     // is longer, and budgeting from the bell prefix let
     // activity announcements exceed the cap (proof 20).

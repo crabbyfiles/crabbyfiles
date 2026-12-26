@@ -2468,6 +2468,28 @@ pub fn clipboard_sensitive(text: &str) -> bool {
         && t.chars().any(|c| c.is_ascii_digit())
 }
 
+/// Session/login panel identities: ids are dotted-token
+/// style (no padding, spaces or spoof chars) and labels are
+/// trimmed, spoof/control-free display text. A padded or
+/// bidi-renamed lock/user/guest entry must not parse ready.
+fn session_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+fn session_label_ok(label: &str) -> bool {
+    !label.is_empty()
+        && label.trim() == label
+        && !label.contains('/')
+        && !label.chars().any(|c| {
+            c.is_control()
+                || crate::notification_center_model::is_spoof_char(c)
+                || matches!(c, '\u{2028}' | '\u{2029}')
+        })
+}
+
 fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
     let name = kind.name();
     if item.is_empty() || item.chars().count() > 512 || item.chars().any(|c| c.is_control()) {
@@ -2608,8 +2630,8 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
             // id:label:role:last-signin-days (presence only, no credential)
             let parts: Vec<&str> = item.split(':').collect();
             if parts.len() != 4
-                || parts[0].is_empty()
-                || parts[1].is_empty()
+                || !session_id_ok(parts[0])
+                || !session_label_ok(parts[1])
                 || parts[1].chars().count() > 40
                 || !matches!(parts[2], "admin" | "standard" | "guest")
                 || parts[3].parse::<u32>().map(|d| d > 3650).unwrap_or(true)
@@ -2775,10 +2797,9 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
         PanelKind::SessionPower => {
             let p: Vec<&str> = item.split(':').collect();
             if p.len() != 6
-                || p[0].is_empty()
-                || p[1].is_empty()
+                || !session_id_ok(p[0])
+                || !session_label_ok(p[1])
                 || p[1].chars().count() > 48
-                || p[1].contains('/')
                 || !matches!(p[2], "action" | "restore" | "user")
                 || !matches!(p[3], "shown" | "hidden")
                 || !matches!(p[4], "yes" | "no")
@@ -3011,10 +3032,9 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
             // id:label:kind:isolation:state (labels only, no credentials)
             let p: Vec<&str> = item.split(':').collect();
             if p.len() != 5
-                || p[0].is_empty()
-                || p[1].is_empty()
+                || !session_id_ok(p[0])
+                || !session_label_ok(p[1])
                 || p[1].chars().count() > 48
-                || p[1].contains('/')
                 || !matches!(p[2], "admin" | "standard" | "guest" | "shared")
                 || !matches!(p[3], "isolated" | "shared")
                 || !matches!(p[4], "active" | "available" | "disabled")
@@ -3176,6 +3196,65 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
                 || (state.pref("airplane_mode") == "true"
                     && (state.pref("vpn_enabled") == "true"
                         || state.pref("network_discoverable") == "true"))
+        }
+        PanelKind::SessionPower => {
+            let entry = |id: &str| {
+                state
+                    .items
+                    .iter()
+                    .find(|i| i.split(':').next() == Some(id))
+                    .map(|i| i.split(':').collect::<Vec<_>>())
+            };
+            let confirm_mismatch = [
+                ("sign-out", "confirm_signout"),
+                ("restart", "confirm_restart"),
+                ("shutdown", "confirm_shutdown"),
+            ]
+            .iter()
+            .any(|(id, pref)| {
+                state.pref(pref) == "true" && entry(id).is_some_and(|p| p.get(4) == Some(&"no"))
+            });
+            (state.pref("session_restore") != "true"
+                && (state.pref("restore_sensitive_apps") == "true"
+                    || state.pref("restore_on_signin") == "true"))
+                || (state.pref("fast_user_switching") != "true"
+                    && (state.pref("show_switch_user") == "true"
+                        || entry("switch-user").is_some_and(|p| p.get(3) == Some(&"shown"))))
+                || state.items.iter().any(|i| {
+                    let p: Vec<&str> = i.split(':').collect();
+                    p.len() == 6 && p[2] == "restore" && p[3] == "shown" && p[5] == "true"
+                })
+                || confirm_mismatch
+        }
+        PanelKind::Greeter => {
+            let knowledge =
+                state.pref("password_option") == "true" || state.pref("pin_option") == "true";
+            let any_option = knowledge
+                || state.pref("biometric_option") == "true"
+                || state.pref("smartcard_option") == "true";
+            // No sign-in option, hardware-only options (no
+            // knowledge fallback), or no admin user: the
+            // greeter would have no way in / no one to fix it.
+            !any_option
+                || !knowledge
+                || !state
+                    .items
+                    .iter()
+                    .any(|i| i.split(':').nth(2) == Some("admin"))
+        }
+        PanelKind::GuestSession => {
+            (state.pref("guest_sessions") == "true" && state.pref("isolate_state") != "true")
+                || (state.pref("guest_sessions") != "true"
+                    && (state.pref("guest_network") == "allow"
+                        || state.items.iter().any(|i| {
+                            let p: Vec<&str> = i.split(':').collect();
+                            p.len() == 5 && p[2] == "guest" && p[4] != "disabled"
+                        })))
+                || (state.pref("shared_device") != "true"
+                    && state.items.iter().any(|i| {
+                        let p: Vec<&str> = i.split(':').collect();
+                        p.len() == 5 && p[2] == "shared" && p[4] != "disabled"
+                    }))
         }
         _ => false,
     };
@@ -5228,6 +5307,20 @@ impl PanelSurface {
                 {
                     return Err(refuse_loosen(name, "removing panel entries"));
                 }
+                // Agents clear restore entries only: removing
+                // a session action or user entry is loosening.
+                if !allow_loosen && kind == PanelKind::SessionPower {
+                    let is_restore = next.items.iter().any(|i| {
+                        i.split(':').next() == Some(value.as_str())
+                            && i.split(':').nth(2) == Some("restore")
+                    });
+                    if !is_restore {
+                        return Err(refuse_loosen(
+                            name,
+                            "removing session action or user entries (agents clear restore entries only)",
+                        ));
+                    }
+                }
                 apply_remove(kind, &mut next, value)
             }
             PanelAction::Move { value, delta } => {
@@ -5782,6 +5875,9 @@ fn apply_set(
                     && item.split(':').nth(5) == Some("true")
                 {
                     return Err(refuse_loosen(name, "showing a sensitive restore entry"));
+                }
+                if !allow_loosen && scope == "visibility" && target == "lock" && value == "hidden" {
+                    return Err(refuse_loosen(name, "hiding the lock action"));
                 }
                 let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
                 p[idx] = value.to_string();
@@ -6545,6 +6641,51 @@ fn apply_set(
             "{name} restore_sensitive_apps refused: enable session restore first"
         ));
     }
+    if kind == PanelKind::SessionPower
+        && key == "restore_on_signin"
+        && canonical == "true"
+        && state.pref("session_restore") != "true"
+    {
+        return Err(format!(
+            "{name} restore_on_signin refused: enable session restore first"
+        ));
+    }
+    if kind == PanelKind::SessionPower
+        && key == "show_switch_user"
+        && canonical == "true"
+        && state.pref("fast_user_switching") != "true"
+    {
+        return Err(format!(
+            "{name} show_switch_user refused: enable fast user switching first"
+        ));
+    }
+    if kind == PanelKind::GuestSession
+        && key == "guest_network"
+        && canonical == "allow"
+        && state.pref("guest_sessions") != "true"
+    {
+        return Err(format!(
+            "{name} guest_network refused: enable guest sessions first"
+        ));
+    }
+    // The greeter must always keep a knowledge factor:
+    // disabling the last of password/PIN leaves hardware-only
+    // or no sign-in at all.
+    if kind == PanelKind::Greeter
+        && matches!(key, "password_option" | "pin_option")
+        && canonical == "false"
+    {
+        let other = if key == "password_option" {
+            "pin_option"
+        } else {
+            "password_option"
+        };
+        if state.pref(other) != "true" {
+            return Err(format!(
+                "{name} {key} refused: a password or PIN sign-in option must remain"
+            ));
+        }
+    }
     if kind == PanelKind::Kiosk && key == "enabled" && canonical == "true" {
         if state.pref("exit_requires_admin") != "true" {
             return Err(format!(
@@ -6667,6 +6808,41 @@ fn apply_set(
         (PanelKind::Flyout, "airplane_mode", "true") => {
             state.set_pref("vpn_enabled", "false".into());
             state.set_pref("network_discoverable", "false".into());
+        }
+        (PanelKind::SessionPower, "session_restore", "false") => {
+            state.set_pref("restore_sensitive_apps", "false".into());
+            state.set_pref("restore_on_signin", "false".into());
+        }
+        (PanelKind::SessionPower, "fast_user_switching", "false") => {
+            state.set_pref("show_switch_user", "false".into());
+            for item in state.items.iter_mut() {
+                if item.split(':').next() == Some("switch-user") {
+                    let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                    if p.len() == 6 {
+                        p[3] = "hidden".into();
+                        *item = p.join(":");
+                    }
+                }
+            }
+        }
+        (PanelKind::GuestSession, "guest_sessions", "false") => {
+            state.set_pref("guest_network", "deny".into());
+            for item in state.items.iter_mut() {
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                if p.len() == 5 && p[2] == "guest" {
+                    p[4] = "disabled".into();
+                    *item = p.join(":");
+                }
+            }
+        }
+        (PanelKind::GuestSession, "shared_device", "false") => {
+            for item in state.items.iter_mut() {
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                if p.len() == 5 && p[2] == "shared" {
+                    p[4] = "disabled".into();
+                    *item = p.join(":");
+                }
+            }
         }
         _ => {}
     }
@@ -10301,5 +10477,178 @@ mod proof33_tests {
             PanelState::parse_checked(PanelKind::Flyout, &text).is_err(),
             "33 flyout devices parsed over 32 cap"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof35_tests {
+    use super::*;
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+    fn remove(value: &str) -> PanelAction {
+        PanelAction::Remove {
+            value: value.into(),
+        }
+    }
+    #[test]
+    fn proof35_agent_cannot_hide_lock_or_remove_session_entries() {
+        let mut s = PanelSurface::in_memory(PanelKind::SessionPower);
+        assert!(
+            !s.apply(set("visibility:lock", "hidden"), false)
+                .is_applied(),
+            "agent hid the lock action"
+        );
+        assert!(
+            !s.apply(remove("sign-out"), false).is_applied(),
+            "agent removed sign-out entry"
+        );
+        assert!(
+            !s.apply(remove("user-primary"), false).is_applied(),
+            "agent removed primary user entry"
+        );
+        assert!(
+            s.apply(remove("restore-files"), false).is_applied(),
+            "agent could not clear a restore entry"
+        );
+    }
+    #[test]
+    fn proof35_sessionpower_parse_coherence() {
+        for text in [
+            "panel=sessionpower\nentry=lock:Lock:action:shown:no:false\nentry=restore-bank:Banking:restore:shown:yes:true\n",
+            "panel=sessionpower\nsession_restore=false\nrestore_sensitive_apps=true\nentry=lock:Lock:action:shown:no:false\n",
+            "panel=sessionpower\nsession_restore=false\nrestore_on_signin=true\nentry=lock:Lock:action:shown:no:false\n",
+            "panel=sessionpower\nfast_user_switching=false\nshow_switch_user=true\nentry=lock:Lock:action:shown:no:false\n",
+            "panel=sessionpower\nconfirm_shutdown=true\nentry=shutdown:Shut down:action:shown:no:false\n",
+            "panel=sessionpower\nfast_user_switching=false\nentry=switch-user:Switch user:action:shown:no:false\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::SessionPower, text).is_err(),
+                "incoherent session/power state parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof35_sessionpower_cascades_keep_state_coherent() {
+        let mut s = PanelSurface::in_memory(PanelKind::SessionPower);
+        assert!(s
+            .apply(set("restore_sensitive_apps", "true"), true)
+            .is_applied());
+        assert!(s.apply(set("restore_on_signin", "true"), true).is_applied());
+        assert!(s.apply(set("session_restore", "false"), false).is_applied());
+        assert_eq!(s.state.pref("restore_sensitive_apps"), "false");
+        assert_eq!(s.state.pref("restore_on_signin"), "false");
+        assert!(s
+            .apply(set("fast_user_switching", "false"), false)
+            .is_applied());
+        assert_eq!(s.state.pref("show_switch_user"), "false");
+        assert!(
+            s.state
+                .items
+                .iter()
+                .any(|i| i.starts_with("switch-user:") && i.contains(":hidden:")),
+            "switch-user stayed shown with fast switching off: {:?}",
+            s.state.items
+        );
+        // Stored state must reload.
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            &s.state.to_text_for(PanelKind::SessionPower)
+        )
+        .is_ok());
+    }
+    #[test]
+    fn proof35_greeter_parse_requires_signin_option_and_admin() {
+        for text in [
+            "panel=greeter\npassword_option=false\nuser=user1:Primary user:admin:0\n",
+            "panel=greeter\npassword_option=false\nbiometric_option=true\nsmartcard_option=true\nuser=user1:Primary user:admin:0\n",
+            "panel=greeter\nuser=user1:Primary user:standard:0\nuser=user2:Guest user:guest:3\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::Greeter, text).is_err(),
+                "greeter state with no way in / no admin parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof35_greeter_cannot_disable_last_knowledge_option() {
+        let mut g = PanelSurface::in_memory(PanelKind::Greeter);
+        assert!(
+            !g.apply(set("password_option", "false"), true).is_applied(),
+            "last knowledge sign-in option disabled"
+        );
+        assert_eq!(g.state.pref("password_option"), "true");
+        assert!(g.apply(set("pin_option", "true"), true).is_applied());
+        assert!(g.apply(set("password_option", "false"), true).is_applied());
+        assert!(
+            !g.apply(set("pin_option", "false"), true).is_applied(),
+            "PIN disabled leaving hardware-only/no sign-in"
+        );
+    }
+    #[test]
+    fn proof35_guest_parse_coherence() {
+        for text in [
+            "panel=guestsession\nguest_sessions=true\nisolate_state=false\naccount=primary:Primary user:admin:isolated:active\n",
+            "panel=guestsession\naccount=guest:Guest:guest:isolated:active\n",
+            "panel=guestsession\nguest_network=allow\naccount=primary:Primary user:admin:isolated:active\n",
+            "panel=guestsession\nshared_device=false\naccount=shared:Shared kiosk user:shared:shared:available\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::GuestSession, text).is_err(),
+                "incoherent guest state parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof35_guest_disable_cascades_network_and_account() {
+        let mut g = PanelSurface::in_memory(PanelKind::GuestSession);
+        assert!(g.apply(set("guest_sessions", "true"), true).is_applied());
+        assert!(g.apply(set("guest_network", "allow"), true).is_applied());
+        for item in g.state.items.iter_mut() {
+            if item.starts_with("guest:") {
+                *item = "guest:Guest:guest:isolated:active".into();
+            }
+        }
+        assert!(g.apply(set("guest_sessions", "false"), false).is_applied());
+        assert_eq!(g.state.pref("guest_network"), "deny");
+        assert!(
+            g.state
+                .items
+                .iter()
+                .any(|i| i.starts_with("guest:") && i.ends_with(":disabled")),
+            "guest account stayed active with guest sessions off: {:?}",
+            g.state.items
+        );
+        assert!(PanelState::parse_checked(
+            PanelKind::GuestSession,
+            &g.state.to_text_for(PanelKind::GuestSession)
+        )
+        .is_ok());
+    }
+    #[test]
+    fn proof35_session_identity_spoof_refused() {
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            "panel=sessionpower\nentry=lock :Lock:action:shown:no:false\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            "panel=sessionpower\nentry=lock:Lock\u{202e}:action:shown:no:false\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::Greeter,
+            "panel=greeter\nuser=user1:Primary\u{200b} user:admin:0\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::GuestSession,
+            "panel=guestsession\naccount=gu est:Guest:guest:isolated:disabled\n"
+        )
+        .is_err());
     }
 }

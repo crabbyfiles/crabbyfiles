@@ -751,7 +751,25 @@ pub fn execute_bundle_import_with_trust(
     let _lock = JobLock::acquire(&job_dir, "bundle-import")?;
     let snapshots_dir = job_dir.join("snapshots");
     ensure_real_dir(&snapshots_dir)?;
-    let store = job_dir.join("chunks");
+    // backup6: imported chunks must land in the store verify/
+    // restore will read — the shared store when marked.
+    let store = match crate::shared_store::shared_store_marker(&job_dir) {
+        crate::shared_store::SharedStoreMarker::Valid { store, jobs, .. } => {
+            if !jobs.iter().any(|j| j == &info.job_id) {
+                return invalid(format!(
+                    "shared store marker does not list job {}; refusing import",
+                    info.job_id
+                ));
+            }
+            store
+        }
+        crate::shared_store::SharedStoreMarker::Malformed(why) => {
+            return invalid(format!(
+                "malformed shared-store marker ({why}); refusing import"
+            ));
+        }
+        crate::shared_store::SharedStoreMarker::Absent => job_dir.join("chunks"),
+    };
     ensure_real_dir(&store)?;
     let snapshot_dir = snapshots_dir.join(&info.snapshot_id);
     if fs::symlink_metadata(&snapshot_dir).is_ok() {

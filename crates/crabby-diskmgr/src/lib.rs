@@ -225,6 +225,9 @@ pub(crate) fn clean_block_source(source: &str) -> bool {
         Some(rest) => {
             clean_device_name(rest)
                 && !rest.starts_with('-')
+                && !rest.starts_with('.')
+                && !rest.starts_with("tty")
+                && !rest.starts_with("pts")
                 && !matches!(
                     rest,
                     "mapper"
@@ -237,6 +240,20 @@ pub(crate) fn clean_block_source(source: &str) -> bool {
                         | "ptmx"
                         | "tty"
                         | "console"
+                        | "mem"
+                        | "kmem"
+                        | "kvm"
+                        | "fuse"
+                        | "stdin"
+                        | "stdout"
+                        | "stderr"
+                        | "shm"
+                        | "fd"
+                        | "core"
+                        | "port"
+                        | "input"
+                        | "autofs"
+                        | "btrfs-control"
                 )
         }
         None => false,
@@ -294,6 +311,9 @@ pub(crate) fn secret_option_key(key: &str) -> bool {
         "otp",
         "pin",
         "bindpw",
+        "oauth",
+        "psk",
+        "private",
         "identityfile",
     ]
     .iter()
@@ -452,7 +472,9 @@ pub(crate) fn redact_mount_source(source: &str) -> String {
             i += 1;
         }
     }
-    s
+    // Secret key=value in a path segment of the source
+    // (`//server/share/password=...`) is not a query parameter.
+    redact_path_secrets(&s)
 }
 
 /// Redact `key=secret` / `key:secret` segments embedded in a
@@ -460,6 +482,24 @@ pub(crate) fn redact_mount_source(source: &str) -> String {
 pub(crate) fn redact_path_secrets(path: &str) -> String {
     path.split('/')
         .map(|seg| {
+            // Percent-encoded separator (`password%3Dsecret`) and
+            // userinfo-shaped segment (`alice:secret@host`) must
+            // not evade: decode %3D/%3A for detection, and any
+            // `x:y@` segment is credential-shaped.
+            let lower = seg.to_ascii_lowercase();
+            for enc in ["%3d", "%3a"] {
+                if let Some(i) = lower.find(enc) {
+                    let k = &seg[..i];
+                    if secret_option_key(k) {
+                        return format!("{k}***");
+                    }
+                }
+            }
+            if let Some(at) = seg.rfind('@') {
+                if seg[..at].contains(':') {
+                    return format!("***{}", &seg[at..]);
+                }
+            }
             let kv = seg.split_once('=').or_else(|| seg.split_once(':'));
             match kv {
                 Some((k, _)) if secret_option_key(k) => {
@@ -2256,6 +2296,23 @@ fn destructive_descriptor(
 /// evaluated against its current state.
 pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescriptor> {
     let mut out = Vec::new();
+    // A sibling of a system mount (ESP/recovery beside `/`) is
+    // part of the running system disk: mount/check/relabel and
+    // destructive actions are denied, not just for the partition
+    // that itself holds the system mount.
+    // Narrowed: a plain data partition beside `/` stays usable;
+    // a boot-like sibling (vfat/ESP/recovery-labelled) does not.
+    let boot_like = part
+        .filesystem
+        .as_deref()
+        .is_some_and(|f| matches!(f, "vfat" | "fat" | "fat32" | "efi"))
+        || part.label.as_deref().is_some_and(|l| {
+            let l = l.to_ascii_lowercase();
+            ["efi", "boot", "recovery", "system reserved", "esp"]
+                .iter()
+                .any(|k| l.contains(k))
+        });
+    let disk_system = disk.has_system_mount() && boot_like;
     // Mount / unmount: the only runnable mutations.
     if part.is_mounted() {
         let distinct: std::collections::HashSet<&String> = part.mount_points.iter().collect();
@@ -2290,10 +2347,11 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             ),
         });
     } else {
-        let perm = if part.filesystem.is_none() && part.label.is_none() {
-            // Still attemptable: udisks knows the filesystem even if
-            // we could not see it without mounting.
-            Permission::RequiresConfirmation
+        let perm = if disk_system {
+            Permission::Denied(format!(
+                "{} is on a disk holding a system mount; its partitions are not mounted from here",
+                part.name
+            ))
         } else {
             Permission::RequiresConfirmation
         };
@@ -2313,7 +2371,12 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         kind: ActionKind::CheckFilesystem,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: if part.is_mounted() {
+        permission: if disk_system {
+            Permission::Denied(format!(
+                "{} is on a disk holding a system mount; it is not checked from here",
+                part.name
+            ))
+        } else if part.is_mounted() {
             Permission::Denied(format!(
                 "{} is mounted; unmount it before a filesystem check",
                 part.name
@@ -2331,7 +2394,12 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         kind: ActionKind::ChangeLabel,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: if disk.read_only || part.read_only {
+        permission: if disk_system {
+            Permission::Denied(format!(
+                "{} is on a disk holding a system mount; its label is not renamed from here",
+                part.name
+            ))
+        } else if disk.read_only || part.read_only {
             Permission::Denied(format!("{} is read-only", part.name))
         } else if part.is_mounted() {
             // Several filesystems refuse/corrupt on online label
@@ -2363,7 +2431,9 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
             part.device_path()
         ),
     });
-    let blocked = if part.has_system_mount() {
+    let blocked = if disk_system {
+        Some(format!("{} is on a disk holding a system mount", part.name))
+    } else if part.has_system_mount() {
         Some(format!(
             "{} holds a system mount ({})",
             part.name,
@@ -3998,6 +4068,18 @@ fn sanitize_subprocess_output(bytes: &[u8]) -> String {
         }
     }
     let mut out = out.trim().to_string();
+    // Helper stderr can echo credentials (`password=...`):
+    // redact secret key=value tokens before any sink.
+    out = out
+        .lines()
+        .map(|line| {
+            line.split(' ')
+                .map(|t| redact_path_secrets(t))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     if truncated {
         out.push_str("\n[output capped]");
     }
@@ -4135,9 +4217,9 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
                         p.number.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
                         p.size_bytes,
                         json_opt_str(&p.filesystem),
-                        json_opt_str(&p.label),
+                        json_opt_str(&p.label.as_deref().map(redact_path_secrets)),
                         json_opt_str(&p.uuid),
-                        json_str_list(&p.mount_points),
+                        json_str_list(&p.mount_points.iter().map(|m| redact_path_secrets(m)).collect::<Vec<_>>()),
                         json_usage(&p.usage),
                         p.read_only,
                     )
@@ -4148,16 +4230,16 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
                 json_str(&d.name),
                 json_str(&d.device_path()),
                 json_str(d.kind.label()),
-                json_opt_str(&d.model),
-                json_opt_str(&d.vendor),
-                json_opt_str(&d.mapper_name),
+                json_opt_str(&d.model.as_deref().map(redact_path_secrets)),
+                json_opt_str(&d.vendor.as_deref().map(redact_path_secrets)),
+                json_opt_str(&d.mapper_name.as_deref().map(redact_path_secrets)),
                 d.size_bytes,
                 d.unallocated_bytes(),
                 d.removable,
                 d.read_only,
                 d.rotational.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
                 json_opt_str(&d.filesystem),
-                json_str_list(&d.mount_points),
+                json_str_list(&d.mount_points.iter().map(|m| redact_path_secrets(m)).collect::<Vec<_>>()),
                 json_usage(&d.usage),
                 json_str(&d.health.label()),
                 parts.join(","),
@@ -4171,7 +4253,7 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
             format!(
                 "{{\"source\":{},\"mount_point\":{},\"filesystem\":{},\"read_only\":{},\"system\":{},\"usage\":{}}}",
                 json_str(&redact_mount_source(&v.source)),
-                json_str(&v.mount_point),
+                json_str(&redact_path_secrets(&v.mount_point)),
                 json_str(&v.filesystem),
                 v.read_only,
                 v.is_system(),
@@ -4182,8 +4264,8 @@ pub fn snapshot_to_json(snap: &DiskSnapshot) -> String {
     format!(
         "{{\"captured_at\":{},\"note\":{},\"warnings\":{},\"mount_knowledge_complete\":{},\"total_capacity_bytes\":{},\"disks\":[{}],\"volumes\":[{}]}}",
         snap.captured_at,
-        json_str(&snap.note),
-        json_str_list(&snap.warnings),
+        json_str(&redact_path_secrets(&snap.note)),
+        json_str_list(&snap.warnings.iter().map(|w| redact_path_secrets(w)).collect::<Vec<_>>()),
         snap.mount_knowledge_complete(),
         snap.total_capacity_bytes(),
         disks.join(","),
@@ -7100,5 +7182,113 @@ mod disk6_tests {
         assert!(complete);
         let (_, complete) = crate::analytics::parse_mountinfo_checked("junk\n");
         assert!(!complete);
+    }
+}
+
+#[cfg(test)]
+mod disk7_tests {
+    use super::*;
+    #[test]
+    fn disk7_redaction_and_block_source() {
+        assert!(!redact_path_secrets("/mnt/password%3Dhunter2").contains("hunter2"));
+        assert!(!redact_path_secrets("/mnt/alice:hunter2@host").contains("hunter2"));
+        assert!(!redact_mount_source("//server/share/password=hunter2").contains("hunter2"));
+        assert!(
+            !redact_mount_options("oauth=hunter2,psk=hunter2,private=hunter2").contains("hunter2")
+        );
+        for bad in [
+            "/dev/mem",
+            "/dev/kvm",
+            "/dev/fuse",
+            "/dev/stdin",
+            "/dev/.hidden",
+            "/dev/ttyS0",
+        ] {
+            assert!(!clean_block_source(bad), "{bad}");
+        }
+        assert!(clean_block_source("/dev/sda1"));
+        let snap = DiskSnapshot {
+            note: "password=hunter2".into(),
+            warnings: vec!["token=hunter2".into()],
+            ..Default::default()
+        };
+        assert!(!snapshot_to_json(&snap).contains("hunter2"));
+    }
+    #[test]
+    fn disk7_boot_sibling_denied_data_allowed() {
+        let root = Partition {
+            name: "sda2".into(),
+            parent: "sda".into(),
+            mount_points: vec!["/".into()],
+            ..Default::default()
+        };
+        let esp = Partition {
+            name: "sda1".into(),
+            parent: "sda".into(),
+            filesystem: Some("vfat".into()),
+            label: Some("EFI".into()),
+            ..Default::default()
+        };
+        let data = Partition {
+            name: "sda3".into(),
+            parent: "sda".into(),
+            filesystem: Some("ext4".into()),
+            ..Default::default()
+        };
+        let disk = Disk {
+            name: "sda".into(),
+            kind: DiskKind::Physical,
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            size_bytes: 1 << 30,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: vec![esp.clone(), root, data.clone()],
+            mount_points: vec![],
+            filesystem: None,
+            label: None,
+            uuid: None,
+            usage: None,
+            health: Health::Unknown("x".into()),
+        };
+        for a in actions_for_partition(&disk, &esp) {
+            assert!(!a.permission.is_runnable(), "{:?}", a.kind);
+        }
+        assert!(actions_for_partition(&disk, &data)
+            .iter()
+            .any(|a| a.kind == ActionKind::Mount && a.permission.is_runnable()));
+    }
+    #[test]
+    fn disk7_tracker_alias_and_health() {
+        use crate::analytics::{DiskIo, IoTracker, RingBuffer};
+        let mut r = RingBuffer::new(usize::MAX);
+        for _ in 0..20_000 {
+            r.push(1.0);
+        }
+        assert!(r.len() <= 10_000);
+        let mk = |name: &str, major: u32, minor: u32, sectors: u64| DiskIo {
+            name: name.into(),
+            major,
+            minor,
+            sectors_read: sectors,
+            ..Default::default()
+        };
+        let mut t = IoTracker::new();
+        t.update(&[mk("sda", 8, 0, 0)], 1.0);
+        t.update(
+            &[
+                mk("sda", 8, 0, 2048),
+                mk("sdb", 8, 0, 2048),
+                mk("sdc", 0, 0, 9999),
+            ],
+            1.0,
+        );
+        // 2048 sectors * 512 = 1 MiB counted once, not per alias.
+        assert_eq!(t.total_read_bps(), 1_048_576.0);
+        let before = t.read_history.len();
+        t.update(&[], 1.0);
+        assert_eq!(t.read_history.len(), before);
     }
 }

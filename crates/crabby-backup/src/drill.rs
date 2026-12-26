@@ -963,7 +963,15 @@ pub fn assess_drill_outcome(
         }
     }
     match outcome.restored_files {
-        Some(n) if n >= outcome.expected_files => {}
+        // backup6: extras mean contamination/wrong target.
+        Some(n) if n > outcome.expected_files => {
+            failed = true;
+            reasons.push(format!(
+                "restored {n} files, more than the {} expected (extra data)",
+                outcome.expected_files
+            ));
+        }
+        Some(n) if n == outcome.expected_files => {}
         Some(n) => {
             failed = true;
             reasons.push(format!(
@@ -977,7 +985,14 @@ pub fn assess_drill_outcome(
         }
     }
     match outcome.restored_bytes {
-        Some(n) if n >= outcome.expected_bytes => {}
+        Some(n) if n > outcome.expected_bytes => {
+            failed = true;
+            reasons.push(format!(
+                "restored {n} bytes, more than the {} expected (extra data)",
+                outcome.expected_bytes
+            ));
+        }
+        Some(n) if n == outcome.expected_bytes => {}
         Some(n) => {
             failed = true;
             reasons.push(format!(
@@ -997,9 +1012,19 @@ pub fn assess_drill_outcome(
             outcome.sample_failed, outcome.sample_checked
         ));
     }
-    if u64::from(policy.sample_files) > 0 && outcome.sample_checked == 0 {
+    let required_sample = u64::from(policy.sample_files).min(outcome.expected_files);
+    if outcome.sample_checked < required_sample {
         inconclusive = true;
-        reasons.push("policy requires a spot-check sample and none was checked".into());
+        reasons.push(format!(
+            "spot-check sampled {} file(s), policy requires {required_sample}",
+            outcome.sample_checked
+        ));
+    }
+    if let Some(restored) = outcome.restored_files {
+        if outcome.sample_checked > restored {
+            failed = true;
+            reasons.push("sample_checked exceeds restored file count".into());
+        }
     }
     match (outcome.duration_secs, policy.max_drill_secs) {
         (Some(secs), Some(budget)) if secs > budget => {

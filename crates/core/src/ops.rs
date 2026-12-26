@@ -2505,11 +2505,35 @@ fn chmod_batch_or_error(requests: &[(PathBuf, u32)]) -> OpResult<()> {
 /// (one failure must not strand the rest), never overwriting an
 /// existing destination; failures collapse into one error naming
 /// the count and first failure, succeeded items stay applied.
+///
+/// Steps go through the journal planner's ordering: chains
+/// (a1->a2, a2->a3) run tail-first and cycles / case-only
+/// renames stage through a temp name, exactly as the forward
+/// batch rename executed. Raw order could never undo a chain
+/// or swap — every destination was still occupied — and left
+/// a partially-undone batch with a stuck record. A step whose
+/// source is gone but whose destination exists is already
+/// done (retry after a partial undo) and is skipped, mirroring
+/// the journal recovery executor; both-missing and blocked
+/// destinations still fail.
 fn rename_batch_or_error(renames: &[(PathBuf, PathBuf)]) -> OpResult<()> {
+    use crate::opjournal::{Existence, RecoveryAction};
     let cancel = AtomicBool::new(false);
     let mut failed = 0usize;
     let mut first = String::new();
-    for (from, to) in renames {
+    let steps = crate::opjournal::ordered_move_actions(
+        renames.to_vec(),
+        &crate::opjournal::probe_existence,
+    );
+    for step in &steps {
+        let RecoveryAction::Move { from, to } = step else {
+            continue;
+        };
+        if crate::opjournal::probe_existence(from) == Existence::Missing
+            && crate::opjournal::probe_existence(to) == Existence::Exists
+        {
+            continue; // already done by an earlier partial attempt
+        }
         if let Err(e) = move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {}) {
             failed += 1;
             if first.is_empty() {
@@ -3461,6 +3485,94 @@ mod tests {
         assert!(stack.undo().is_err());
         assert!(dir.path().join("b.txt").exists());
         assert_eq!(stack.undo_depth(), 1);
+    }
+
+    #[test]
+    fn rename_batch_undo_redo_chain_and_swap() {
+        // Chain a1->a2, a2->a3 (batch pattern a{n} from 2):
+        // undo/redo must order tail-first, not fail on the
+        // still-occupied destinations.
+        let dir = TempDir::new("renamechain");
+        dir.write("a1.txt", b"one");
+        dir.write("a2.txt", b"two");
+        fs::rename(dir.path().join("a2.txt"), dir.path().join("a3.txt")).unwrap();
+        fs::rename(dir.path().join("a1.txt"), dir.path().join("a2.txt")).unwrap();
+        let renames = vec![
+            (dir.path().join("a1.txt"), dir.path().join("a2.txt")),
+            (dir.path().join("a2.txt"), dir.path().join("a3.txt")),
+        ];
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::RenameBatch { renames });
+        stack.undo().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a1.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a2.txt")).unwrap(),
+            "two"
+        );
+        assert!(!dir.path().join("a3.txt").exists());
+        assert_eq!(stack.undo_depth(), 0);
+        assert_eq!(stack.redo_depth(), 1);
+        stack.redo().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a2.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a3.txt")).unwrap(),
+            "two"
+        );
+        assert!(!dir.path().join("a1.txt").exists());
+
+        // Swap a<->b: staged through a temp name both ways.
+        let dir = TempDir::new("renameswap");
+        dir.write("a.txt", b"aaa");
+        dir.write("b.txt", b"bbb");
+        fs::rename(dir.path().join("a.txt"), dir.path().join("tmp.txt")).unwrap();
+        fs::rename(dir.path().join("b.txt"), dir.path().join("a.txt")).unwrap();
+        fs::rename(dir.path().join("tmp.txt"), dir.path().join("b.txt")).unwrap();
+        let renames = vec![
+            (dir.path().join("a.txt"), dir.path().join("b.txt")),
+            (dir.path().join("b.txt"), dir.path().join("a.txt")),
+        ];
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::RenameBatch { renames });
+        stack.undo().unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "aaa");
+        assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "bbb");
+        stack.redo().unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "bbb");
+        assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "aaa");
+    }
+
+    #[test]
+    fn rename_batch_undo_retry_after_partial_converges() {
+        // Partially-undone chain state (a1 restored, a3 not
+        // yet, a2 absent): retrying undo finishes the job
+        // and pops the record instead of erroring on the
+        // already-restored half forever.
+        let dir = TempDir::new("renamepartial");
+        dir.write("a1.txt", b"one");
+        dir.write("a3.txt", b"two");
+        let renames = vec![
+            (dir.path().join("a1.txt"), dir.path().join("a2.txt")),
+            (dir.path().join("a2.txt"), dir.path().join("a3.txt")),
+        ];
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::RenameBatch { renames });
+        stack.undo().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a1.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a2.txt")).unwrap(),
+            "two"
+        );
+        assert!(!dir.path().join("a3.txt").exists());
+        assert_eq!(stack.undo_depth(), 0);
     }
 
     #[test]

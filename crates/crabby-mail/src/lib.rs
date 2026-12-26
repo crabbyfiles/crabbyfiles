@@ -3672,7 +3672,7 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
         .collect();
     if matches!(
         stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
     ) || (stem.len() == 4
         && (stem.starts_with("COM") || stem.starts_with("LPT"))
         && stem.as_bytes()[3].is_ascii_digit())
@@ -12704,6 +12704,7 @@ mod tests {
         // Windows reserved stems survive trailing space/dot and superscript forms.
         assert!(sanitize_attachment_filename("CON .txt").starts_with('_'));
         assert!(sanitize_attachment_filename("COM0.txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("CLOCK$.txt").starts_with('_'));
         assert!(sanitize_attachment_filename("COM\u{b9}.txt").starts_with('_'));
         assert!(sanitize_attachment_filename("LPT\u{b2}").starts_with('_'));
         // RFC 2822 date: unknown zone / extra fields / bogus or mismatched weekday refuse.

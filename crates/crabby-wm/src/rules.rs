@@ -1227,6 +1227,12 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
 /// Returns `None` when the named/indexed workspace does not
 /// exist (caller keeps the current workspace and should
 /// surface the miss, not invent a workspace silently).
+fn unique_ws(wm: &Wm, id: u64) -> Option<u64> {
+    (wm.workspaces.iter().filter(|w| w.id == id).take(2).count() == 1).then_some(id)
+}
+fn unique_mon(wm: &Wm, id: u64) -> Option<u64> {
+    (wm.monitors.iter().filter(|m| m.id == id).take(2).count() == 1).then_some(id)
+}
 pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Option<u64> {
     match target {
         WorkspaceTarget::Name(name) => {
@@ -1257,19 +1263,23 @@ pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Opt
                     hit = Some(w.id);
                 }
             }
-            hit
+            hit.and_then(|id| unique_ws(wm, id))
         }
         WorkspaceTarget::Index(n) => {
             if *n == 0 {
                 None
             } else {
-                wm.workspaces.get(n - 1).map(|w| w.id)
+                wm.workspaces
+                    .get(n - 1)
+                    .map(|w| w.id)
+                    .and_then(|id| unique_ws(wm, id))
             }
         }
-        WorkspaceTarget::Current => wm
-            .monitor(monitor)
+        WorkspaceTarget::Current => unique_mon(wm, monitor)
+            .and_then(|_| wm.monitor(monitor))
             .map(|m| m.workspace)
-            .filter(|ws| wm.workspace(*ws).is_some()),
+            .filter(|ws| wm.workspace(*ws).is_some())
+            .and_then(|id| unique_ws(wm, id)),
     }
 }
 
@@ -1282,17 +1292,33 @@ pub fn resolve_monitor(
     workspace: Option<u64>,
 ) -> Option<u64> {
     match target {
-        MonitorTarget::Primary => wm.primary_monitor().map(|m| m.id),
-        MonitorTarget::Index(n) => wm.monitors.get(n).map(|m| m.id),
+        MonitorTarget::Primary => wm
+            .primary_monitor()
+            .map(|m| m.id)
+            .and_then(|id| unique_mon(wm, id)),
+        MonitorTarget::Index(n) => wm
+            .monitors
+            .get(n)
+            .map(|m| m.id)
+            .and_then(|id| unique_mon(wm, id)),
         // Pointer/WorkspaceMonitor name a specific monitor:
         // when it is unknown or absent the target is
         // missing, not the primary monitor (applying to
         // primary would move the window to the wrong
         // display while reporting success).
-        MonitorTarget::Pointer => pointer_monitor.filter(|id| wm.monitor(*id).is_some()),
+        MonitorTarget::Pointer => pointer_monitor
+            .filter(|id| wm.monitor(*id).is_some())
+            .and_then(|id| unique_mon(wm, id)),
         MonitorTarget::WorkspaceMonitor => workspace
-            .and_then(|ws| wm.monitors.iter().find(|m| m.workspace == ws))
-            .map(|m| m.id),
+            .and_then(|ws| unique_ws(wm, ws))
+            .and_then(|ws| {
+                let mut hits = wm.monitors.iter().filter(|m| m.workspace == ws);
+                match (hits.next(), hits.next()) {
+                    (Some(m), None) => Some(m.id),
+                    _ => None,
+                }
+            })
+            .and_then(|id| unique_mon(wm, id)),
     }
 }
 
@@ -1389,6 +1415,20 @@ pub fn apply_to_window(
         layer: resolved.layer,
         ..Default::default()
     };
+    // wm6: duplicated window id refuses whole, no partial apply.
+    if wm
+        .windows
+        .iter()
+        .filter(|w| w.id == window_id)
+        .take(2)
+        .count()
+        > 1
+    {
+        return ApplyReport {
+            refused: true,
+            ..Default::default()
+        };
+    }
     let Some(window) = wm.window(window_id) else {
         // Missing window: refused whole, not a silent
         // success-shaped no-op. No focus/follow wants.

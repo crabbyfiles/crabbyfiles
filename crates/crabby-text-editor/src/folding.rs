@@ -187,8 +187,9 @@ fn bracket_events(line: &str, lang: Language, in_block_comment: &mut bool) -> Ve
         lang,
         Language::Python | Language::Shell | Language::Toml | Language::Yaml
     );
-    // CSS has block comments only (proof34): `//` there
-    // must not hide brackets from folding.
+    // Plain CSS has block comments only (proof34): `//`
+    // there must not hide brackets from folding.
+    // SCSS/LESS/Sass have line comments (proof35).
     let slash_line_comments = matches!(
         lang,
         Language::Rust
@@ -197,6 +198,9 @@ fn bracket_events(line: &str, lang: Language, in_block_comment: &mut bool) -> Ve
             | Language::C
             | Language::Cpp
             | Language::Go
+            | Language::Scss
+            | Language::Less
+            | Language::Sass
             | Language::Json
     );
     let slash_block_comments = slash_line_comments || lang == Language::Css;
@@ -289,6 +293,9 @@ fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
         | Language::TypeScript
         | Language::C
         | Language::Cpp
+        | Language::Scss
+        | Language::Less
+        | Language::Sass
         | Language::Go => Some("//"),
         Language::Python | Language::Shell | Language::Toml | Language::Yaml => Some("#"),
         _ => None,
@@ -300,6 +307,9 @@ fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
         | Language::C
         | Language::Cpp
         | Language::Go
+        | Language::Scss
+        | Language::Less
+        | Language::Sass
         | Language::Css => Some(("/*", "*/")),
         Language::Html | Language::Markdown => Some(("<!--", "-->")),
         _ => None,

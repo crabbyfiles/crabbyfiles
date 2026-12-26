@@ -3136,109 +3136,294 @@ fn ods_table_xml(
         out.push_str("</table:table>");
         return out;
     };
-    let mut empty_rows = 0u32;
-    for row in 0..=max_row {
-        // Last written column in this row; trailing empties trim.
-        let row_max = (0..=max_col)
-            .rev()
-            .find(|c| written(CellAddr::new(*c, row)));
-        let Some(row_max) = row_max else {
-            empty_rows += 1;
-            continue;
-        };
-        if empty_rows > 0 {
-            out.push_str(&format!(
-                "<table:table-row table:number-rows-repeated=\"{empty_rows}\">\
-                 <table:table-cell/></table:table-row>"
-            ));
-            empty_rows = 0;
-        }
-        out.push_str("<table:table-row>");
-        let mut empty_cells = 0u32;
-        for c in 0..=row_max {
-            let addr = CellAddr::new(c, row);
-            if !written(addr) {
-                empty_cells += 1;
-                continue;
-            }
-            if empty_cells > 0 {
-                out.push_str(&format!(
-                    "<table:table-cell table:number-columns-repeated=\"{empty_cells}\"/>"
-                ));
-                empty_cells = 0;
-            }
-            let format = sheet.format(addr);
-            // Leap-24 style:map entries in rule priority order.
-            let maps: Vec<OdsStyleMap> = sheet
+    // Sparse row emission. The used rectangle can be the
+    // whole grid (a full-grid merge, one far cell) while the
+    // written content is a handful of cells; walking every
+    // row x column materialised ~17B covered cells for such
+    // a sheet. Instead: rows with individual content
+    // (cells, merge anchors, materialised CF/DV cells) are
+    // emitted segment by segment, and runs of rows whose
+    // only content is the same covered intervals (or
+    // nothing) collapse into one repeated row. Covered runs
+    // inside a row collapse likewise; a covered cell with
+    // its own format/materialisation stays individual so
+    // its style survives.
+    use std::collections::{BTreeMap, BTreeSet};
+    let mat_ranges: Vec<(CellAddr, CellAddr)> = validations
+        .iter()
+        .map(|(_, rule)| (rule.lo, rule.hi))
+        .chain(
+            sheet
                 .cf_rules
                 .iter()
-                .filter(|rule| {
-                    rule.contains(addr)
-                        && ods_range_cells(rule.lo, rule.hi) <= ODS_MATERIALISE_MAX_CELLS
-                })
-                .filter_map(|rule| {
-                    ods_style_map_condition(rule).map(|condition| {
-                        (
-                            condition,
-                            styles.cf_style(&rule.style),
-                            ods_address(name, rule.lo),
-                        )
-                    })
-                })
-                .collect();
-            let style = styles.cell_style_mapped(&format, maps);
-            let style_attr = style
-                .map(|s| format!(" table:style-name=\"{s}\""))
-                .unwrap_or_default();
-            // First containing validation wins (one name per
-            // cell in ODF).
-            let validation_attr = validations
-                .iter()
-                .find(|(_, rule)| {
-                    rule.contains(addr)
-                        && ods_range_cells(rule.lo, rule.hi) <= ODS_MATERIALISE_MAX_CELLS
-                })
-                .map(|(vname, _)| format!(" table:content-validation-name=\"{vname}\""))
-                .unwrap_or_default();
-            if covered(addr) {
-                out.push_str(&format!("<table:covered-table-cell{style_attr}/>"));
-                continue;
-            }
-            let span_attr = anchor_span(addr)
-                .map(|(cols, rows)| {
-                    let mut s = String::new();
-                    if cols > 1 {
-                        s.push_str(&format!(" table:number-columns-spanned=\"{cols}\""));
-                    }
-                    if rows > 1 {
-                        s.push_str(&format!(" table:number-rows-spanned=\"{rows}\""));
-                    }
-                    s
-                })
-                .unwrap_or_default();
-            let value = sheet.value(addr);
-            let (value_attrs, paragraphs) = ods_value_xml(&value, &format);
-            let formula_attr = if sheet.is_formula(addr) {
-                let body = sheet.input(addr)[1..].trim();
-                format!(
-                    " table:formula=\"of:={}\"",
-                    esc_attr(&crabby_formula_to_odf(body))
-                )
-            } else {
-                String::new()
-            };
-            if paragraphs.is_empty() && formula_attr.is_empty() {
-                out.push_str(&format!(
-                    "<table:table-cell{style_attr}{validation_attr}{span_attr}{value_attrs}/>"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "<table:table-cell{style_attr}{validation_attr}{span_attr}{formula_attr}{value_attrs}>\
-                     {paragraphs}</table:table-cell>"
-                ));
+                .filter(|rule| ods_style_map_condition(rule).is_some())
+                .map(|rule| (rule.lo, rule.hi)),
+        )
+        .filter(|(lo, hi)| {
+            lo.col <= hi.col
+                && lo.row <= hi.row
+                && ods_range_cells(*lo, *hi) <= ODS_MATERIALISE_MAX_CELLS
+                && hi.col <= 16_383
+                && hi.row <= 1_048_575
+        })
+        .collect();
+    let mut cells_by_row: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (addr, cell) in &sheet.cells {
+        if addr.col <= 16_383
+            && addr.row <= 1_048_575
+            && (!cell.input.is_empty() || cell.format != CellFormat::default())
+        {
+            cells_by_row.entry(addr.row).or_default().push(addr.col);
+        }
+    }
+    for cols in cells_by_row.values_mut() {
+        cols.sort_unstable();
+        cols.dedup();
+    }
+    let mut anchors_by_row: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (a, _) in &merges {
+        anchors_by_row.entry(a.row).or_default().push(a.col);
+    }
+    let mut mat_by_row: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    for (lo, hi) in &mat_ranges {
+        for row in lo.row..=hi.row.min(max_row) {
+            mat_by_row.entry(row).or_default().push((lo.col, hi.col));
+        }
+    }
+    let mut interesting: BTreeSet<u32> = cells_by_row.keys().copied().collect();
+    interesting.extend(anchors_by_row.keys().copied());
+    interesting.extend(mat_by_row.keys().copied());
+    // Merge interval sweep: critical rows are where the
+    // active covered-interval set or interesting-ness can
+    // change; between them, rows repeat verbatim.
+    let mut events: BTreeMap<u32, Vec<(bool, usize)>> = BTreeMap::new();
+    let mut critical: BTreeSet<u32> = interesting.clone();
+    critical.insert(0);
+    for (idx, (a, b)) in merges.iter().enumerate() {
+        if a.col > b.col || a.row > b.row {
+            continue; // inverted born-state merge: no covered area
+        }
+        events.entry(a.row).or_default().push((true, idx));
+        critical.insert(a.row);
+        if b.row < max_row {
+            events.entry(b.row + 1).or_default().push((false, idx));
+            critical.insert(b.row + 1);
+        }
+    }
+    let points: Vec<u32> = critical.into_iter().filter(|r| *r <= max_row).collect();
+    let mut active: BTreeSet<usize> = BTreeSet::new();
+    let covered_intervals = |active: &BTreeSet<usize>| -> Vec<(u32, u32)> {
+        let mut ivs: Vec<(u32, u32)> = active
+            .iter()
+            .map(|&i| (merges[i].0.col, merges[i].1.col.min(max_col)))
+            .filter(|(lo, hi)| lo <= hi)
+            .collect();
+        ivs.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for iv in ivs {
+            match out.last_mut() {
+                Some(last) if iv.0 <= last.1.saturating_add(1) => {
+                    last.1 = last.1.max(iv.1);
+                }
+                _ => out.push(iv),
             }
         }
-        out.push_str("</table:table-row>");
+        out
+    };
+    enum RowSeg {
+        Gap(u32),
+        Covered(u32),
+        Cell(u32),
+    }
+    let row_segments = |specials: &BTreeSet<u32>, intervals: &[(u32, u32)]| -> Vec<RowSeg> {
+        let row_max = specials
+            .iter()
+            .next_back()
+            .copied()
+            .into_iter()
+            .chain(intervals.iter().map(|iv| iv.1))
+            .max();
+        let Some(row_max) = row_max else {
+            return Vec::new();
+        };
+        let mut segs = Vec::new();
+        let mut cursor = 0u32;
+        let mut iv = 0usize;
+        while cursor <= row_max {
+            while iv < intervals.len() && intervals[iv].1 < cursor {
+                iv += 1;
+            }
+            if specials.contains(&cursor) {
+                segs.push(RowSeg::Cell(cursor));
+                cursor += 1;
+            } else if iv < intervals.len() && intervals[iv].0 <= cursor {
+                let next_special = specials.range(cursor..).next().copied().unwrap_or(u32::MAX);
+                let end = intervals[iv].1.min(next_special.saturating_sub(1));
+                segs.push(RowSeg::Covered(end - cursor + 1));
+                cursor = end + 1;
+            } else {
+                let next_special = specials.range(cursor..).next().copied().unwrap_or(u32::MAX);
+                let next_iv = if iv < intervals.len() {
+                    intervals[iv].0
+                } else {
+                    u32::MAX
+                };
+                let end = next_special.min(next_iv).min(row_max + 1);
+                segs.push(RowSeg::Gap(end - cursor));
+                cursor = end;
+            }
+        }
+        segs
+    };
+    for (pi, &p) in points.iter().enumerate() {
+        if let Some(evs) = events.get(&p) {
+            for (add, idx) in evs {
+                if *add {
+                    active.insert(*idx);
+                } else {
+                    active.remove(idx);
+                }
+            }
+        }
+        let seg_end = points.get(pi + 1).copied().unwrap_or(max_row + 1);
+        let intervals = covered_intervals(&active);
+        let mut row = p;
+        if interesting.contains(&p) {
+            let mut specials: BTreeSet<u32> = BTreeSet::new();
+            if let Some(cols) = cells_by_row.get(&p) {
+                specials.extend(cols.iter().copied());
+            }
+            if let Some(cols) = anchors_by_row.get(&p) {
+                specials.extend(cols.iter().copied());
+            }
+            if let Some(ivs) = mat_by_row.get(&p) {
+                for (lo, hi) in ivs {
+                    specials.extend(*lo..=*hi);
+                }
+            }
+            specials.retain(|c| *c <= max_col);
+            out.push_str("<table:table-row>");
+            for seg in row_segments(&specials, &intervals) {
+                match seg {
+                    RowSeg::Gap(n) => out.push_str(&format!(
+                        "<table:table-cell table:number-columns-repeated=\"{n}\"/>"
+                    )),
+                    RowSeg::Covered(1) => out.push_str("<table:covered-table-cell/>"),
+                    RowSeg::Covered(n) => out.push_str(&format!(
+                        "<table:covered-table-cell table:number-columns-repeated=\"{n}\"/>"
+                    )),
+                    RowSeg::Cell(c) => {
+                        let addr = CellAddr::new(c, p);
+                        let format = sheet.format(addr);
+                        // Leap-24 style:map entries in rule priority order.
+                        let maps: Vec<OdsStyleMap> = sheet
+                            .cf_rules
+                            .iter()
+                            .filter(|rule| {
+                                rule.contains(addr)
+                                    && ods_range_cells(rule.lo, rule.hi)
+                                        <= ODS_MATERIALISE_MAX_CELLS
+                            })
+                            .filter_map(|rule| {
+                                ods_style_map_condition(rule).map(|condition| {
+                                    (
+                                        condition,
+                                        styles.cf_style(&rule.style),
+                                        ods_address(name, rule.lo),
+                                    )
+                                })
+                            })
+                            .collect();
+                        let style = styles.cell_style_mapped(&format, maps);
+                        let style_attr = style
+                            .map(|s| format!(" table:style-name=\"{s}\""))
+                            .unwrap_or_default();
+                        // First containing validation wins (one name per
+                        // cell in ODF).
+                        let validation_attr = validations
+                            .iter()
+                            .find(|(_, rule)| {
+                                rule.contains(addr)
+                                    && ods_range_cells(rule.lo, rule.hi)
+                                        <= ODS_MATERIALISE_MAX_CELLS
+                            })
+                            .map(|(vname, _)| format!(" table:content-validation-name=\"{vname}\""))
+                            .unwrap_or_default();
+                        if covered(addr) {
+                            out.push_str(&format!("<table:covered-table-cell{style_attr}/>"));
+                            continue;
+                        }
+                        let span_attr = anchor_span(addr)
+                            .map(|(cols, rows)| {
+                                let mut s = String::new();
+                                if cols > 1 {
+                                    s.push_str(&format!(
+                                        " table:number-columns-spanned=\"{cols}\""
+                                    ));
+                                }
+                                if rows > 1 {
+                                    s.push_str(&format!(" table:number-rows-spanned=\"{rows}\""));
+                                }
+                                s
+                            })
+                            .unwrap_or_default();
+                        let value = sheet.value(addr);
+                        let (value_attrs, paragraphs) = ods_value_xml(&value, &format);
+                        let formula_attr = if sheet.is_formula(addr) {
+                            let body = sheet.input(addr)[1..].trim();
+                            format!(
+                                " table:formula=\"of:={}\"",
+                                esc_attr(&crabby_formula_to_odf(body))
+                            )
+                        } else {
+                            String::new()
+                        };
+                        if paragraphs.is_empty() && formula_attr.is_empty() {
+                            out.push_str(&format!(
+                                "<table:table-cell{style_attr}{validation_attr}{span_attr}{value_attrs}/>"
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "<table:table-cell{style_attr}{validation_attr}{span_attr}{formula_attr}{value_attrs}>\
+                                 {paragraphs}</table:table-cell>"
+                            ));
+                        }
+                    }
+                }
+            }
+            out.push_str("</table:table-row>");
+            row += 1;
+        }
+        if row < seg_end {
+            let n = seg_end - row;
+            if intervals.is_empty() {
+                out.push_str(&format!(
+                    "<table:table-row table:number-rows-repeated=\"{n}\">\
+                     <table:table-cell/></table:table-row>"
+                ));
+            } else {
+                if n > 1 {
+                    out.push_str(&format!(
+                        "<table:table-row table:number-rows-repeated=\"{n}\">"
+                    ));
+                } else {
+                    out.push_str("<table:table-row>");
+                }
+                for seg in row_segments(&BTreeSet::new(), &intervals) {
+                    match seg {
+                        RowSeg::Gap(g) => out.push_str(&format!(
+                            "<table:table-cell table:number-columns-repeated=\"{g}\"/>"
+                        )),
+                        RowSeg::Covered(1) => out.push_str("<table:covered-table-cell/>"),
+                        RowSeg::Covered(g) => out.push_str(&format!(
+                            "<table:covered-table-cell table:number-columns-repeated=\"{g}\"/>"
+                        )),
+                        RowSeg::Cell(_) => unreachable!("no specials in a repeated row"),
+                    }
+                }
+                out.push_str("</table:table-row>");
+            }
+        }
     }
     // Leap-24 calcext conditional formats live inside the
     // table element (LibreOffice's nesting; at spreadsheet
@@ -8201,6 +8386,41 @@ mod tests {
         assert!(sheet.merge_cells(CellAddr::new(0, 12), CellAddr::new(3, 12)));
         let bytes = export_ods(&[sheet], 0);
         std::fs::write(path, bytes).expect("write ods fixture");
+    }
+
+    #[test]
+    #[test]
+    fn ods_export_full_grid_merge_and_far_cell_stay_sparse() {
+        // A full-grid merge (or one far cell) must not make
+        // ODS export materialise the used rectangle: that
+        // was ~17B covered cells from a one-cell sheet.
+        use crate::import::import_ods_bytes;
+        let mut sheet = Sheet::new("Data");
+        sheet.set(CellAddr::new(0, 0), "x");
+        assert!(sheet.merge_cells(CellAddr::new(0, 0), CellAddr::new(16_383, 1_048_575)));
+        let bytes = export_ods(std::slice::from_ref(&sheet), 0);
+        assert!(
+            bytes.len() < 1_000_000,
+            "ods export expanded the merge: {} bytes",
+            bytes.len()
+        );
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport full-grid merge");
+        assert_eq!(
+            back[0].merges,
+            vec![(CellAddr::new(0, 0), CellAddr::new(16_383, 1_048_575))]
+        );
+        assert_eq!(back[0].input(CellAddr::new(0, 0)), "x");
+
+        let mut sparse = Sheet::new("Data");
+        sparse.set(CellAddr::new(16_383, 1_048_575), "far");
+        let bytes = export_ods(std::slice::from_ref(&sparse), 0);
+        assert!(
+            bytes.len() < 1_000_000,
+            "ods export expanded the rectangle: {} bytes",
+            bytes.len()
+        );
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport far cell");
+        assert_eq!(back[0].input(CellAddr::new(16_383, 1_048_575)), "far");
     }
 
     #[test]
