@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, sidebar_token,
+    wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -300,12 +300,7 @@ impl Text {
 fn draw_disk_icon(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color, bg: Color) {
     let body = Rect::new(cx - r * 1.08, cy - r * 0.80, r * 2.16, r * 1.60);
     p.rounded_rect_gradient(body, r * 0.30, color.lerp(Color::WHITE, 0.14), color);
-    p.circle_border(
-        Point::new(cx - r * 0.34, cy - r * 0.10),
-        r * 0.42,
-        stroke::FOCUS,
-        bg,
-    );
+    p.circle_border(Point::new(cx - r * 0.34, cy - r * 0.10), r * 0.42, 2.0, bg);
     p.circle(Point::new(cx - r * 0.34, cy - r * 0.10), r * 0.11, bg);
     // Bay slots right of the platter (no diagonal: that read as a
     // magnifier handle at list size).
@@ -314,7 +309,7 @@ fn draw_disk_icon(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color, bg: C
         p.line(
             Point::new(cx + r * 0.28, ly),
             Point::new(cx + r * 0.78, ly),
-            stroke::FOCUS,
+            2.0,
             bg.with_alpha(210),
         );
     }
@@ -340,7 +335,7 @@ fn draw_warning_icon(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color, fg
 
 /// Padlock for disabled destructive buttons.
 fn draw_lock_icon(p: &mut Painter, cx: f32, cy: f32, color: Color) {
-    p.circle_border(Point::new(cx, cy - 3.0), 5.0, stroke::FOCUS, color);
+    p.circle_border(Point::new(cx, cy - 3.0), 5.0, 2.0, color);
     p.rounded_rect(Rect::new(cx - 7.0, cy - 3.0, 14.0, 11.0), 2.5, color);
 }
 
@@ -883,7 +878,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let main_y = card_y + card_h + gap;
     let status_bar_h = 88.0;
     let main_h = (h - main_y - status_bar_h - gap).max(220.0);
-    let sidebar_w = (content_w * 0.24).clamp(272.0, 384.0);
+    let sidebar_w = (content_w * 0.24).clamp(sidebar_token(272.0), sidebar_token(384.0));
     let disk_list = Rect::new(ox + pad, main_y, sidebar_w, main_h);
     let detail = Rect::new(
         disk_list.right() + gap,
@@ -1007,7 +1002,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         );
         p.rounded_rect(r, radius, tk.panel);
     }
-    p.border(r, radius, stroke::HAIRLINE, tk.border);
+    p.border(r, radius, 1.0, tk.border);
 }
 fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, tk: &Tokens) {
     p.rounded_rect(r, r.height() / 2.0, tk.panel2);
@@ -1091,12 +1086,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     } else {
         p.rounded_rect(l.header_pill, radius_token(20.0), tk.chrome);
     }
-    p.border(
-        l.header_pill,
-        radius_token(20.0),
-        stroke::HAIRLINE,
-        tk.border,
-    );
+    p.border(l.header_pill, radius_token(20.0), 1.0, tk.border);
     let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool, slot: (u8, usize)| {
         let fade = app.hover_fades.fade(slot, !active && r.contains(app.hover));
         if active {
@@ -1123,7 +1113,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
     // Accent token dot (click cycles coral/teal/navy/amber)
     p.circle(l.accent_btn.center(), 9.0, tk.accent);
-    p.circle_border(l.accent_btn.center(), 9.0, stroke::RING, tk.border);
+    p.circle_border(l.accent_btn.center(), 9.0, 1.5, tk.border);
     for (i, (label, kind)) in [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -1152,7 +1142,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     let r = l.detail;
     p.rounded_rect(r, radius_token(16.0), tk.bg_bottom);
-    p.border(r, radius_token(16.0), stroke::HAIRLINE, tk.border);
+    p.border(r, radius_token(16.0), 1.0, tk.border);
     let (title, body) = match app.state {
         UiState::Loading => (
             "Scanning disks…",
@@ -1416,7 +1406,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.line(
         Point::new(g.x(), g.bottom()),
         Point::new(g.right(), g.bottom()),
-        stroke::HAIRLINE,
+        1.0,
         tk.border,
     );
     for (hist, color) in [
@@ -1434,7 +1424,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             )
         };
         for i in 1..n {
-            p.line(pt(i - 1), pt(i), stroke::EMPHASIS, color);
+            p.line(pt(i - 1), pt(i), 1.8, color);
         }
     }
 }
@@ -1506,7 +1496,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.rounded_rect(r, radius_token(12.0), hover_fill(tk.panel2, fade));
         }
         if selected {
-            p.border(r, radius_token(12.0), stroke::HAIRLINE, tk.accent_ink);
+            p.border(r, radius_token(12.0), 1.0, tk.accent_ink);
             p.rounded_rect(
                 Rect::new(r.x() + 3.0, r.y() + 8.0, 3.0, r.height() - 16.0),
                 1.5,
@@ -1732,11 +1722,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             Color::WHITE.with_alpha(90),
         );
         if selected {
-            p.border(r, radius_token(8.0), stroke::STRONG, Color::WHITE);
+            p.border(r, radius_token(8.0), 2.5, Color::WHITE);
             p.border(
                 Rect::new(r.x() - 2.0, r.y() - 2.0, r.width() + 4.0, r.height() + 4.0),
                 radius_token(10.0),
-                stroke::RING,
+                1.5,
                 app.tk().accent,
             );
         }
@@ -1783,7 +1773,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         sx += sw;
     }
-    p.border(bar, radius_token(10.0), stroke::HAIRLINE, tk.border);
+    p.border(bar, radius_token(10.0), 1.0, tk.border);
 
     draw_partition_rows(app, text, p, l, disk);
     draw_insights(app, text, p, l, disk);
@@ -1847,7 +1837,7 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Dis
     for (i, (label, value, color)) in tiles.iter().enumerate() {
         let r = Rect::new(l.part_rows.x() + i as f32 * (tw + gap), y, tw, th);
         p.rounded_rect(r, radius_token(14.0), tk.panel2);
-        p.border(r, radius_token(14.0), stroke::HAIRLINE, tk.border);
+        p.border(r, radius_token(14.0), 1.0, tk.border);
         p.circle(Point::new(r.x() + 18.0, r.y() + 20.0), 4.0, *color);
         text.draw(p, label, r.x() + 30.0, r.y() + 24.0, 11.0, tk.muted);
         text.draw(
@@ -1899,7 +1889,7 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Dis
                 th,
             );
             p.rounded_rect(r, radius_token(14.0), tk.panel2);
-            p.border(r, radius_token(14.0), stroke::HAIRLINE, tk.border);
+            p.border(r, radius_token(14.0), 1.0, tk.border);
             p.circle(Point::new(r.x() + 18.0, r.y() + 20.0), 4.0, *color);
             text.draw(p, label, r.x() + 30.0, r.y() + 24.0, 11.0, tk.muted);
             text.draw(
@@ -1954,7 +1944,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
     p.line(
         Point::new(area.x() + 6.0, area.y() + 22.0),
         Point::new(area.right() - 6.0, area.y() + 22.0),
-        stroke::HAIRLINE,
+        1.0,
         tk.border,
     );
 
@@ -2031,7 +2021,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             },
         );
         if selected {
-            p.border(r, radius_token(10.0), stroke::HAIRLINE, tk.accent_ink);
+            p.border(r, radius_token(10.0), 1.0, tk.accent_ink);
         }
         let base = r.center().y + 5.0;
         p.rounded_rect(
@@ -2108,7 +2098,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.line(
         Point::new(area.x(), area.y()),
         Point::new(area.right(), area.y()),
-        stroke::HAIRLINE,
+        1.0,
         tk.border,
     );
     text.draw(
@@ -2283,7 +2273,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     p.rounded_rect(pill, radius_token(26.0), tk.chrome);
-    p.border(pill, radius_token(26.0), stroke::HAIRLINE, tk.border);
+    p.border(pill, radius_token(26.0), 1.0, tk.border);
     let detail = match (app.disk(), app.partition()) {
         (Some(d), Some(part)) => format!(
             "{} {} {}  ·  {}  ·  {}{}  ·  {}{}",
@@ -2365,7 +2355,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             tk.panel2
         },
     );
-    p.border(mb, radius_token(20.0), stroke::HAIRLINE, tk.border);
+    p.border(mb, radius_token(20.0), 1.0, tk.border);
     text.draw_center(
         p,
         &text.fit(
@@ -2395,7 +2385,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 tk.panel2
             },
         );
-        p.border(btn, radius_token(10.0), stroke::HAIRLINE, tk.border);
+        p.border(btn, radius_token(10.0), 1.0, tk.border);
         text.draw_center(
             p,
             &text.fit(label, 14.0, btn.width() - 16.0),
@@ -2418,12 +2408,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 tk.panel2
             },
         );
-        p.border(
-            btn,
-            radius_token(10.0),
-            stroke::HAIRLINE,
-            tk.danger.with_alpha(170),
-        );
+        p.border(btn, radius_token(10.0), 1.0, tk.danger.with_alpha(170));
         draw_lock_icon(
             p,
             btn.x() + 20.0,
@@ -2468,7 +2453,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(
         r,
         radius_token(16.0),
-        stroke::FOCUS,
+        2.0,
         if destructive { tk.danger } else { tk.border },
     );
 
@@ -2572,7 +2557,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p.border(
             input,
             radius_token(10.0),
-            stroke::RING,
+            1.5,
             if d.typed == d.target_id
                 || (d.kind == ActionKind::ChangeLabel && !d.typed.trim().is_empty())
             {
@@ -2603,7 +2588,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.line(
                 Point::new(caret_x, input.center().y - 9.0),
                 Point::new(caret_x, input.center().y + 9.0),
-                stroke::GLYPH,
+                1.6,
                 ink,
             );
         }
@@ -2634,12 +2619,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
     let (cancel, confirm) = dialog_buttons(w, h);
     p.rounded_rect(cancel, radius_token(10.0), surface);
-    p.border(
-        cancel,
-        radius_token(10.0),
-        stroke::HAIRLINE,
-        muted.with_alpha(160),
-    );
+    p.border(cancel, radius_token(10.0), 1.0, muted.with_alpha(160));
     text.draw_center(
         p,
         app.l("cancel"),
@@ -3650,19 +3630,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::GLYPH, 1.6);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::STRONG, 2.5);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [272.0, 384.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
