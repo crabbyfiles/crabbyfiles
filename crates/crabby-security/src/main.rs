@@ -30,10 +30,10 @@ use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
+    app_palette, app_palette_with_accent, border_alpha, ink_alpha, load_shared_accent, scrim_alpha,
+    shadow_alpha, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
-use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1703,13 +1703,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
     if t.is_glass() {
-        p.shadow(
-            r,
-            radius,
-            elevation::CARD.offset(),
-            elevation::CARD.blur,
-            pal.shadow,
-        );
+        p.shadow(r, radius, Point::new(0.0, 6.0), 18.0, pal.shadow);
         p.glass_panel(r, radius, pal.card, 6.0);
     } else {
         p.rounded_rect(r, radius, pal.card);
@@ -1721,7 +1715,12 @@ fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: C
     let w = text.width(label, 12.0) + 38.0;
     let r = Rect::new(right - w, cy - 13.0, w, 26.0);
     p.rounded_rect(r, radius_token(13.0), color.with_alpha(wash_alpha::PILL));
-    p.border(r, radius_token(13.0), 1.0, color.with_alpha(160));
+    p.border(
+        r,
+        radius_token(13.0),
+        1.0,
+        color.with_alpha(border_alpha::STANDARD),
+    );
     p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
     text.draw(p, label, r.x() + 22.0, cy + 4.5, 12.0, color);
     r
@@ -2169,7 +2168,7 @@ fn draw_clipped(
         28.0,
         78.0,
         12.5,
-        Color::WHITE.with_alpha(225),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR_BRIGHT),
     );
     text.draw(
         &mut p,
@@ -2177,7 +2176,7 @@ fn draw_clipped(
         28.0,
         96.0,
         12.5,
-        Color::WHITE.with_alpha(225),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR_BRIGHT),
     );
     for (i, page) in Page::ALL.into_iter().enumerate() {
         let r = l.nav[i];
@@ -2194,7 +2193,7 @@ fn draw_clipped(
         let col = if active {
             pal.on_accent
         } else {
-            Color::WHITE.with_alpha(235)
+            Color::WHITE.with_alpha(ink_alpha::NAV)
         };
         icon_nav(&mut p, page, r.x() + 26.0, r.center().y, col);
         text.draw(
@@ -2249,7 +2248,7 @@ fn draw_clipped(
         28.0,
         foot.y() + 37.0,
         11.5,
-        Color::WHITE.with_alpha(225),
+        Color::WHITE.with_alpha(ink_alpha::SIDEBAR_BRIGHT),
     );
     button(
         app,
@@ -2588,7 +2587,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Point::new(list.x() + 18.0, ry),
                 Point::new(list.right() - 18.0, ry),
                 1.0,
-                t.border.with_alpha(140),
+                t.border.with_alpha(border_alpha::MEDIUM),
             );
         }
         let cy = ry + row_h / 2.0;
@@ -3070,7 +3069,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Point::new(audit.x() + 16.0, y - 18.0),
                 Point::new(audit.right() - 16.0, y - 18.0),
                 1.0,
-                t.border.with_alpha(130),
+                t.border.with_alpha(border_alpha::DIVIDER_STRONG),
             );
         }
         let col = match e.decision.as_str() {
@@ -3722,8 +3721,8 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.shadow(
         d,
         radius_token(16.0),
-        elevation::DIALOG_SM.offset(),
-        elevation::DIALOG_SM.blur,
+        Point::new(0.0, 10.0),
+        24.0,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
@@ -3861,8 +3860,8 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.shadow(
         d,
         radius_token(16.0),
-        elevation::DIALOG_SM.offset(),
-        elevation::DIALOG_SM.blur,
+        Point::new(0.0, 10.0),
+        24.0,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
@@ -4229,8 +4228,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.shadow(
         d,
         radius_token(16.0),
-        elevation::DIALOG_SM.offset(),
-        elevation::DIALOG_SM.blur,
+        Point::new(0.0, 10.0),
+        24.0,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
@@ -5848,6 +5847,15 @@ mod security_ui_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::SIDEBAR_BRIGHT, 225);
+        assert_eq!(ink_alpha::NAV, 235);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::DIVIDER_STRONG, 130);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -5868,25 +5876,5 @@ mod security_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::CARD, 6.0, 18.0),
-            (elevation::DIALOG_SM, 10.0, 24.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
