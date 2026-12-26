@@ -95,6 +95,11 @@ use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, W
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
+mod chrome;
+mod command_bar;
+mod content;
+mod dialogs;
+mod sidebar;
 mod theme;
 use theme::TextEditorDesign;
 
@@ -139,6 +144,11 @@ impl Text {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
+                // Bounded cache: hostile text must not grow
+                // glyph memory without limit.
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
                 cache.insert(key, (font.rasterize(gid, ds), adv));
@@ -154,6 +164,17 @@ impl Text {
             drop(cache);
             pen += adv;
         }
+    }
+    fn draw_center(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        cx: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
         if self.width(s, size) <= max {
@@ -581,8 +602,23 @@ struct App {
     /// find matches and outline count are recomputed only
     /// when the text (or query/flags/language) changes, not
     /// every frame — the large-file path.
-    highlight_cache: RefCell<Option<(u64, Language, Vec<Vec<crabby_text_editor::Span>>)>>,
-    matches_cache: RefCell<Option<(u64, String, bool, bool, bool, Vec<(usize, usize)>)>>,
+    highlight_cache: RefCell<
+        Option<(
+            u64,
+            Language,
+            std::rc::Rc<Vec<Vec<crabby_text_editor::Span>>>,
+        )>,
+    >,
+    matches_cache: RefCell<
+        Option<(
+            u64,
+            String,
+            bool,
+            bool,
+            bool,
+            std::rc::Rc<Vec<(usize, usize)>>,
+        )>,
+    >,
     outline_cache: RefCell<Option<(u64, usize)>>,
     bracket_cache: RefCell<Option<(u64, usize, Option<usize>)>>,
 }
@@ -1074,9 +1110,9 @@ impl App {
         hash
     }
 
-    fn matches(&self) -> Vec<(usize, usize)> {
+    fn matches(&self) -> std::rc::Rc<Vec<(usize, usize)>> {
         if !self.find_open || self.find_query.is_empty() {
-            return Vec::new();
+            return std::rc::Rc::new(Vec::new());
         }
         let key = (
             self.text_hash(),
@@ -1102,11 +1138,12 @@ impl App {
                 .doc()
                 .find_all(&self.find_query, self.case_sensitive, self.whole_word)
         };
+        let found = std::rc::Rc::new(found);
         *self.matches_cache.borrow_mut() = Some((key.0, key.1, key.2, key.3, key.4, found.clone()));
         found
     }
 
-    fn highlight_cached(&self) -> Vec<Vec<crabby_text_editor::Span>> {
+    fn highlight_cached(&self) -> std::rc::Rc<Vec<Vec<crabby_text_editor::Span>>> {
         let doc = self.editor.doc();
         let key = (self.text_hash(), doc.language());
         if let Some((h, lang, cached)) = &*self.highlight_cache.borrow() {
@@ -1114,7 +1151,7 @@ impl App {
                 return cached.clone();
             }
         }
-        let spans = highlight(&doc.text, doc.language());
+        let spans = std::rc::Rc::new(highlight(&doc.text, doc.language()));
         *self.highlight_cache.borrow_mut() = Some((key.0, key.1, spans.clone()));
         spans
     }
@@ -3622,6 +3659,62 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
     }
 }
 
+/// Per-frame draw context shared by the region modules
+/// (chrome / command_bar / content / dialogs / sidebar):
+/// resolved design tokens, suite palettes (AAA in high
+/// contrast), geometry and modal/blink state. Region modules
+/// read tokens from here instead of re-deriving per region.
+pub(crate) struct DrawCtx {
+    pub design: TextEditorDesign,
+    pub pal: suite::Pal,
+    pub sidebar_pal: suite::Pal,
+    pub theme: Theme,
+    pub high_contrast: bool,
+    pub w: f32,
+    pub h: f32,
+    pub blink_on: bool,
+    pub modal: bool,
+}
+
+impl DrawCtx {
+    /// Brand accent mark colour (caret, dirty dot, active
+    /// underline): the user's accent, or the AAA accent in
+    /// high contrast where design colours must not win.
+    pub(crate) fn accent_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent
+        }
+    }
+    /// Secondary teal mark colour (selection tick, viewport).
+    pub(crate) fn teal_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.info
+        } else {
+            self.design.teal
+        }
+    }
+}
+
+/// Layout facts the content region computed, shared with the
+/// sidebar/dialogs/status regions that anchor to the caret
+/// or the editor area (one layout computation per frame).
+pub(crate) struct ContentFrame {
+    pub area: Rect,
+    pub gutter_w: f32,
+    pub char_w: f32,
+    pub visible: usize,
+    pub first: usize,
+    pub first_idx: usize,
+    pub cur_line: usize,
+    pub cur_col: usize,
+    pub vis_lines: Vec<usize>,
+    pub sel_a: usize,
+    pub sel_b: usize,
+    pub matches: std::rc::Rc<Vec<(usize, usize)>>,
+}
+
 fn draw(
     app: &mut App,
     ui_text: &Text,
@@ -3634,1801 +3727,50 @@ fn draw(
 ) {
     let design = app.design();
     let hc = app.high_contrast();
-    let t = design.theme(app.theme, hc);
+    let base_pal = app.a11y.palette(app.theme.kind);
+    let ctx = DrawCtx {
+        pal: design.pal(base_pal, hc),
+        sidebar_pal: design.sidebar_pal(base_pal, hc),
+        theme: design.theme(app.theme, hc),
+        design,
+        high_contrast: hc,
+        w,
+        h,
+        blink_on,
+        // Path/go-to cards are modal: only their field
+        // registers, so keyboard/AT cannot reach covered
+        // chrome.
+        modal: app.path_mode.is_some()
+            || app.goto_open
+            || app.rename.is_some()
+            || app.focus == Focus::Palette,
+    };
     app.hits.clear();
-    // Path/go-to cards are modal: only their field registers,
-    // so keyboard/AT cannot reach covered chrome.
-    let modal = app.path_mode.is_some()
-        || app.goto_open
-        || app.rename.is_some()
-        || app.focus == Focus::Palette;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.clear(t.background);
+    chrome::draw_background(&mut p, &ctx);
+    let p = &mut p;
 
-    // ---- tab bar (flat shared chrome)
-    let pal = design.pal(app.a11y.palette(t.kind), hc);
-    suite::panel(
-        &mut p,
-        Rect::new(0.0, 0.0, w, tab_h()),
-        pal.chrome,
-        t.is_glass(),
-    );
-    p.fill_rect(Rect::new(0.0, tab_h() - 1.0, w, 1.0), pal.divider);
-    let tabs = tab_rects(app, w);
-    for (i, rect) in tabs.iter().enumerate() {
-        let doc = &app.editor.tabs[i];
-        let active = i == app.editor.active;
-        let hovered = rect.contains(app.hover);
-        let fill = if active {
-            t.content
-        } else if hovered {
-            pal.hover
-        } else {
-            pal.chip
-        };
-        p.rounded_rect(*rect, 8.0, fill);
-        if !modal {
-            app.hits.push_semantic(
-                *rect,
-                format!("tab:{i}"),
-                HitMeta::button(format!(
-                    "{}{}",
-                    doc.title(),
-                    if doc.dirty {
-                        app.s("unsaved_changes_suffix")
-                    } else {
-                        ""
-                    }
-                ))
-                .role(ui::Role::Tab)
-                .selected(active)
-                .group(app.s("editor_tabs")),
-            );
-            if active {
-                app.hits.push_semantic(
-                    Rect::new(rect.right() - 30.0, rect.y(), 30.0, rect.height()),
-                    format!("close:{i}"),
-                    HitMeta::button(strings::tr(&app.lang, "close_tab_named").replacen(
-                        "{}",
-                        &doc.title(),
-                        1,
-                    ))
-                    .shortcut("Ctrl+W"),
-                );
-            }
-        }
-        if active {
-            p.fill_rect(
-                Rect::new(
-                    rect.x() + 10.0,
-                    rect.bottom() - 3.0,
-                    rect.width() - 20.0,
-                    3.0,
-                ),
-                hex(0xf06423),
-            );
-        }
-        // Language dot.
-        let dot = match doc.language() {
-            Language::Rust => hex(0xf06423),
-            Language::Python => hex(0x3776ab),
-            Language::Markdown => hex(0x569cd6),
-            Language::Json | Language::Toml | Language::Yaml => hex(0xdcdcaa),
-            _ => t.text_faint,
-        };
-        p.circle(Point::new(rect.x() + 16.0, rect.center().y), 4.0, dot);
-        let title = ui_text.fit(&doc.title(), 13.0, rect.width() - 62.0);
-        ui_text.draw(
-            &mut p,
-            &title,
-            rect.x() + 28.0,
-            rect.center().y + 4.5,
-            13.0,
-            if active { t.text } else { pal.on_chrome_muted },
-        );
-        if doc.dirty {
-            p.circle(
-                Point::new(rect.right() - 16.0, rect.center().y),
-                4.0,
-                hex(0xf06423),
-            );
-        } else {
-            ui_text.draw(
-                &mut p,
-                "×",
-                rect.right() - 21.0,
-                rect.center().y + 5.0,
-                15.0,
-                if active {
-                    t.text_faint
-                } else {
-                    pal.on_chrome_muted
-                },
-            );
-        }
-    }
-    if let Some(last) = tabs.last() {
-        let plus = Rect::new(last.right() + 6.0, 7.0, 34.0, 32.0);
-        suite::list_row(&mut p, plus, &pal, plus.contains(app.hover), false);
-        if !modal {
-            app.hits.push_semantic(
-                plus,
-                "new-tab",
-                HitMeta::button(app.s("new_tab")).shortcut("Ctrl+N"),
-            );
-        }
-        ui_text.draw(
-            &mut p,
-            "+",
-            plus.center().x - 5.0,
-            plus.center().y + 6.0,
-            18.0,
-            pal.on_chrome_muted,
-        );
-    }
-
-    // ---- toolbar
-    p.fill_rect(Rect::new(0.0, tab_h(), w, tool_h()), t.surface);
-    p.fill_rect(Rect::new(0.0, tab_h() + tool_h() - 1.0, w, 1.0), t.border);
-    for (rect, action, label) in toolbar_buttons(w, &app.lang) {
-        if !modal {
-            let (id, meta) = action_meta(action, app);
-            app.hits
-                .push_semantic(rect, id, meta.group(app.s("toolbar")));
-        }
-        let hovered = rect.contains(app.hover);
-        let toggled =
-            (action == Action::Outline && app.outline_open) || (action == Action::Wrap && app.wrap);
-        suite::button_surface(
-            &mut p,
-            rect,
-            if toggled {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            },
-            &pal,
-            suite::BtnState {
-                hover: hovered,
-                focused: toggled,
-                ..Default::default()
-            },
-        );
-        let lw = ui_text.width(label, 12.5);
-        ui_text.draw(
-            &mut p,
-            label,
-            rect.center().x - lw / 2.0,
-            rect.center().y + 4.5,
-            12.5,
-            if toggled { Color::WHITE } else { t.text },
-        );
-    }
-
-    // ---- editor area
-    let area = editor_rect(app, w, h);
-    p.fill_rect(area, t.content);
-    if !modal {
-        let (line, col) = app.editor.doc().line_col(app.editor.doc().cursor);
-        app.hits.push_semantic(
-            area,
-            "editor-surface",
-            HitMeta::button(format!(
-                "{}",
-                strings::tr(&app.lang, "editor_surface")
-                    .replacen("{}", &app.editor.doc().title(), 1)
-                    .replacen("{}", &(line + 1).to_string(), 1)
-                    .replacen("{}", &(col + 1).to_string(), 1)
-            ))
-            .role(ui::Role::TextField),
-        );
-    }
-    let doc = app.editor.doc();
-    let lh = app.line_height();
-    let char_w = mono.width("M", app.font_size).max(1.0);
-    let digits = format!("{}", doc.line_count()).len().max(3);
-    let gutter_w = digits as f32 * char_w + 26.0;
-    let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
-    let folds = compute_folds(doc);
-    let vis_lines = doc.folds.visible_lines(&folds, doc.line_count());
-    let first_idx = vis_lines
-        .iter()
-        .position(|&l| l >= doc.scroll_line)
-        .unwrap_or_else(|| vis_lines.len().saturating_sub(1));
-    let first = vis_lines.get(first_idx).copied().unwrap_or(0);
-    let (cur_line, cur_col) = doc.line_col(doc.cursor);
-    let (sel_a, sel_b) = doc.selection();
-    let matches = app.matches();
-    let spans = app.highlight_cached();
-    let bracket_pair = app.matching_bracket_cached().map(|other| {
-        // Probe char is at the caret or just before it.
-        let probe = if doc.cursor < doc.text.len()
-            && matches!(
-                doc.text[doc.cursor..].chars().next(),
-                Some('(' | '[' | '{' | ')' | ']' | '}')
-            ) {
-            doc.cursor
-        } else {
-            doc.cursor.saturating_sub(1)
-        };
-        (probe, other)
-    });
-
-    p.fill_rect(Rect::new(0.0, area.y(), gutter_w, area.height()), t.surface);
-    p.fill_rect(
-        Rect::new(gutter_w - 1.0, area.y(), 1.0, area.height()),
-        t.border,
-    );
-
-    // Semantic tokens paint only for the exact text they
-    // were computed on (uri + hash), checked once per frame.
-    let semantic_current = app.lsp_semantic_key.as_ref()
-        == Some(&(app.lsp_active_uri().unwrap_or_default(), app.text_hash()));
-    // LSP diagnostics as byte spans for squiggles / gutter dots.
-    let diag_spans: Vec<(usize, usize, LspSeverity)> = app
-        .lsp_diags
-        .iter()
-        .map(|d| {
-            (
-                position_to_offset(&doc.text, d.range.start),
-                position_to_offset(&doc.text, d.range.end),
-                d.severity,
-            )
-        })
-        .collect();
-    // Display rows: (line, segment start col, segment end col,
-    // is first segment). Without wrap each line is one row;
-    // with wrap a long line occupies several rows and
-    // horizontal scrolling is off (scroll_col ignored).
-    let wrap_cols = wrap_cols_for(app, area.width(), gutter_w, mono);
-    app.wrap_cols = wrap_cols;
-    let mut display_rows: Vec<(usize, usize, usize, bool)> = Vec::new();
-    {
-        let mut idx = first_idx;
-        while display_rows.len() < visible {
-            let Some(&line_idx) = vis_lines.get(idx) else {
-                break;
-            };
-            if app.wrap {
-                let segs = crabby_text_editor::wrap::wrap_line(doc.line_text(line_idx), wrap_cols);
-                let skip = if idx == first_idx {
-                    doc.scroll_seg.min(segs.len().saturating_sub(1))
-                } else {
-                    0
-                };
-                for (i, (a, b)) in segs.into_iter().enumerate().skip(skip) {
-                    display_rows.push((line_idx, a, b, i == 0));
-                    if display_rows.len() >= visible {
-                        break;
-                    }
-                }
-            } else {
-                display_rows.push((line_idx, 0, usize::MAX, true));
-            }
-            idx += 1;
-        }
-    }
-    p.push_clip(area);
-    for (row, &(line_idx, seg_start, seg_end, first_seg)) in display_rows.iter().enumerate() {
-        let y = area.y() + 6.0 + row as f32 * lh;
-        let baseline = y + lh * 0.72;
-        if line_idx == cur_line {
-            p.fill_rect(
-                Rect::new(gutter_w, y, area.width() - gutter_w, lh),
-                if app.dark {
-                    hex(0x2a2d2e)
-                } else {
-                    hex(0xf0f4fa)
-                },
-            );
-        }
-        // Line number (first wrapped segment only).
-        if first_seg {
-            let num = format!("{}", line_idx + 1);
-            let nw = mono.width(&num, app.font_size - 1.5);
-            mono.draw(
-                &mut p,
-                &num,
-                gutter_w - 12.0 - nw,
-                baseline,
-                app.font_size - 1.5,
-                if line_idx == cur_line {
-                    t.text
-                } else {
-                    t.text_faint
-                },
-            );
-        }
-        // Fold chevron in the gutter for foldable lines.
-        if first_seg && folds.iter().any(|f| f.start_line == line_idx) {
-            // ASCII chevrons: the UI font has no ▸/▾ glyphs
-            // (they rendered as tofu boxes in screenshot QA).
-            let chevron = if doc.folds.is_collapsed(line_idx) {
-                ">"
-            } else {
-                "v"
-            };
-            ui_text.draw(&mut p, chevron, 4.0, baseline, 11.0, t.text_faint);
-        }
-        let (ls, le) = doc.line_range(line_idx);
-        let line = &doc.text[ls..le];
-        let seg_vcol = if app.wrap {
-            visual_col(line, seg_start)
-        } else {
-            doc.scroll_col
-        };
-        let x0 = gutter_w + 14.0 - seg_vcol as f32 * char_w;
-        if app.wrap {
-            // Clip this row's text/highlights to its segment so
-            // the rest of the logical line does not paint over
-            // neighbouring rows.
-            p.push_clip(Rect::new(gutter_w, y, area.width() - gutter_w, lh));
-        }
-
-        // Find-match highlights.
-        for &(ms, me) in &matches {
-            if me <= ls || ms >= le {
-                continue;
-            }
-            let a = doc.line_col(ms.max(ls)).1;
-            let b = doc.line_col(me.min(le)).1;
-            let x = x0 + visual_col(line, a) as f32 * char_w;
-            let mw = (visual_col(line, b) - visual_col(line, a)) as f32 * char_w;
-            let current = ms == sel_a && me == sel_b;
-            p.rounded_rect(
-                Rect::new(x - 1.0, y + 2.0, mw + 2.0, lh - 4.0),
-                3.0,
-                if current {
-                    hex(0xf06423).with_alpha(110)
-                } else {
-                    hex(0xffd54d).with_alpha(if app.dark { 55 } else { 90 })
-                },
-            );
-        }
-        // Selection (the current find match already highlights itself).
-        let sel_is_match = matches.iter().any(|&(ms, me)| ms == sel_a && me == sel_b);
-        if !sel_is_match && sel_b > ls && sel_a < le {
-            let a = doc.line_col(sel_a.max(ls)).1;
-            let b = if sel_b > le {
-                line.chars().count() + 1
-            } else {
-                doc.line_col(sel_b).1
-            };
-            let x = x0 + visual_col(line, a) as f32 * char_w;
-            let sw = (visual_col(line, b.min(line.chars().count())) - visual_col(line, a)) as f32
-                * char_w
-                + if sel_b > le { char_w * 0.6 } else { 0.0 };
-            p.fill_rect(
-                Rect::new(x, y + 1.0, sw.max(2.0), lh - 2.0),
-                t.surface_selected,
-            );
-        }
-
-        // Extra multi-cursor selections (primary drawn above).
-        if doc.multi.is_multi() {
-            for (i, sel) in doc.multi.selections().iter().enumerate() {
-                if i == doc.multi.primary_index() {
-                    continue;
-                }
-                let (sa, sb) = sel.range();
-                if sb > ls && sa < le {
-                    let a = doc.line_col(sa.max(ls)).1;
-                    let b = doc.line_col(sb.min(le)).1;
-                    let x = x0 + visual_col(line, a) as f32 * char_w;
-                    let sw = (visual_col(line, b) - visual_col(line, a)) as f32 * char_w;
-                    p.fill_rect(
-                        Rect::new(x, y + 1.0, sw.max(2.0), lh - 2.0),
-                        t.surface_selected.with_alpha(170),
-                    );
-                }
-            }
-        }
-        // Syntax spans over plain text.
-        let expanded = expand_tabs(line);
-        // Map byte offset in line -> visual col, for span x positions.
-        let vcol_of_byte = |byte: usize| -> usize {
-            visual_col(line, line[..byte.min(line.len())].chars().count())
-        };
-        let mut plain_from = 0usize; // visual col
-        let total_v = expanded.chars().count();
-        let seg_end_vcol = if app.wrap {
-            visual_col(line, seg_end.min(line.chars().count()))
-        } else {
-            usize::MAX
-        };
-        let draw_run = |p: &mut Painter, from_v: usize, to_v: usize, color: Color| {
-            // In wrap mode draw only this row's segment slice,
-            // starting exactly at the text margin: drawing the
-            // whole line offset by the segment start drifts
-            // because glyph advances are not exactly char_w.
-            let (from_v, to_v) = if app.wrap {
-                (from_v.max(seg_vcol), to_v.min(seg_end_vcol))
-            } else {
-                (from_v, to_v)
-            };
-            if to_v <= from_v {
-                return;
-            }
-            let s: String = expanded.chars().skip(from_v).take(to_v - from_v).collect();
-            if s.trim().is_empty() {
-                return;
-            }
-            mono.draw(
-                p,
-                &s,
-                x0 + from_v as f32 * char_w,
-                baseline,
-                app.font_size,
-                color,
-            );
-        };
-        if let Some(line_spans) = spans.get(line_idx) {
-            for span in line_spans {
-                let sv = vcol_of_byte(span.start);
-                let ev = vcol_of_byte(span.end);
-                draw_run(&mut p, plain_from, sv, t.text);
-                draw_run(&mut p, sv, ev, token_color(span.kind, &design));
-                plain_from = ev;
-            }
-        }
-        draw_run(&mut p, plain_from, total_v, t.text);
-        // LSP semantic tokens over the lexical highlighting,
-        // only when they were computed for this exact text
-        // (uri + hash key): stale tokens never paint.
-        if semantic_current {
-            for token in app
-                .lsp_semantic
-                .iter()
-                .filter(|token| token.line as usize == line_idx)
-            {
-                // UTF-16 col/len -> byte range in this line.
-                let mut units = 0u32;
-                let mut start_byte = None;
-                let mut end_byte = None;
-                for (i, ch) in line.char_indices() {
-                    if units == token.col {
-                        start_byte = Some(i);
-                    }
-                    if units == token.col.saturating_add(token.len) {
-                        end_byte = Some(i);
-                        break;
-                    }
-                    units += ch.len_utf16() as u32;
-                    if units > token.col.saturating_add(token.len) {
-                        break;
-                    }
-                }
-                if end_byte.is_none() && units == token.col.saturating_add(token.len) {
-                    end_byte = Some(line.len());
-                }
-                if let (Some(a), Some(b)) = (start_byte, end_byte) {
-                    if a < b {
-                        draw_run(
-                            &mut p,
-                            vcol_of_byte(a),
-                            vcol_of_byte(b),
-                            semantic_color(token.type_name(), &design),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Matching-bracket boxes.
-        if let Some((probe, other)) = bracket_pair {
-            for off in [probe, other] {
-                let (l, c) = doc.line_col(off);
-                if l == line_idx
-                    && (!app.wrap || (c >= seg_start && c < seg_end.max(seg_start + 1)))
-                {
-                    let bx = x0 + visual_col(line, c) as f32 * char_w;
-                    p.border(
-                        Rect::new(bx - 1.0, y + 1.0, char_w + 2.0, lh - 2.0),
-                        3.0,
-                        1.2,
-                        hex(0xf06423).with_alpha(190),
-                    );
-                }
-            }
-        }
-        // Caret (on the wrapped segment that contains it).
-        let caret_here = !app.wrap
-            || (cur_col >= seg_start
-                && (cur_col < seg_end
-                    || (cur_col == seg_end
-                        && (seg_end >= line.chars().count() || caret_upstream(app)))));
-        if line_idx == cur_line && caret_here && blink_on && app.focus == Focus::Editor {
-            let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
-            p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
-        }
-        // Extra multi-cursor carets.
-        if blink_on && app.focus == Focus::Editor && doc.multi.is_multi() {
-            for (i, sel) in doc.multi.selections().iter().enumerate() {
-                if i == doc.multi.primary_index() {
-                    continue;
-                }
-                let (l, c) = doc.line_col(sel.head);
-                if l == line_idx
-                    && (!app.wrap
-                        || (c >= seg_start && (c < seg_end || seg_end >= line.chars().count())))
-                {
-                    let cx = x0 + visual_col(line, c) as f32 * char_w;
-                    p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
-                }
-            }
-        }
-        // LSP diagnostic squiggle + gutter dot (worst severity).
-        let mut worst: Option<LspSeverity> = None;
-        for &(ds, de, severity) in &diag_spans {
-            if de <= ls || ds >= le {
-                continue;
-            }
-            worst = Some(match worst {
-                None => severity,
-                Some(w) => w.min(severity),
-            });
-            let a = doc.line_col(ds.max(ls)).1;
-            let b = doc.line_col(de.min(le)).1;
-            let x = x0 + visual_col(line, a) as f32 * char_w;
-            let width = ((visual_col(line, b) - visual_col(line, a)) as f32 * char_w).max(char_w);
-            let color = severity_color(severity, &design);
-            let base_y = baseline + 3.5;
-            let mut sx = x;
-            let mut up = true;
-            while sx < x + width {
-                let nx = (sx + 4.0).min(x + width);
-                let y1 = if up { base_y } else { base_y - 2.5 };
-                let y2 = if up { base_y - 2.5 } else { base_y };
-                p.line(Point::new(sx, y1), Point::new(nx, y2), 1.4, color);
-                sx = nx;
-                up = !up;
-            }
-        }
-        if let Some(severity) = worst.filter(|_| first_seg) {
-            p.circle(
-                Point::new(19.0, baseline - 4.0),
-                3.2,
-                severity_color(severity, &design),
-            );
-        }
-        // Folded-block placeholder chip.
-        if let Some(hidden) = doc
-            .folds
-            .placeholder(&folds, line_idx)
-            .filter(|_| first_seg)
-        {
-            let label = format!("+{hidden} lines");
-            let chip_v = if app.wrap {
-                total_v.min(seg_vcol + wrap_cols)
-            } else {
-                total_v
-            };
-            let lx = x0 + chip_v as f32 * char_w + 10.0;
-            let lw = ui_text.width(&label, 11.5) + 14.0;
-            p.rounded_rect(Rect::new(lx, y + 2.0, lw, lh - 4.0), 5.0, t.control);
-            ui_text.draw(&mut p, &label, lx + 7.0, baseline, 11.5, t.text_muted);
-        }
-        if app.wrap {
-            p.pop_clip();
-        }
-    }
-    p.pop_clip();
-
-    // Empty-document ghost hints.
-    if doc.text.is_empty() {
-        let hints = [
-            app.s("start_typing").to_string(),
-            String::new(),
-            format!(
-                "Ctrl+O  {}        Ctrl+S  {}        Ctrl+N  {}",
-                app.s("open"),
-                app.s("save"),
-                app.s("new_tab")
-            ),
-            format!(
-                "Ctrl+F  {}        Ctrl+H  {}     Ctrl+/  {}",
-                app.s("find"),
-                app.s("replace"),
-                app.s("comment")
-            ),
-            format!(
-                "Ctrl+D  {}   Ctrl+W  {}",
-                app.s("duplicate_line"),
-                app.s("close_tab")
-            ),
-        ];
-        for (i, hint) in hints.iter().enumerate() {
-            mono.draw(
-                &mut p,
-                hint.as_str(),
-                gutter_w + 28.0,
-                area.y() + 44.0 + i as f32 * (lh + 4.0),
-                app.font_size,
-                t.text_faint,
-            );
-        }
-    }
-
-    // Scrollbar.
-    let total = doc.line_count();
-    if total > visible {
-        let track = Rect::new(
-            area.right() - 10.0,
-            area.y() + 4.0,
-            6.0,
-            area.height() - 8.0,
-        );
-        let thumb_h = (track.height() * visible as f32 / total as f32).max(28.0);
-        let max_scroll = (total - visible).max(1) as f32;
-        let thumb_y = track.y() + (track.height() - thumb_h) * (first as f32 / max_scroll).min(1.0);
-        p.rounded_rect(track, 3.0, t.control);
-        p.rounded_rect(
-            Rect::new(track.x(), thumb_y, 6.0, thumb_h),
-            3.0,
-            t.text_faint.with_alpha(160),
-        );
-    }
-
-    // ---- find / replace card
-    if app.find_open {
-        let (card, find_f, repl_f, buttons) = find_layout(area.right(), &app.lang);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.surface);
-        p.border(card, 10.0, 1.0, t.border);
-        for (field, value, placeholder, focused) in [
-            (
-                find_f,
-                &app.find_query,
-                app.s("find"),
-                app.focus == Focus::Find,
-            ),
-            (
-                repl_f,
-                &app.replace_text,
-                app.s("replace_with"),
-                app.focus == Focus::Replace,
-            ),
-        ] {
-            if !modal {
-                let (id, name) = if placeholder == app.s("find") {
-                    ("find-field", app.s("find"))
-                } else {
-                    ("replace-field", app.s("replace_with"))
-                };
-                app.hits
-                    .push_semantic(field, id, HitMeta::button(name).role(ui::Role::TextField));
-            }
-            p.rounded_rect(field, 6.0, t.content);
-            p.border(
-                field,
-                6.0,
-                if focused { 2.0 } else { 1.0 },
-                if focused { t.accent } else { t.border },
-            );
-            if value.is_empty() {
-                ui_text.draw(
-                    &mut p,
-                    placeholder,
-                    field.x() + 10.0,
-                    field.center().y + 4.5,
-                    13.0,
-                    t.text_faint,
-                );
-            } else {
-                let shown = ui_text.fit(value, 13.0, field.width() - 70.0);
-                ui_text.draw(
-                    &mut p,
-                    &shown,
-                    field.x() + 10.0,
-                    field.center().y + 4.5,
-                    13.0,
-                    t.text,
-                );
-                if focused && blink_on {
-                    let cx = field.x() + 11.0 + ui_text.width(&shown, 13.0);
-                    p.fill_rect(
-                        Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                        t.accent,
-                    );
-                }
-            }
-        }
-        // Match count inside the find field, right-aligned.
-        let count_label = if app.find_query.is_empty() {
-            String::new()
-        } else if matches.is_empty() {
-            app.s("no_results").to_string()
-        } else {
-            let cur = matches.iter().position(|&(s, e)| s == sel_a && e == sel_b);
-            match cur {
-                Some(i) => format!("{} of {}", i + 1, matches.len()),
-                None => format!("{} matches", matches.len()),
-            }
-        };
-        if !count_label.is_empty() {
-            let cw = ui_text.width(&count_label, 12.0);
-            ui_text.draw(
-                &mut p,
-                &count_label,
-                find_f.right() - cw - 10.0,
-                find_f.center().y + 4.0,
-                12.0,
-                if matches.is_empty() {
-                    t.danger
-                } else {
-                    t.text_muted
-                },
-            );
-        }
-        for (rect, action, label) in buttons {
-            if !modal {
-                let (id, meta) = action_meta(action, app);
-                app.hits
-                    .push_semantic(rect, id, meta.group(app.s("find_and_replace")));
-            }
-            let toggled = (action == Action::ToggleCase && app.case_sensitive)
-                || (action == Action::ToggleWord && app.whole_word)
-                || (action == Action::ToggleRegex && app.regex_find);
-            let hovered = rect.contains(app.hover);
-            let fill = if toggled {
-                t.surface_selected
-            } else if hovered {
-                t.control_hover
-            } else {
-                t.control
-            };
-            p.rounded_rect(rect, 6.0, fill);
-            p.border(rect, 6.0, 1.0, if toggled { t.accent } else { t.border });
-            let lw = ui_text.width(label, 12.5);
-            ui_text.draw(
-                &mut p,
-                label,
-                rect.center().x - lw / 2.0,
-                rect.center().y + 4.5,
-                12.5,
-                t.text,
-            );
-        }
-        if !modal {
-            let (id, meta) = action_meta(Action::CloseFind, app);
-            app.hits.push_semantic(
-                Rect::new(card.right() - 28.0, card.y(), 24.0, 24.0),
-                id,
-                meta.group(app.s("find_and_replace")),
-            );
-        }
-        ui_text.draw(
-            &mut p,
-            "×",
-            card.right() - 20.0,
-            card.y() + 2.0,
-            1.0,
-            t.text_faint,
-        );
-    }
-
-    // ---- path card (open / save as)
-    if let Some(mode) = app.path_mode {
-        let (card, field) = path_layout(w);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.surface);
-        p.border(card, 10.0, 1.0, t.border);
-        let label = match mode {
-            PathMode::Open => app.s("open_file_card"),
-            PathMode::SaveAs => app.s("save_as_card"),
-        };
-        ui_text.draw(
-            &mut p,
-            label,
-            card.x() + 14.0,
-            card.y() + 22.0,
-            12.5,
-            t.text_muted,
-        );
-        app.hits.push_semantic(
-            field,
-            "path-field",
-            HitMeta::button(match mode {
-                PathMode::Open => app.s("open_file_path"),
-                PathMode::SaveAs => app.s("save_as_path"),
-            })
-            .role(ui::Role::TextField),
-        );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
-        let shown = ui_text.fit(&app.path_text, 13.5, field.width() - 24.0);
-        ui_text.draw(
-            &mut p,
-            &shown,
-            field.x() + 10.0,
-            field.center().y + 4.5,
-            13.5,
-            t.text,
-        );
-        if blink_on {
-            let cx = field.x() + 11.0 + ui_text.width(&shown, 13.5);
-            p.fill_rect(
-                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                t.accent,
-            );
-        }
-    }
-
-    // ---- go-to-line card
-    if app.goto_open {
-        let cw = 380.0f32.min(w - 24.0);
-        let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 76.0);
-        let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
-        ui_text.draw(
-            &mut p,
-            &app.s("goto_card")
-                .replacen("{}", &doc.line_count().to_string(), 1),
-            card.x() + 14.0,
-            card.y() + 22.0,
-            12.5,
-            t.text_muted,
-        );
-        app.hits.push_semantic(
-            field,
-            "goto-field",
-            HitMeta::button(app.s("goto_line")).role(ui::Role::TextField),
-        );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
-        ui_text.draw(
-            &mut p,
-            &app.goto_text,
-            field.x() + 10.0,
-            field.center().y + 4.5,
-            13.5,
-            t.text,
-        );
-        if blink_on {
-            let cx = field.x() + 11.0 + ui_text.width(&app.goto_text, 13.5);
-            p.fill_rect(
-                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                t.accent,
-            );
-        }
-    }
-
-    // ---- command palette (Ctrl+Shift+P, modal)
-    if app.focus == Focus::Palette {
-        let matches = palette_matches(&app.palette_query, &app.lang);
-        let shown = matches.len().min(10);
-        let cw = 560.0f32.min(w - 24.0);
-        let card = Rect::new(
-            (w - cw) / 2.0,
-            tab_h() + tool_h() + 14.0,
-            cw,
-            54.0 + shown.max(1) as f32 * 30.0 + 10.0,
-        );
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
-        let field = Rect::new(card.x() + 14.0, card.y() + 12.0, cw - 28.0, 32.0);
-        app.hits.push_semantic(
-            field,
-            "palette-field",
-            HitMeta::button(app.s("command_palette")).role(ui::Role::TextField),
-        );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
-        if app.palette_query.is_empty() {
-            ui_text.draw(
-                &mut p,
-                app.s("type_command"),
-                field.x() + 10.0,
-                field.center().y + 4.5,
-                13.5,
-                t.text_faint,
-            );
-        } else {
-            ui_text.draw(
-                &mut p,
-                &app.palette_query,
-                field.x() + 10.0,
-                field.center().y + 4.5,
-                13.5,
-                t.text,
-            );
-        }
-        if blink_on {
-            let cx = field.x() + 11.0 + ui_text.width(&app.palette_query, 13.5);
-            p.fill_rect(
-                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                t.accent,
-            );
-        }
-        if matches.is_empty() {
-            ui_text.draw(
-                &mut p,
-                app.s("no_matching_command"),
-                card.x() + 14.0,
-                card.y() + 54.0 + 20.0,
-                13.0,
-                t.text_muted,
-            );
-        }
-        // Keep the selected row in the shown window.
-        let start = app
-            .palette_selected
-            .saturating_sub(shown.saturating_sub(1))
-            .min(matches.len().saturating_sub(shown));
-        for (row, &idx) in matches.iter().skip(start).take(shown).enumerate() {
-            let (_, key, hint) = COMMANDS[idx];
-            let name = app.s(key);
-            let hint_owned;
-            let hint = if let Some(hk) = hint.strip_prefix('@') {
-                hint_owned = app.s(hk).to_string();
-                hint_owned.as_str()
-            } else {
-                hint
-            };
-            let rect = Rect::new(
-                card.x() + 8.0,
-                card.y() + 52.0 + row as f32 * 30.0,
-                cw - 16.0,
-                28.0,
-            );
-            app.hits.push_semantic(
-                rect,
-                &format!("palette:{idx}"),
-                HitMeta::button(name).group(app.s("command_palette")),
-            );
-            if start + row == app.palette_selected {
-                p.rounded_rect(rect, 6.0, t.surface_selected);
-            }
-            ui_text.draw(
-                &mut p,
-                name,
-                rect.x() + 10.0,
-                rect.center().y + 4.5,
-                13.0,
-                t.text,
-            );
-            if !hint.is_empty() {
-                let hw = ui_text.width(hint, 11.5);
-                ui_text.draw(
-                    &mut p,
-                    hint,
-                    rect.right() - hw - 10.0,
-                    rect.center().y + 4.0,
-                    11.5,
-                    t.text_faint,
-                );
-            }
-        }
-    }
-
-    // ---- rename card (F2, modal like go-to)
-    if let Some(prompt) = &app.rename {
-        let cw = 440.0f32.min(w - 24.0);
-        let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 96.0);
-        let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
-        ui_text.draw(
-            &mut p,
-            &ui_text.fit(
-                &app.s("rename_card").replacen("{}", &prompt.old, 1),
-                12.5,
-                cw - 28.0,
-            ),
-            card.x() + 14.0,
-            card.y() + 22.0,
-            12.5,
-            t.text_muted,
-        );
-        app.hits.push_semantic(
-            field,
-            "rename-field",
-            HitMeta::button(app.s("new_name_for").replacen("{}", &prompt.old, 1))
-                .role(ui::Role::TextField),
-        );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
-        let shown = ui_text.fit(&app.rename_text, 13.5, field.width() - 24.0);
-        ui_text.draw(
-            &mut p,
-            &shown,
-            field.x() + 10.0,
-            field.center().y + 4.5,
-            13.5,
-            t.text,
-        );
-        if blink_on {
-            let cx = field.x() + 11.0 + ui_text.width(&shown, 13.5);
-            p.fill_rect(
-                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
-                t.accent,
-            );
-        }
-        ui_text.draw(
-            &mut p,
-            app.s("rename_unsaved_note"),
-            card.x() + 14.0,
-            card.y() + 84.0,
-            11.5,
-            t.text_faint,
-        );
-    }
-
-    // ---- outline sidebar (lexical symbols, click to jump)
-    if let Some(panel) = outline_rect(app, w, h) {
-        p.fill_rect(panel, t.surface);
-        p.fill_rect(
-            Rect::new(panel.x(), panel.y(), 1.0, panel.height()),
-            t.border,
-        );
-        ui_text.draw(
-            &mut p,
-            app.s("outline_title"),
-            panel.x() + 16.0,
-            panel.y() + 24.0,
-            12.0,
-            t.text_muted,
-        );
-        let items = doc.outline();
-        let count = app
-            .s("symbols_count")
-            .replacen("{}", &items.len().to_string(), 1);
-        let cw = ui_text.width(&count, 11.5);
-        ui_text.draw(
-            &mut p,
-            &count,
-            panel.right() - cw - 14.0,
-            panel.y() + 24.0,
-            11.5,
-            t.text_faint,
-        );
-        ui_text.draw(
-            &mut p,
-            app.s("outline_lexical_hint"),
-            panel.x() + 16.0,
-            panel.y() + 42.0,
-            11.0,
-            t.text_faint,
-        );
-        p.fill_rect(
-            Rect::new(
-                panel.x() + 12.0,
-                panel.y() + OUTLINE_HEAD_H - 4.0,
-                panel.width() - 24.0,
-                1.0,
-            ),
-            t.border,
-        );
-        if items.is_empty() {
-            ui_text.draw(
-                &mut p,
-                app.s("no_symbols"),
-                panel.x() + 16.0,
-                panel.y() + OUTLINE_HEAD_H + 24.0,
-                12.5,
-                t.text_muted,
-            );
-            ui_text.draw(
-                &mut p,
-                app.s("outline_hint"),
-                panel.x() + 16.0,
-                panel.y() + OUTLINE_HEAD_H + 44.0,
-                12.0,
-                t.text_faint,
-            );
-            ui_text.draw(
-                &mut p,
-                app.s("appear_here"),
-                panel.x() + 16.0,
-                panel.y() + OUTLINE_HEAD_H + 62.0,
-                12.0,
-                t.text_faint,
-            );
-        }
-        let current = doc.outline_index_at(&items, cur_line);
-        let rows_visible = ((panel.height() - OUTLINE_HEAD_H - 8.0) / OUTLINE_ROW_H)
-            .floor()
-            .max(1.0) as usize;
-        // Keep the current symbol in view without fighting wheel scroll:
-        // only the drawn window clamps, app state is untouched in draw.
-        let mut start = app.outline_scroll.min(items.len().saturating_sub(1));
-        if let Some(cur) = current {
-            if cur < start {
-                start = cur;
-            } else if cur >= start + rows_visible {
-                start = cur + 1 - rows_visible;
-            }
-        }
-        p.push_clip(panel);
-        for (vi, item) in items.iter().skip(start).take(rows_visible).enumerate() {
-            let idx = start + vi;
-            let row = Rect::new(
-                panel.x() + 8.0,
-                panel.y() + OUTLINE_HEAD_H + vi as f32 * OUTLINE_ROW_H,
-                panel.width() - 16.0,
-                OUTLINE_ROW_H - 4.0,
-            );
-            if !modal {
-                app.hits.push_semantic(
-                    row,
-                    format!("outline:{idx}"),
-                    HitMeta::button(format!(
-                        "{}, {}, line {}",
-                        item.name,
-                        item.kind.badge(),
-                        item.line + 1
-                    ))
-                    .role(ui::Role::ListItem)
-                    .selected(current == Some(idx))
-                    .group(app.s("outline_symbols")),
-                );
-            }
-            let is_current = current == Some(idx);
-            if is_current {
-                p.rounded_rect(row, 7.0, t.surface_selected);
-                p.fill_rect(
-                    Rect::new(row.x(), row.y() + 5.0, 3.0, row.height() - 10.0),
-                    hex(0xf06423),
-                );
-            } else if row.contains(app.hover) {
-                p.rounded_rect(row, 7.0, t.control_hover);
-            }
-            let indent = item.depth as f32 * 14.0;
-            // Kind badge chip.
-            let badge = item.kind.badge();
-            let bw = (ui_text.width(badge, 10.5) + 12.0).max(30.0);
-            let chip = Rect::new(row.x() + 10.0 + indent, row.center().y - 9.0, bw, 18.0);
-            p.rounded_rect(
-                chip,
-                5.0,
-                if is_current {
-                    hex(0xf06423).with_alpha(46)
-                } else {
-                    t.control
-                },
-            );
-            ui_text.draw(
-                &mut p,
-                badge,
-                chip.center().x - ui_text.width(badge, 10.5) / 2.0,
-                chip.center().y + 3.5,
-                10.5,
-                if is_current {
-                    hex(0xf06423)
-                } else {
-                    t.text_muted
-                },
-            );
-            let line_label = format!("{}", item.line + 1);
-            let lw = ui_text.width(&line_label, 11.0);
-            let name_x = chip.right() + 9.0;
-            let name = ui_text.fit(
-                &item.name,
-                12.5,
-                (row.right() - lw - 14.0 - name_x).max(24.0),
-            );
-            ui_text.draw(
-                &mut p,
-                &name,
-                name_x,
-                row.center().y + 4.5,
-                12.5,
-                if is_current { t.text } else { t.text_muted },
-            );
-            ui_text.draw(
-                &mut p,
-                &line_label,
-                row.right() - lw - 10.0,
-                row.center().y + 4.0,
-                11.0,
-                t.text_faint,
-            );
-        }
-        p.pop_clip();
-    }
-
-    // ---- minimap strip (whole-file density, click/drag to scroll)
-    if let Some(strip) = minimap_rect(app, w, h) {
-        if !modal {
-            app.hits.push_semantic(
-                strip,
-                "minimap",
-                HitMeta::button(
-                    app.s("minimap")
-                        .replacen("{}", &(cur_line + 1).to_string(), 1)
-                        .replacen("{}", &doc.line_count().to_string(), 1),
-                )
-                .role(ui::Role::Image),
-            );
-        }
-        p.fill_rect(strip, t.surface);
-        p.fill_rect(
-            Rect::new(strip.x(), strip.y(), 1.0, strip.height()),
-            t.border,
-        );
-        let inner = Rect::new(
-            strip.x() + 7.0,
-            strip.y() + 8.0,
-            strip.width() - 14.0,
-            strip.height() - 16.0,
-        );
-        let max_rows = (inner.height() / 3.0).floor().max(1.0) as usize;
-        let rows = doc.minimap_rows(max_rows);
-        let row_h = if rows.is_empty() {
-            3.0
-        } else {
-            (inner.height() / rows.len() as f32).min(3.0)
-        };
-        for (i, row) in rows.iter().enumerate() {
-            if row.kind == MinimapKind::Blank {
-                continue;
-            }
-            let y = inner.y() + i as f32 * row_h;
-            let x = inner.x() + (row.indent as f32 * 0.55).min(inner.width() * 0.45);
-            let bw = ((row.max_len as f32 / 110.0) * inner.width())
-                .clamp(5.0, inner.width() - (x - inner.x()));
-            let color = match row.kind {
-                MinimapKind::Heading => hex(0x569cd6),
-                MinimapKind::Comment => hex(0x6a9955).with_alpha(170),
-                _ => t.text_faint.with_alpha(if app.dark { 150 } else { 190 }),
-            };
-            p.fill_rect(Rect::new(x, y, bw, (row_h - 1.0).max(1.0)), color);
-        }
-        // Viewport box + caret line marker.
-        let total = doc.line_count().max(1) as f32;
-        let view_h = (inner.height() * (visible as f32 / total)).clamp(14.0, inner.height());
-        let view_y = inner.y()
-            + (inner.height() - view_h)
-                * (first as f32 / (total - visible as f32).max(1.0)).min(1.0);
-        let view = Rect::new(strip.x() + 3.0, view_y, strip.width() - 6.0, view_h);
-        p.rounded_rect(view, 4.0, t.accent.with_alpha(16));
-        p.border(view, 4.0, 1.0, t.accent.with_alpha(110));
-        let caret_y = inner.y() + inner.height() * (cur_line as f32 / total);
-        p.fill_rect(
-            Rect::new(strip.x() + 3.0, caret_y, strip.width() - 6.0, 1.6),
-            hex(0xf06423),
-        );
-    }
-
-    // ---- LSP Problems panel
-    if !app.lsp_diags.is_empty() {
-        let panel = Rect::new(
-            0.0,
-            h - status_h() - refs_h(app) - problems_h(app),
-            w,
-            problems_h(app),
-        );
-        p.fill_rect(panel, t.surface);
-        p.fill_rect(Rect::new(0.0, panel.y(), w, 1.0), t.border);
-        let errors = app
-            .lsp_diags
-            .iter()
-            .filter(|d| d.severity == LspSeverity::Error)
-            .count();
-        let warnings = app
-            .lsp_diags
-            .iter()
-            .filter(|d| d.severity == LspSeverity::Warning)
-            .count();
-        ui_text.draw(
-            &mut p,
-            &format!(
-                "{}  {}  \u{b7}  {errors} {}  \u{b7}  {warnings} {}{}",
-                app.s("problems"),
-                app.lsp_diags.len(),
-                app.s("errors"),
-                app.s("warnings"),
-                app.lsp_label
-                    .as_ref()
-                    .map(|label| format!("  \u{b7}  {label}"))
-                    .unwrap_or_default()
-            ),
-            14.0,
-            panel.y() + 21.0,
-            12.0,
-            t.text_muted,
-        );
-        for (i, diag) in app.lsp_diags.iter().take(4).enumerate() {
-            let y = panel.y() + 36.0 + i as f32 * 24.0;
-            let color = severity_color(diag.severity, &design);
-            p.circle(Point::new(20.0, y + 8.0), 4.0, color);
-            ui_text.draw(&mut p, diag.severity.label(), 32.0, y + 12.0, 12.0, color);
-            let where_label = format!(
-                "{}:{}:{}",
-                doc.title(),
-                diag.range.start.line + 1,
-                diag.range.start.character + 1
-            );
-            let ww = ui_text.width(&where_label, 11.5);
-            let source = diag
-                .source
-                .as_ref()
-                .map(|src| {
-                    format!(
-                        " [{src}{}]",
-                        diag.code
-                            .as_ref()
-                            .map(|c| format!(" {c}"))
-                            .unwrap_or_default()
-                    )
-                })
-                .unwrap_or_default();
-            let message = ui_text.fit(
-                &format!("{}{source}", diag.message.replace('\n', " ")),
-                12.5,
-                (w - 130.0 - ww).max(80.0),
-            );
-            ui_text.draw(&mut p, &message, 104.0, y + 12.0, 12.5, t.text);
-            ui_text.draw(
-                &mut p,
-                &where_label,
-                w - ww - 14.0,
-                y + 12.0,
-                11.5,
-                t.text_faint,
-            );
-        }
-        if app.lsp_diags.len() > 4 {
-            let more =
-                app.s("more_count")
-                    .replacen("{}", &(app.lsp_diags.len() - 4).to_string(), 1);
-            let mw = ui_text.width(&more, 11.5);
-            ui_text.draw(
-                &mut p,
-                &more,
-                w - mw - 14.0,
-                panel.y() + 21.0,
-                11.5,
-                t.text_faint,
-            );
-        }
-    }
-
-    // ---- LSP references panel (Shift+F12)
-    if let Some(panel_rect) = refs_panel_rect(app, w, h) {
-        let panel = app.lsp_refs.as_ref().expect("rect implies panel");
-        p.fill_rect(panel_rect, t.surface);
-        p.fill_rect(Rect::new(0.0, panel_rect.y(), w, 1.0), t.border);
-        let files = {
-            let mut uris: Vec<&str> = panel.rows.iter().map(|r| r.location.uri.as_str()).collect();
-            uris.dedup();
-            uris.len()
-        };
-        ui_text.draw(
-            &mut p,
-            &ui_text.fit(
-                &format!(
-                    "{}  {}  \u{b7}  '{}'  \u{b7}  {files} {}{}  \u{b7}  {}{}",
-                    app.s("references_title"),
-                    panel.rows.len(),
-                    panel.symbol,
-                    app.s("files_word"),
-                    if panel.truncated {
-                        app.s("truncated_more")
-                    } else {
-                        ""
-                    },
-                    app.s("refs_hint"),
-                    app.lsp_label
-                        .as_ref()
-                        .map(|label| format!("  \u{b7}  {label}"))
-                        .unwrap_or_default()
-                ),
-                12.0,
-                w - 28.0,
-            ),
-            14.0,
-            panel_rect.y() + 21.0,
-            12.0,
-            t.text_muted,
-        );
-        let start = refs_window_start(panel);
-        for (vi, row) in panel
-            .rows
-            .iter()
-            .skip(start)
-            .take(REFS_VISIBLE_ROWS)
-            .enumerate()
-        {
-            let idx = start + vi;
-            let rect = Rect::new(
-                8.0,
-                panel_rect.y() + REFS_HEAD_H + vi as f32 * REFS_ROW_H,
-                w - 16.0,
-                REFS_ROW_H - 2.0,
-            );
-            if !modal {
-                app.hits.push_semantic(
-                    rect,
-                    format!("refs:{idx}"),
-                    HitMeta::button(
-                        app.s("reference_of")
-                            .replacen("{}", &(idx + 1).to_string(), 1)
-                            .replacen("{}", &panel.rows.len().to_string(), 1)
-                            .replacen("{}", &row.file_label, 1)
-                            .replacen("{}", &(row.location.range.start.line + 1).to_string(), 1)
-                            .replacen("{}", &row.preview, 1),
-                    )
-                    .role(ui::Role::ListItem)
-                    .selected(idx == panel.selected)
-                    .group(app.s("references")),
-                );
-            }
-            if idx == panel.selected {
-                p.rounded_rect(rect, 6.0, t.surface_selected);
-                p.fill_rect(
-                    Rect::new(rect.x(), rect.y() + 4.0, 3.0, rect.height() - 8.0),
-                    hex(0xf06423),
-                );
-            } else if rect.contains(app.hover) {
-                p.rounded_rect(rect, 6.0, t.control_hover);
-            }
-            let where_label = format!(
-                "{}:{}:{}",
-                row.file_label,
-                row.location.range.start.line + 1,
-                row.location.range.start.character + 1
-            );
-            let where_shown = ui_text.fit(&where_label, 12.0, 250.0);
-            ui_text.draw(
-                &mut p,
-                &where_shown,
-                rect.x() + 12.0,
-                rect.center().y + 4.5,
-                12.0,
-                if idx == panel.selected {
-                    t.text
-                } else {
-                    t.text_muted
-                },
-            );
-            let preview_x = rect.x() + 274.0;
-            if preview_x < rect.right() - 40.0 {
-                let preview = mono.fit(&row.preview, 12.0, rect.right() - preview_x - 12.0);
-                mono.draw(
-                    &mut p,
-                    &preview,
-                    preview_x,
-                    rect.center().y + 4.5,
-                    12.0,
-                    t.text_faint,
-                );
-            }
-        }
-        if panel.rows.len() > REFS_VISIBLE_ROWS {
-            let more = format!(
-                "{}-{} of {}",
-                start + 1,
-                (start + REFS_VISIBLE_ROWS).min(panel.rows.len()),
-                panel.rows.len()
-            );
-            let mw = ui_text.width(&more, 11.5);
-            ui_text.draw(
-                &mut p,
-                &more,
-                w - mw - 14.0,
-                panel_rect.y() + 21.0,
-                11.5,
-                t.text_faint,
-            );
-        }
-    }
-
-    // ---- LSP hover card
-    if let Some(hover) = &app.lsp_hover {
-        let lines: Vec<&str> = hover.lines().take(8).collect();
-        let cw = 580.0f32.min(w - 24.0);
-        let card = Rect::new(
-            (w - cw) / 2.0,
-            tab_h() + tool_h() + 14.0,
-            cw,
-            34.0 + lines.len().max(1) as f32 * 19.0,
-        );
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
-        ui_text.draw(
-            &mut p,
-            app.s("hover_dismiss"),
-            card.x() + 14.0,
-            card.y() + 20.0,
-            11.0,
-            t.text_muted,
-        );
-        for (i, line) in lines.iter().enumerate() {
-            let shown = mono.fit(line, 12.5, cw - 28.0);
-            mono.draw(
-                &mut p,
-                &shown,
-                card.x() + 14.0,
-                card.y() + 42.0 + i as f32 * 19.0,
-                12.5,
-                t.text,
-            );
-        }
-    }
-
-    // ---- LSP completion popup (anchored under the caret)
-    if let Some((items, selected)) = &app.lsp_completion {
-        let shown = items.len().min(8);
-        let start = selected
-            .saturating_sub(shown.saturating_sub(1))
-            .min(items.len() - shown);
-        let cw = 440.0f32.min(w - 24.0);
-        let caret_row = vis_lines
-            .iter()
-            .position(|&l| l == cur_line)
-            .map(|idx| idx.saturating_sub(first_idx))
-            .unwrap_or(0);
-        let line_text = doc.line_text(cur_line);
-        let caret_x = gutter_w + 14.0 + visual_col(line_text, cur_col) as f32 * char_w;
-        let popup = Rect::new(
-            caret_x.min((w - cw - 12.0).max(12.0)),
-            (area.y() + 6.0 + (caret_row + 1) as f32 * lh)
-                .min(h - status_h() - shown as f32 * 26.0 - 16.0),
-            cw,
-            shown as f32 * 26.0 + 8.0,
-        );
-        p.shadow(
-            popup,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(popup, 10.0, t.dialog_surface());
-        p.border(popup, 10.0, 1.0, t.border);
-        for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
-            let idx = start + vi;
-            let row = Rect::new(
-                popup.x() + 5.0,
-                popup.y() + 4.0 + vi as f32 * 26.0,
-                cw - 10.0,
-                24.0,
-            );
-            if idx == *selected {
-                p.rounded_rect(row, 6.0, t.surface_selected);
-            }
-            let label = ui_text.fit(&item.label, 12.5, cw * 0.55);
-            ui_text.draw(
-                &mut p,
-                &label,
-                row.x() + 9.0,
-                row.center().y + 4.5,
-                12.5,
-                t.text,
-            );
-            if let Some(detail) = &item.detail {
-                let detail = ui_text.fit(detail, 11.5, cw * 0.38);
-                let dw = ui_text.width(&detail, 11.5);
-                ui_text.draw(
-                    &mut p,
-                    &detail,
-                    row.right() - dw - 9.0,
-                    row.center().y + 4.0,
-                    11.5,
-                    t.text_faint,
-                );
-            }
-        }
-    }
-
-    // ---- LSP code-action popup (anchored under the caret)
-    if let Some((items, selected)) = &app.lsp_actions {
-        let shown = items.len().min(8);
-        let start = selected
-            .saturating_sub(shown.saturating_sub(1))
-            .min(items.len() - shown);
-        let cw = 520.0f32.min(w - 24.0);
-        let caret_row = vis_lines
-            .iter()
-            .position(|&l| l == cur_line)
-            .map(|idx| idx.saturating_sub(first_idx))
-            .unwrap_or(0);
-        let line_text = doc.line_text(cur_line);
-        let caret_x = gutter_w + 14.0 + visual_col(line_text, cur_col) as f32 * char_w;
-        let popup = Rect::new(
-            caret_x.min((w - cw - 12.0).max(12.0)),
-            (area.y() + 6.0 + (caret_row + 1) as f32 * lh)
-                .min(h - status_h() - shown as f32 * 26.0 - 16.0),
-            cw,
-            shown as f32 * 26.0 + 8.0,
-        );
-        p.shadow(
-            popup,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(popup, 10.0, t.dialog_surface());
-        p.border(popup, 10.0, 1.0, t.border);
-        for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
-            let idx = start + vi;
-            let row = Rect::new(
-                popup.x() + 5.0,
-                popup.y() + 4.0 + vi as f32 * 26.0,
-                cw - 10.0,
-                24.0,
-            );
-            if idx == *selected {
-                p.rounded_rect(row, 6.0, t.surface_selected);
-            }
-            let disabled = item.disabled_reason.is_some();
-            let label = ui_text.fit(&item.title, 12.5, cw * 0.68);
-            ui_text.draw(
-                &mut p,
-                &label,
-                row.x() + 9.0,
-                row.center().y + 4.5,
-                12.5,
-                if disabled { t.text_faint } else { t.text },
-            );
-            let detail = match (&item.disabled_reason, &item.kind) {
-                (Some(reason), _) => reason.clone(),
-                (None, Some(kind)) if !kind.is_empty() => kind.clone(),
-                _ => String::new(),
-            };
-            if !detail.is_empty() {
-                let detail = ui_text.fit(&detail, 11.5, cw * 0.26);
-                let dw = ui_text.width(&detail, 11.5);
-                ui_text.draw(
-                    &mut p,
-                    &detail,
-                    row.right() - dw - 9.0,
-                    row.center().y + 4.0,
-                    11.5,
-                    t.text_faint,
-                );
-            }
-        }
-    }
-
-    // ---- status bar
-    let sy = h - status_h();
-    suite::panel(
-        &mut p,
-        Rect::new(0.0, sy, w, status_h()),
-        pal.chrome,
-        t.is_glass(),
-    );
-    p.fill_rect(Rect::new(0.0, sy, w, 1.0), pal.divider);
-    let sel_chars = doc.selected_text().chars().count();
-    let left = format!(
-        "{}{}{}   ·   {}",
-        app.s("line_col")
-            .replacen("{}", &(cur_line + 1).to_string(), 1)
-            .replacen("{}", &(cur_col + 1).to_string(), 1),
-        if sel_chars > 0 {
-            app.s("selected_count")
-                .replacen("{}", &sel_chars.to_string(), 1)
-        } else {
-            String::new()
-        },
-        if doc.multi.is_multi() {
-            app.s("cursors_count")
-                .replacen("{}", &doc.multi.count().to_string(), 1)
-        } else {
-            String::new()
-        },
-        app.status
-    );
-    ui_text.draw(
-        &mut p,
-        &ui_text.fit(&left, 12.0, w * 0.58),
-        12.0,
-        sy + 17.5,
-        12.0,
-        pal.on_chrome,
-    );
-    let lsp_seg = if app.lsp_label.is_some() || !app.lsp_diags.is_empty() {
-        let errors = app
-            .lsp_diags
-            .iter()
-            .filter(|d| d.severity == LspSeverity::Error)
-            .count();
-        let warnings = app
-            .lsp_diags
-            .iter()
-            .filter(|d| d.severity == LspSeverity::Warning)
-            .count();
-        format!("LSP {errors}E {warnings}W   ·   ")
-    } else {
-        String::new()
-    };
-    let right = format!(
-        "{lsp_seg}{}   ·   {}   ·   {}   ·   {}   ·   {} {}   ·   {} {}{}{}   ·   {}",
-        doc.language().name(),
-        doc.encoding.label(),
-        doc.line_ending.label(),
-        doc.detect_indent().label(),
-        doc.word_count(),
-        app.s("words"),
-        app.outline_count_cached(),
-        app.s("symbols"),
-        if app.wrap {
-            format!("   ·   {}", app.s("wrap"))
-        } else {
-            String::new()
-        },
-        if app.regex_find && app.find_open {
-            "   ·   Regex"
-        } else {
-            ""
-        },
-        if doc.dirty {
-            app.s("unsaved")
-        } else {
-            app.s("saved")
-        }
-    );
-    let rw = ui_text.width(&right, 12.0);
-    ui_text.draw(
-        &mut p,
-        &right,
-        w - rw - 12.0,
-        sy + 17.5,
-        12.0,
-        if doc.dirty {
-            pal.accent_ink
-        } else {
-            pal.on_chrome_muted
-        },
-    );
-    if !modal {
-        app.hits.push_semantic(
-            Rect::new(0.0, sy, w, status_h()),
-            "status-bar",
-            HitMeta::button(format!("{} — {}", left, right))
-                .role(ui::Role::StatusBar)
-                .disabled(true),
-        );
-    }
+    chrome::draw_tab_bar(app, ui_text, p, &ctx);
+    command_bar::draw_command_bar(app, ui_text, p, &ctx);
+    let frame = content::draw_content(app, ui_text, mono, p, &ctx);
+    dialogs::draw_find_card(app, ui_text, p, &ctx, &frame);
+    dialogs::draw_path_card(app, ui_text, p, &ctx);
+    dialogs::draw_goto_card(app, ui_text, p, &ctx);
+    dialogs::draw_palette(app, ui_text, p, &ctx);
+    dialogs::draw_rename_card(app, ui_text, p, &ctx);
+    sidebar::draw_outline(app, ui_text, p, &ctx, &frame);
+    sidebar::draw_minimap(app, p, &ctx, &frame);
+    dialogs::draw_problems_panel(app, ui_text, p, &ctx);
+    dialogs::draw_refs_panel(app, ui_text, mono, p, &ctx);
+    dialogs::draw_hover_card(app, ui_text, mono, p, &ctx);
+    dialogs::draw_completion_popup(app, ui_text, p, &ctx, &frame);
+    dialogs::draw_actions_popup(app, ui_text, p, &ctx, &frame);
+    chrome::draw_status_bar(app, ui_text, p, &ctx, &frame);
     // One registry for pointer, keyboard and AT (issue #9).
     app.a11y.sync_hits(&app.hits);
     if app.chrome_focus {
-        app.a11y.draw_focus_ring(&mut p, &pal);
+        app.a11y.draw_focus_ring(p, &ctx.pal);
     }
     if let (Some(node), _issues) = app
         .a11y
