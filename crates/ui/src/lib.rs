@@ -35,7 +35,8 @@ pub use accessibility::{
     A11yCommand, A11yNode, A11yShared, A11yState, A11yTreeBuilder, LiveRegion, RangeValue, Role,
     SelectMode,
 };
-pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween};
+pub use animation::motion;
+pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween, HOVER_IN_SECS, HOVER_OUT_SECS};
 pub use density::{Density, DensityMetrics, UiScaleSettings};
 pub use dialog::{Dialog, DialogButton, DialogKey, DialogOutcome, DialogStack};
 pub use focus::{FocusManager, WidgetId};

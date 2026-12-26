@@ -273,9 +273,13 @@ impl HighContrastTheme {
         theme.shadow = Color::BLACK;
         theme.danger = p.danger;
         theme.danger_text = p.danger_text;
-        theme.radius_sm = theme.radius_sm.min(4.0);
-        theme.radius_md = theme.radius_md.min(6.0);
-        theme.radius_lg = theme.radius_lg.min(8.0);
+        // Squarer HC corners, relative to the incoming
+        // (possibly density-scaled) radii: an absolute 4/6/8 cap
+        // silently undid the radius/UI-scale sliders. Nominal
+        // radii are unchanged; scaled radii keep 75%.
+        theme.radius_sm = theme.radius_sm.min((theme.radius_sm * 0.75).max(4.0));
+        theme.radius_md = theme.radius_md.min((theme.radius_md * 0.75).max(6.0));
+        theme.radius_lg = theme.radius_lg.min((theme.radius_lg * 0.75).max(8.0));
         theme
     }
 
@@ -1216,6 +1220,20 @@ impl AccessibilitySettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_contrast_radius_cap_is_relative_to_scaled_radii() {
+        // Nominal radii unchanged.
+        let t = HighContrastTheme::NightSky.apply(Theme::dark());
+        assert_eq!((t.radius_sm, t.radius_md, t.radius_lg), (4.0, 6.0, 8.0));
+        // Density-scaled radii keep 75%, not clamped to nominal.
+        let mut scaled = Theme::dark();
+        scaled.radius_sm = 8.0;
+        scaled.radius_md = 12.0;
+        scaled.radius_lg = 16.0;
+        let t = HighContrastTheme::NightSky.apply(scaled);
+        assert_eq!((t.radius_sm, t.radius_md, t.radius_lg), (6.0, 9.0, 12.0));
+    }
 
     #[test]
     fn preference_resolution_explicit_beats_system() {
