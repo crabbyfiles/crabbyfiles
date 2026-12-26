@@ -354,7 +354,10 @@ mod tests {
     fn proof35_icalendar_calendar_level_x_wr_variant_warns() {
         // Any calendar-level X-WR-* property is dropped by
         // render, not just the three named variants.
-        for extra in ["X-WR-CALCOLOR:blue\r\n", "X-WR-EXAMPLE;VALUE=TEXT:example\r\n"] {
+        for extra in [
+            "X-WR-CALCOLOR:blue\r\n",
+            "X-WR-EXAMPLE;VALUE=TEXT:example\r\n",
+        ] {
             let e = crate::cards::parse_icalendar(&calendar_level(extra)).unwrap();
             let name = extra.split([':', ';']).next().unwrap();
             assert!(
