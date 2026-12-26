@@ -24,7 +24,7 @@
 use crabby_text::AlphaBitmap;
 use foundation::{Color, Point, Rect, ScaleFactor};
 
-use crate::framebuffer::Framebuffer;
+use crate::framebuffer::{blend_over_opaque, div255_round, Framebuffer};
 use crate::image::Image;
 use crate::scene::Scene;
 
@@ -355,9 +355,11 @@ impl<'a> Painter<'a> {
         let cx1 = x1.min((self.clip.right() - 0.5).ceil() as i32);
         let cy1 = y1.min((self.clip.bottom() - 0.5).ceil() as i32);
         let opaque = color.is_opaque();
+        // Full-coverage runs flush as one span (fill or blend);
+        // with rounded clips the per-pixel path stays, since
+        // coverage there already includes the clip factor.
+        let span_ok = self.rounded_clips.is_empty();
         for y in cy0..cy1 {
-            // Interior run of full-coverage pixels, flushed as one
-            // span fill (the common case for large shapes).
             let mut span_start: Option<i32> = None;
             for x in cx0..cx1 {
                 let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
@@ -365,21 +367,29 @@ impl<'a> Painter<'a> {
                 if coverage > 0.0 && !self.rounded_clips.is_empty() {
                     coverage *= self.rounded_clip_coverage(x as f32 + 0.5, y as f32 + 0.5);
                 }
-                if opaque && coverage >= 1.0 {
+                if span_ok && coverage >= 1.0 {
                     if span_start.is_none() {
                         span_start = Some(x);
                     }
                     continue;
                 }
-                if let Some(s) = span_start.take() {
-                    self.fb().fill_span(y, s, x, color);
+                if let Some(s0) = span_start.take() {
+                    if opaque {
+                        self.fb().fill_span(y, s0, x, color);
+                    } else {
+                        self.fb().blend_span(y, s0, x, color);
+                    }
                 }
                 if coverage > 0.0 {
                     self.fb().set_pixel(x, y, color.scale_alpha(coverage));
                 }
             }
-            if let Some(s) = span_start {
-                self.fb().fill_span(y, s, cx1, color);
+            if let Some(s0) = span_start {
+                if opaque {
+                    self.fb().fill_span(y, s0, cx1, color);
+                } else {
+                    self.fb().blend_span(y, s0, cx1, color);
+                }
             }
         }
     }
@@ -796,12 +806,41 @@ impl<'a> Painter<'a> {
             scene.polygon(&points, color, self.clip);
             return;
         }
-        if rect.is_empty() {
+        if rect.is_empty() || color.a == 0 {
             return;
         }
-        self.rasterize(rect, color, |px, py| {
-            rounded_corners_sdf(px, py, rect, &radii)
-        });
+        // Row bands instead of a full-bounding-box SDF scan
+        // (a browser-sized surface was ~1M SDF evaluations):
+        // rows clear of both corner bands have a full-coverage
+        // interior interval painted as one span, with exact
+        // SDF coverage only in the left/right corner zones;
+        // corner-band rows keep the exact per-pixel path.
+        // A pixel is in the interior interval only when it is
+        // at least 0.5px inside every edge and outside every
+        // corner quadrant, where the SDF is the plain rect
+        // distance <= -0.5, so coverage there is exactly 1
+        // and output is bit-identical to the full scan.
+        let Some((cx0, cy0, cx1, cy1)) = self.scan_bounds(rect) else {
+            return;
+        };
+        let [tl, tr, br, bl] = radii.corners;
+        let left_rx = tl.0.max(bl.0);
+        let right_rx = tr.0.max(br.0);
+        let top_ry = tl.1.max(tr.1);
+        let bottom_ry = bl.1.max(br.1);
+        let full_x = range_px(
+            rect.left() + left_rx + 0.52,
+            rect.right() - right_rx - 0.52,
+        );
+        for y in cy0..cy1 {
+            let py = y as f32 + 0.5;
+            let central =
+                py >= rect.top() + top_ry + 0.52 && py <= rect.bottom() - bottom_ry - 0.52;
+            let full = if central { full_x } else { (1, 0) };
+            self.paint_row(y, (cx0, cx1), full, color, &|px, py| {
+                (0.5 - rounded_corners_sdf(px, py, rect, &radii)).clamp(0.0, 1.0)
+            });
+        }
     }
 
     /// Border ring inside `rect` following per-corner
@@ -834,14 +873,65 @@ impl<'a> Painter<'a> {
             scene.polygon(&points, color, self.clip);
             return;
         }
-        self.rasterize(rect, color, |px, py| {
-            let outer = rounded_corners_sdf(px, py, rect, &radii);
-            if inner_rect.is_empty() {
-                return outer;
+        if inner_rect.is_empty() {
+            // Ring covers the whole shape: filled corners path.
+            // (Radii/rect are already device pixels; scale is
+            // applied by the public entry, so paint directly.)
+            let Some((cx0, cy0, cx1, cy1)) = self.scan_bounds(rect) else {
+                return;
+            };
+            for y in cy0..cy1 {
+                self.paint_row(y, (cx0, cx1), (1, 0), color, &|px, py| {
+                    (0.5 - rounded_corners_sdf(px, py, rect, &radii)).clamp(0.0, 1.0)
+                });
             }
-            let inner = rounded_corners_sdf(px, py, inner_rect, &inner_radii);
-            outer.max(-inner)
-        });
+            return;
+        }
+        // Ring-band scan: rows clear of the corner bands only
+        // evaluate the SDF in the left/right ring strips; the
+        // deep interior has coverage exactly 0 (at least 0.5px
+        // inside the inner rect, outside its corner quadrants)
+        // and is skipped instead of SDF-scanned per pixel.
+        let Some((cx0, cy0, cx1, cy1)) = self.scan_bounds(rect) else {
+            return;
+        };
+        let [tl, tr, br, bl] = radii.corners;
+        let top_ry = tl.1.max(tr.1);
+        let bottom_ry = bl.1.max(br.1);
+        let strip = width + 1.52;
+        let left_strip = range_px(rect.left() - 0.52, rect.left() + strip);
+        let right_strip = range_px(rect.right() - strip, rect.right() + 0.52);
+        for y in cy0..cy1 {
+            let py = y as f32 + 0.5;
+            // Strips must not overlap (narrow rect): overlapping
+            // ranges would blend the same pixel twice.
+            let central = left_strip.1 <= right_strip.0
+                && py >= rect.top() + top_ry + width + 0.52
+                && py <= rect.bottom() - bottom_ry - width - 0.52;
+            let ranges: [(i32, i32); 2] = if central {
+                [
+                    (left_strip.0.max(cx0), left_strip.1.min(cx1)),
+                    (right_strip.0.max(cx0), right_strip.1.min(cx1)),
+                ]
+            } else {
+                [(cx0, cx1), (cx1, cx1)]
+            };
+            for (x0, x1) in ranges {
+                for x in x0..x1 {
+                    let px = x as f32 + 0.5;
+                    let outer = rounded_corners_sdf(px, py, rect, &radii);
+                    let inner = rounded_corners_sdf(px, py, inner_rect, &inner_radii);
+                    let d = outer.max(-inner);
+                    let mut coverage = (0.5 - d).clamp(0.0, 1.0);
+                    if coverage > 0.0 && !self.rounded_clips.is_empty() {
+                        coverage *= self.rounded_clip_coverage(px, py);
+                    }
+                    if coverage > 0.0 {
+                        self.fb().set_pixel(x, y, color.scale_alpha(coverage));
+                    }
+                }
+            }
+        }
     }
 
     /// Straight line segment with round caps, anti-aliased.
@@ -1062,7 +1152,9 @@ impl<'a> Painter<'a> {
             max_y = max_y.max(pt.y);
         }
         let bounds = Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
-        let pts: Vec<Point> = points.to_vec();
+        // Borrow the caller's points: cloning the list per
+        // polygon allocated for every icon, every frame.
+        let pts = points;
         let cov = |px: f32, py: f32| -> f32 {
             let mut dist = f32::MAX;
             let mut inside = false;
@@ -1107,10 +1199,13 @@ impl<'a> Painter<'a> {
         for y in cy0..cy1 {
             let py = y as f32 + 0.5;
             crossings.clear();
-            let mut exact_row = pts.iter().any(|pt| (pt.y - py).abs() <= 1.0);
+            let mut exact_row = false;
             for i in 0..n {
                 let a = pts[i];
                 let b = pts[(i + 1) % n];
+                if (a.y - py).abs() <= 1.0 {
+                    exact_row = true;
+                }
                 if (a.y > py) != (b.y > py) {
                     let dy = b.y - a.y;
                     let len = ((b.x - a.x) * (b.x - a.x) + dy * dy).sqrt();
@@ -1220,6 +1315,11 @@ impl<'a> Painter<'a> {
         // (The old row-band approximation cut corners differently.)
         // Row intervals keep the interior a span fill; only the
         // AA edge pixels evaluate the SDF.
+        if top == bottom {
+            // lerp(t) is the constant colour; take the fill path.
+            self.rounded_rect_phys(rect, radius, top);
+            return;
+        }
         let r = clamp_radius(rect, radius);
         let Some((_, cy0, _, cy1)) = self.scan_bounds(rect) else {
             return;
@@ -1309,29 +1409,56 @@ impl<'a> Painter<'a> {
             (((sy1 - sy0).max(0) + step - 1) / step) as usize,
         );
         let mut snap = self.fb().take_glass_scratch();
-        snap.clear();
+        // Resize without clearing first: clearing re-zeroed the
+        // whole snapshot every panel/frame, then the copy below
+        // overwrote nearly all of it. Only the out-of-frame
+        // border (which sampling reads as transparent) is
+        // explicitly cleared now.
         snap.resize(sw * sh, Color::TRANSPARENT);
         {
             let fb = self.fb();
             let (fw, fh) = (fb.width() as i32, fb.height() as i32);
             let pixels = fb.pixels();
+            // Snapshot columns whose source x is inside the frame.
+            let vx0 = (0..sw)
+                .find(|&x| sx0 + x as i32 * step >= 0)
+                .unwrap_or(sw);
+            let vx1 = (0..sw)
+                .rev()
+                .find(|&x| sx0 + x as i32 * step < fw)
+                .map(|x| x + 1)
+                .unwrap_or(0);
             for y in 0..sh {
                 let sy = sy0 + y as i32 * step;
-                if sy < 0 || sy >= fh {
+                let row = y * sw;
+                if sy < 0 || sy >= fh || vx1 <= vx0 {
+                    snap[row..row + sw].fill(Color::TRANSPARENT);
                     continue;
                 }
+                snap[row..row + vx0].fill(Color::TRANSPARENT);
+                snap[row + vx1..row + sw].fill(Color::TRANSPARENT);
                 let src_row = sy as usize * fw as usize;
-                for x in 0..sw {
+                for x in vx0..vx1 {
                     let sx = sx0 + x as i32 * step;
-                    if sx >= 0 && sx < fw {
-                        snap[y * sw + x] = Color::from_argb_u32(pixels[src_row + sx as usize]);
-                    }
+                    snap[row + x] = Color::from_argb_u32(pixels[src_row + sx as usize]);
                 }
             }
         }
+        // Tap index: truncating division by the power-of-two
+        // step as shifts (identical for negative numerators,
+        // pinned in tests) instead of 9 divisions per pixel.
+        let tap_index = |v: i32, origin: i32, len: usize| -> usize {
+            let n = v - origin;
+            let q = match step {
+                1 => n,
+                2 => (n + ((n >> 31) & 1)) >> 1,
+                _ => (n + ((n >> 31) & 3)) >> 2,
+            };
+            q.clamp(0, len as i32 - 1) as usize
+        };
         let sample = |snap: &[Color], x: f32, y: f32| -> Color {
-            let ix = (((x.round() as i32 - sx0) / step).clamp(0, sw as i32 - 1)) as usize;
-            let iy = (((y.round() as i32 - sy0) / step).clamp(0, sh as i32 - 1)) as usize;
+            let ix = tap_index(x.round() as i32, sx0, sw);
+            let iy = tap_index(y.round() as i32, sy0, sh);
             snap[iy * sw + ix]
         };
         let cx0 = (region.left().floor() as i32).max((self.clip.left() - 0.5).ceil() as i32);
@@ -1353,19 +1480,18 @@ impl<'a> Painter<'a> {
         // panel, which made Glass frames several times slower
         // than Light/Dark.
         let fast_interior = self.rounded_clips.is_empty() && sw > 0 && sh > 0;
-        let tap_ix: Vec<[usize; 3]> = if fast_interior {
-            (cx0..cx1)
-                .map(|x| {
-                    let px = x as f32 + 0.5;
-                    [-1.0f32, 0.0, 1.0].map(|ox| {
-                        (((px + ox * blur * 0.5).round() as i32 - sx0) / step)
-                            .clamp(0, sw as i32 - 1) as usize
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Retained in the framebuffer across panels/frames:
+        // allocating this table per panel per frame was a
+        // steady-state allocation in every Glass frame.
+        let mut tap_ix = self.fb().take_tap_scratch();
+        tap_ix.clear();
+        if fast_interior {
+            tap_ix.extend((cx0..cx1).map(|x| {
+                let px = x as f32 + 0.5;
+                [-1.0f32, 0.0, 1.0]
+                    .map(|ox| tap_index((px + ox * blur * 0.5).round() as i32, sx0, sw))
+            }));
+        }
         let tint_a = u32::from(tint.a);
         let tint_inv = 255 - tint_a;
         let (tint_r, tint_g, tint_b) = (
@@ -1412,6 +1538,33 @@ impl<'a> Painter<'a> {
                         let len = (dx * dx + dy * dy).sqrt().max(1.0);
                         (px + dx / len * bend, py + dy / len * bend)
                     };
+                    if fast_interior && coverage >= 1.0 && d <= -1.6 {
+                        // Edge band beyond the rim: same integer
+                        // form as the deep interior (backdrop
+                        // average truncates, tint blend over the
+                        // opaque backdrop is exact, sheen lerp
+                        // evaluated directly), so no float
+                        // blends. Bit-identical to the path below.
+                        let (mut rr, mut gg, mut bb) = (0u32, 0u32, 0u32);
+                        for oy in [-1.0, 0.0, 1.0] {
+                            for ox in [-1.0, 0.0, 1.0] {
+                                let c = sample(&snap, bx + ox * blur * 0.5, by + oy * blur * 0.5);
+                                rr += u32::from(c.r);
+                                gg += u32::from(c.g);
+                                bb += u32::from(c.b);
+                            }
+                        }
+                        let sheen_ch = |v: u32| -> u8 {
+                            (v as f32 + (255.0 - v as f32) * sheen).round() as u8
+                        };
+                        let out = Color::rgb(
+                            sheen_ch(div255_round(tint_r + div9(rr) * tint_inv)),
+                            sheen_ch(div255_round(tint_g + div9(gg) * tint_inv)),
+                            sheen_ch(div255_round(tint_b + div9(bb) * tint_inv)),
+                        );
+                        self.fb().set_pixel(x, y, out);
+                        continue;
+                    }
                     // 3x3 box blur taps.
                     let (mut rr, mut gg, mut bb, mut n) = (0f32, 0f32, 0f32, 0f32);
                     for oy in [-1.0, 0.0, 1.0] {
@@ -1437,45 +1590,75 @@ impl<'a> Painter<'a> {
                 }
             }
             if let Some((ix0, ix1)) = interior {
-                let tap_iy = [-1.0f32, 0.0, 1.0].map(|oy| {
-                    (((py + oy * blur * 0.5).round() as i32 - sy0) / step).clamp(0, sh as i32 - 1)
-                        as usize
-                        * sw
-                });
+                let tap_iy = [-1.0f32, 0.0, 1.0]
+                    .map(|oy| tap_index((py + oy * blur * 0.5).round() as i32, sy0, sh) * sw);
+                // Sheen LUT only pays for wide interiors; narrow
+                // panels (sidebars) evaluate the same formula
+                // directly instead of building 256 entries/row.
+                let use_lut = ix1 - ix0 >= 256;
                 let mut lut = [0u8; 256];
-                for (v, out) in lut.iter_mut().enumerate() {
-                    *out = (v as f32 + (255.0 - v as f32) * sheen).round() as u8;
+                if use_lut {
+                    for (v, out) in lut.iter_mut().enumerate() {
+                        *out = (v as f32 + (255.0 - v as f32) * sheen).round() as u8;
+                    }
                 }
+                let sheen_ch = |v: u32, lut: &[u8; 256]| -> u8 {
+                    if use_lut {
+                        lut[v as usize]
+                    } else {
+                        (v as f32 + (255.0 - v as f32) * sheen).round() as u8
+                    }
+                };
                 let fb = self.fb();
                 let fw = fb.width() as usize;
                 if y >= 0 && (y as usize) < fb.height() as usize {
                     let row = y as usize * fw;
                     let pixels = fb.pixels_mut();
+                    // Adjacent columns often share the identical
+                    // tap triple (downsampled snapshot): reuse
+                    // the previous result instead of re-summing
+                    // 9 taps. Exact: same taps, same row sheen.
+                    let mut prev: Option<([usize; 3], u32)> = None;
                     for x in ix0..ix1 {
                         let ixs = tap_ix[(x - cx0) as usize];
-                        let (mut rr, mut gg, mut bb) = (0u32, 0u32, 0u32);
-                        for iy in tap_iy {
-                            for ix in ixs {
-                                let c = snap[iy + ix];
-                                rr += u32::from(c.r);
-                                gg += u32::from(c.g);
-                                bb += u32::from(c.b);
+                        let argb = match prev {
+                            Some((p_ixs, argb)) if p_ixs == ixs => argb,
+                            _ => {
+                                let (mut rr, mut gg, mut bb) = (0u32, 0u32, 0u32);
+                                for iy in tap_iy {
+                                    for ix in ixs {
+                                        let c = snap[iy + ix];
+                                        rr += u32::from(c.r);
+                                        gg += u32::from(c.g);
+                                        bb += u32::from(c.b);
+                                    }
+                                }
+                                let argb = 0xff00_0000
+                                    | (u32::from(sheen_ch(
+                                        div255_round(tint_r + div9(rr) * tint_inv),
+                                        &lut,
+                                    )) << 16)
+                                    | (u32::from(sheen_ch(
+                                        div255_round(tint_g + div9(gg) * tint_inv),
+                                        &lut,
+                                    )) << 8)
+                                    | u32::from(sheen_ch(
+                                        div255_round(tint_b + div9(bb) * tint_inv),
+                                        &lut,
+                                    ));
+                                prev = Some((ixs, argb));
+                                argb
                             }
-                        }
-                        let r_out = lut[((tint_r + (rr / 9) * tint_inv + 127) / 255) as usize];
-                        let g_out = lut[((tint_g + (gg / 9) * tint_inv + 127) / 255) as usize];
-                        let b_out = lut[((tint_b + (bb / 9) * tint_inv + 127) / 255) as usize];
+                        };
                         if x >= 0 && (x as usize) < fw {
-                            pixels[row + x as usize] = 0xff00_0000
-                                | (u32::from(r_out) << 16)
-                                | (u32::from(g_out) << 8)
-                                | u32::from(b_out);
+                            pixels[row + x as usize] = argb;
                         }
                     }
                 }
             }
         }
         self.fb().put_glass_scratch(snap);
+        self.fb().put_tap_scratch(tap_ix);
     }
 
     /// Soft drop shadow for a rounded rectangle: alpha falls off smoothly
@@ -1567,16 +1750,23 @@ impl<'a> Painter<'a> {
             scene.glyph(bmp, x, y, color);
             return;
         }
-        if self.cpu_empty() {
+        // Borrow the clip stack and the framebuffer as disjoint
+        // fields: cloning the rounded-clip Vec per glyph (the
+        // old code) allocated for every character under a
+        // rounded clip, and text is thousands of glyphs/frame.
+        let clip = self.clip;
+        let rounded = &self.rounded_clips;
+        let fb = match &mut self.target {
+            Target::Cpu(fb) => fb,
+            Target::Scene(_) => unreachable!(),
+        };
+        if fb.is_empty() {
             return;
         }
-        let clip = self.clip;
-        let rounded = self.rounded_clips.clone();
         let cx0 = clip.x().floor() as i32;
         let cy0 = clip.y().floor() as i32;
         let cx1 = (clip.x() + clip.width()).ceil() as i32;
         let cy1 = (clip.y() + clip.height()).ceil() as i32;
-        let fb = self.fb();
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
         let x0 = x.max(0).max(cx0);
@@ -1587,6 +1777,7 @@ impl<'a> Painter<'a> {
         if x1 <= x0 {
             return;
         }
+        let argb = color.to_argb_u32();
         let pixels = fb.pixels_mut();
         for row in 0..bmp.height {
             let fy = y.saturating_add(row.min(i32::MAX as u32) as i32);
@@ -1595,21 +1786,23 @@ impl<'a> Painter<'a> {
             }
             let src_row = (u64::from(row) * u64::from(bmp.width)) as usize;
             let dst_row = (fy * fw) as usize;
-            for fx in x0..x1 {
-                let cov = bmp.data[src_row + (fx - x) as usize];
-                if cov == 0 {
+            let src = &bmp.data[src_row + (x0 - x) as usize..src_row + (x1 - x) as usize];
+            let dst = &mut pixels[dst_row + x0 as usize..dst_row + x1 as usize];
+            for (i, (&cov0, px)) in src.iter().zip(dst.iter_mut()).enumerate() {
+                if cov0 == 0 {
                     continue;
                 }
                 let cov = if rounded.is_empty() {
-                    cov
+                    cov0
                 } else {
+                    let fx = x0 + i as i32;
                     let c = rounded
                         .iter()
                         .map(|shape| {
                             rounded_clip_shape_coverage(fx as f32 + 0.5, fy as f32 + 0.5, shape)
                         })
                         .product::<f32>();
-                    (f32::from(cov) * c).round() as u8
+                    (f32::from(cov0) * c).round() as u8
                 };
                 if cov == 0 {
                     continue;
@@ -1618,12 +1811,16 @@ impl<'a> Painter<'a> {
                 if a == 0 {
                     continue;
                 }
-                let i = dst_row + fx as usize;
-                pixels[i] = if a == 255 {
-                    color.to_argb_u32()
+                *px = if a == 255 {
+                    argb
+                } else if *px >> 24 == 0xff {
+                    // Text over an opaque surface (the common
+                    // case): exact integer blend, no float
+                    // blend_over per covered glyph pixel.
+                    blend_over_opaque(Color::rgba(color.r, color.g, color.b, a), *px)
                 } else {
                     Color::rgba(color.r, color.g, color.b, a)
-                        .blend_over(Color::from_argb_u32(pixels[i]))
+                        .blend_over(Color::from_argb_u32(*px))
                         .to_argb_u32()
                 };
             }
@@ -1670,8 +1867,14 @@ impl<'a> Painter<'a> {
             return;
         }
         let clip = self.clip;
-        let rounded = self.rounded_clips.clone();
-        if self.fb().is_empty() {
+        // Disjoint-field borrow instead of cloning the
+        // rounded-clip stack per image (see glyph_phys).
+        let rounded = &self.rounded_clips;
+        let fb = match &mut self.target {
+            Target::Cpu(fb) => fb,
+            Target::Scene(_) => unreachable!(),
+        };
+        if fb.is_empty() {
             return;
         }
         let x0 = (rect.x() * k).floor() as i32;
@@ -1682,16 +1885,38 @@ impl<'a> Painter<'a> {
         let cy0 = clip.y().floor() as i32;
         let cx1 = (clip.x() + clip.width()).ceil() as i32;
         let cy1 = (clip.y() + clip.height()).ceil() as i32;
-        let fb = self.fb();
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
-        let pixels = fb.pixels_mut();
+        let vx0 = x0.max(cx0).max(0);
+        let vx1 = x1.min(cx1).min(fw);
+        let vy0 = y0.max(cy0).max(0);
+        let vy1 = y1.min(cy1).min(fh);
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return;
+        }
         // Device size in i64: a rect spanning past both i32
         // edges saturates x0/x1, and their difference must not
         // overflow i32.
         let dw = (i64::from(x1) - i64::from(x0)).max(1) as f32;
         let dh = (i64::from(y1) - i64::from(y0)).max(1) as f32;
-        for fy in y0.max(cy0).max(0)..y1.min(cy1).min(fh) {
+        // Column map computed once and reused for every row:
+        // the per-pixel form divided by `dw` and floored for
+        // every pixel of every row (cover art / thumbnails are
+        // the largest per-frame pixel counts in Media/Viewer).
+        // Identical f32 arithmetic per column, so identical
+        // sampling and output.
+        let cols: Vec<(usize, usize, f32)> = (vx0..vx1)
+            .map(|fx| {
+                let u = (i64::from(fx) - i64::from(x0)) as f32;
+                let sx = ((u + 0.5) / dw) * img.width as f32 - 0.5;
+                let sx0 = sx.floor().max(0.0) as u32;
+                let sx1 = (sx0 + 1).min(img.width - 1);
+                let fx_frac = (sx - sx0 as f32).clamp(0.0, 1.0);
+                (sx0 as usize, sx1 as usize, fx_frac)
+            })
+            .collect();
+        let pixels = fb.pixels_mut();
+        for fy in vy0..vy1 {
             let v = (i64::from(fy) - i64::from(y0)) as f32;
             let sy = ((v + 0.5) / dh) * img.height as f32 - 0.5;
             let sy0 = sy.floor().max(0.0) as u32;
@@ -1699,32 +1924,19 @@ impl<'a> Painter<'a> {
             let fy_frac = (sy - sy0 as f32).clamp(0.0, 1.0);
             let row0 = (sy0 * img.width) as usize;
             let row1 = (sy1 * img.width) as usize;
-            for fx in x0.max(cx0).max(0)..x1.min(cx1).min(fw) {
-                let u = (i64::from(fx) - i64::from(x0)) as f32;
-                let sx = ((u + 0.5) / dw) * img.width as f32 - 0.5;
-                let sx0 = sx.floor().max(0.0) as u32;
-                let sx1 = (sx0 + 1).min(img.width - 1);
-                let fx_frac = (sx - sx0 as f32).clamp(0.0, 1.0);
-                let c00 = img.pixels[row0 + sx0 as usize];
-                let c10 = img.pixels[row0 + sx1 as usize];
-                let c01 = img.pixels[row1 + sx0 as usize];
-                let c11 = img.pixels[row1 + sx1 as usize];
-                let mut px = 0u32;
-                for shift in [24, 16, 8, 0] {
-                    let v00 = ((c00 >> shift) & 0xff) as f32;
-                    let v10 = ((c10 >> shift) & 0xff) as f32;
-                    let v01 = ((c01 >> shift) & 0xff) as f32;
-                    let v11 = ((c11 >> shift) & 0xff) as f32;
-                    let top = v00 + (v10 - v00) * fx_frac;
-                    let bottom = v01 + (v11 - v01) * fx_frac;
-                    let val = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
-                    px |= val << shift;
-                }
+            let dst_row = (fy * fw) as usize;
+            for (i, &(sx0, sx1, fx_frac)) in cols.iter().enumerate() {
+                let c00 = img.pixels[row0 + sx0];
+                let c10 = img.pixels[row0 + sx1];
+                let c01 = img.pixels[row1 + sx0];
+                let c11 = img.pixels[row1 + sx1];
+                let px = bilinear_px(c00, c10, c01, c11, fx_frac, fy_frac);
                 let mut a = px >> 24;
                 if a == 0 {
                     continue;
                 }
                 if !rounded.is_empty() {
+                    let fx = vx0 + i as i32;
                     let c = rounded
                         .iter()
                         .map(|shape| {
@@ -1736,15 +1948,8 @@ impl<'a> Painter<'a> {
                         continue;
                     }
                 }
-                let i = (fy * fw + fx) as usize;
-                pixels[i] = if a == 255 {
-                    px
-                } else {
-                    let mut src = Color::from_argb_u32(px);
-                    src.a = a as u8;
-                    src.blend_over(Color::from_argb_u32(pixels[i]))
-                        .to_argb_u32()
-                };
+                let idx = dst_row + (vx0 as usize) + i;
+                pixels[idx] = blend_image_px(px, a, pixels[idx]);
             }
         }
     }
@@ -1763,7 +1968,11 @@ impl<'a> Painter<'a> {
         if let Target::Scene(scene) = &mut self.target {
             return scene.image_scaled(img, x, y, max_w, max_h);
         }
-        if self.fb().is_empty() {
+        let fb = match &mut self.target {
+            Target::Cpu(fb) => fb,
+            Target::Scene(_) => unreachable!(),
+        };
+        if fb.is_empty() {
             return 0.0;
         }
         let scale = (max_w / img.width as f32)
@@ -1773,13 +1982,29 @@ impl<'a> Painter<'a> {
         let dh = ((img.height as f32 * scale) as u32).max(1);
         // Bilinear-sample directly into the framebuffer: allocating a
         // scaled copy of the image on every frame was a major cost
-        // in gallery/preview redraws.
-        let fb = self.fb();
+        // in gallery/preview redraws. Column map reused per row
+        // (identical sampling arithmetic, computed once).
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
         let (ox, oy) = (x as i32, y as i32);
         let x_ratio = img.width as f32 / dw as f32;
         let y_ratio = img.height as f32 / dh as f32;
+        let dx0 = (0i64).max(-i64::from(ox)).min(i64::from(dw)) as i32;
+        let dx1 = i64::from(dw)
+            .min(i64::from(fw) - i64::from(ox))
+            .max(i64::from(dx0)) as i32;
+        if dx1 <= dx0 {
+            return dh as f32;
+        }
+        let cols: Vec<(usize, usize, f32)> = (dx0..dx1)
+            .map(|dx| {
+                let sx = (dx as f32 + 0.5) * x_ratio - 0.5;
+                let sx0 = sx.floor().max(0.0) as u32;
+                let sx1 = (sx0 + 1).min(img.width - 1);
+                let fx_frac = (sx - sx0 as f32).clamp(0.0, 1.0);
+                (sx0 as usize, sx1 as usize, fx_frac)
+            })
+            .collect();
         let pixels = fb.pixels_mut();
         for dy in 0..dh as i32 {
             let fy = oy.saturating_add(dy);
@@ -1793,45 +2018,77 @@ impl<'a> Painter<'a> {
             let row0 = (y0 * img.width) as usize;
             let row1 = (y1 * img.width) as usize;
             let dst_row = (fy * fw) as usize;
-            for dx in 0..dw as i32 {
-                let fx = ox.saturating_add(dx);
-                if fx < 0 || fx >= fw {
-                    continue;
-                }
-                let sx = (dx as f32 + 0.5) * x_ratio - 0.5;
-                let x0 = sx.floor().max(0.0) as u32;
-                let x1 = (x0 + 1).min(img.width - 1);
-                let fx_frac = (sx - x0 as f32).clamp(0.0, 1.0);
-                let c00 = img.pixels[row0 + x0 as usize];
-                let c10 = img.pixels[row0 + x1 as usize];
-                let c01 = img.pixels[row1 + x0 as usize];
-                let c11 = img.pixels[row1 + x1 as usize];
-                let mut px = 0u32;
-                for shift in [24, 16, 8, 0] {
-                    let v00 = ((c00 >> shift) & 0xff) as f32;
-                    let v10 = ((c10 >> shift) & 0xff) as f32;
-                    let v01 = ((c01 >> shift) & 0xff) as f32;
-                    let v11 = ((c11 >> shift) & 0xff) as f32;
-                    let top = v00 + (v10 - v00) * fx_frac;
-                    let bottom = v01 + (v11 - v01) * fx_frac;
-                    let v = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
-                    px |= v << shift;
-                }
+            for (i, &(sx0, sx1, fx_frac)) in cols.iter().enumerate() {
+                let c00 = img.pixels[row0 + sx0];
+                let c10 = img.pixels[row0 + sx1];
+                let c01 = img.pixels[row1 + sx0];
+                let c11 = img.pixels[row1 + sx1];
+                let px = bilinear_px(c00, c10, c01, c11, fx_frac, fy_frac);
                 let a = px >> 24;
                 if a == 0 {
                     continue;
                 }
-                let i = dst_row + fx as usize;
-                pixels[i] = if a == 255 {
-                    px
-                } else {
-                    Color::from_argb_u32(px)
-                        .blend_over(Color::from_argb_u32(pixels[i]))
-                        .to_argb_u32()
-                };
+                let idx = dst_row + (ox + dx0) as usize + i;
+                pixels[idx] = blend_image_px(px, a, pixels[idx]);
             }
         }
         dh as f32
+    }
+
+}
+
+
+/// `n / 9` for a 3x3 tap sum (`n <= 9 * 255`), exact
+/// multiply-shift instead of a division per channel.
+#[inline]
+fn div9(n: u32) -> u32 {
+    (n * 7282) >> 16
+}
+
+/// Bilinear sample of four ARGB pixels. Exact shortcuts: a
+/// flat 2x2 block and an exact texel hit both return the
+/// texel, which is what the float form computes there.
+#[inline]
+fn bilinear_px(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
+    if c00 == c10 && c00 == c01 && c00 == c11 {
+        return c00;
+    }
+    if fx == 0.0 && fy == 0.0 {
+        return c00;
+    }
+    // Equal alphas (opaque photos: all 255) lerp to themselves;
+    // skip the alpha channel's float work.
+    let alpha_eq = (c00 ^ c10) >> 24 == 0 && (c00 ^ c01) >> 24 == 0 && (c00 ^ c11) >> 24 == 0;
+    let mut px = if alpha_eq { c00 & 0xff00_0000 } else { 0 };
+    let shifts: &[u32] = if alpha_eq { &[16, 8, 0] } else { &[24, 16, 8, 0] };
+    for &shift in shifts {
+        let v00 = ((c00 >> shift) & 0xff) as f32;
+        let v10 = ((c10 >> shift) & 0xff) as f32;
+        let v01 = ((c01 >> shift) & 0xff) as f32;
+        let v11 = ((c11 >> shift) & 0xff) as f32;
+        let top = v00 + (v10 - v00) * fx;
+        let bottom = v01 + (v11 - v01) * fx;
+        let v = (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u32;
+        px |= v << shift;
+    }
+    px
+}
+
+/// Composite a sampled image pixel (alpha `a`, possibly
+/// clip-scaled) over `dst`: opaque copy, exact integer blend
+/// over an opaque backdrop, float path otherwise.
+#[inline]
+fn blend_image_px(px: u32, a: u32, dst: u32) -> u32 {
+    if a == 255 {
+        px
+    } else if dst >> 24 == 0xff {
+        let mut src = Color::from_argb_u32(px);
+        src.a = a as u8;
+        blend_over_opaque(src, dst)
+    } else {
+        let mut src = Color::from_argb_u32(px);
+        src.a = a as u8;
+        src.blend_over(Color::from_argb_u32(dst)).to_argb_u32()
     }
 }
 
@@ -2969,5 +3226,126 @@ mod tests {
             Color::WHITE,
             "over-cap polygon must not draw truncated"
         );
+    }
+
+    #[test]
+    fn corners_glyph_image_bit_identical_to_reference() {
+        // Per-corner fill/border row bands vs the full SDF scan.
+        let radii_sets = [
+            CornerRadii { corners: [(24.0, 16.0), (8.0, 8.0), (32.0, 20.0), (0.0, 0.0)] },
+            CornerRadii { corners: [(60.0, 40.0), (60.0, 40.0), (60.0, 40.0), (60.0, 40.0)] },
+            CornerRadii { corners: [(4.0, 30.0), (0.0, 0.0), (4.0, 30.0), (0.0, 0.0)] },
+        ];
+        for radii in radii_sets {
+            for color in [Color::rgb(30, 90, 160), Color::rgba(30, 90, 160, 100)] {
+                for rect in [
+                    Rect::new(10.0, 10.0, 180.0, 100.0),
+                    Rect::new(10.4, 9.7, 90.3, 50.6),
+                    Rect::new(-15.0, -5.0, 80.0, 60.0),
+                    Rect::new(20.0, 20.0, 12.0, 9.0),
+                ] {
+                    let mut fast = fb_pattern(220, 130);
+                    let mut slow = fb_pattern(220, 130);
+                    Painter::new(&mut fast).rounded_rect_corners(rect, radii, color);
+                    Painter::new(&mut slow).rasterize(rect, color, |px, py| {
+                        rounded_corners_sdf(px, py, rect, &radii)
+                    });
+                    assert_same_pixels(&fast, &slow, "rounded_rect_corners");
+                    for width in [1.0f32, 2.5, 9.0] {
+                        let mut fast = fb_pattern(220, 130);
+                        let mut slow = fb_pattern(220, 130);
+                        Painter::new(&mut fast).border_corners(rect, radii, width, color);
+                        let inner = rect.inflate(-width);
+                        let inner_radii = radii.inset(width);
+                        Painter::new(&mut slow).rasterize(rect, color, |px, py| {
+                            let outer = rounded_corners_sdf(px, py, rect, &radii);
+                            if inner.is_empty() {
+                                outer
+                            } else {
+                                outer.max(-rounded_corners_sdf(px, py, inner, &inner_radii))
+                            }
+                        });
+                        assert_same_pixels(&fast, &slow, "border_corners");
+                    }
+                }
+            }
+        }
+        // Glyph integer blend vs float blend_over reference.
+        let bmp = AlphaBitmap {
+            width: 16,
+            height: 16,
+            left: 0,
+            top: 0,
+            data: (0..256).map(|i| ((i * 37) % 256) as u8).collect(),
+        };
+        for color in [Color::rgb(10, 20, 30), Color::rgba(200, 30, 90, 170)] {
+            let mut fast = fb_pattern(64, 48);
+            let mut slow = fb_pattern(64, 48);
+            Painter::new(&mut fast).glyph(&bmp, 5, 7, color);
+            for row in 0..16i32 {
+                for col in 0..16i32 {
+                    let cov = bmp.data[(row * 16 + col) as usize];
+                    let a = (u32::from(cov) * u32::from(color.a) / 255) as u8;
+                    if a > 0 {
+                        let dst = slow.get_pixel(5 + col, 7 + row);
+                        slow.set_pixel_raw(
+                            5 + col,
+                            7 + row,
+                            Color::rgba(color.r, color.g, color.b, a).blend_over(dst),
+                        );
+                    }
+                }
+            }
+            assert_same_pixels(&fast, &slow, "glyph");
+        }
+        // Image column map vs per-pixel float bilinear reference,
+        // including translucent source pixels over opaque dst.
+        let img = Image {
+            width: 23,
+            height: 17,
+            pixels: (0..23 * 17u32)
+                .map(|i| {
+                    let a = if i % 5 == 0 { 128 } else { 255 };
+                    (a << 24) | (i.wrapping_mul(2654435761) & 0x00ff_ffff)
+                })
+                .collect(),
+        };
+        let mut fast = fb_pattern(120, 90);
+        Painter::new(&mut fast).image_rect(&img, Rect::new(3.0, 4.0, 100.0, 70.0));
+        let mut slow = fb_pattern(120, 90);
+        for fy in 4..74i32 {
+            let sy = (((fy - 4) as f32 + 0.5) / 70.0) * 17.0 - 0.5;
+            let sy0 = sy.floor().max(0.0) as u32;
+            let sy1 = (sy0 + 1).min(16);
+            let fy_frac = (sy - sy0 as f32).clamp(0.0, 1.0);
+            for fx in 3..103i32 {
+                let sx = (((fx - 3) as f32 + 0.5) / 100.0) * 23.0 - 0.5;
+                let sx0 = sx.floor().max(0.0) as u32;
+                let sx1 = (sx0 + 1).min(22);
+                let fx_frac = (sx - sx0 as f32).clamp(0.0, 1.0);
+                let px = bilinear_px(
+                    img.pixels[(sy0 * 23 + sx0) as usize],
+                    img.pixels[(sy0 * 23 + sx1) as usize],
+                    img.pixels[(sy1 * 23 + sx0) as usize],
+                    img.pixels[(sy1 * 23 + sx1) as usize],
+                    fx_frac,
+                    fy_frac,
+                );
+                let a = px >> 24;
+                if a > 0 {
+                    let dst = slow.get_pixel(fx, fy);
+                    slow.set_pixel_raw(
+                        fx,
+                        fy,
+                        Color::from_argb_u32(px).blend_over(dst),
+                    );
+                }
+            }
+        }
+        assert_same_pixels(&fast, &slow, "image_rect");
+        // div9 exact over its whole domain.
+        for n in 0..=9 * 255u32 {
+            assert_eq!(div9(n), n / 9);
+        }
     }
 }
