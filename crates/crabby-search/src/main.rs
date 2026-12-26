@@ -49,7 +49,7 @@
 //! host plan (spawn chains, trash, new folder; demo dry-runs).
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1135,8 +1135,8 @@ fn draw_clipped(
         p.shadow(
             field,
             radius_token(16.0),
-            Point::new(0.0, 3.0),
-            8.0,
+            elevation::FIELD.offset(),
+            elevation::FIELD.blur,
             app_pal.shadow,
         );
         p.rounded_rect(field, radius_token(16.0), app_pal.content.with_alpha(255));
@@ -2034,8 +2034,8 @@ fn draw_preview(
         p.shadow(
             panel,
             radius_token(12.0),
-            Point::new(0.0, 3.0),
-            9.0,
+            elevation::RAISED_SM.offset(),
+            elevation::RAISED_SM.blur,
             Color::BLACK.with_alpha(60),
         );
         p.rounded_rect(panel, radius_token(12.0), pal.paper);
@@ -4148,5 +4148,25 @@ mod search6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::FIELD, 3.0, 8.0),
+            (elevation::RAISED_SM, 3.0, 9.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
