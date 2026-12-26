@@ -44,6 +44,27 @@ version (currently 0.2.0, pre-release).
   cached per theme; active pill is AA for any accent.
   Geometry/hit-testing unchanged. Headless screenshot proof
   only; real Windows/macOS retest owed.
+### Chief cycle 2026-12-26 01:41 EST: recurrence floor, pill/hit-test, Office hardening
+
+- Calendar: occurrences_between now threads a range floor into
+  series expansion (skip-ahead period index + exact COUNT credit),
+  so old dense series no longer burn the caps pre-window and
+  vanish from current views. generated_starts_until keeps
+  DTSTART-anchored semantics. Residual documented bound:
+  sub-daily + limiting BYxxx + COUNT + very old may still
+  truncate like the existing caps.
+- Files: dual-pane no longer exposes the invisible Hidden pill
+  to draw/hit-test/focus/a11y (one hidden_toggle_visible
+  predicate, also fixes archive/network Close/Disconnect
+  mismatch); sort/column interactions no longer live under
+  pane headers. Top-button labels are measured and fall back
+  to icon-only instead of spilling over neighbours (all locales).
+- Office: Sheet.merges privatized (accessor added, no external
+  callers); sanitize_merges first-wins at XLSX/ODS/own-format
+  boundaries; add_merge grid-bounds ranges; unmerge_at clears
+  every covering range; sort_rows and pivot_from_sheet refuse
+  oversized sparse rectangles before materializing (4M-cell /
+  row/col/cell caps), leaving sheet and undo unchanged.
 
 ### Chief cycle 2026-12-26 01:11 EST: focus, panic, and bounds fixes
 
