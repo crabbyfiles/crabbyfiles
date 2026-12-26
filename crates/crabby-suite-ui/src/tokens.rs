@@ -1,10 +1,9 @@
 //! Shared token-plus-offset helpers for spacing, type and
 //! icon size, plus the `elevation.*` shadow scale and the
 //! `stroke.width.*` stroke scale and the
-//! `layout.content.max-width.*` content cap scale.
-//! icon size, plus the `elevation.*` shadow scale, the
-//! `stroke.width.*` stroke scale and the
-//! `layout.breakpoint.*` threshold scale.
+//! `layout.content.max-width.*` content cap scale, the
+//! `layout.breakpoint.*` threshold scale and the
+//! `layout.panel.size.*` panel/card size scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -494,98 +493,126 @@ pub fn content_token(nominal: f32) -> f32 {
     nominal
 }
 
-/// One `layout.dialog.size.*` level: the nominal width and
-/// height of a centred modal dialog (or toast) card.
-/// Values are nominal logical pixels and do not scale by
-/// density — dialog sizes are fixed today at every density,
-/// and the window-edge clamp at call sites
-/// ([`dialog::EDGE_MARGIN`]) is what adapts them to small
-/// windows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DialogSize {
-    pub width: f32,
-    pub height: f32,
+/// `layout.panel.size.*` scale: the exact fixed panel /
+/// card dimensions the system apps already drew (stat and
+/// hero card heights, detail/side column widths and their
+/// clamp bounds, state-card size, panel height caps),
+/// named by role so a future reconciliation has one place
+/// to land. Values are nominal logical pixels and
+/// deliberately not density-scaled: these surfaces are
+/// fixed at every density today (current look only), and
+/// proportional columns keep their proportion with only
+/// their clamp bounds tokenised. Dialog card sizes,
+/// sidebar widths, control/row heights and panel-internal
+/// geometry (insets, baselines, button sizes) are not
+/// panel sizes and stay literal at call sites (dialog and
+/// sidebar have their own sequenced scales).
+/// Near-duplicate and same-value role levels are
+/// preserved exactly rather than reconciled. The module
+/// is `panel_size`, not `panel`, because several apps
+/// already own a local `panel` draw helper.
+pub mod panel_size {
+    /// Empty/error/loading state card width.
+    pub const STATE_W: f32 = 600.0;
+    /// Empty/error/loading state card height.
+    pub const STATE_H: f32 = 220.0;
+    /// Compact state card width (login).
+    pub const STATE_COMPACT_W: f32 = 460.0;
+    /// Compact state card height (login).
+    pub const STATE_COMPACT_H: f32 = 200.0;
+    /// Banner panel height (recovery).
+    pub const BANNER_H: f32 = 56.0;
+    /// Analytics strip panel height (event viewer).
+    pub const ANALYTICS_H: f32 = 64.0;
+    /// Detail strip height (launcher).
+    pub const DETAIL_STRIP_H: f32 = 66.0;
+    /// Sidebar note card height (event viewer).
+    pub const NOTE_H: f32 = 70.0;
+    /// Small stat card height (devmgr).
+    pub const STAT_H_SM: f32 = 84.0;
+    /// Small hero band height (launcher).
+    pub const HERO_H_SM: f32 = 84.0;
+    /// Small detail panel height (recovery).
+    pub const DETAIL_H_SM: f32 = 84.0;
+    /// Stat card height (services).
+    pub const STAT_H: f32 = 86.0;
+    /// Large stat card height (diskmgr).
+    pub const STAT_H_LG: f32 = 96.0;
+    /// Summary card height (recovery cards row).
+    pub const CARD_H: f32 = 104.0;
+    /// Inbox card height (notifications).
+    pub const INBOX_CARD_H: f32 = 108.0;
+    /// Profile card height (firewall).
+    pub const PROFILE_CARD_H: f32 = 118.0;
+    /// Summary card height (notifications).
+    pub const SUMMARY_H: f32 = 118.0;
+    /// Hero panel height (firewall).
+    pub const HERO_H: f32 = 132.0;
+    /// Engine card height (security scan).
+    pub const ENGINE_CARD_H: f32 = 132.0;
+    /// Detail panel height (event viewer).
+    pub const DETAIL_H: f32 = 148.0;
+    /// Do-not-disturb card height (notifications).
+    pub const DND_CARD_H: f32 = 150.0;
+    /// Score card height (security overview).
+    pub const SCORE_CARD_H: f32 = 150.0;
+    /// Generator card height (security vault).
+    pub const GENERATOR_CARD_H: f32 = 168.0;
+    /// Empty-state illustration card height (notifications).
+    pub const EMPTY_CARD_H: f32 = 180.0;
+    /// Vault card height (security).
+    pub const VAULT_CARD_H: f32 = 196.0;
+    /// Focus card height (notifications).
+    pub const FOCUS_CARD_H: f32 = 216.0;
+    /// TOTP/passkey card height (security vault).
+    pub const TOTP_CARD_H: f32 = 232.0;
+    /// Partition map bar height (diskmgr).
+    pub const MAP_BAR_H: f32 = 48.0;
+    /// Taskbar strip height (launcher).
+    pub const TASKBAR_H: f32 = 50.0;
+    /// Detail column width, lower clamp (devmgr).
+    pub const DETAIL_W_MIN: f32 = 308.0;
+    /// Detail column width, upper clamp (devmgr).
+    pub const DETAIL_W_MAX: f32 = 392.0;
+    /// Detail column width cap (services).
+    pub const DETAIL_W: f32 = 368.0;
+    /// Side column width (notifications).
+    pub const SIDE_W: f32 = 292.0;
+    /// Side column width, wide windows (notifications).
+    pub const SIDE_W_WIDE: f32 = 340.0;
+    /// Results list column width cap (search).
+    pub const LIST_W_MAX: f32 = 760.0;
+    /// Credential panel width (lock wide / login cap).
+    pub const CREDENTIAL_W: f32 = 560.0;
+    /// Credential panel width, lower clamp (lock).
+    pub const CREDENTIAL_W_MIN: f32 = 420.0;
+    /// Credential panel width, upper clamp (lock).
+    pub const CREDENTIAL_W_MAX: f32 = 540.0;
+    /// PIN pad panel width (lock/login).
+    pub const PIN_PANEL_W: f32 = 328.0;
+    /// App tile height, lower clamp (launcher).
+    pub const TILE_H_MIN: f32 = 72.0;
+    /// App tile height, upper clamp (launcher).
+    pub const TILE_H_MAX: f32 = 112.0;
+    /// Volumes panel height, lower clamp (diskmgr).
+    pub const VOLUMES_H_MIN: f32 = 104.0;
+    /// Volumes panel height, upper clamp (diskmgr).
+    pub const VOLUMES_H_MAX: f32 = 380.0;
+    /// Centred panel height cap (lock).
+    pub const PANEL_MAX_H: f32 = 980.0;
+    /// Content panel height cap (devmgr).
+    pub const CONTENT_MAX_H: f32 = 1080.0;
 }
 
-impl DialogSize {
-    pub const fn new(width: f32, height: f32) -> Self {
-        Self { width, height }
+/// `layout.panel.size.*` helper for an off-scale panel /
+/// card dimension: name a nominal width/height,
+/// preserving it exactly. Non-finite or non-positive
+/// dimensions fail closed to zero.
+pub fn panel_token(nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
     }
-}
-
-/// `layout.dialog.size.*` scale: the exact dialog card
-/// sizes the system apps already drew, named by role so a
-/// future reconciliation has one place to land. The apps
-/// diverged (widths 460..=600, heights 212..=664 for
-/// comparable confirmations); every level is preserved
-/// exactly rather than reconciled, so adoption is
-/// pixel-identical and reconciling to fewer sizes is a
-/// later design step. Dialog-internal geometry (button
-/// sizes, insets, text baselines) stays literal at call
-/// sites.
-pub mod dialog {
-    use super::DialogSize;
-
-    /// Window-edge margin dialog widths clamp against
-    /// (`width.min(w - EDGE_MARGIN)`).
-    pub const EDGE_MARGIN: f32 = 48.0;
-    /// Tighter window-edge margin (security vault height).
-    pub const EDGE_MARGIN_TIGHT: f32 = 32.0;
-    /// Toast banner (notifications).
-    pub const TOAST: DialogSize = DialogSize::new(384.0, 114.0);
-    /// Compact confirmation (event viewer clear-log).
-    pub const COMPACT: DialogSize = DialogSize::new(460.0, 230.0);
-    /// Small standard confirmation (devmgr device action).
-    pub const STANDARD_SM: DialogSize = DialogSize::new(480.0, 300.0);
-    /// Small confirmation (notifications clear-all/history).
-    pub const CONFIRM_SM: DialogSize = DialogSize::new(520.0, 212.0);
-    /// Unlocked card (lock).
-    pub const UNLOCKED: DialogSize = DialogSize::new(520.0, 248.0);
-    /// Medium confirmation (search delete).
-    pub const CONFIRM_MD: DialogSize = DialogSize::new(540.0, 260.0);
-    /// Launch confirmation (launcher).
-    pub const LAUNCH: DialogSize = DialogSize::new(560.0, 260.0);
-    /// Standard dialog (security info/grant, login
-    /// signed-in preview).
-    pub const STANDARD: DialogSize = DialogSize::new(560.0, 300.0);
-    /// Vault unlock form (security).
-    pub const VAULT_UNLOCK: DialogSize = DialogSize::new(560.0, 318.0);
-    /// Large confirmation (services service action).
-    pub const CONFIRM_LG: DialogSize = DialogSize::new(540.0, 320.0);
-    /// Tall confirmation (firewall rule change).
-    pub const CONFIRM_TALL: DialogSize = DialogSize::new(560.0, 340.0);
-    /// Power confirmation (login).
-    pub const POWER: DialogSize = DialogSize::new(560.0, 344.0);
-    /// Destructive confirmation (disk format/delete/unmount).
-    pub const DESTRUCTIVE: DialogSize = DialogSize::new(540.0, 360.0);
-    /// Credential form (security TOTP enrol, vault create).
-    pub const FORM: DialogSize = DialogSize::new(560.0, 396.0);
-    /// Details dialog (notifications).
-    pub const DETAILS: DialogSize = DialogSize::new(580.0, 416.0);
-    /// Reset dialog (recovery).
-    pub const RESET: DialogSize = DialogSize::new(580.0, 420.0);
-    /// TOTP verify form (security).
-    pub const TOTP_VERIFY: DialogSize = DialogSize::new(560.0, 474.0);
-    /// Recovery-drive dialog (recovery).
-    pub const DRIVE: DialogSize = DialogSize::new(580.0, 520.0);
-    /// Tall form (firewall new rule).
-    pub const FORM_TALL: DialogSize = DialogSize::new(560.0, 560.0);
-    /// Create-recovery dialog (recovery).
-    pub const CREATE: DialogSize = DialogSize::new(580.0, 600.0);
-    /// Unlocked vault (security).
-    pub const VAULT: DialogSize = DialogSize::new(600.0, 664.0);
-}
-
-/// `layout.dialog.size.*` helper for an off-scale dialog:
-/// name a nominal (width, height) pair as a
-/// [`DialogSize`], preserving both values exactly.
-/// Non-finite or non-positive components fail closed to a
-/// zero-size dialog.
-pub fn dialog_token(width: f32, height: f32) -> DialogSize {
-    if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
-        return DialogSize::new(0.0, 0.0);
-    }
-    DialogSize::new(width, height)
+    nominal
 }
 
 #[cfg(test)]
@@ -896,49 +923,64 @@ mod tests {
     }
 
     #[test]
-    fn dialog_size_scale_preserves_nominal_sizes() {
-        // Levels pin the exact card sizes the apps already
-        // drew; divergence is preserved, not reconciled.
-        let levels = [
-            (dialog::TOAST, 384.0, 114.0),
-            (dialog::COMPACT, 460.0, 230.0),
-            (dialog::STANDARD_SM, 480.0, 300.0),
-            (dialog::CONFIRM_SM, 520.0, 212.0),
-            (dialog::UNLOCKED, 520.0, 248.0),
-            (dialog::CONFIRM_MD, 540.0, 260.0),
-            (dialog::LAUNCH, 560.0, 260.0),
-            (dialog::STANDARD, 560.0, 300.0),
-            (dialog::VAULT_UNLOCK, 560.0, 318.0),
-            (dialog::CONFIRM_LG, 540.0, 320.0),
-            (dialog::CONFIRM_TALL, 560.0, 340.0),
-            (dialog::POWER, 560.0, 344.0),
-            (dialog::DESTRUCTIVE, 540.0, 360.0),
-            (dialog::FORM, 560.0, 396.0),
-            (dialog::DETAILS, 580.0, 416.0),
-            (dialog::RESET, 580.0, 420.0),
-            (dialog::TOTP_VERIFY, 560.0, 474.0),
-            (dialog::DRIVE, 580.0, 520.0),
-            (dialog::FORM_TALL, 560.0, 560.0),
-            (dialog::CREATE, 580.0, 600.0),
-            (dialog::VAULT, 600.0, 664.0),
-        ];
-        for (level, width, height) in levels {
-            assert_eq!(level.width, width);
-            assert_eq!(level.height, height);
-            assert_eq!(dialog_token(width, height), level);
-        }
-        assert_eq!(dialog::EDGE_MARGIN, 48.0);
-        assert_eq!(dialog::EDGE_MARGIN_TIGHT, 32.0);
-        // Off-scale sizes pass through nominally; invalid
-        // components fail closed to zero size.
-        assert_eq!(dialog_token(500.0, 280.0), DialogSize::new(500.0, 280.0));
-        for (w, h) in [
-            (f32::NAN, 280.0),
-            (500.0, f32::INFINITY),
-            (0.0, 280.0),
-            (500.0, -280.0),
-        ] {
-            assert_eq!(dialog_token(w, h), DialogSize::new(0.0, 0.0));
+    fn panel_size_scale_pinned() {
+        // Levels pin the exact panel/card dimensions the
+        // apps already drew; nominal logical pixels, not
+        // density-scaled.
+        assert_eq!(panel_size::STATE_W, 600.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
+        assert_eq!(panel_size::STATE_COMPACT_W, 460.0);
+        assert_eq!(panel_size::STATE_COMPACT_H, 200.0);
+        assert_eq!(panel_size::BANNER_H, 56.0);
+        assert_eq!(panel_size::ANALYTICS_H, 64.0);
+        assert_eq!(panel_size::DETAIL_STRIP_H, 66.0);
+        assert_eq!(panel_size::NOTE_H, 70.0);
+        assert_eq!(panel_size::STAT_H_SM, 84.0);
+        assert_eq!(panel_size::HERO_H_SM, 84.0);
+        assert_eq!(panel_size::DETAIL_H_SM, 84.0);
+        assert_eq!(panel_size::STAT_H, 86.0);
+        assert_eq!(panel_size::STAT_H_LG, 96.0);
+        assert_eq!(panel_size::CARD_H, 104.0);
+        assert_eq!(panel_size::INBOX_CARD_H, 108.0);
+        assert_eq!(panel_size::PROFILE_CARD_H, 118.0);
+        assert_eq!(panel_size::SUMMARY_H, 118.0);
+        assert_eq!(panel_size::HERO_H, 132.0);
+        assert_eq!(panel_size::ENGINE_CARD_H, 132.0);
+        assert_eq!(panel_size::DETAIL_H, 148.0);
+        assert_eq!(panel_size::DND_CARD_H, 150.0);
+        assert_eq!(panel_size::SCORE_CARD_H, 150.0);
+        assert_eq!(panel_size::GENERATOR_CARD_H, 168.0);
+        assert_eq!(panel_size::EMPTY_CARD_H, 180.0);
+        assert_eq!(panel_size::VAULT_CARD_H, 196.0);
+        assert_eq!(panel_size::FOCUS_CARD_H, 216.0);
+        assert_eq!(panel_size::TOTP_CARD_H, 232.0);
+        assert_eq!(panel_size::MAP_BAR_H, 48.0);
+        assert_eq!(panel_size::TASKBAR_H, 50.0);
+        assert_eq!(panel_size::DETAIL_W_MIN, 308.0);
+        assert_eq!(panel_size::DETAIL_W_MAX, 392.0);
+        assert_eq!(panel_size::DETAIL_W, 368.0);
+        assert_eq!(panel_size::SIDE_W, 292.0);
+        assert_eq!(panel_size::SIDE_W_WIDE, 340.0);
+        assert_eq!(panel_size::LIST_W_MAX, 760.0);
+        assert_eq!(panel_size::CREDENTIAL_W, 560.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MIN, 420.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MAX, 540.0);
+        assert_eq!(panel_size::PIN_PANEL_W, 328.0);
+        assert_eq!(panel_size::TILE_H_MIN, 72.0);
+        assert_eq!(panel_size::TILE_H_MAX, 112.0);
+        assert_eq!(panel_size::VOLUMES_H_MIN, 104.0);
+        assert_eq!(panel_size::VOLUMES_H_MAX, 380.0);
+        assert_eq!(panel_size::PANEL_MAX_H, 980.0);
+        assert_eq!(panel_size::CONTENT_MAX_H, 1080.0);
+        // Clamp bounds the apps rely on stay ordered.
+        assert!(panel_size::DETAIL_W_MIN < panel_size::DETAIL_W_MAX);
+        assert!(panel_size::CREDENTIAL_W_MIN < panel_size::CREDENTIAL_W_MAX);
+        assert!(panel_size::SIDE_W < panel_size::SIDE_W_WIDE);
+        // Off-scale dimensions pass through nominally;
+        // invalid dimensions fail closed to zero.
+        assert_eq!(panel_token(144.0), 144.0);
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -84.0] {
+            assert_eq!(panel_token(nominal), 0.0);
         }
     }
 }
