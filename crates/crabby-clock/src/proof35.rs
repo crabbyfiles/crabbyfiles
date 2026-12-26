@@ -140,7 +140,8 @@ mod tests {
         // One 1-degree day plus 9999 days of 1e-16 GDD:
         // the naive total dropped every tiny day, and the
         // threshold search never reached a target the true
-        // accumulation crosses at day 5000.
+        // accumulation crosses at day 5001
+        // (the target literal itself rounds above 1 + 5e-13).
         let mut days = vec![DayTemps20 {
             tmax_c: 1.0,
             tmin_c: 1.0,
@@ -159,14 +160,18 @@ mod tests {
         );
         assert_eq!(
             gdd_reached_day20(&days, 0.0, None, 1.000_000_000_000_5),
-            Some(5_000)
+            Some(5_001)
         );
         // Guards: an ordinary warm day.
         let guard = [DayTemps20 {
             tmax_c: 30.0,
             tmin_c: 20.0,
         }];
-        close_rel(accumulated_gdd20(&guard, 10.0, None).unwrap(), 15.0, 1.0e-12);
+        close_rel(
+            accumulated_gdd20(&guard, 10.0, None).unwrap(),
+            15.0,
+            1.0e-12,
+        );
         assert_eq!(gdd_reached_day20(&guard, 10.0, None, 15.0), Some(0));
     }
 
@@ -185,14 +190,18 @@ mod tests {
         close_abs(spl_sum22(&levels).unwrap(), 300.000_000_000_000_43, 1.0e-13);
         let mut samples = vec![(1.0, 300.0)];
         samples.extend(std::iter::repeat_n((1.0, 140.0), 9_999));
-        close_abs(
-            leq_db22(&samples).unwrap(),
-            260.000_000_000_004_34,
-            1.0e-13,
-        );
+        close_abs(leq_db22(&samples).unwrap(), 260.000_000_000_004_34, 1.0e-13);
         // Guards: two equal sources.
-        close_rel(spl_sum22(&[80.0, 80.0]).unwrap(), 83.010_299_956_639_81, 1.0e-12);
-        close_rel(leq_db22(&[(1.0, 80.0), (1.0, 80.0)]).unwrap(), 80.0, 1.0e-12);
+        close_rel(
+            spl_sum22(&[80.0, 80.0]).unwrap(),
+            83.010_299_956_639_81,
+            1.0e-12,
+        );
+        close_rel(
+            leq_db22(&[(1.0, 80.0), (1.0, 80.0)]).unwrap(),
+            80.0,
+            1.0e-12,
+        );
     }
 
     #[test]
@@ -332,7 +341,11 @@ mod tests {
             1.0e-14,
         );
         // Guards: ordinary components and headways.
-        close_rel(input_lag_total_ms21(&[1.0, 2.0, 3.0]).unwrap(), 6.0, 1.0e-12);
+        close_rel(
+            input_lag_total_ms21(&[1.0, 2.0, 3.0]).unwrap(),
+            6.0,
+            1.0e-12,
+        );
         close_rel(
             startup_lost_time_secs21(&[2.0, 3.0], 3_600.0).unwrap(),
             3.0,

@@ -76,6 +76,22 @@ fn ok22b(value: f64) -> Option<f64> {
     }
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 35).
+fn compensated_add22b((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
 /// Product of `numerators` over product of `denominators`,
 /// computed on mantissas with a summed binary exponent so
 /// intermediates neither underflow to a false 0 nor
@@ -228,8 +244,14 @@ fn scaled_sum_prod_parts22b(pairs: &[(f64, f64)]) -> (f64, i32) {
     if terms.is_empty() {
         return (0.0, 0);
     }
-    let sum: f64 = terms.iter().map(|&(m, e)| m * 2f64.powi(e - max_e)).sum();
-    (sum, max_e)
+    // Compensated scaled sum (proof 35): thousands of
+    // terms at about 1e-16 of the largest vanished
+    // below its spacing.
+    let (sum, compensation) = terms
+        .iter()
+        .map(|&(m, e)| m * 2f64.powi(e - max_e))
+        .fold((0.0, 0.0), compensated_add22b);
+    (sum + compensation, max_e)
 }
 
 // ---------------------------------------------------------------------
@@ -394,17 +416,24 @@ pub fn spl_sum22(levels_db: &[f64]) -> Option<f64> {
     if levels_db.is_empty() || levels_db.len() > MAX_ITEMS22B {
         return None;
     }
-    let mut power = 0.0;
     for &level in levels_db {
         if !finite_in22b(level, -100.0, 300.0) {
             return None;
         }
-        power += 10f64.powf(level / 10.0);
-        if !power.is_finite() {
-            return None;
-        }
     }
-    ok22b(10.0 * power.log10())
+    // Scale by the loudest level and sum compensated
+    // (proof 35): the unscaled power sum dropped
+    // thousands of quiet sources below half the loud
+    // source's spacing inside the log.
+    let max_level = levels_db.iter().copied().fold(f64::MIN, f64::max);
+    let (power, compensation) = levels_db
+        .iter()
+        .map(|&level| 10f64.powf((level - max_level) / 10.0))
+        .fold((0.0, 0.0), compensated_add22b);
+    if !power.is_finite() || power <= 0.0 {
+        return None;
+    }
+    ok22b(max_level + 10.0 * (power + compensation).log10())
 }
 
 /// Energy-average level (`Leq`) of `(duration_secs, level_db)`
@@ -425,12 +454,20 @@ pub fn leq_db22(samples: &[(f64, f64)]) -> Option<f64> {
     // cancel in the ratio; the level shift is added back.
     let max_duration = samples.iter().map(|s| s.0).fold(0.0f64, f64::max);
     let max_level = samples.iter().map(|s| s.1).fold(f64::MIN, f64::max);
-    let mut weighted = 0.0;
-    let mut total_time = 0.0;
+    // Compensated sums (proof 35): quiet samples'
+    // weighted terms vanished below the loud sample's
+    // spacing inside the log ratio.
+    let mut weighted = (0.0, 0.0);
+    let mut total_time = (0.0, 0.0);
     for &(duration, level) in samples {
-        weighted += (duration / max_duration) * 10f64.powf((level - max_level) / 10.0);
-        total_time += duration / max_duration;
+        weighted = compensated_add22b(
+            weighted,
+            (duration / max_duration) * 10f64.powf((level - max_level) / 10.0),
+        );
+        total_time = compensated_add22b(total_time, duration / max_duration);
     }
+    let weighted = weighted.0 + weighted.1;
+    let total_time = total_time.0 + total_time.1;
     if !weighted.is_finite() || weighted <= 0.0 || !total_time.is_finite() || total_time <= 0.0 {
         return None;
     }
