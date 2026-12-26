@@ -139,3 +139,27 @@ mode launches are dry runs that show the exact argv.
 ```sh
 cargo test --manifest-path crates/crabby-launcher/Cargo.toml
 ```
+
+## UI overhaul (shared AppPalette)
+
+Deep navy rail (small crab mark, coral-active sections with
+counts, source list at the foot; collapses to section chips
+below 1100px), command pill (accent dot cycling
+coral/teal/navy, Light/Dark/Glass, Refresh re-discovers
+installed apps live and honestly reports frozen demo data),
+search + Start-style toolbar, navy taskbar preview strip and
+footer status pill. All colours resolve from the shared
+`AppPalette` (no local fork); density, FramePacer and
+DamageSet hover damage are picked up from the shared UI
+library, with `PendingRedraw` hoisted so hover can never
+lose a full redraw. Registry lists (pinned/all/suggested/
+discovered/frequent/categories/filtered) are cached per
+generation instead of re-sorting/re-searching per frame.
+Screenshot QA: `CRABBY_LAUNCHER_RENDER_SIZE=WxH`,
+`CRABBY_LAUNCHER_STATE=empty|error|loading|dialog`
+(render-only; dialog arms the launch confirmation and never
+launches), `CRABBY_LAUNCHER_ACCENT=coral|teal|navy`.
+Screenshots in `screenshots/` are real `--render --demo`
+frames (demo labelled in-frame). Accent choice is not
+persisted; loading is render-QA only (discovery is
+synchronous).
