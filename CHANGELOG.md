@@ -6,6 +6,34 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 19:11 EST: correctness fixes
+
+- Core: link/shortcut creation refuses
+  Windows-normalized names (trailing dot/space,
+  alternate-data-stream colon, reserved device
+  stems like `CON.lnk`) on every platform.
+- Browser: bare LF/CR line endings in HTTP
+  response heads (final and interim) are rejected
+  instead of promoting a smuggled framing field;
+  read completion agrees.
+- Mail (#912): an unrecognized
+  `Content-Transfer-Encoding` quarantines the part
+  as `application/octet-stream` (RFC 2045 §6.4)
+  instead of rendering its raw encoded bytes.
+  #912 stays open.
+- Office: XLSX AutoFilter `colId` / ODS
+  database-range `field-number` values that
+  overflow or fall outside the filter range are
+  skipped with the honest warning, not panicking
+  or wrapping.
+- Shell: `lock_screen.show_badges=false` now
+  suppresses badge updates for locked requests in
+  `evaluate()`; unlocked badges are unaffected.
+- Platform (#1333): Windows enforces an 800x500
+  minimum Files window size
+  (`WM_GETMINMAXINFO`); other backends ignore
+  `set_min_size` for now.
+
 ### Chief cycle 2026-12-25 20:11 EST: tester-reported Files fixes
 
 - Files (#1332, reported by @ItsYoshiSaikono on real

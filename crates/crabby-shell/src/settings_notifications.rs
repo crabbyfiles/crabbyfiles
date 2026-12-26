@@ -5199,7 +5199,10 @@ mod lock_badges_evaluate_tests {
         assert!(s.is_valid(), "{:?}", s.validate());
 
         let d = s.evaluate(&locked_request());
-        assert!(d.show_on_lock_screen, "lock notification itself still shows");
+        assert!(
+            d.show_on_lock_screen,
+            "lock notification itself still shows"
+        );
         assert!(
             !d.update_badge && d.badge_label.is_none(),
             "badge shown on lock screen despite show_badges=false: {d:?}"

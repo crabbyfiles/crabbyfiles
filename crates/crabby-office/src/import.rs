@@ -240,10 +240,12 @@ fn aux_entry_bytes<'a>(texts: impl IntoIterator<Item = &'a str>) -> usize {
 /// Bytes one ODS cell mark entry clones: the validation name
 /// plus every style:map condition triple.
 fn ods_mark_entry_bytes(validation: Option<&str>, maps: &[(String, String, String)]) -> usize {
-    aux_entry_bytes(validation.into_iter().chain(
-        maps.iter()
-            .flat_map(|(c, a, b)| [c.as_str(), a.as_str(), b.as_str()]),
-    ))
+    aux_entry_bytes(
+        validation.into_iter().chain(
+            maps.iter()
+                .flat_map(|(c, a, b)| [c.as_str(), a.as_str(), b.as_str()]),
+        ),
+    )
 }
 
 /// Bytes one cloned XLSX conditional-formatting rule carries.
@@ -3263,11 +3265,7 @@ fn xlsx_sheet(
                 // (panic in debug, wrap in release) or names
                 // a column outside the filter range. Skip
                 // it with the honest warning.
-                let Some(col) = lo
-                    .col
-                    .checked_add(col_id)
-                    .filter(|c| *c <= hi.col)
-                else {
+                let Some(col) = lo.col.checked_add(col_id).filter(|c| *c <= hi.col) else {
                     unsupported = true;
                     continue;
                 };
@@ -3281,9 +3279,7 @@ fn xlsx_sheet(
                     let bottom = matches!(top10.attr("top"), Some("0") | Some("false"));
                     match count.and_then(|c| TopFilter::new(c, percent, bottom)) {
                         Some(top) => {
-                            filter
-                                .criteria
-                                .insert(col, ColumnFilter::top(top));
+                            filter.criteria.insert(col, ColumnFilter::top(top));
                         }
                         None => unsupported = true,
                     }
@@ -3307,10 +3303,9 @@ fn xlsx_sheet(
                                 Some("1") | Some("true") => false,
                                 _ => dxf_font,
                             };
-                            filter.criteria.insert(
-                                col,
-                                ColumnFilter::colour(ColourFilter { colour, font }),
-                            );
+                            filter
+                                .criteria
+                                .insert(col, ColumnFilter::colour(ColourFilter { colour, font }));
                         }
                         None => unsupported = true,
                     }
@@ -6849,11 +6844,7 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 for (field, conds) in by_field {
                     // Same overflow/out-of-range guard as
                     // the XLSX colId path.
-                    let Some(col) = lo
-                        .col
-                        .checked_add(field)
-                        .filter(|c| *c <= hi.col)
-                    else {
+                    let Some(col) = lo.col.checked_add(field).filter(|c| *c <= hi.col) else {
                         unsupported = true;
                         continue;
                     };

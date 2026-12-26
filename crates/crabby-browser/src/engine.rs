@@ -20118,10 +20118,9 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nX-Note: a\nTransfer-Encoding: chunked\r\n\r\n"
         ));
         // Ordinary CRLF heads still parse.
-        let resp = parse_http_response(
-            b"HTTP/1.1 200 OK\r\nX-Note: a\r\nContent-Length: 5\r\n\r\nhello",
-        )
-        .unwrap();
+        let resp =
+            parse_http_response(b"HTTP/1.1 200 OK\r\nX-Note: a\r\nContent-Length: 5\r\n\r\nhello")
+                .unwrap();
         assert_eq!(resp.body, b"hello");
     }
 
