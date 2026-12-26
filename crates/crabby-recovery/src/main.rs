@@ -47,36 +47,45 @@ use ui::{Theme, ThemeKind};
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `motion.*` adoption: sidebar/command hover now
-/// fades via the shared `ui::HoverMap`
-/// (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps). The event-loop sleep
-/// cap below remains a wakeup bound — how long the
-/// loop may sleep before rechecking tick/expiry state
-/// with no following event — not a transition
-/// duration, so it stays a named local constant rather
-/// than borrowing a motion token with the wrong
-/// meaning; while a fade animates the wait is
-/// additionally capped at the frame interval
-/// (`motion.frame-interval`).
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(1000);
 
-/// Per-element sidebar/command hover fade for `slot`
-/// (category 0 = sidebar, 1 = command bar): register
-/// this frame's hover state with the shared
-/// `ui::HoverMap` and return its current opacity.
-/// Called unconditionally every frame for each element
-/// so fade-out progresses after the pointer leaves.
-fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
-    app.hover_fades.borrow_mut().set(slot, hovered)
+/// `space.*` token-plus-offset helper: resolve a nominal
+/// spacing/padding/gap to a density-scaled token,
+/// preserving its offset from the band base (shared
+/// scale xs/sm/md/lg/xl = 4/8/12/16/24 at 100%).
+/// Pixel-identical at default density; honours the
+/// padding/UI-scale sliders instead of freezing
+/// literals. Sub-8 detail offsets, sizes, font metrics
+/// and text baselines stay literal at call sites.
+fn space_token(nominal: f32) -> f32 {
+    space_token_with(crabby_suite_ui::density_metrics(), nominal)
 }
-
-/// Hover fill colour at fade opacity `fade`: the
-/// existing hover colour with its alpha scaled, so a
-/// settled fade is pixel-identical to the old instant
-/// hover fill.
-fn hover_fill(color: Color, fade: f32) -> Color {
-    color.scale_alpha(fade)
+fn space_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 24.0 {
+        (m.space_xl, 24.0)
+    } else if nominal >= 16.0 {
+        (m.space_lg, 16.0)
+    } else if nominal >= 12.0 {
+        (m.space_md, 12.0)
+    } else if nominal >= 8.0 {
+        (m.space_sm, 8.0)
+    } else {
+        (m.space_xs, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
 }
 
 /// Render-only forced UI state (refresh is synchronous, so
@@ -378,13 +387,6 @@ struct App {
     selected: Option<String>,
     scroll: usize,
     hover: Point,
-    /// Per-element sidebar/command hover fades, keyed
-    /// by (category, index) — 0 = sidebar, 1 = command
-    /// bar — via the shared `ui::HoverMap`
-    /// (`motion.hover-in` 120ms / `motion.hover-out`
-    /// 180ms; reduced motion snaps). Interior
-    /// mutability: draw takes `&App`.
-    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     status: String,
     audit: AuditLog,
     dialog: Option<Dialog>,
@@ -451,9 +453,6 @@ impl App {
             selected,
             scroll: 0,
             hover: Point::new(-100.0, -100.0),
-            hover_fades: RefCell::new(ui::HoverMap::new(
-                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
-            )),
             audit,
             dialog: None,
             create_label: String::new(),
@@ -703,23 +702,33 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 5];
     for i in 0..5 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(
+            space_token(16.0),
+            124.0 + i as f32 * 54.0,
+            264.0 - space_token(32.0),
+            48.0,
+        );
     }
-    let avail = (w - 264.0 - 48.0).max(320.0);
+    let avail = (w - 264.0 - space_token(48.0)).max(320.0);
     let cw = avail.min(1720.0);
-    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = 264.0 + space_token(24.0) + (avail - cw) / 2.0;
     let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
     let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
     let primary_btn = Rect::new(status_bar.right() - 204.0, status_bar.y(), 196.0, 36.0);
-    let secondary_btn = Rect::new(primary_btn.x() - 12.0 - 168.0, status_bar.y(), 168.0, 36.0);
+    let secondary_btn = Rect::new(
+        primary_btn.x() - space_token(12.0) - 168.0,
+        status_bar.y(),
+        168.0,
+        36.0,
+    );
     Layout {
         accent_btn,
         theme_btns,
@@ -734,7 +743,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
 }
 
 fn cards_row(content: Rect) -> [Rect; 3] {
-    let gap = 12.0;
+    let gap = space_token(12.0);
     let w = (content.width() - gap * 2.0) / 3.0;
     [
         Rect::new(content.x(), content.y(), w, 104.0),
@@ -746,9 +755,9 @@ fn cards_row(content: Rect) -> [Rect; 3] {
 fn points_table(content: Rect) -> Rect {
     Rect::new(
         content.x(),
-        content.y() + 118.0,
+        content.y() + 104.0 + space_token(14.0),
         content.width(),
-        content.height() - 118.0 - 96.0,
+        content.height() - 104.0 - space_token(14.0) - 84.0 - space_token(12.0),
     )
 }
 
@@ -801,7 +810,7 @@ fn chip(
     cy: f32,
     color: Color,
 ) -> f32 {
-    let w = text.width(label, 11.5) + 18.0;
+    let w = text.width(label, 11.5) + space_token(18.0);
     let r = Rect::new(right - w, cy - 11.0, w, 22.0);
     p.rounded_rect(
         r,
@@ -1085,7 +1094,7 @@ fn draw_clipped(
         score,
         RecoveryState::readiness_label(score)
     );
-    let title_max = (l.accent_btn.x() - l.content.x() - 24.0).max(80.0);
+    let title_max = (l.accent_btn.x() - l.content.x() - space_token(24.0)).max(80.0);
     text.draw(
         &mut p,
         &text.fit(tr(app.locale, section_key(app.section)), 26.0, title_max),
@@ -1110,7 +1119,7 @@ fn draw_clipped(
             bw,
             22.0,
         );
-        if badge.right() < l.accent_btn.x() - 8.0 {
+        if badge.right() < l.accent_btn.x() - space_token(8.0) {
             p.rounded_rect(badge, radius_token(11.0), warn(app).with_alpha(64));
             p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
@@ -1146,9 +1155,9 @@ fn draw_clipped(
 fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
@@ -1158,15 +1167,10 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
-        let fade = hover_fade(
-            app,
-            (1, i),
-            !active && r.contains(app.hover) && app.dialog.is_none(),
-        );
         if active {
             p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
-        } else if fade > 0.001 {
-            p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
+        } else if r.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
         }
         text.draw_center(
             p,
@@ -1178,9 +1182,8 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     let r = l.refresh_btn;
-    let fade = hover_fade(app, (1, 16), r.contains(app.hover) && app.dialog.is_none());
-    if fade > 0.001 {
-        p.rounded_rect(r, r.height() / 2.0, hover_fill(pal.teal_soft, fade));
+    if r.contains(app.hover) && app.dialog.is_none() {
+        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
     }
     text.draw_center(
         p,
@@ -1224,7 +1227,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw_center(p, title, card.center().x, card.y() + 104.0, 19.0, pal.ink);
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, 13.5, card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1354,28 +1357,25 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, section) in Section::ALL.iter().enumerate() {
         let r = l.nav[i];
         let active = app.section == *section;
-        let fade = hover_fade(
-            app,
-            (0, i),
-            !active && r.contains(app.hover) && app.dialog.is_none(),
-        );
         if active {
             p.rounded_rect(r, radius_token(12.0), accent_fill(app));
-        } else if fade > 0.001 {
-            p.rounded_rect(r, radius_token(12.0), hover_fill(pal.teal_soft, fade));
+        } else if r.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
         }
         let fg = if active { pal.on_accent } else { Color::WHITE };
         draw_icon(p, *section, r.x() + 26.0, r.center().y, fg);
         let label = tr(app.locale, section_key(*section));
         let label_max = if *section == Section::Reset {
-            r.width() - 48.0 - (text.width(tr(app.locale, I18nKey::Disabled), 11.5) + 26.0)
+            r.width()
+                - space_token(48.0)
+                - (text.width(tr(app.locale, I18nKey::Disabled), 11.5) + 26.0)
         } else {
             r.width() - 50.0
         };
         text.draw(
             p,
             &text.fit(label, 14.0, label_max),
-            r.x() + 48.0,
+            r.x() + space_token(48.0),
             r.center().y + 5.0,
             14.0,
             fg,
@@ -1386,7 +1386,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 tr(app.locale, I18nKey::Disabled),
-                r.right() - 8.0,
+                r.right() - space_token(8.0),
                 r.center().y,
                 if active {
                     pal.on_accent
@@ -1466,7 +1466,14 @@ fn checklist_panel(
 ) {
     let t = &app.theme;
     panel(app, p, r, t.radius_lg);
-    text.draw(p, title, r.x() + 20.0, r.y() + 32.0, 15.0, t.text);
+    text.draw(
+        p,
+        title,
+        r.x() + space_token(20.0),
+        r.y() + 32.0,
+        15.0,
+        t.text,
+    );
     let mut y = r.y() + 60.0;
     for (ok, item) in items {
         if y > r.bottom() - 14.0 {
@@ -1490,7 +1497,7 @@ fn checklist_panel(
         text.draw(
             p,
             "Every action here is audited; destructive actions are denied and logged.",
-            r.x() + 20.0,
+            r.x() + space_token(20.0),
             r.bottom() - 20.0,
             12.0,
             t.text_faint,
@@ -1510,7 +1517,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "READINESS",
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 26.0,
         12.0,
         t.text_muted,
@@ -1518,7 +1525,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &format!("{score}%"),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 62.0,
         30.0,
         t.text,
@@ -1526,7 +1533,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         RecoveryState::readiness_label(score),
-        r.x() + 16.0 + text.width(&format!("{score}%"), 30.0) + 12.0,
+        r.x() + space_token(16.0) + text.width(&format!("{score}%"), 30.0) + 12.0,
         r.y() + 62.0,
         14.0,
         if score >= 55 { good(app) } else { warn(app) },
@@ -1534,7 +1541,12 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     meter(
         app,
         p,
-        Rect::new(r.x() + 16.0, r.bottom() - 24.0, r.width() - 32.0, 8.0),
+        Rect::new(
+            r.x() + space_token(16.0),
+            r.bottom() - 24.0,
+            r.width() - space_token(32.0),
+            8.0,
+        ),
         score as f32,
         if score >= 55 { good(app) } else { warn(app) },
     );
@@ -1545,7 +1557,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "RESTORE POINTS",
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 26.0,
         12.0,
         t.text_muted,
@@ -1553,7 +1565,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &app.state.points.len().to_string(),
-        r.x() + 16.0,
+        r.x() + space_token(16.0),
         r.y() + 62.0,
         30.0,
         t.text,
@@ -1565,12 +1577,26 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         },
         None => "none found on this machine".into(),
     };
-    text.draw(p, &latest, r.x() + 16.0, r.y() + 86.0, 12.5, t.text_muted);
+    text.draw(
+        p,
+        &latest,
+        r.x() + space_token(16.0),
+        r.y() + 86.0,
+        12.5,
+        t.text_muted,
+    );
 
     // Backup card.
     let r = cards[2];
     panel(app, p, r, t.radius_lg);
-    text.draw(p, "BACKUP", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+    text.draw(
+        p,
+        "BACKUP",
+        r.x() + space_token(16.0),
+        r.y() + 26.0,
+        12.0,
+        t.text_muted,
+    );
     let best = app
         .state
         .backups
@@ -1587,15 +1613,22 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(p, b.state.label(), r.x() + 38.0, r.y() + 60.0, 20.0, t.text);
             text.draw(
                 p,
-                &text.fit(&b.detail, 12.5, r.width() - 32.0),
-                r.x() + 16.0,
+                &text.fit(&b.detail, 12.5, r.width() - space_token(32.0)),
+                r.x() + space_token(16.0),
                 r.y() + 86.0,
                 12.5,
                 t.text_muted,
             );
         }
         None => {
-            text.draw(p, "Unknown", r.x() + 16.0, r.y() + 60.0, 20.0, t.text);
+            text.draw(
+                p,
+                "Unknown",
+                r.x() + space_token(16.0),
+                r.y() + 60.0,
+                20.0,
+                t.text,
+            );
         }
     }
 
@@ -1603,17 +1636,27 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let table = points_table(l.content);
     panel(app, p, table, t.radius_lg);
     let hy = table.y() + table_header_h() / 2.0 + 5.0;
-    let label_x = table.x() + 44.0;
+    let label_x = table.x() + space_token(44.0);
     let provider_x = table.x() + table.width() * 0.44;
     let created_x = table.x() + table.width() * 0.60;
     text.draw(p, "Restore point", label_x, hy, 13.0, t.text_muted);
     text.draw(p, "Provider", provider_x, hy, 13.0, t.text_muted);
     text.draw(p, "Created", created_x, hy, 13.0, t.text_muted);
     text.draw_right(p, "Kind", table.right() - 96.0, hy, 13.0, t.text_muted);
-    text.draw_right(p, "Size", table.right() - 20.0, hy, 13.0, t.text_muted);
+    text.draw_right(
+        p,
+        "Size",
+        table.right() - space_token(20.0),
+        hy,
+        13.0,
+        t.text_muted,
+    );
     p.line(
-        Point::new(table.x() + 12.0, table.y() + table_header_h()),
-        Point::new(table.right() - 12.0, table.y() + table_header_h()),
+        Point::new(table.x() + space_token(12.0), table.y() + table_header_h()),
+        Point::new(
+            table.right() - space_token(12.0),
+            table.y() + table_header_h(),
+        ),
         1.0,
         t.border,
     );
@@ -1675,7 +1718,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             let r = Rect::new(
                 table.x() + 6.0,
                 table.y() + table_header_h() + 4.0 + i as f32 * row_h(),
-                table.width() - 12.0,
+                table.width() - space_token(12.0),
                 row_h() - 2.0,
             );
             let selected = app.selected.as_deref() == Some(point.id.as_str());
@@ -1732,12 +1775,19 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 .size_bytes
                 .map(format_bytes)
                 .unwrap_or_else(|| "—".into());
-            text.draw_right(p, &size, table.right() - 20.0, base, 13.0, t.text);
+            text.draw_right(
+                p,
+                &size,
+                table.right() - space_token(20.0),
+                base,
+                13.0,
+                t.text,
+            );
         }
         p.pop_clip();
         if app.state.points.len() > page {
             let track = Rect::new(
-                table.right() - 8.0,
+                table.right() - space_token(8.0),
                 table.y() + table_header_h() + 6.0,
                 4.0,
                 table.height() - table_header_h() - 12.0,
@@ -1767,15 +1817,15 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             + app.state.points.len().min(visible_rows(table)) as f32 * row_h();
         if strip_y > rows_end + 8.0 {
             p.line(
-                Point::new(table.x() + 12.0, strip_y),
-                Point::new(table.right() - 12.0, strip_y),
+                Point::new(table.x() + space_token(12.0), strip_y),
+                Point::new(table.right() - space_token(12.0), strip_y),
                 1.0,
                 t.border,
             );
             text.draw(
                 p,
                 "WHY THIS SCORE",
-                table.x() + 20.0,
+                table.x() + space_token(20.0),
                 strip_y + 26.0,
                 11.5,
                 t.text_faint,
@@ -1783,10 +1833,10 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw_wrapped(
                 p,
                 &reasons.join("  \u{b7}  "),
-                table.x() + 20.0,
+                table.x() + space_token(20.0),
                 strip_y + 50.0,
                 12.5,
-                table.width() - 40.0,
+                table.width() - space_token(40.0),
                 1,
                 t.text_muted,
             );
@@ -1801,7 +1851,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 &text.fit(&point.label, 14.5, detail.width() - 220.0),
-                detail.x() + 16.0,
+                detail.x() + space_token(16.0),
                 detail.y() + 28.0,
                 14.5,
                 t.text,
@@ -1817,17 +1867,17 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 } else {
                     "Unverified"
                 },
-                detail.right() - 16.0,
+                detail.right() - space_token(16.0),
                 detail.y() + 22.0,
                 if point.verified { good(app) } else { warn(app) },
             );
             text.draw_wrapped(
                 p,
                 &format!("{}  ·  {}", point.id, point.description),
-                detail.x() + 16.0,
+                detail.x() + space_token(16.0),
                 detail.y() + 50.0,
                 12.5,
-                detail.width() - 32.0,
+                detail.width() - space_token(32.0),
                 1,
                 t.text_muted,
             );
@@ -1848,9 +1898,9 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                             d.reason
                         ),
                         12.0,
-                        detail.width() - 32.0,
+                        detail.width() - space_token(32.0),
                     ),
-                    detail.x() + 16.0,
+                    detail.x() + space_token(16.0),
                     detail.y() + 70.0,
                     12.0,
                     t.text_faint,
@@ -1861,7 +1911,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 "Select a restore point to see its details. Restoring is disabled in this build; the provider's own flow stays authoritative.",
-                detail.x() + 16.0,
+                detail.x() + space_token(16.0),
                 detail.y() + 34.0,
                 13.0,
                 t.text_muted,
@@ -1869,8 +1919,8 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             let notes = app.state.notes.join(" ");
             text.draw(
                 p,
-                &text.fit(&notes, 12.5, detail.width() - 32.0),
-                detail.x() + 16.0,
+                &text.fit(&notes, 12.5, detail.width() - space_token(32.0)),
+                detail.x() + space_token(16.0),
                 detail.y() + 58.0,
                 12.5,
                 t.text_faint,
@@ -1930,7 +1980,7 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text,
             p,
             backup.state.label(),
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.y() + 26.0,
             backup_color(app, backup.state),
         );
@@ -2046,7 +2096,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text,
             p,
             opt.availability.label(),
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.y() + 24.0,
             info(app),
         );
@@ -2088,7 +2138,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     draw_icon(
         p,
         Section::Reset,
-        banner.x() + 32.0,
+        banner.x() + space_token(32.0),
         banner.center().y,
         t.danger,
     );
@@ -2102,7 +2152,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         2,
         t.text,
     );
-    let top = banner.bottom() + 14.0;
+    let top = banner.bottom() + space_token(14.0);
     for (i, opt) in app.state.reset_options.iter().enumerate() {
         let r = list_row(l.content, i, top, 104.0);
         if r.bottom() > l.content.bottom() {
@@ -2118,7 +2168,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             15.5,
             t.text,
         );
-        let mut right = r.right() - 16.0;
+        let mut right = r.right() - space_token(16.0);
         right = chip(app, text, p, "DISABLED", right, r.y() + 26.0, t.danger) - 8.0;
         right = chip(
             app,
@@ -2152,7 +2202,12 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             2,
             t.text_muted,
         );
-        let btn = Rect::new(r.right() - 156.0, r.bottom() - 48.0, 140.0, 34.0);
+        let btn = Rect::new(
+            r.right() - space_token(16.0) - 140.0,
+            r.bottom() - space_token(14.0) - 34.0,
+            140.0,
+            34.0,
+        );
         button(
             app,
             text,
@@ -2216,12 +2271,12 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Creator model: requirements, validation and steps. Writing to a device is disabled in this build.",
     );
     let top = l.content.y() + 72.0;
-    let left_w = (l.content.width() - 12.0) * 0.56;
+    let left_w = (l.content.width() - space_token(12.0)) * 0.56;
     let left = Rect::new(l.content.x(), top, left_w, l.content.height() - 72.0);
     let right = Rect::new(
-        l.content.x() + left_w + 12.0,
+        l.content.x() + left_w + space_token(12.0),
         top,
-        l.content.width() - left_w - 12.0,
+        l.content.width() - left_w - space_token(12.0),
         l.content.height() - 72.0,
     );
     panel(app, p, left, t.radius_lg);
@@ -2242,7 +2297,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = left.y() + 86.0 + i as f32 * 34.0;
-        text.draw(p, k, left.x() + 20.0, y, 13.0, t.text_muted);
+        text.draw(p, k, left.x() + space_token(20.0), y, 13.0, t.text_muted);
         text.draw(
             p,
             &text.fit(v, 13.0, left.width() - 190.0),
@@ -2255,7 +2310,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "STEPS",
-        left.x() + 20.0,
+        left.x() + space_token(20.0),
         left.y() + 238.0,
         11.5,
         t.text_faint,
@@ -2284,7 +2339,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "Blockers",
-        right.x() + 20.0,
+        right.x() + space_token(20.0),
         right.y() + 36.0,
         16.0,
         t.text,
@@ -2294,7 +2349,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text,
         p,
         "WRITE DISABLED",
-        right.right() - 16.0,
+        right.right() - space_token(16.0),
         right.y() + 30.0,
         t.danger,
     );
@@ -2306,7 +2361,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 line,
-                right.x() + 48.0,
+                right.x() + space_token(48.0),
                 y + i as f32 * 17.0,
                 12.5,
                 t.text_muted,
@@ -2318,10 +2373,10 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let after = text.draw_wrapped(
         p,
         &plan.blocked_reason,
-        right.x() + 20.0,
+        right.x() + space_token(20.0),
         y,
         12.5,
-        right.width() - 40.0,
+        right.width() - space_token(40.0),
         5,
         t.text_faint,
     );
@@ -2329,7 +2384,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "A PRIVILEGED HELPER MUST PROVE",
-        right.x() + 20.0,
+        right.x() + space_token(20.0),
         hy,
         11.5,
         t.text_faint,
@@ -2346,7 +2401,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 line,
-                right.x() + 48.0,
+                right.x() + space_token(48.0),
                 hy + i as f32 * 17.0,
                 12.5,
                 t.text_muted,
@@ -2359,7 +2414,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             "VALIDATION RULES",
-            left.x() + 20.0,
+            left.x() + space_token(20.0),
             vy,
             11.5,
             t.text_faint,
@@ -2375,10 +2430,10 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw_wrapped(
                 p,
                 rule,
-                left.x() + 20.0,
+                left.x() + space_token(20.0),
                 vy + 26.0 + i as f32 * 24.0,
                 12.5,
-                left.width() - 40.0,
+                left.width() - space_token(40.0),
                 1,
                 t.text_muted,
             );
@@ -2500,14 +2555,14 @@ fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
     };
     let rect = dialog_rect(w, h, 580.0, dh);
     let primary_btn = Rect::new(
-        rect.right() - 24.0 - 170.0,
-        rect.bottom() - 60.0,
+        rect.right() - space_token(24.0) - 170.0,
+        rect.bottom() - space_token(22.0) - 38.0,
         170.0,
         38.0,
     );
     let close_btn = Rect::new(
-        primary_btn.x() - 12.0 - 110.0,
-        rect.bottom() - 60.0,
+        primary_btn.x() - space_token(12.0) - 110.0,
+        rect.bottom() - space_token(22.0) - 38.0,
         110.0,
         38.0,
     );
@@ -2515,9 +2570,19 @@ fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
         rect,
         close_btn,
         primary_btn,
-        label_field: Rect::new(rect.x() + 24.0, rect.y() + 118.0, rect.width() - 48.0, 40.0),
-        phrase_field: Rect::new(rect.x() + 24.0, rect.y() + 196.0, rect.width() - 48.0, 40.0),
-        admin_box: Rect::new(rect.x() + 24.0, rect.y() + 252.0, 22.0, 22.0),
+        label_field: Rect::new(
+            rect.x() + space_token(24.0),
+            rect.y() + 118.0,
+            rect.width() - space_token(48.0),
+            40.0,
+        ),
+        phrase_field: Rect::new(
+            rect.x() + space_token(24.0),
+            rect.y() + 196.0,
+            rect.width() - space_token(48.0),
+            40.0,
+        ),
+        admin_box: Rect::new(rect.x() + space_token(24.0), rect.y() + 252.0, 22.0, 22.0),
     }
 }
 
@@ -2547,8 +2612,8 @@ fn draw_field(
     if value.is_empty() {
         text.draw(
             p,
-            &text.fit(placeholder, 13.5, r.width() - 24.0),
-            r.x() + 12.0,
+            &text.fit(placeholder, 13.5, r.width() - space_token(24.0)),
+            r.x() + space_token(12.0),
             r.center().y + 5.0,
             13.5,
             t.text_faint,
@@ -2556,8 +2621,8 @@ fn draw_field(
     } else {
         text.draw(
             p,
-            &text.fit(value, 13.5, r.width() - 24.0),
-            r.x() + 12.0,
+            &text.fit(value, 13.5, r.width() - space_token(24.0)),
+            r.x() + space_token(12.0),
             r.center().y + 5.0,
             13.5,
             t.text,
@@ -2590,7 +2655,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             draw_icon(
                 p,
                 Section::Points,
-                r.x() + 40.0,
+                r.x() + space_token(40.0),
                 r.y() + 42.0,
                 accent_ink(app),
             );
@@ -2616,7 +2681,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 12.5,
                 t.text_muted,
             );
-            text.draw(p, "LABEL", r.x() + 24.0, r.y() + 104.0, 11.5, t.text_faint);
+            text.draw(
+                p,
+                "LABEL",
+                r.x() + space_token(24.0),
+                r.y() + 104.0,
+                11.5,
+                t.text_faint,
+            );
             draw_field(
                 app,
                 text,
@@ -2629,7 +2701,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 &format!("TYPE \"{CREATE_PHRASE}\" TO CONFIRM"),
-                r.x() + 24.0,
+                r.x() + space_token(24.0),
                 r.y() + 182.0,
                 11.5,
                 t.text_faint,
@@ -2677,7 +2749,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 "I understand creating a point needs admin rights",
-                bx.right() + 12.0,
+                bx.right() + space_token(12.0),
                 bx.center().y + 5.0,
                 13.0,
                 t.text,
@@ -2697,7 +2769,11 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let detail_x = r.x() + 56.0 + text.width(&check.name, 13.0) + 16.0;
                 text.draw(
                     p,
-                    &text.fit(&check.detail, 12.0, (r.right() - 24.0 - detail_x).max(60.0)),
+                    &text.fit(
+                        &check.detail,
+                        12.0,
+                        (r.right() - space_token(24.0) - detail_x).max(60.0),
+                    ),
                     detail_x,
                     y,
                     12.0,
@@ -2706,7 +2782,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 y += 24.0;
             }
             y += 4.0;
-            let cmd = Rect::new(r.x() + 24.0, y, r.width() - 48.0, 36.0);
+            let cmd = Rect::new(
+                r.x() + space_token(24.0),
+                y,
+                r.width() - space_token(48.0),
+                36.0,
+            );
             p.rounded_rect(
                 cmd,
                 radius_token(8.0),
@@ -2715,8 +2796,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.border(cmd, radius_token(8.0), 1.0, t.border.with_alpha(255));
             text.draw(
                 p,
-                &text.fit(&plan.command_preview, 12.0, cmd.width() - 24.0),
-                cmd.x() + 12.0,
+                &text.fit(&plan.command_preview, 12.0, cmd.width() - space_token(24.0)),
+                cmd.x() + space_token(12.0),
                 cmd.center().y + 4.0,
                 12.0,
                 t.text_muted,
@@ -2725,10 +2806,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw_wrapped(
                     p,
                     result,
-                    r.x() + 24.0,
-                    cmd.bottom() + 24.0,
+                    r.x() + space_token(24.0),
+                    cmd.bottom() + space_token(24.0),
                     12.0,
-                    r.width() - 48.0,
+                    r.width() - space_token(48.0),
                     2,
                     if *gates_passed { warn(app) } else { t.danger },
                 );
@@ -2763,7 +2844,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let plan = &app.derived.drive_plan;
             let mut y = r.y() + 104.0;
-            text.draw(p, "BLOCKERS", r.x() + 24.0, y, 11.5, t.text_faint);
+            text.draw(
+                p,
+                "BLOCKERS",
+                r.x() + space_token(24.0),
+                y,
+                11.5,
+                t.text_faint,
+            );
             y += 26.0;
             for blocker in &plan.blockers {
                 draw_check(p, r.x() + 36.0, y - 4.0, false, good(app), t.danger);
@@ -2784,14 +2872,21 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 "STEPS (REVIEW ONLY)",
-                r.x() + 24.0,
+                r.x() + space_token(24.0),
                 y,
                 11.5,
                 t.text_faint,
             );
             y += 26.0;
             for (i, step) in plan.steps.iter().enumerate() {
-                text.draw(p, &format!("{}.", i + 1), r.x() + 24.0, y, 12.5, info(app));
+                text.draw(
+                    p,
+                    &format!("{}.", i + 1),
+                    r.x() + space_token(24.0),
+                    y,
+                    12.5,
+                    info(app),
+                );
                 text.draw(
                     p,
                     &text.fit(step, 12.5, r.width() - 96.0),
@@ -2805,10 +2900,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw_wrapped(
                 p,
                 &plan.blocked_reason,
-                r.x() + 24.0,
+                r.x() + space_token(24.0),
                 y + 10.0,
                 12.5,
-                r.width() - 48.0,
+                r.width() - space_token(48.0),
                 3,
                 warn(app),
             );
@@ -2869,10 +2964,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 y = text.draw_wrapped(
                     p,
                     &opt.detail,
-                    r.x() + 24.0,
+                    r.x() + space_token(24.0),
                     y,
                     13.0,
-                    r.width() - 48.0,
+                    r.width() - space_token(48.0),
                     4,
                     t.text_muted,
                 );
@@ -2880,10 +2975,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw_wrapped(
                     p,
                     &opt.gate_reason,
-                    r.x() + 24.0,
+                    r.x() + space_token(24.0),
                     y,
                     13.0,
-                    r.width() - 48.0,
+                    r.width() - space_token(48.0),
                     4,
                     t.text,
                 );
@@ -3040,7 +3135,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 if r.bottom() > l.content.bottom() || !l.content.contains(pt) {
                     break;
                 }
-                let btn = Rect::new(r.right() - 156.0, r.bottom() - 48.0, 140.0, 34.0);
+                let btn = Rect::new(
+                    r.right() - space_token(16.0) - 140.0,
+                    r.bottom() - space_token(14.0) - 34.0,
+                    140.0,
+                    34.0,
+                );
                 if btn.contains(pt) || r.contains(pt) {
                     let id = opt.id.clone();
                     app.open_reset_dialog(&id);
@@ -3873,8 +3973,6 @@ fn main() {
     let mut retained: Option<Framebuffer> = None;
     let mut pending = PendingRedraw::default();
     pending.request_full();
-    let mut hover_last_tick = Instant::now();
-    let mut hover_prev = app.hover;
     loop {
         if app.expire_create_confirmation() {
             pending.request_full();
@@ -3882,33 +3980,10 @@ fn main() {
         if app.maybe_refresh_derived() {
             pending.request_full();
         }
-        // Advance hover fades; while one animates,
-        // repaint around the previous/current hover
-        // points (same damage rect as MouseMove) and
-        // cap the wait at the frame interval below.
-        // invalidate_region never downgrades a pending
-        // full redraw.
-        let hover_now = Instant::now();
-        let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
-        hover_last_tick = hover_now;
-        if app.hover_fades.borrow_mut().tick(hover_dt) {
-            for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
-            }
-            pending.invalidate_region();
-        }
-        let mut wait = pacer
+        let wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
-        if app.hover_fades.borrow().animating() {
-            wait = wait.min(suite::motion::FRAME_INTERVAL);
-        }
         match window.next_event(wait) {
             Some(Event::Close) => {
                 app.clear_create_confirmation();
@@ -3953,7 +4028,6 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
-                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
                 if app.dialog.is_none() {
                     for pt in [old, app.hover] {
@@ -4665,37 +4739,13 @@ mod recovery_ui_tests {
         assert!(app.maybe_refresh_derived());
         assert!(!app.maybe_refresh_derived());
     }
-
-    #[test]
-    fn hover_fade_fill_alpha_and_slot_behaviour() {
-        // hover_fill scales alpha only.
-        let c = Color::rgba(10, 20, 30, 200);
-        assert_eq!(hover_fill(c, 0.0).a, 0);
-        assert_eq!(hover_fill(c, 0.5).a, 100);
-        assert_eq!(hover_fill(c, 1.0), c);
-        // Slot fade via the app helper: partial tick
-        // lands strictly between 0 and 1.
-        let mut app = App::new(
-            theme_from(ThemeChoice::Dark),
-            true,
-            Section::Points,
-            Locale::En,
-        );
-        app.hover_fades = RefCell::new(ui::HoverMap::new(false));
-        assert_eq!(hover_fade(&app, (0, 1), true), 0.0);
-        assert!(app.hover_fades.borrow_mut().tick(0.06));
-        let mid = hover_fade(&app, (0, 1), true);
-        assert!(mid > 0.0 && mid < 1.0, "{mid}");
-        // A different slot is independent.
-        assert_eq!(hover_fade(&app, (1, 16), false), 0.0);
-        // Reduced motion snaps straight to settled.
-        app.hover_fades = RefCell::new(ui::HoverMap::new(true));
-        assert_eq!(hover_fade(&app, (0, 1), true), 1.0);
-        assert!(!app.hover_fades.borrow().animating());
-    }
-
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
+        // Recovery call sites resolve to the shared suite-ui helper.
+        assert_eq!(
+            super::radius_token(16.0),
+            crabby_suite_ui::radius_token(16.0)
+        );
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
                 radius_pct,
@@ -4715,5 +4765,33 @@ mod recovery_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Padding slider clamps at 60..=160, so build the
+        // 200%/50% equivalents by scaling the space tokens
+        // of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(super::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding-200 equivalent doubles, 50 halves, token
+        // and offset together.
+        assert_eq!(super::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(super::space_token_with(at(2.0), 48.0), 96.0);
+        assert_eq!(super::space_token_with(at(0.5), 18.0), 9.0);
+        assert_eq!(super::space_token_with(at(0.5), 48.0), 24.0);
+        assert_eq!(super::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), -8.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), f32::NAN), 0.0);
     }
 }
