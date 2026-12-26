@@ -44,6 +44,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -77,14 +78,167 @@ use crabby_image_viewer::{
     tiff_page_info, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
+use crabby_suite_ui::{app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
-const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
+/// Image surfaces use the shared app palette
+/// (`crabby_suite_ui::palette`, `color.*`) plus the photo-only
+/// extras below. `Deref` keeps every shared-token call site
+/// (`ip.ink`, `ip.teal`, ...) reading through `base`.
+///
+/// Neutral-canvas rule: the photo canvas, transparency
+/// checker, thumbnail wells, error card and black label/chip
+/// pills stay literal-neutral in every theme (never teal-tinted)
+/// so photo colours judge against the same surround in Light,
+/// Dark and Glass alike.
+#[derive(Clone, Copy)]
+struct ImagePalette {
+    base: AppPalette,
+    /// Ink on the dark chrome (white in every theme).
+    chrome_ink: Color,
+    /// Muted ink on the dark chrome.
+    chrome_muted: Color,
+    /// Faintest text ink on content (captions, placeholders).
+    faint: Color,
+    /// Text-field fill on content/panel surfaces.
+    field: Color,
+    /// Opaque card fill for surfaces stacked over scrolled
+    /// content (translucent card would let photos bleed
+    /// through in Dark/Glass).
+    card_solid: Color,
+    /// Neutral photo canvas (all themes).
+    canvas: Color,
+    checker_a: Color,
+    checker_b: Color,
+    /// Neutral thumbnail well behind a photo thumb.
+    thumb_bg: Color,
+    /// Neutral error card on the canvas.
+    error_card: Color,
+    /// Black label/chip pill over a photo + its ink.
+    pill: Color,
+    on_pill: Color,
+    /// Animation-chip playing/paused dots (semantic, on pill).
+    good: Color,
+    warn: Color,
+}
+
+impl Deref for ImagePalette {
+    type Target = AppPalette;
+    fn deref(&self) -> &AppPalette {
+        &self.base
+    }
+}
+
+/// Resolve the image palette once per draw. High contrast:
+/// `app_palette` has no HC variant, so when an HC theme is
+/// active the wrapper derives every chrome/content token from
+/// the a11y palette (`SuiteA11y::palette`, the AAA token set)
+/// instead — HC is preserved, never tinted over. Reduced
+/// transparency opaque-ifies the Glass tokens over the
+/// background, matching `SuiteA11y::palette`. The neutral
+/// photo-canvas extras stay literal in all cases.
+fn image_palette(a11y: &SuiteA11y, kind: ThemeKind) -> ImagePalette {
+    let neutral = |base: AppPalette,
+                   chrome_ink: Color,
+                   chrome_muted: Color,
+                   faint: Color,
+                   field: Color,
+                   card_solid: Color| ImagePalette {
+        base,
+        chrome_ink,
+        chrome_muted,
+        faint,
+        field,
+        card_solid,
+        canvas: Color::rgb(0x10, 0x10, 0x13),
+        checker_a: Color::rgb(0x2a, 0x2a, 0x2e),
+        checker_b: Color::rgb(0x3a, 0x3a, 0x40),
+        thumb_bg: Color::rgb(0x1a, 0x1a, 0x1e),
+        error_card: Color::rgb(0x2b, 0x2b, 0x30),
+        pill: Color::BLACK.with_alpha(205),
+        on_pill: Color::WHITE,
+        good: Color::rgb(0x7e, 0xe6, 0x8a),
+        warn: Color::rgb(0xf2, 0xc6, 0x4c),
+    };
+    let settings = a11y.settings();
+    if matches!(settings.contrast, ui::ContrastMode::Theme(_)) {
+        let pal = a11y.palette(kind);
+        let base = AppPalette {
+            bg_top: pal.bg_top,
+            bg_bottom: pal.bg_bottom,
+            chrome: pal.chrome,
+            chrome_bottom: pal.chrome_bottom,
+            sidebar: pal.sidebar,
+            content: pal.paper,
+            card: pal.card,
+            ink: pal.ink,
+            muted: pal.muted,
+            line: pal.border,
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: pal.info,
+            teal_soft: pal.accent_soft,
+            shadow: pal.shadow,
+        };
+        return neutral(
+            base,
+            pal.on_chrome,
+            pal.on_chrome_muted,
+            pal.faint,
+            pal.field,
+            pal.card,
+        );
+    }
+    let mut base = app_palette(kind);
+    if kind == ThemeKind::Glass && matches!(settings.reduced_transparency, ui::Preference::On) {
+        let bg = base.bg_bottom;
+        for c in [
+            &mut base.chrome,
+            &mut base.chrome_bottom,
+            &mut base.sidebar,
+            &mut base.content,
+            &mut base.card,
+            &mut base.line,
+            &mut base.teal_soft,
+        ] {
+            *c = c.blend_over(bg);
+        }
+    }
+    let (faint, field, card_solid) = match kind {
+        ThemeKind::Light => (Color::rgb(0x66, 0x72, 0x7d), Color::WHITE, Color::WHITE),
+        ThemeKind::Dark => (
+            Color::rgb(0x8f, 0xa9, 0xb8),
+            Color::WHITE.with_alpha(16),
+            Color::rgb(0x11, 0x2a, 0x38),
+        ),
+        ThemeKind::Glass => (
+            Color::rgb(0x9d, 0xb8, 0xc2),
+            Color::WHITE.with_alpha(22),
+            Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
+        ),
+    };
+    neutral(
+        base,
+        Color::WHITE,
+        Color::rgb(0xb9, 0xd2, 0xd8),
+        faint,
+        field,
+        card_solid,
+    )
+}
+
+/// WCAG contrast ratio between two opaque colors.
+#[cfg(test)]
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
 /// Density-scaled (was const 54.0 at 100%).
 fn top_h() -> f32 {
     54.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
@@ -244,6 +398,11 @@ enum Action {
 
 struct App {
     theme: Theme,
+    /// Chosen theme kind, tracked separately: under high
+    /// contrast `a11y.theme(kind)` rewrites `theme.kind` to
+    /// Dark/Light, which would lose a Glass choice (segmented
+    /// state + persisted prefs read this, not `theme.kind`).
+    theme_kind: ThemeKind,
     locale: Locale,
     items: Vec<Item>,
     index: usize,
@@ -380,9 +539,11 @@ impl App {
         // transparency/motion, text scale) resolve the theme so
         // every surface honours Explorer/Shell Settings choices.
         let a11y = SuiteA11y::load();
-        let theme = a11y.theme(theme.kind);
+        let theme_kind = theme.kind;
+        let theme = a11y.theme(theme_kind);
         Self {
             theme,
+            theme_kind,
             locale: Locale::from_env(),
             items: Vec::new(),
             index: 0,
@@ -968,6 +1129,14 @@ impl App {
         Some(analysis)
     }
 
+    /// Set the chosen theme kind (segmented control, T cycle,
+    /// prefs): `theme` re-resolves through a11y (HC/reduced
+    /// transparency), `theme_kind` keeps the user's choice.
+    fn set_theme(&mut self, kind: ThemeKind) {
+        self.theme_kind = kind;
+        self.theme = self.a11y.theme(kind);
+    }
+
     /// Apply persisted prefs (theme only when the caller says
     /// no explicit flag/env chose one).
     fn apply_prefs(&mut self, prefs: &ViewerPrefs, apply_theme: bool) {
@@ -978,7 +1147,7 @@ impl App {
                     "dark" => ThemeKind::Dark,
                     _ => ThemeKind::Glass,
                 };
-                self.theme = self.a11y.theme(kind);
+                self.set_theme(kind);
             }
         }
         self.sort = prefs.sort;
@@ -996,7 +1165,7 @@ impl App {
         if let Some(path) = &self.prefs_path {
             let prefs = ViewerPrefs {
                 theme: Some(
-                    match self.theme.kind {
+                    match self.theme_kind {
                         ThemeKind::Light => "light",
                         ThemeKind::Dark => "dark",
                         ThemeKind::Glass => "glass",
@@ -1176,12 +1345,12 @@ impl App {
             }
             Action::Slideshow => self.toggle_slideshow(),
             Action::Theme => {
-                let next = match self.theme.kind {
+                let next = match self.theme_kind {
                     ThemeKind::Glass => ThemeKind::Dark,
                     ThemeKind::Dark => ThemeKind::Light,
                     ThemeKind::Light => ThemeKind::Glass,
                 };
-                self.theme = self.a11y.theme(next);
+                self.set_theme(next);
                 self.persist_prefs();
             }
         }
@@ -2321,7 +2490,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 .disabled(app.items.len() < 2)
                 .shortcut("Space"),
                 Action::Theme => {
-                    HitMeta::button(format!("Theme: {}", suite::theme_name(app.theme.kind)))
+                    HitMeta::button(format!("Theme: {}", suite::theme_name(app.theme_kind)))
                         .access_key('t')
                         .shortcut("T")
                 }
@@ -3001,6 +3170,78 @@ fn poll_a11y_commands(app: &mut App) -> bool {
 }
 
 // ---------- drawing ----------
+/// Pill button on content/panel surfaces (Tools/Albums/Edit/
+/// curation controls): coral active, teal-soft hover with a
+/// teal ring, hairline resting border, dimmed when disabled.
+/// Mirrors Archive/PDF `pill_button`; label fitted, never spilled.
+#[allow(clippy::too_many_arguments)]
+fn pill_button(
+    p: &mut Painter,
+    text: &Text,
+    ip: &ImagePalette,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    hover: bool,
+    size: f32,
+) {
+    let rad = rect.height() / 2.0;
+    if primary && enabled {
+        p.rounded_rect(rect, rad, ip.accent);
+    } else if hover && enabled {
+        p.rounded_rect(rect, rad, ip.teal_soft);
+        p.border(rect, rad, 1.0, ip.teal.with_alpha(150));
+    } else {
+        p.rounded_rect(rect, rad, ip.card);
+        p.border(rect, rad, 1.0, ip.line);
+    }
+    let ink = if !enabled {
+        ip.faint
+    } else if primary {
+        ip.on_accent
+    } else {
+        ip.ink
+    };
+    text.centered(p, label, rect, size, ink);
+}
+
+/// Toolbar pill on the dark teal-navy chrome (all themes):
+/// ghost white-alpha resting, coral when active, dimmed when
+/// disabled. Mirrors PDF `chrome_button`.
+#[allow(clippy::too_many_arguments)]
+fn chrome_button(
+    p: &mut Painter,
+    text: &Text,
+    ip: &ImagePalette,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    hover: bool,
+    size: f32,
+) {
+    let rad = rect.height() / 2.0;
+    if active && enabled {
+        p.rounded_rect(rect, rad, ip.accent);
+    } else if hover && enabled {
+        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(38));
+    } else if enabled {
+        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(14));
+    }
+    if !active {
+        p.border(rect, rad, 1.0, Color::WHITE.with_alpha(36));
+    }
+    let ink = if !enabled {
+        Color::WHITE.with_alpha(105)
+    } else if active {
+        ip.on_accent
+    } else {
+        ip.chrome_ink
+    };
+    text.centered(p, label, rect, size, ink);
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let vp = viewport(app, w, h);
     app.last_vp = vp;
@@ -3016,44 +3257,65 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             }
         }
     }
-    let theme = app.theme;
+    // Palette resolved once per draw and shared by every
+    // surface below (was: per-button `a11y.palette` rebuilds
+    // plus three competing token systems).
+    let ip = image_palette(&app.a11y, app.theme_kind);
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        if theme.is_glass() {
-            p.rounded_rect_gradient(
-                Rect::new(0.0, 0.0, w, h),
-                0.0,
-                Color::rgb(0x1e, 0x3a, 0x5f),
-                Color::rgb(0x12, 0x22, 0x38),
+        // Background: paper (light), teal-tinted navy (dark),
+        // deep teal-navy gradient + teal/coral glow (glass).
+        // Translucent glass surfaces sit over this; no
+        // full-pane blur pass runs per frame.
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
+        if app.theme_kind == ThemeKind::Glass {
+            p.circle(
+                Point::new(w * 0.86, h * 0.12),
+                190.0,
+                ip.teal.with_alpha(38),
             );
-        } else {
-            p.fill_rect(Rect::new(0.0, 0.0, w, h), theme.background);
+            p.circle(
+                Point::new(w * 0.08, h * 0.92),
+                140.0,
+                crabby_suite_ui::CRAB.with_alpha(24),
+            );
+            p.circle(
+                Point::new(w * 0.55, h * 0.98),
+                170.0,
+                ip.teal.with_alpha(20),
+            );
+        } else if app.theme_kind == ThemeKind::Dark {
+            p.circle(
+                Point::new(w * 0.90, h * 0.08),
+                150.0,
+                ip.teal.with_alpha(15),
+            );
         }
     }
     if app.tools_open {
-        draw_tools(app, text, fb, w, h, scale);
+        draw_tools(app, text, fb, w, h, scale, &ip);
     } else if app.albums_open {
-        draw_albums(app, text, fb, w, h, scale);
+        draw_albums(app, text, fb, w, h, scale, &ip);
     } else if app.grid {
-        draw_grid(app, text, fb, w, h, scale);
+        draw_grid(app, text, fb, w, h, scale, &ip);
     } else {
-        draw_canvas(app, text, fb, vp, scale);
+        draw_canvas(app, text, fb, vp, scale, &ip);
     }
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     if app.edit_open {
-        draw_edit_panel(app, text, &mut p, w, h);
+        draw_edit_panel(app, text, &mut p, w, h, &ip);
     } else if app.info {
-        draw_info(app, text, &mut p, w, h);
+        draw_info(app, text, &mut p, w, h, &ip);
     }
     if app.chrome {
-        draw_toolbar(app, text, &mut p, w);
-        draw_status(app, text, &mut p, w, h);
+        draw_toolbar(app, text, &mut p, w, &ip);
+        draw_status(app, text, &mut p, w, h, &ip);
     }
     drop(p);
     if app.chrome {
-        draw_filmstrip(app, text, fb, w, h, scale);
+        draw_filmstrip(app, text, fb, w, h, scale, &ip);
     }
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, apply pending focus, paint the ring on
@@ -3063,7 +3325,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        let pal = app.a11y.palette(app.theme.kind);
+        // Suite palette only where the suite focus-ring
+        // helper still needs it (HC-aware via a11y).
+        let pal = app.a11y.palette(app.theme_kind);
         app.a11y.draw_focus_ring(&mut p, &pal);
     }
     if let (Some(node), _issues) = app
@@ -3074,36 +3338,24 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 }
 
-fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
-    let theme = app.theme;
-    // Navy OS chrome band in every theme (suite identity), accent
-    // hairline under it; toolbar click rects unchanged.
-    let pal = app.a11y.palette(theme.kind);
+fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalette) {
+    // Dark teal-navy chrome in every theme (Archive/Media
+    // language), gradient + teal hairline, small crab mark.
     let bar = Rect::new(0.0, 0.0, w, top_h());
-    let (top, bottom) = if theme.is_glass() {
-        (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
-    } else {
-        (pal.chrome_top, pal.chrome_bottom)
-    };
-    p.rounded_rect_gradient(bar, 0.0, top, bottom);
+    p.rounded_rect_gradient(bar, 0.0, ip.chrome, ip.chrome_bottom);
     p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
     p.fill_rect(
         Rect::new(0.0, top_h() - 1.0, w, 1.0),
-        suite::CRAB.with_alpha(210),
+        ip.teal.with_alpha(90),
     );
-    // Gradient crab app tile (drawn mark, never a letter/emoji).
-    let tile_s = grown(32.0, ui_scale(), 0.6);
-    let tile = Rect::new(12.0, top_h() / 2.0 - tile_s / 2.0, tile_s, tile_s);
-    p.rounded_rect_gradient(tile, 9.0, pal.accent_top, pal.accent);
-    p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
     suite::crab_mark(
         &mut *p,
-        Point::new(tile.center().x, tile.center().y + 1.0),
-        9.0,
-        Color::WHITE,
+        Point::new(26.0, top_h() / 2.0),
+        9.5,
+        crabby_suite_ui::CRAB,
     );
     let buttons = toolbar(app, w);
-    let title_x = tile.right() + 10.0;
+    let title_x = 46.0;
     let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 12.0;
     let title = app
         .current()
@@ -3120,7 +3372,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         title_x,
         top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
         title_size,
-        pal.on_chrome,
+        ip.chrome_ink,
     );
     for (r, action, label) in buttons {
         let active = match action {
@@ -3133,52 +3385,57 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             Action::Fit => app.fit_mode,
             _ => false,
         };
-        let hov = r.contains(app.hover);
-        let style = if active {
-            suite::Btn::Accent
-        } else {
-            suite::Btn::Normal
+        let enabled = match action {
+            Action::Prev | Action::Next | Action::Slideshow => app.items.len() >= 2,
+            Action::ZoomOut
+            | Action::ZoomLabel
+            | Action::ZoomIn
+            | Action::Fit
+            | Action::Actual
+            | Action::Rotate => app.image.is_some(),
+            _ => true,
         };
-        suite::button_surface(
+        chrome_button(
             p,
+            text,
+            ip,
             r,
-            style,
-            &app.a11y.palette(theme.kind),
-            suite::BtnState {
-                hover: hov,
-                ..Default::default()
-            },
-        );
-        text.centered(
-            p,
             &label,
-            r,
-            14.0,
-            if active { Color::WHITE } else { theme.text },
+            active,
+            enabled,
+            r.contains(app.hover),
+            13.5,
         );
     }
 }
 
-fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale: f32) {
+fn draw_canvas(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    vp: Rect,
+    scale: f32,
+    ip: &ImagePalette,
+) {
     let mut p_owned = Painter::new(fb);
     p_owned.set_scale(scale);
     let p = &mut p_owned;
     // Photo canvas: near-black in every theme, like Photos/Lightroom.
-    p.fill_rect(vp, Color::rgb(0x10, 0x10, 0x13));
+    p.fill_rect(vp, ip.canvas);
     if app.items.is_empty() {
-        draw_empty(app, text, p, vp);
+        draw_empty(app, text, p, vp, ip);
         return;
     }
     if let Some(err) = &app.error {
         let card = Rect::new(vp.center().x - 300.0, vp.center().y - 70.0, 600.0, 140.0);
-        p.rounded_rect(card, 14.0, Color::rgb(0x2b, 0x2b, 0x30));
-        p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(50));
+        p.rounded_rect(card, 14.0, ip.error_card);
+        p.border(card, 14.0, 1.0, ip.on_pill.with_alpha(50));
         text.centered(
             p,
             strings(app.locale).could_not_open,
             Rect::new(card.x(), card.y() + 18.0, card.width(), 30.0),
             18.0,
-            Color::WHITE,
+            ip.on_pill,
         );
         let msg = text.fit(err, 13.0, card.width() - 40.0);
         text.centered(
@@ -3186,14 +3443,14 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             &msg,
             Rect::new(card.x(), card.y() + 58.0, card.width(), 24.0),
             13.0,
-            Color::WHITE.with_alpha(180),
+            ip.on_pill.with_alpha(180),
         );
         text.centered(
             p,
             "Use ‹ › to move to another image in the folder",
             Rect::new(card.x(), card.y() + 92.0, card.width(), 24.0),
             13.0,
-            Color::WHITE.with_alpha(140),
+            ip.on_pill.with_alpha(140),
         );
         return;
     }
@@ -3222,7 +3479,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             blit_fit(fb, img, rect, scale, false);
             let mut p2 = Painter::new(fb);
             p2.set_scale(scale);
-            p2.border(rect, 2.0, 1.5, ACCENT.with_alpha(200));
+            p2.border(rect, 2.0, 1.5, ip.accent.with_alpha(200));
             for i in 1..3 {
                 let gx = rect.x() + rect.width() * i as f32 / 3.0;
                 let gy = rect.y() + rect.height() * i as f32 / 3.0;
@@ -3230,13 +3487,13 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                     Point::new(gx, rect.y()),
                     Point::new(gx, rect.bottom()),
                     1.0,
-                    Color::WHITE.with_alpha(70),
+                    ip.on_pill.with_alpha(70),
                 );
                 p2.line(
                     Point::new(rect.x(), gy),
                     Point::new(rect.right(), gy),
                     1.0,
-                    Color::WHITE.with_alpha(70),
+                    ip.on_pill.with_alpha(70),
                 );
             }
             let label = if app.compare_before {
@@ -3245,8 +3502,8 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 strings(app.locale).after
             };
             let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
-            p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(205));
-            text.centered(&mut p2, label, pill, 12.0, Color::WHITE);
+            p2.rounded_rect(pill, 13.0, ip.pill);
+            text.centered(&mut p2, label, pill, 12.0, ip.on_pill);
         }
         return;
     }
@@ -3281,7 +3538,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             Point::new(vp.x() + half, vp.y() + 10.0),
             Point::new(vp.x() + half, vp.bottom() - 10.0),
             1.5,
-            ACCENT.with_alpha(200),
+            ip.accent.with_alpha(200),
         );
         let t = strings(app.locale);
         let pin_name = app
@@ -3302,8 +3559,8 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 pill_w,
                 26.0,
             );
-            p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(205));
-            text.centered(&mut p2, &label, pill, 12.5, Color::WHITE);
+            p2.rounded_rect(pill, 13.0, ip.pill);
+            text.centered(&mut p2, &label, pill, 12.5, ip.on_pill);
         }
         return;
     }
@@ -3321,14 +3578,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 let dark = (((x / sq) as i32 + (y / sq) as i32) % 2 + 2) % 2 == 0;
                 let cell = Rect::new(x, y, sq, sq);
                 if let Some(c) = cell.intersect(clip) {
-                    p.fill_rect(
-                        c,
-                        if dark {
-                            Color::rgb(0x2a, 0x2a, 0x2e)
-                        } else {
-                            Color::rgb(0x3a, 0x3a, 0x40)
-                        },
-                    );
+                    p.fill_rect(c, if dark { ip.checker_a } else { ip.checker_b });
                 }
                 x += sq;
             }
@@ -3345,23 +3595,19 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         let hint = strings(app.locale).show_controls;
         let hw = text.width(hint, 12.0) + 24.0;
         let pill = Rect::new(vp.right() - hw - 14.0, vp.bottom() - 40.0, hw, 28.0);
-        p.rounded_rect(pill, 14.0, Color::BLACK.with_alpha(150));
-        text.centered(p, hint, pill, 12.0, Color::WHITE.with_alpha(210));
+        p.rounded_rect(pill, 14.0, ip.pill.with_alpha(150));
+        text.centered(p, hint, pill, 12.0, ip.on_pill.with_alpha(210));
     }
     if let Some(player) = &app.anim {
         // Animation chip: format, frame position, loop behaviour.
         let label = player.chip_label();
         let cw = text.width(&label, 12.0) + 28.0;
         let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
-        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(205));
+        p.rounded_rect(chip, 14.0, ip.pill);
         p.circle(
             Point::new(chip.x() + 15.0, chip.center().y),
             4.0,
-            if player.playing {
-                Color::rgb(0x7e, 0xe6, 0x8a)
-            } else {
-                Color::rgb(0xf2, 0xc6, 0x4c)
-            },
+            if player.playing { ip.good } else { ip.warn },
         );
         text.draw(
             p,
@@ -3369,7 +3615,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             chip.x() + 26.0,
             chip.center().y + 4.5,
             12.0,
-            Color::WHITE.with_alpha(225),
+            ip.on_pill.with_alpha(225),
         );
     } else if app.tiff_pages > 1 {
         // Multi-page TIFF chip, same slot/style as animation.
@@ -3380,35 +3626,35 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         );
         let cw = text.width(&label, 12.0) + 28.0;
         let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
-        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(205));
-        p.circle(Point::new(chip.x() + 15.0, chip.center().y), 4.0, ACCENT);
+        p.rounded_rect(chip, 14.0, ip.pill);
+        p.circle(Point::new(chip.x() + 15.0, chip.center().y), 4.0, ip.accent);
         text.draw(
             p,
             &label,
             chip.x() + 26.0,
             chip.center().y + 4.5,
             12.0,
-            Color::WHITE.with_alpha(225),
+            ip.on_pill.with_alpha(225),
         );
     }
 }
 
-fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
+fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalette) {
     let c = vp.center();
-    p.circle(Point::new(c.x, c.y - 90.0), 44.0, ACCENT);
-    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 10.0, Color::WHITE);
-    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 10.0, Color::WHITE);
-    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 4.5, Color::BLACK);
-    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 4.5, Color::BLACK);
+    p.circle(Point::new(c.x, c.y - 90.0), 44.0, ip.accent);
+    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 10.0, ip.on_pill);
+    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 10.0, ip.on_pill);
+    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 4.5, ip.canvas);
+    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 4.5, ip.canvas);
     let title = Rect::new(vp.x(), c.y - 24.0, vp.width(), 36.0);
-    text.centered(p, "Crabby Image Viewer", title, 28.0, Color::WHITE);
+    text.centered(p, "Crabby Image Viewer", title, 28.0, ip.on_pill);
     let sub = Rect::new(vp.x(), c.y + 16.0, vp.width(), 26.0);
     text.centered(
         p,
         strings(app.locale).drop_hint,
         sub,
         15.0,
-        Color::WHITE.with_alpha(190),
+        ip.on_pill.with_alpha(190),
     );
     let sub2 = Rect::new(vp.x(), c.y + 42.0, vp.width(), 26.0);
     text.centered(
@@ -3416,19 +3662,19 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
         strings(app.locale).drop_hint2,
         sub2,
         15.0,
-        Color::WHITE.with_alpha(190),
+        ip.on_pill.with_alpha(190),
     );
     let btn = demo_button(vp);
     p.rounded_rect(
         btn,
         10.0,
         if btn.contains(app.hover) {
-            Color::rgb(0xff, 0x7a, 0x3d)
+            crabby_suite_ui::CRAB
         } else {
-            ACCENT
+            ip.accent
         },
     );
-    text.centered(p, strings(app.locale).open_demo, btn, 15.0, Color::WHITE);
+    text.centered(p, strings(app.locale).open_demo, btn, 15.0, ip.on_accent);
     let rects = recent_rects(app, vp);
     if !rects.is_empty() {
         let head = Rect::new(vp.x(), vp.center().y + 140.0, vp.width(), 22.0);
@@ -3437,17 +3683,17 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
             strings(app.locale).recent,
             head,
             13.0,
-            Color::WHITE.with_alpha(170),
+            ip.on_pill.with_alpha(170),
         );
         for (i, r) in rects.into_iter().enumerate() {
             if r.contains(app.hover) {
-                p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(28));
+                p.rounded_rect(r, 8.0, ip.on_pill.with_alpha(28));
             }
             let name = app.recents.paths[i]
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            text.centered(p, &name, r, 14.0, Color::WHITE.with_alpha(220));
+            text.centered(p, &name, r, 14.0, ip.on_pill.with_alpha(220));
         }
     }
 }
@@ -3475,7 +3721,15 @@ fn demo_button(vp: Rect) -> Rect {
     Rect::new(vp.center().x - 95.0, vp.center().y + 86.0, 190.0, 40.0)
 }
 
-fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw_filmstrip(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    ip: &ImagePalette,
+) {
     let w = w - right_w(app);
     let mut p_owned = Painter::new(fb);
     p_owned.set_scale(scale);
@@ -3484,20 +3738,10 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     if rects.is_empty() {
         return;
     }
-    let theme = app.theme;
     let strip = Rect::new(0.0, h - status_h() - film_h(), w, film_h());
-    // Navy filmstrip tray matching the toolbar/status chrome.
-    let pal = app.a11y.palette(theme.kind);
-    let (top, bottom) = if theme.is_glass() {
-        (Color::rgb(0x16, 0x30, 0x4f), Color::rgb(0x0b, 0x1c, 0x30))
-    } else {
-        (pal.chrome_top, pal.chrome_bottom)
-    };
-    p.rounded_rect_gradient(strip, 0.0, top, bottom);
-    p.fill_rect(
-        Rect::new(0.0, strip.y(), w, 1.0),
-        Color::WHITE.with_alpha(40),
-    );
+    // Filmstrip tray matching the toolbar/status chrome.
+    p.rounded_rect_gradient(strip, 0.0, ip.chrome, ip.chrome_bottom);
+    p.fill_rect(Rect::new(0.0, strip.y(), w, 1.0), ip.on_pill.with_alpha(40));
     // Warm the thumb cache first (mutable), then paint from
     // borrowed thumbs: cloning every visible thumbnail per
     // draw was pure waste (Leap-2 review).
@@ -3510,7 +3754,7 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
-            p.rounded_rect(r, 8.0, Color::rgb(0x1a, 0x1a, 0x1e));
+            p.rounded_rect(r, 8.0, ip.thumb_bg);
         }
         if let Some(img) = thumb {
             blit_fit(fb, img, r.inset(3.0, 3.0, 3.0, 3.0), scale, false);
@@ -3518,7 +3762,7 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         if thumb.is_none() {
-            text.centered(&mut p, "?", r, 18.0, Color::WHITE.with_alpha(120));
+            text.centered(&mut p, "?", r, 18.0, ip.on_pill.with_alpha(120));
         }
         if app
             .lib_id_of(i)
@@ -3527,37 +3771,37 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
             .unwrap_or(false)
         {
             let c = Point::new(r.right() - 11.0, r.y() + 11.0);
-            p.circle(c, 5.5, ACCENT);
-            p.circle_border(c, 5.5, 1.4, Color::WHITE);
+            p.circle(c, 5.5, ip.accent);
+            p.circle_border(c, 5.5, 1.4, ip.on_pill);
         }
         if i == app.index {
-            p.border(r, 8.0, 2.5, ACCENT);
+            p.border(r, 8.0, 2.5, ip.accent);
         } else if r.contains(app.hover) {
-            p.border(r, 8.0, 1.5, Color::WHITE.with_alpha(120));
+            p.border(r, 8.0, 1.5, ip.on_pill.with_alpha(120));
         }
     }
 }
 
-fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw_grid(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    ip: &ImagePalette,
+) {
     let mut p_owned = Painter::new(fb);
     p_owned.set_scale(scale);
     let p = &mut p_owned;
-    let theme = app.theme;
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-    p.fill_rect(
-        area,
-        if theme.is_glass() {
-            Color::rgb(0x14, 0x26, 0x40)
-        } else {
-            theme.content
-        },
-    );
+    p.fill_rect(area, ip.content);
     if app.items.is_empty() {
-        draw_empty(app, text, p, area);
+        draw_empty(app, text, p, area, ip);
         return;
     }
     if !app.album_title.is_empty() {
-        text.draw(p, &app.album_title, 20.0, area.y() + 30.0, 20.0, theme.text);
+        text.draw(p, &app.album_title, 20.0, area.y() + 30.0, 20.0, ip.ink);
     }
     let mut cells: Vec<(usize, Rect)> = Vec::new();
     for (pos, i) in app.display_indices().into_iter().enumerate() {
@@ -3576,16 +3820,8 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
-            p.rounded_rect(
-                r,
-                10.0,
-                if theme.is_glass() {
-                    Color::WHITE.with_alpha(22)
-                } else {
-                    theme.control
-                },
-            );
-            p.rounded_rect(img_rect, 10.0, Color::rgb(0x1a, 0x1a, 0x1e));
+            p.rounded_rect(r, 10.0, ip.card);
+            p.rounded_rect(img_rect, 10.0, ip.thumb_bg);
         }
         if let Some(img) = thumb {
             blit_fit(fb, img, img_rect.inset(4.0, 4.0, 4.0, 4.0), scale, false);
@@ -3593,28 +3829,28 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         if thumb.is_none() {
-            text.centered(&mut p, "?", img_rect, 22.0, Color::WHITE.with_alpha(120));
+            text.centered(&mut p, "?", img_rect, 22.0, ip.on_pill.with_alpha(120));
         }
         if i == app.index {
-            p.border(r, 10.0, 2.5, ACCENT);
+            p.border(r, 10.0, 2.5, ip.accent);
         } else if r.contains(app.hover) {
-            p.border(r, 10.0, 1.5, theme.border);
+            p.border(r, 10.0, 1.5, ip.line);
         }
         // Library overlay: favorite dot + star rating pill.
         if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id)) {
             if entry.favorite {
                 let c = Point::new(img_rect.right() - 14.0, img_rect.y() + 14.0);
-                p.circle(c, 7.0, ACCENT);
-                p.circle_border(c, 7.0, 1.6, Color::WHITE);
+                p.circle(c, 7.0, ip.accent);
+                p.circle_border(c, 7.0, 1.6, ip.on_pill);
             }
             if entry.rating > 0 {
                 let pill = Rect::new(img_rect.x() + 8.0, img_rect.y() + 8.0, 46.0, 22.0);
-                p.rounded_rect(pill, 11.0, Color::BLACK.with_alpha(205));
+                p.rounded_rect(pill, 11.0, ip.pill);
                 draw_star(
                     &mut p,
                     Point::new(pill.x() + 14.0, pill.center().y),
                     7.0,
-                    ACCENT,
+                    ip.accent,
                 );
                 text.draw(
                     &mut p,
@@ -3622,19 +3858,12 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
                     pill.x() + 26.0,
                     pill.center().y + 4.5,
                     12.0,
-                    Color::WHITE,
+                    ip.on_pill,
                 );
             }
         }
         let label = text.fit(name, 12.0, r.width() - 12.0);
-        text.draw(
-            &mut p,
-            &label,
-            r.x() + 8.0,
-            r.bottom() - 8.0,
-            12.0,
-            theme.text,
-        );
+        text.draw(&mut p, &label, r.x() + 8.0, r.bottom() - 8.0, 12.0, ip.ink);
     }
 }
 
@@ -3977,21 +4206,21 @@ fn tools_group_rects(app: &App, area: Rect) -> Vec<(usize, Rect)> {
     out
 }
 
-fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let theme = app.theme;
+fn draw_tools(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    ip: &ImagePalette,
+) {
     let t = strings(app.locale);
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.fill_rect(
-        area,
-        if theme.is_glass() {
-            Color::rgb(0x14, 0x26, 0x40)
-        } else {
-            theme.content
-        },
-    );
-    text.draw(&mut p, t.tools, 20.0, area.y() + 40.0, 26.0, theme.text);
+    p.fill_rect(area, ip.content);
+    text.draw(&mut p, t.tools, 20.0, area.y() + 40.0, 26.0, ip.ink);
     let sub = match &app.dup_scan {
         Some(scan) => format!(
             "{} · {} group(s) · {} reclaimable · {} photo(s) scanned{} · D closes, arrows choose group, Enter opens keeper, N dismisses",
@@ -4008,29 +4237,18 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
         None => format!("{} · not scanned yet", t.duplicates),
     };
     let sub = text.fit(&sub, 13.0, area.width() - 40.0);
-    text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, theme.text_muted);
+    text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, ip.muted);
     for (r, _ctl, label, active) in tools_controls(app, area) {
-        let style = if active {
-            suite::Btn::Accent
-        } else {
-            suite::Btn::Normal
-        };
-        suite::button_surface(
+        pill_button(
             &mut p,
+            text,
+            ip,
             r,
-            style,
-            &app.a11y.palette(theme.kind),
-            suite::BtnState {
-                hover: r.contains(app.hover),
-                ..Default::default()
-            },
-        );
-        text.centered(
-            &mut p,
             &label,
-            r,
+            active,
+            true,
+            r.contains(app.hover),
             12.5,
-            if active { Color::WHITE } else { theme.text },
         );
     }
     let Some(scan) = &app.dup_scan else {
@@ -4043,7 +4261,7 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
             20.0,
             area.y() + 156.0,
             14.0,
-            theme.text_muted,
+            ip.muted,
         );
         return;
     }
@@ -4052,17 +4270,9 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
             continue;
         }
         let group = &scan.groups[gi];
-        p.rounded_rect(
-            r,
-            12.0,
-            if theme.is_glass() {
-                Color::WHITE.with_alpha(24)
-            } else {
-                theme.control
-            },
-        );
+        p.rounded_rect(r, 12.0, ip.card);
         if gi == app.dup_selected {
-            p.border(r, 12.0, 2.0, ACCENT);
+            p.border(r, 12.0, 2.0, ip.accent);
         }
         let keeper_name = app
             .items
@@ -4079,7 +4289,7 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
             keeper_name
         );
         let head = text.fit(&head, 14.5, r.width() - 24.0);
-        text.draw(&mut p, &head, r.x() + 14.0, r.y() + 26.0, 14.5, theme.text);
+        text.draw(&mut p, &head, r.x() + 14.0, r.y() + 26.0, 14.5, ip.ink);
         for (mi, &member) in group.members.iter().enumerate() {
             let y = r.y() + 44.0 + mi as f32 * 24.0 + 16.0;
             let name = app
@@ -4101,11 +4311,11 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
                 .unwrap_or_default();
             if member == group.keeper {
                 let pill = Rect::new(r.x() + 14.0, y - 13.0, 62.0, 18.0);
-                p.rounded_rect(pill, 9.0, ACCENT);
-                text.centered(&mut p, t.keeper, pill, 10.5, Color::WHITE);
+                p.rounded_rect(pill, 9.0, ip.accent);
+                text.centered(&mut p, t.keeper, pill, 10.5, ip.on_accent);
             }
             let line = text.fit(&format!("{name}   {detail}"), 13.0, r.width() - 110.0);
-            text.draw(&mut p, &line, r.x() + 88.0, y, 13.0, theme.text_muted);
+            text.draw(&mut p, &line, r.x() + 88.0, y, 13.0, ip.muted);
         }
     }
 }
@@ -4130,28 +4340,28 @@ fn draw_star(p: &mut Painter, center: Point, r: f32, color: Color) {
     p.polygon(&star_points(center, r), color);
 }
 
-fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let theme = app.theme;
+fn draw_albums(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    ip: &ImagePalette,
+) {
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
     let albums = app.library.albums();
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        p.fill_rect(
-            area,
-            if theme.is_glass() {
-                Color::rgb(0x14, 0x26, 0x40)
-            } else {
-                theme.content
-            },
-        );
+        p.fill_rect(area, ip.content);
         text.draw(
             &mut p,
             strings(app.locale).albums,
             20.0,
             area.y() + 40.0,
             26.0,
-            theme.text,
+            ip.ink,
         );
         let (count, bytes, favorites) = app.library.totals();
         let mut sub = format!(
@@ -4168,20 +4378,16 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         if app.library_path.is_none() {
             sub.push_str(" · demo curation is in-memory");
         }
-        text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, theme.text_muted);
+        text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, ip.muted);
         // Search / filter control bar.
         for (r, ctl, label, active) in album_controls(app, area) {
             if ctl == AlbumCtl::Search {
-                p.rounded_rect(r, 9.0, theme.surface);
+                p.rounded_rect(r, 9.0, ip.field);
                 p.border(
                     r,
                     9.0,
                     if app.search_focus { 1.8 } else { 1.0 },
-                    if app.search_focus {
-                        ACCENT
-                    } else {
-                        theme.border
-                    },
+                    if app.search_focus { ip.accent } else { ip.line },
                 );
                 let shown = if app.search_text.is_empty() {
                     strings(app.locale).search_photos.to_string()
@@ -4196,9 +4402,9 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     r.center().y + 4.5,
                     13.0,
                     if app.search_text.is_empty() {
-                        theme.text_faint
+                        ip.faint
                     } else {
-                        theme.text
+                        ip.ink
                     },
                 );
                 if app.search_focus {
@@ -4207,31 +4413,20 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                         Point::new(cx, r.y() + 9.0),
                         Point::new(cx, r.bottom() - 9.0),
                         1.6,
-                        ACCENT,
+                        ip.accent,
                     );
                 }
             } else {
-                let style = if active {
-                    suite::Btn::Accent
-                } else {
-                    suite::Btn::Normal
-                };
-                suite::button_surface(
+                pill_button(
                     &mut p,
+                    text,
+                    ip,
                     r,
-                    style,
-                    &app.a11y.palette(theme.kind),
-                    suite::BtnState {
-                        hover: r.contains(app.hover),
-                        ..Default::default()
-                    },
-                );
-                text.centered(
-                    &mut p,
                     &label,
-                    r,
+                    active,
+                    true,
+                    r.contains(app.hover),
                     12.5,
-                    if active { Color::WHITE } else { theme.text },
                 );
             }
         }
@@ -4261,16 +4456,8 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
-            p.rounded_rect(
-                r,
-                12.0,
-                if theme.is_glass() {
-                    Color::WHITE.with_alpha(24)
-                } else {
-                    theme.control
-                },
-            );
-            p.rounded_rect(img_rect, 12.0, Color::rgb(0x1a, 0x1a, 0x1e));
+            p.rounded_rect(r, 12.0, ip.card);
+            p.rounded_rect(img_rect, 12.0, ip.thumb_bg);
         }
         if let Some(img) = cover {
             blit_fit(fb, img, img_rect.inset(3.0, 3.0, 3.0, 3.0), scale, true);
@@ -4278,7 +4465,7 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         if r.contains(app.hover) {
-            p.border(r, 12.0, 2.0, ACCENT);
+            p.border(r, 12.0, 2.0, ip.accent);
         }
         let kind_label = match kind {
             AlbumKind::AllPhotos => "LIBRARY",
@@ -4290,24 +4477,17 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         };
         let pill_w = text.width(kind_label, 10.0) + 16.0;
         let pill = Rect::new(r.x() + 10.0, r.y() + 10.0, pill_w, 20.0);
-        p.rounded_rect(pill, 10.0, ACCENT);
-        text.centered(&mut p, kind_label, pill, 10.0, Color::WHITE);
+        p.rounded_rect(pill, 10.0, ip.accent);
+        text.centered(&mut p, kind_label, pill, 10.0, ip.on_accent);
         let name = text.fit(name, 15.0, r.width() - 20.0);
-        text.draw(
-            &mut p,
-            &name,
-            r.x() + 12.0,
-            r.bottom() - 30.0,
-            15.0,
-            theme.text,
-        );
+        text.draw(&mut p, &name, r.x() + 12.0, r.bottom() - 30.0, 15.0, ip.ink);
         text.draw(
             &mut p,
             &count,
             r.x() + 12.0,
             r.bottom() - 11.0,
             12.0,
-            theme.text_muted,
+            ip.muted,
         );
     }
 }
@@ -4508,25 +4688,19 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
     out
 }
 
-fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let theme = app.theme;
+fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, ip: &ImagePalette) {
     let layout = edit_layout(w, h);
     let panel = layout.panel;
-    if theme.is_glass() {
-        p.glass_panel(
-            panel,
-            0.0,
-            Color::rgb(0x16, 0x2c, 0x47).with_alpha(242),
-            8.0,
-        );
+    if app.theme_kind == ThemeKind::Glass {
+        p.glass_panel(panel, 0.0, ip.content, 8.0);
     } else {
-        p.fill_rect(panel, theme.surface);
+        p.fill_rect(panel, ip.content);
     }
     p.line(
         Point::new(panel.x(), panel.y()),
         Point::new(panel.x(), panel.bottom()),
         1.0,
-        theme.border,
+        ip.line,
     );
     let x = panel.x() + 16.0;
     text.draw(
@@ -4535,7 +4709,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         x,
         panel.y() + 32.0,
         20.0,
-        theme.text,
+        ip.ink,
     );
     let stack = app.history.current();
     let state = if stack.is_identity() && app.filter.is_none() {
@@ -4551,11 +4725,11 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             }
         )
     };
-    text.draw(p, &state, x, panel.y() + 54.0, 12.0, theme.text_muted);
+    text.draw(p, &state, x, panel.y() + 54.0, 12.0, ip.muted);
 
     // Histogram of the edited preview.
     let hist_rect = Rect::new(x, panel.y() + 58.0, panel.width() - 32.0, 56.0);
-    p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
+    p.rounded_rect(hist_rect, 10.0, ip.canvas);
     if let Some(preview) = app.edited_preview() {
         let hist = Histogram::compute(preview);
         // RGB channels (common-normalized, translucent so
@@ -4583,9 +4757,9 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             let bx = hist_rect.x() + 8.0 + i as f32 * bw + bw * 0.3;
             let by = hist_rect.bottom() - 22.0 - bh;
             let color = if i < 4 || i > luma.len() - 5 {
-                ACCENT
+                ip.accent
             } else {
-                Color::rgb(0xd8, 0xe2, 0xec).with_alpha(110)
+                ip.on_pill.with_alpha(110)
             };
             p.fill_rect(Rect::new(bx, by, (bw * 0.3).max(1.0), bh.max(1.0)), color);
         }
@@ -4601,7 +4775,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             hist_rect.x() + 10.0,
             hist_rect.bottom() - 7.0,
             11.0,
-            Color::WHITE.with_alpha(190),
+            ip.on_pill.with_alpha(190),
         );
     }
 
@@ -4623,13 +4797,13 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
                     layout.slider_row_h,
                 ),
                 7.0,
-                ACCENT.with_alpha(28),
+                ip.accent.with_alpha(28),
             );
         }
-        text.draw(p, label, x, row_y + 14.0, 12.5, theme.text);
+        text.draw(p, label, x, row_y + 14.0, 12.5, ip.ink);
         let track = edit_slider_track(&layout, i);
         let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
-        p.rounded_rect(track, 3.0, theme.border.with_alpha(140));
+        p.rounded_rect(track, 3.0, ip.line.with_alpha(140));
         // Center tick for bipolar sliders.
         if min < 0.0 {
             let cx = track.x() + track.width() / 2.0;
@@ -4637,7 +4811,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
                 Point::new(cx, track.y() - 3.0),
                 Point::new(cx, track.bottom() + 3.0),
                 1.0,
-                theme.text_faint,
+                ip.faint,
             );
         }
         if min < 0.0 {
@@ -4649,26 +4823,19 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
                 (kx, cx - kx)
             };
             if fw > 1.0 {
-                p.rounded_rect(Rect::new(fx, track.y(), fw, track.height()), 3.0, ACCENT);
+                p.rounded_rect(Rect::new(fx, track.y(), fw, track.height()), 3.0, ip.accent);
             }
         } else {
             let fill_w = (track.width() * frac).max(6.0);
             p.rounded_rect(
                 Rect::new(track.x(), track.y(), fill_w, track.height()),
                 3.0,
-                ACCENT,
+                ip.accent,
             );
         }
-        p.circle(
-            Point::new(track.x() + track.width() * frac, track.center().y),
-            8.0,
-            Color::WHITE,
-        );
-        p.circle(
-            Point::new(track.x() + track.width() * frac, track.center().y),
-            8.0,
-            ACCENT.with_alpha(0),
-        );
+        let knob = Point::new(track.x() + track.width() * frac, track.center().y);
+        p.circle(knob, 8.0, ip.card_solid);
+        p.circle_border(knob, 8.0, 1.6, ip.accent);
         let shown = if i == 0 {
             format!("{value:+.2}")
         } else if i == 11 || i == EDIT_SLIDERS - 1 {
@@ -4676,14 +4843,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         } else {
             format!("{:+.0}", value * 100.0)
         };
-        text.draw(
-            p,
-            &shown,
-            track.right() + 8.0,
-            row_y + 14.0,
-            12.0,
-            theme.text_muted,
-        );
+        text.draw(p, &shown, track.right() + 8.0, row_y + 14.0, 12.0, ip.muted);
     }
 
     // Filter heading above the chips.
@@ -4693,7 +4853,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         x,
         layout.sliders_top + EDIT_SLIDERS as f32 * layout.slider_row_h + 8.0 + 122.0,
         12.0,
-        theme.text_muted,
+        ip.muted,
     );
     // Buttons.
     for (r, btn, label) in edit_buttons(app, &layout) {
@@ -4705,29 +4865,17 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         let accent = btn == EditBtn::Export
             || (btn == EditBtn::Compare && app.compare_before)
             || matches!(btn, EditBtn::Filter(i) if FILTERS[i].0 == app.filter);
-        let style = if accent {
-            suite::Btn::Accent
-        } else {
-            suite::Btn::Normal
-        };
-        suite::button_surface(
+        pill_button(
             p,
+            text,
+            ip,
             r,
-            style,
-            &app.a11y.palette(theme.kind),
-            suite::BtnState {
-                hover: r.contains(app.hover) && enabled,
-                ..Default::default()
-            },
+            &label,
+            accent,
+            enabled,
+            r.contains(app.hover),
+            12.5,
         );
-        let color = if accent {
-            Color::WHITE
-        } else if enabled {
-            theme.text
-        } else {
-            theme.text_faint
-        };
-        text.centered(p, &label, r, 12.5, color);
     }
     let _crop_label = if stack.crop.is_full() {
         "Crop: full frame".to_string()
@@ -4786,20 +4934,18 @@ fn curation_layout(panel: Rect, bottom: f32) -> CurationLayout {
     }
 }
 
-fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f32) {
-    let theme = app.theme;
+fn draw_curation(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    panel: Rect,
+    bottom: f32,
+    ip: &ImagePalette,
+) {
     let layout = curation_layout(panel, bottom);
     let card = layout.card;
-    p.rounded_rect(
-        card,
-        12.0,
-        if theme.is_glass() {
-            Color::WHITE.with_alpha(22)
-        } else {
-            theme.control
-        },
-    );
-    p.border(card, 12.0, 1.0, theme.border);
+    p.rounded_rect(card, 12.0, ip.card);
+    p.border(card, 12.0, 1.0, ip.line);
     let f = grown(1.0, ui_scale(), 0.45);
     text.draw(
         p,
@@ -4807,38 +4953,27 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         card.x() + 14.0,
         card.y() + 24.0 * f,
         14.0,
-        theme.text,
+        ip.ink,
     );
     let entry = app.current_entry();
     let favorite = entry.map(|e| e.favorite).unwrap_or(false);
     let rating = entry.map(|e| e.rating).unwrap_or(0);
     let tags: &[String] = entry.map(|e| e.tags.as_slice()).unwrap_or(&[]);
     // Favorite toggle.
-    let style = if favorite {
-        suite::Btn::Accent
-    } else {
-        suite::Btn::Normal
-    };
-    suite::button_surface(
+    pill_button(
         p,
+        text,
+        ip,
         layout.favorite,
-        style,
-        &app.a11y.palette(theme.kind),
-        suite::BtnState {
-            hover: layout.favorite.contains(app.hover),
-            ..Default::default()
-        },
-    );
-    text.centered(
-        p,
         if favorite {
             strings(app.locale).favorited
         } else {
             strings(app.locale).favorite
         },
-        layout.favorite,
+        favorite,
+        true,
+        layout.favorite.contains(app.hover),
         12.5,
-        if favorite { Color::WHITE } else { theme.text },
     );
     // Star rating (drawn stars; click again to clear).
     for (i, r) in layout.stars.iter().enumerate() {
@@ -4848,9 +4983,9 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
             r.center(),
             grown(10.0, ui_scale(), 0.45),
             if filled {
-                ACCENT
+                ip.accent
             } else {
-                theme.text_faint.with_alpha(120)
+                ip.faint.with_alpha(120)
             },
         );
     }
@@ -4869,16 +5004,16 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         card.x() + 14.0,
         card.y() + 86.0 * f,
         12.0,
-        theme.text_muted,
+        ip.muted,
     );
     // Tag entry field + Add.
     let field = layout.tag_field;
-    p.rounded_rect(field, 9.0, theme.surface);
+    p.rounded_rect(field, 9.0, ip.field);
     p.border(
         field,
         9.0,
         if app.tag_focus { 1.8 } else { 1.0 },
-        if app.tag_focus { ACCENT } else { theme.border },
+        if app.tag_focus { ip.accent } else { ip.line },
     );
     let shown = if app.tag_text.is_empty() {
         "Add a tag".to_string()
@@ -4893,9 +5028,9 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         field.center().y + 4.5,
         12.5,
         if app.tag_text.is_empty() {
-            theme.text_faint
+            ip.faint
         } else {
-            theme.text
+            ip.ink
         },
     );
     if app.tag_focus {
@@ -4904,31 +5039,21 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
             Point::new(cx, field.y() + 8.0),
             Point::new(cx, field.bottom() - 8.0),
             1.6,
-            ACCENT,
+            ip.accent,
         );
     }
-    suite::button_surface(
+    pill_button(
         p,
+        text,
+        ip,
         layout.tag_add,
-        suite::Btn::Normal,
-        &app.a11y.palette(theme.kind),
-        suite::BtnState {
-            hover: layout.tag_add.contains(app.hover),
-            ..Default::default()
-        },
+        "Add",
+        false,
+        true,
+        layout.tag_add.contains(app.hover),
+        12.5,
     );
-    text.centered(p, "Add", layout.tag_add, 12.5, theme.text);
     // Add to a user album.
-    suite::button_surface(
-        p,
-        layout.album,
-        suite::Btn::Normal,
-        &app.a11y.palette(theme.kind),
-        suite::BtnState {
-            hover: layout.album.contains(app.hover),
-            ..Default::default()
-        },
-    );
     let album_label = if app.library.user_albums().is_empty() {
         "Add to album (creates Keepers)".to_string()
     } else {
@@ -4942,7 +5067,17 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
             }
         )
     };
-    text.centered(p, &album_label, layout.album, 12.5, theme.text);
+    pill_button(
+        p,
+        text,
+        ip,
+        layout.album,
+        &album_label,
+        false,
+        true,
+        layout.album.contains(app.hover),
+        12.5,
+    );
 }
 
 fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
@@ -4967,26 +5102,20 @@ fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
     true
 }
 
-fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let theme = app.theme;
+fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, ip: &ImagePalette) {
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
     let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
-    if theme.is_glass() {
-        p.glass_panel(
-            panel,
-            0.0,
-            Color::rgb(0x16, 0x2c, 0x47).with_alpha(238),
-            8.0,
-        );
+    if app.theme_kind == ThemeKind::Glass {
+        p.glass_panel(panel, 0.0, ip.content, 8.0);
     } else {
-        p.fill_rect(panel, theme.surface);
+        p.fill_rect(panel, ip.content);
     }
     p.line(
         Point::new(panel.x(), top),
         Point::new(panel.x(), bottom),
         1.0,
-        theme.border,
+        ip.line,
     );
     let f = grown(1.0, ui_scale(), 0.5);
     text.draw(
@@ -4995,18 +5124,11 @@ fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         panel.x() + 18.0,
         top + 34.0 * f,
         19.0,
-        theme.text,
+        ip.ink,
     );
     let name = app.current().map(|i| i.name.clone()).unwrap_or_default();
     let name = text.fit(&name, 13.0, panel.width() - 36.0);
-    text.draw(
-        p,
-        &name,
-        panel.x() + 18.0,
-        top + 58.0 * f,
-        13.0,
-        theme.text_muted,
-    );
+    text.draw(p, &name, panel.x() + 18.0, top + 58.0 * f, 13.0, ip.muted);
     let mut rows: Vec<(String, String)> = Vec::new();
     if let Some(img) = &app.image {
         rows.push((
@@ -5067,7 +5189,7 @@ fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             panel.x() + 18.0,
             top + 96.0 * f,
             13.0,
-            theme.text_muted,
+            ip.muted,
         );
     }
     let mut y = top + 88.0 * f;
@@ -5075,20 +5197,20 @@ fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if y > bottom - grown(178.0, ui_scale(), 0.45) - 30.0 {
             break;
         }
-        text.draw(p, &label, panel.x() + 18.0, y, 12.5, theme.text_faint);
+        text.draw(p, &label, panel.x() + 18.0, y, 12.5, ip.faint);
         // Value gets whatever the (scaled) label leaves, so
         // long values stop ellipsising at 125%/150% just
         // because the reserve was a fixed 140px.
         let label_w = text.width(&label, 12.5);
         let value = text.fit(&value, 13.5, (panel.width() - 48.0 - label_w).max(40.0));
         let vw = text.width(&value, 13.5);
-        text.draw(p, &value, panel.right() - 18.0 - vw, y, 13.5, theme.text);
+        text.draw(p, &value, panel.right() - 18.0 - vw, y, 13.5, ip.ink);
         y += 27.0 * grown(1.0, ui_scale(), 0.25);
         p.line(
             Point::new(panel.x() + 18.0, y - 18.0 * f),
             Point::new(panel.right() - 18.0, y - 18.0 * f),
             1.0,
-            theme.border.with_alpha(90),
+            ip.line.with_alpha(90),
         );
     }
     // Palette swatch strip above the curation card.
@@ -5100,26 +5222,20 @@ fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 for (i, c) in a.palette.iter().enumerate() {
                     let r = Rect::new(panel.x() + 18.0 + i as f32 * sw_w, sw_y, sw_w - 4.0, 14.0);
                     p.rounded_rect(r, 4.0, Color::rgb(c.r, c.g, c.b));
-                    p.border(r, 4.0, 1.0, theme.border.with_alpha(120));
+                    p.border(r, 4.0, 1.0, ip.line.with_alpha(120));
                 }
             }
         }
     }
-    draw_curation(app, text, p, panel, bottom);
+    draw_curation(app, text, p, panel, bottom, ip);
 }
 
-fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let theme = app.theme;
-    // Navy status band matching the toolbar (suite chrome pair).
-    let pal = app.a11y.palette(theme.kind);
+fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, ip: &ImagePalette) {
+    // Status band matching the toolbar chrome.
     let bar = Rect::new(0.0, h - status_h(), w, status_h());
-    let (top, bottom) = if theme.is_glass() {
-        (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
-    } else {
-        (pal.chrome_top, pal.chrome_bottom)
-    };
-    p.rounded_rect_gradient(bar, 0.0, top, bottom);
-    p.fill_rect(Rect::new(0.0, bar.y(), w, 1.0), suite::CRAB.with_alpha(160));
+    p.rounded_rect_gradient(bar, 0.0, ip.chrome_bottom, ip.chrome);
+    p.fill_rect(Rect::new(0.0, bar.y(), w, 1.0), ip.teal.with_alpha(80));
+    p.circle(Point::new(16.0, bar.center().y), 3.5, ip.teal);
     let left = if app.items.is_empty() {
         strings(app.locale).no_image.to_string()
     } else {
@@ -5137,7 +5253,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         )
     };
     let left = text.fit(&left, 12.5, w * 0.42);
-    text.draw(p, &left, 14.0, bar.center().y + 4.5, 12.5, pal.on_chrome);
+    text.draw(p, &left, 28.0, bar.center().y + 4.5, 12.5, ip.chrome_ink);
     let hint = if !app.status.is_empty() {
         app.status.clone()
     } else if app.edit_open {
@@ -5170,12 +5286,12 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         w - text.width(&right, 12.5) - 14.0,
         bar.center().y + 4.5,
         12.5,
-        pal.on_chrome,
+        ip.chrome_ink,
     );
     // Hint gets the space actually left between the left and
     // right segments (a fixed 44% of width ellipsised it at
     // 125%/150% even when the bar had room), centred in it.
-    let left_end = 14.0 + text.width(&left, 12.5);
+    let left_end = 28.0 + text.width(&left, 12.5);
     let right_start = w - text.width(&right, 12.5) - 14.0;
     let avail = (right_start - left_end - 32.0).max(0.0);
     if avail > 60.0 {
@@ -5187,7 +5303,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             left_end + (right_start - left_end - hint_w) / 2.0,
             bar.center().y + 4.5,
             12.5,
-            pal.on_chrome_muted,
+            ip.chrome_muted,
         );
     }
 }
