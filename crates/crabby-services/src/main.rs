@@ -28,7 +28,7 @@ use crabby_suite_ui::{
     wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -170,7 +170,7 @@ fn confirm_text_fits(pending: &PendingAction, w: f32, width: &dyn Fn(&str, f32) 
     if !w.is_finite() {
         return false;
     }
-    let dw = 540.0_f32.min(w - 48.0);
+    let dw = dialog::CONFIRM_LG.width.min(w - dialog::EDGE_MARGIN);
     let inner_w = dw - 48.0;
     if inner_w <= 0.0 {
         return false;
@@ -1166,10 +1166,10 @@ fn layout_content(w: f32, h: f32) -> Layout {
 }
 
 fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
-    let dw = 540.0_f32.min(w - 48.0);
+    let dw = dialog::CONFIRM_LG.width.min(w - dialog::EDGE_MARGIN);
     // Tall enough for a 3-line consequence plus undo and
     // administrator lines above the button row.
-    let dh = 320.0;
+    let dh = dialog::CONFIRM_LG.height;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     let confirm = Rect::new(
         panel.right() - 24.0 - 150.0,
@@ -3617,5 +3617,20 @@ mod breakpoint_token_tests {
         // must use instead of a fresh literal.
         assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
         assert_eq!(breakpoint::COMPACT_W, 720.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::CONFIRM_LG.width, 540.0);
+        assert_eq!(dialog::CONFIRM_LG.height, 320.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
