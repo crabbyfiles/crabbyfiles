@@ -84,6 +84,11 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{0890}'..='\u{0891}' | '\u{08E2}'
                     | '\u{110BD}' | '\u{110CD}'
                     | '\u{FDD0}'..='\u{FDEF}' | '\u{FFFE}' | '\u{FFFF}'
+                    // Private-use planes (lock6): render as
+                    // blank/tofu, so they only spoof labels.
+                    | '\u{E000}'..='\u{F8FF}'
+                    | '\u{F0000}'..='\u{FFFFD}'
+                    | '\u{100000}'..='\u{10FFFD}'
             )
             // Supplementary-plane noncharacters xFFFE/xFFFF
             // in every plane (lock4).
@@ -140,6 +145,88 @@ pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
         && sanitize_display_text(text, max_chars) == text
 }
 
+/// Disambiguated label for `users[idx]` (lock6): sanitised
+/// display name, positional fallback for empty names, and
+/// a positional suffix whenever the result would collide
+/// with any other account's base label — including a
+/// literal name that equals the generated fallback/suffix
+/// ("User 2", "Alice (User 1)"). Suffix repeats until
+/// unique; length stays within `max_chars` by truncating
+/// the base, never the suffix.
+pub(crate) fn unique_user_label(
+    users: &[crate::model::UserAccount],
+    idx: usize,
+    max_chars: usize,
+) -> String {
+    let base_of = |i: usize| {
+        let label = sanitize_display_text(&users[i].display_name, max_chars);
+        if label.trim().is_empty() {
+            format!("User {}", i + 1)
+        } else {
+            label
+        }
+    };
+    let Some(_) = users.get(idx) else {
+        return format!("User {}", idx.saturating_add(1));
+    };
+    let base = base_of(idx);
+    let collides = |candidate: &str| {
+        users
+            .iter()
+            .enumerate()
+            .any(|(i, _)| i != idx && base_of(i) == candidate)
+    };
+    if !collides(&base) {
+        return base;
+    }
+    for n in 1..=users.len() + 1 {
+        let suffix = if n == 1 {
+            format!(" (User {})", idx + 1)
+        } else {
+            format!(" (User {}-{n})", idx + 1)
+        };
+        let keep = max_chars.saturating_sub(suffix.chars().count());
+        let candidate = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
+        if !collides(&candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
+/// Confusable skeleton for duplicate-label diagnosis
+/// (lock6): lowercase, strip combining marks, fold the
+/// common Cyrillic/Greek homoglyphs. Two labels with the
+/// same skeleton are visually indistinguishable even when
+/// their exact strings differ.
+fn label_skeleton(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'))
+        .map(|c| match c {
+            'а' | 'А' | 'α' | 'Α' => 'a',
+            'е' | 'Е' | 'ε' | 'Ε' => 'e',
+            'о' | 'О' | 'ο' | 'Ο' => 'o',
+            'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+            'с' | 'С' => 'c',
+            'у' | 'У' => 'y',
+            'х' | 'Х' | 'χ' | 'Χ' => 'x',
+            'і' | 'І' | 'ι' | 'Ι' => 'i',
+            'ѕ' | 'Ѕ' | 'ς' | 'σ' => 's',
+            'к' | 'К' | 'κ' | 'Κ' => 'k',
+            'м' | 'М' => 'm',
+            'н' | 'Н' => 'h',
+            'т' | 'Т' | 'τ' | 'Τ' => 't',
+            'в' | 'В' => 'b',
+            'ν' | 'Ν' => 'v',
+            'υ' | 'Υ' => 'u',
+            'ω' | 'Ω' => 'w',
+            _ => c,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// True when `id` is a usable focus-node id: non-empty,
 /// within the label cap, and already clean (no control,
 /// bidi or invisible characters). Forged/restored node
@@ -165,7 +252,7 @@ impl AccessRole {
         match self {
             AccessRole::Status => "status",
             AccessRole::Radio => "radio button",
-            AccessRole::TextField => "password field",
+            AccessRole::TextField => "credential field",
             AccessRole::Button => "button",
             AccessRole::Switch => "switch",
         }
@@ -301,15 +388,10 @@ pub fn accessibility_tree(
     for i in user_indices {
         let user = &controller.users[i];
         let selected = i == controller.selected;
-        let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
         nodes.push(node(
             format!("user:{i}"),
             AccessRole::Radio,
-            if label.trim().is_empty() {
-                format!("User {}", i + 1)
-            } else {
-                label
-            },
+            unique_user_label(&controller.users, i, MAX_LABEL_CHARS),
             if selected {
                 "selected".into()
             } else {
@@ -324,7 +406,7 @@ pub fn accessibility_tree(
             } else {
                 "Not signed in".into()
             },
-            policy.allow_user_switching || selected,
+            !unlocked && (policy.allow_user_switching || selected),
             true,
         ));
     }
@@ -653,7 +735,7 @@ pub fn diagnose(
         } else {
             label
         };
-        if !seen_labels.insert(label) {
+        if !seen_labels.insert(label_skeleton(&label)) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-display-label",
@@ -755,7 +837,7 @@ pub fn diagnose(
     if let Some(media) = media {
         if media.duration_secs < 0
             || media.position_secs < 0
-            || (media.duration_secs > 0 && media.position_secs > media.duration_secs)
+            || media.position_secs > media.duration_secs.max(0)
             || media.volume.map(|v| v > 100).unwrap_or(false)
         {
             out.push(diag(
@@ -1336,5 +1418,59 @@ mod lock4_tests {
             0,
         );
         assert!(diags.iter().any(|d| d.code == "duplicate-check-truncated"));
+    }
+}
+
+#[cfg(test)]
+mod lock6_tests {
+    use super::*;
+    use crate::model::{CredentialKind, LockController, UserAccount};
+
+    fn user(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+
+    #[test]
+    fn unique_labels_never_collide_with_literals() {
+        let users = vec![user("a", "User 2"), user("b", "\u{202e} ")];
+        assert_ne!(
+            unique_user_label(&users, 0, 80),
+            unique_user_label(&users, 1, 80)
+        );
+        let users = vec![
+            user("a", "Alice"),
+            user("b", "Alice"),
+            user("c", "Alice (User 1)"),
+        ];
+        let labels: Vec<_> = (0..3).map(|i| unique_user_label(&users, i, 80)).collect();
+        assert_ne!(labels[0], labels[1]);
+        assert_ne!(labels[0], labels[2]);
+        assert_ne!(labels[1], labels[2]);
+    }
+
+    #[test]
+    fn private_use_stripped_and_homoglyph_duplicates_flagged() {
+        assert_eq!(sanitize_display_text("Al\u{e000}ice", 80), "Alice");
+        let c = LockController::new(
+            vec![user("a", "Alice"), user("b", "Аlice")],
+            CredentialKind::Password,
+        );
+        let diags = diagnose(
+            &c,
+            None,
+            &crate::model::BatteryStatus::new(50, crate::model::BatteryState::Discharging, None),
+            &crate::model::NetworkStatus {
+                kind: crate::model::NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &crate::model::AutoLockPolicy::default(),
+            0,
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "duplicate-display-label"),
+            "{diags:?}"
+        );
     }
 }

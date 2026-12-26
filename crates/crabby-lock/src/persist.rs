@@ -180,6 +180,7 @@ mod fdio {
         ) -> i32;
         fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
         fn fchmod(fd: i32, mode: u32) -> i32;
+        fn fchmodat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
         fn fstatat(dirfd: i32, pathname: *const std::ffi::c_char, buf: *mut u8, flags: i32) -> i32;
         fn geteuid() -> u32;
     }
@@ -241,7 +242,15 @@ mod fdio {
         let refused = if is_final {
             !meta.is_dir() || meta.uid() != effective_uid() || mode & 0o7022 != 0
         } else {
-            !meta.is_dir() || (mode & 0o002 != 0 && mode & 0o1000 == 0)
+            // Ancestor rename vector (lock6): a group- or
+            // world-writable ancestor we do not own lets
+            // its writers rename the final directory away
+            // (load then sees Missing). Sticky ancestors
+            // (/tmp) are exempt: only owners rename there.
+            // Our own group-writable home stays legitimate.
+            !meta.is_dir()
+                || (mode & 0o002 != 0 && mode & 0o1000 == 0)
+                || (mode & 0o020 != 0 && mode & 0o1000 == 0 && meta.uid() != effective_uid())
         };
         if refused {
             return Err(io::Error::new(
@@ -249,7 +258,7 @@ mod fdio {
                 if is_final {
                     "prefs directory is not owned by the effective user or is group/world-writable"
                 } else {
-                    "prefs directory ancestor is world-writable and not sticky"
+                    "prefs directory ancestor is group/world-writable, not sticky, and not owned by the effective user"
                 },
             ));
         }
@@ -451,6 +460,19 @@ mod fdio {
                 let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o700) };
                 if rc == 0 {
                     created = true;
+                    // Restrictive umask (lock6): mkdirat mode
+                    // 0700 under umask 0700 creates 0000, and
+                    // the open below would fail EACCES before
+                    // fchmod could repair it. Pin via the
+                    // parent fd first (no-follow: the entry
+                    // we just created, never a swapped link).
+                    let rc = unsafe {
+                        // AT_SYMLINK_NOFOLLOW is 0x100 on Linux/Android/macOS.
+                        fchmodat(cur.as_raw_fd(), cname.as_ptr(), 0o700, 0x100)
+                    };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     // Make the new entry durable in its parent.
                     cur.sync_all()?;
                 } else {
