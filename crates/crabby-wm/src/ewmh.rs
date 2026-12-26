@@ -85,12 +85,20 @@ pub fn prop_chunk_ok(
             .is_some_and(|total| total <= MAX_PROP_BYTES)
 }
 
-/// The `_NET_WM_STATE` flag set: at most
-/// [`MAX_STATE_VALUES`] values, set-ified once so each
-/// flag check is O(1) instead of a linear scan of a
-/// client-controlled list per flag.
-pub fn state_flag_set(values: &[u64]) -> std::collections::HashSet<u64> {
-    values.iter().take(MAX_STATE_VALUES).copied().collect()
+/// The `_NET_WM_STATE` flag set among `known` atoms.
+/// wm8: scan every value once (the property is already
+/// byte-capped upstream), inserting only known atoms, so
+/// the set stays tiny. The old first-[`MAX_STATE_VALUES`]
+/// prefix reported a HIDDEN/FULLSCREEN atom past the cap
+/// as affirmatively not-minimized/not-fullscreen, and
+/// sync could then focus a hidden window. (Atom *name*
+/// resolution for display stays capped separately.)
+pub fn state_flag_set(values: &[u64], known: &[u64]) -> std::collections::HashSet<u64> {
+    values
+        .iter()
+        .filter(|v| known.contains(v))
+        .copied()
+        .collect()
 }
 
 /// One real window as published by the X11 window manager.
@@ -222,6 +230,20 @@ pub fn client_lists_truncated(stacking: Option<&[u32]>, plain: Option<&[u32]>) -
         }
     }
     false
+}
+
+/// True when the client lists are complete enough to sync
+/// from: the plain `_NET_CLIENT_LIST` was actually read
+/// (`Some`, possibly empty — the legit no-windows case)
+/// and the merged unique count is within the cap. wm8: a
+/// corrupt/absent plain list collapsed to empty, so a
+/// stacking subset (or supported atoms / an active window
+/// alone) produced a `supported` snapshot whose sync
+/// close-deleted every unmentioned model window. Stacking
+/// is order-only and may be absent/corrupt; plain is the
+/// authoritative set and may not.
+pub fn client_lists_complete(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> bool {
+    plain.is_some() && !client_lists_truncated(stacking, plain)
 }
 
 pub fn merge_client_lists(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> Vec<u64> {
@@ -410,9 +432,15 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
         ) else {
             return Vec::new();
         };
-        // wm7: origins are signed cardinals; extreme negative
-        // origins passed the old upper-bound-only check.
-        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 || x.abs() > 65_536 || y.abs() > 65_536 {
+        // wm8: origins/dims are unsigned cardinals, so the
+        // `try_from` above already refuses the i32::MIN bit
+        // pattern (0x8000_0000) and every value past i32::MAX;
+        // x/y/w/h are therefore non-negative here. Range-check
+        // directly instead of `abs()`: `i32::MIN.abs()` panics
+        // in debug and wraps negative in release, which would
+        // pass an `abs() > cap` test if the decode ever became
+        // a signed cast.
+        if w == 0 || h == 0 || w > 65_536 || h > 65_536 || x > 65_536 || y > 65_536 {
             return Vec::new();
         }
         out.push(Geo::new(x, y, w, h));
@@ -1135,8 +1163,9 @@ pub(crate) mod linux {
             .map(u64::from)
             .filter(|id| *id != 0);
         // A client list past the window cap is partial
-        // truth (wm5): report unsupported rather than
-        // syncing/controlling from the prefix.
+        // truth (wm5), and a corrupt/absent plain list is
+        // not an empty desktop (wm8): report unsupported
+        // rather than syncing/controlling from a subset.
         let supported = ewmh_supported(
             supported_prop
                 .as_ref()
@@ -1144,7 +1173,7 @@ pub(crate) mod linux {
             plain.as_deref(),
             stacking.as_deref(),
             active_window,
-        ) && !client_lists_truncated(stacking.as_deref(), plain.as_deref());
+        ) && client_lists_complete(stacking.as_deref(), plain.as_deref());
 
         let desktop_count = desktop_count_of(
             conn.cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
@@ -1231,9 +1260,18 @@ pub(crate) mod linux {
                 Some((32, _, v)) => v,
                 _ => Vec::new(),
             };
-            // Capped + set-ified once; flag checks are O(1),
-            // never linear scans of the raw list per flag.
-            let state_set = state_flag_set(&state_values);
+            // Known-atom set from one full scan; flag checks
+            // are O(1), never linear scans per flag, and a
+            // known atom past the old prefix cap still counts.
+            let known = [
+                hidden as u64,
+                max_v as u64,
+                max_h as u64,
+                fullscreen as u64,
+                above as u64,
+                demands as u64,
+            ];
+            let state_set = state_flag_set(&state_values, &known);
             let has = |a: Atom| a != 0 && state_set.contains(&(a as u64));
             // ICCCM WM_STATE: 0 = Withdrawn, 1 = Normal,
             // 3 = Iconic (minimized). Anything else (or a
@@ -1990,12 +2028,15 @@ mod wm3_tests {
 
     #[test]
     fn state_flag_set_caps_scan() {
+        // wm8: a known atom past the old prefix cap counts;
+        // unknown atoms never enter the set however many.
         let mut values = vec![7u64; MAX_STATE_VALUES];
         values.push(9);
-        let set = state_flag_set(&values);
+        let set = state_flag_set(&values, &[7, 9]);
         assert!(set.contains(&7));
-        assert!(!set.contains(&9), "tail past the cap establishes nothing");
-        assert_eq!(state_flag_set(&[1, 1, 2]).len(), 2);
+        assert!(set.contains(&9), "known tail atom must establish its flag");
+        assert_eq!(state_flag_set(&[1, 1, 2], &[1, 2]).len(), 2);
+        assert!(state_flag_set(&[5, 6, 7], &[9]).is_empty());
     }
 
     #[test]
@@ -2144,5 +2185,38 @@ mod wm7_tests {
         // NUL-flood WM_CLASS is not a valid pair.
         let flood = vec![0u8; 100_000];
         assert_eq!(parse_wm_class(&flood), (String::new(), String::new()));
+    }
+}
+
+#[cfg(test)]
+mod wm8_tests {
+    use super::*;
+    #[test]
+    fn wm8_workarea_i32_min_origin_refused() {
+        // 0x8000_0000 is the i32::MIN bit pattern: it must
+        // refuse on either axis (and as a dimension), never
+        // reach an abs()-style check that could wrap it past
+        // the cap. Boundary origins/dims still parse.
+        assert!(parse_workareas(&[0x8000_0000, 0, 1920, 1040]).is_empty());
+        assert!(parse_workareas(&[0, 0x8000_0000, 1920, 1040]).is_empty());
+        assert!(parse_workareas(&[0, 0, 0x8000_0000, 1040]).is_empty());
+        assert!(parse_workareas(&[0, 0, 1920, 0x8000_0000]).is_empty());
+        assert_eq!(parse_workareas(&[65_536, 65_536, 65_536, 65_536]).len(), 1);
+        assert!(parse_workareas(&[65_537, 0, 1920, 1040]).is_empty());
+        assert!(parse_workareas(&[0, 65_537, 1920, 1040]).is_empty());
+        // An i32::MIN quad in a later slot refuses the whole
+        // positional property, not just that desktop.
+        assert!(parse_workareas(&[0, 0, 1920, 1040, 0x8000_0000, 0, 1920, 1040]).is_empty());
+    }
+    #[test]
+    fn wm8_corrupt_plain_client_list_is_not_empty_truth() {
+        // Stacking subset + corrupt/absent plain: incomplete.
+        assert!(!client_lists_complete(Some(&[1, 2]), None));
+        assert!(!client_lists_complete(None, None));
+        // Plain read (even empty) is complete; stacking may
+        // be absent, it only orders the plain set.
+        assert!(client_lists_complete(None, Some(&[])));
+        assert!(client_lists_complete(Some(&[2, 1]), Some(&[1, 2])));
+        assert!(client_lists_complete(None, Some(&[1, 2])));
     }
 }
