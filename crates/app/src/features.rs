@@ -793,6 +793,21 @@ impl App {
     }
 }
 
+/// Whether a top-bar button shows its text label beside the
+/// glyph (pure, so the fit rule is unit-testable against the
+/// real cluster geometry). The glyph+gap take 22px; the label
+/// shows only when glyph+label fit with 2px to spare on each
+/// side, and never on a compact (<54px) button. Measuring
+/// first matters: the cluster shrinks proportionally below
+/// 834px and locale labels vary, so a fixed width threshold
+/// let e.g. "Columns" (~52px at 12.5px, 74px with glyph) spill
+/// over its neighbours in an 80px-max rect scaled down at
+/// 700-800px windows, and long locale labels spilled at every
+/// width. Icon-only keeps the full a11y name.
+pub(crate) fn top_button_shows_label(rect_w: f32, label_w: f32) -> bool {
+    rect_w >= 54.0 && label_w + 22.0 <= rect_w - 4.0
+}
+
 impl App {
     // ---- breadcrumbs -----------------------------------------------------
     /// Ancestor chain + fitted labels + overflow layout for the
@@ -1088,7 +1103,17 @@ impl App {
             // the label would not fit beside the glyph, and a
             // clipped label reads worse than a clean glyph.
             // The a11y name still carries the full label.
-            if id == "settings" || r.width() < 54.0 {
+            // Measure first: a label that does not fit beside
+            // the glyph (scaled-down cluster, long locale
+            // label) goes icon-only instead of spilling over
+            // the neighbouring buttons. Settings is always
+            // icon-only and never measured (gear glyph).
+            let tw = if id == "settings" {
+                0.0
+            } else {
+                text.width(&label, 12.5)
+            };
+            if id == "settings" || !top_button_shows_label(r.width(), tw) {
                 if let Some(g) = glyph {
                     crate::icons::glyph(
                         p,
@@ -1098,7 +1123,6 @@ impl App {
                     );
                 }
             } else {
-                let tw = text.width(&label, 12.5);
                 let total = tw + 22.0;
                 let gx = r.left() + (r.width() - total) / 2.0;
                 if let Some(g) = glyph {

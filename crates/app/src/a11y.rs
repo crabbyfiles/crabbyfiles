@@ -122,7 +122,13 @@ impl App {
                 }
             }
         }
-        out.push(FocusTarget::ToggleHidden);
+        // The Hidden pill is only a Tab stop while it is on
+        // screen (not dual pane / archive / network, where
+        // the header band shows pane headers or
+        // Close/Disconnect). Ctrl+H still toggles there.
+        if self.hidden_toggle_visible() {
+            out.push(FocusTarget::ToggleHidden);
+        }
         // Roving tabindex: the file list is ONE Tab stop (the
         // roving row); arrow keys move within it. Tabbing through
         // every row made large folders keyboard-hostile.
@@ -715,7 +721,15 @@ impl App {
             FocusTarget::Sort(key) => {
                 self.click_sort_column(key);
             }
-            FocusTarget::ToggleHidden => self.toggle_show_hidden(),
+            FocusTarget::ToggleHidden => {
+                // Stale focus after switching to dual pane /
+                // archive / network: never activate a pill
+                // that is no longer on screen (mirrors Place).
+                if !self.hidden_toggle_visible() {
+                    return false;
+                }
+                self.toggle_show_hidden();
+            }
             FocusTarget::Row(_) => return false, // Enter/Space keep list meanings
         }
         let _ = window;
@@ -767,7 +781,15 @@ impl App {
                     HEADER_H - 8.0,
                 )
             }
-            FocusTarget::ToggleHidden => hidden_rect(self.content_right(w), self.content_left(w)),
+            FocusTarget::ToggleHidden => {
+                // No rect (no focus ring) while the pill is
+                // covered by pane headers or replaced by
+                // Close/Disconnect.
+                if !self.hidden_toggle_visible() {
+                    return None;
+                }
+                hidden_rect(self.content_right(w), self.content_left(w))
+            }
             FocusTarget::Row(vi) => return self.row_rect(vi, w, h),
         };
         Some(rect)
@@ -889,7 +911,9 @@ impl App {
             "nav.refresh" => Some(FocusTarget::Nav(3)),
             "field.address" => Some(FocusTarget::Address),
             "field.search" => Some(FocusTarget::Search),
-            "toggle.hidden" => Some(FocusTarget::ToggleHidden),
+            // AT focus/activate must not land on the pill
+            // while it is off screen (dual/archive/network).
+            "toggle.hidden" if self.hidden_toggle_visible() => Some(FocusTarget::ToggleHidden),
             _ => {
                 if let Some(id) = action_id.strip_prefix("tab:") {
                     id.parse::<u64>().ok().map(FocusTarget::Tab)
@@ -1698,16 +1722,22 @@ impl App {
                 );
             }
         }
-        let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
-        header_children.push(
-            b.node(Role::CheckBox, i18n::t("a11y.show_hidden"), hidden_btn)
-                .action_id("toggle.hidden")
-                .state(A11yState {
-                    checked: self.show_hidden,
-                    focused: self.focused(FocusTarget::ToggleHidden),
-                    ..Default::default()
-                }),
-        );
+        // Only advertise the Hidden checkbox while the pill
+        // is on screen; in dual pane the header band is the
+        // pane headers, in archive/network it is
+        // Close/Disconnect (bounds would point at those).
+        if self.hidden_toggle_visible() {
+            let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
+            header_children.push(
+                b.node(Role::CheckBox, i18n::t("a11y.show_hidden"), hidden_btn)
+                    .action_id("toggle.hidden")
+                    .state(A11yState {
+                        checked: self.show_hidden,
+                        focused: self.focused(FocusTarget::ToggleHidden),
+                        ..Default::default()
+                    }),
+            );
+        }
         let header = b
             .node(
                 Role::Group,
@@ -3064,6 +3094,54 @@ mod tests {
         assert_eq!(
             app.focus_target_for("top:settings"),
             Some(FocusTarget::TopButton("settings"))
+        );
+    }
+
+    #[test]
+    fn toggle_hidden_focus_and_tree_follow_pill_visibility() {
+        // Dual pane headers cover the Hidden pill: it must
+        // not be a Tab stop, have no focus rect, and not be
+        // announced to AT (its bounds would point at the
+        // pane header / Active pill). Single pane keeps all.
+        fn has_action(node: &A11yNode, id: &str) -> bool {
+            node.action_id.as_deref() == Some(id) || node.children.iter().any(|c| has_action(c, id))
+        }
+        let mut app = App::new();
+        app.win_w = 1180.0;
+        app.view = ViewMode::List;
+        app.preview_open = false;
+        app.dual = true;
+        assert!(
+            !app.focus_targets().contains(&FocusTarget::ToggleHidden),
+            "invisible pill is a Tab stop in dual pane"
+        );
+        assert_eq!(
+            app.focus_rect(FocusTarget::ToggleHidden, 1180.0, 760.0),
+            None,
+            "invisible pill has a focus rect in dual pane"
+        );
+        assert_eq!(app.focus_target_for("toggle.hidden"), None);
+        assert!(
+            !has_action(&app.build_a11y_tree(1180.0, 760.0), "toggle.hidden"),
+            "invisible pill announced to AT in dual pane"
+        );
+        app.dual = false;
+        assert!(
+            app.focus_targets().contains(&FocusTarget::ToggleHidden),
+            "visible pill lost its Tab stop"
+        );
+        assert!(
+            app.focus_rect(FocusTarget::ToggleHidden, 1180.0, 760.0)
+                .is_some(),
+            "visible pill lost its focus rect"
+        );
+        assert_eq!(
+            app.focus_target_for("toggle.hidden"),
+            Some(FocusTarget::ToggleHidden)
+        );
+        assert!(
+            has_action(&app.build_a11y_tree(1180.0, 760.0), "toggle.hidden"),
+            "visible pill missing from AT tree"
         );
     }
 
