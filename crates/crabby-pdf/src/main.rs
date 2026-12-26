@@ -117,6 +117,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -134,128 +135,95 @@ use crabby_pdf::{
     ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
+use crabby_suite_ui::{
+    app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, CRAB,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
 use ui::{Role, Theme, ThemeKind};
 
-// Brand: navy / crab orange / paper.
-const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
-const NAVY_DEEP: Color = Color::rgb(0x0b, 0x17, 0x28);
-const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xea);
-/// PDF's allowed per-app accent: deep teal, always blended
-/// with the suite palette's `info` token (never a PDF-only
-/// palette). Coral (`suite::palette().accent`) stays primary.
-/// App-local for this bundle, matching Media; promotion to a
-/// shared suite token is a follow-up, not a silent fork.
-const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
-const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
-
-/// Unified-system tokens for PDF surfaces, derived from
-/// `suite::palette` + density metrics. One place computes
-/// every surface/ink so draw and contrast tests share values.
+/// PDF surfaces use the shared app palette
+/// (`crabby_suite_ui::palette`, `color.*`) plus the PDF-only
+/// extras below. `Deref` keeps every shared-token call site
+/// (`pp.ink`, `pp.teal`, ...) reading through `base`.
 #[derive(Clone, Copy)]
 struct PdfPalette {
-    bg_top: Color,
-    bg_bottom: Color,
-    chrome: Color,
-    chrome_bottom: Color,
+    base: AppPalette,
+    /// Ink on the dark chrome (white in every theme).
     chrome_ink: Color,
+    /// Muted ink on the dark chrome.
     chrome_muted: Color,
-    sidebar: Color,
+    /// Page canvas behind the document (the PDF reading
+    /// surface; also mirrored into `base.content`).
     canvas: Color,
-    card: Color,
     /// Opaque card fill for surfaces stacked over scrolled
     /// content (translucent card would let thumbnails bleed
     /// through the Document tools card in Dark/Glass).
     card_solid: Color,
-    ink: Color,
-    muted: Color,
+    /// Faintest text ink (captions, placeholders).
     faint: Color,
-    line: Color,
-    accent: Color,
-    accent_ink: Color,
-    on_accent: Color,
-    teal: Color,
-    teal_soft: Color,
-    shadow: Color,
+}
+
+impl Deref for PdfPalette {
+    type Target = AppPalette;
+    fn deref(&self) -> &AppPalette {
+        &self.base
+    }
 }
 
 fn pdf_palette(kind: ThemeKind) -> PdfPalette {
-    let pal = suite::palette(kind);
+    // Shared tokens verbatim, except the exact PDF overrides
+    // noted per theme (Light paper/sidebar/canvas tints and
+    // Glass chrome alphas differed from Media's palette).
+    let mut base = app_palette(kind);
     match kind {
-        ThemeKind::Light => PdfPalette {
-            bg_top: PAPER,
-            bg_bottom: PAPER.lerp(TEAL_DEEP, 0.07),
-            chrome: NAVY_DEEP.lerp(TEAL_DEEP, 0.24),
-            chrome_bottom: NAVY.lerp(TEAL_DEEP, 0.32),
-            chrome_ink: Color::WHITE,
-            chrome_muted: Color::rgb(0xb9, 0xd2, 0xd8),
-            sidebar: Color::rgb(0xf3, 0xee, 0xe2).lerp(TEAL_DEEP, 0.04),
-            canvas: Color::rgb(0xe9, 0xe3, 0xd3).lerp(TEAL_DEEP, 0.06),
-            card: Color::WHITE,
-            card_solid: Color::WHITE,
-            ink: Color::rgb(0x1c, 0x2b, 0x3a),
-            muted: Color::rgb(0x4f, 0x5f, 0x6d),
-            faint: Color::rgb(0x66, 0x72, 0x7d),
-            line: Color::rgb(0xdf, 0xd6, 0xc4),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: pal.info.lerp(TEAL_DEEP, 0.25),
-            teal_soft: pal.info.with_alpha(30),
-            shadow: pal.shadow,
-        },
+        ThemeKind::Light => {
+            let paper = Color::rgb(0xf7, 0xf3, 0xea);
+            let teal_deep = Color::rgb(0x0b, 0x5e, 0x63);
+            base.bg_top = paper;
+            base.bg_bottom = paper.lerp(teal_deep, 0.07);
+            base.chrome = Color::rgb(0x0b, 0x17, 0x28).lerp(teal_deep, 0.24);
+            base.chrome_bottom = Color::rgb(0x12, 0x22, 0x38).lerp(teal_deep, 0.32);
+            base.sidebar = Color::rgb(0xf3, 0xee, 0xe2).lerp(teal_deep, 0.04);
+            let canvas = Color::rgb(0xe9, 0xe3, 0xd3).lerp(teal_deep, 0.06);
+            base.content = canvas;
+            PdfPalette {
+                base,
+                chrome_ink: Color::WHITE,
+                chrome_muted: Color::rgb(0xb9, 0xd2, 0xd8),
+                canvas,
+                card_solid: Color::WHITE,
+                faint: Color::rgb(0x66, 0x72, 0x7d),
+            }
+        }
         ThemeKind::Dark => PdfPalette {
-            bg_top: Color::rgb(0x0b, 0x1d, 0x29),
-            bg_bottom: Color::rgb(0x07, 0x14, 0x20),
-            chrome: Color::rgb(0x08, 0x18, 0x24),
-            chrome_bottom: Color::rgb(0x0c, 0x24, 0x31),
+            base,
             chrome_ink: Color::WHITE,
             chrome_muted: Color::rgb(0xa9, 0xc3, 0xcf),
-            sidebar: Color::rgb(0x0d, 0x23, 0x30),
-            canvas: Color::rgb(0x10, 0x26, 0x33),
-            card: Color::WHITE.with_alpha(16),
+            canvas: base.content,
             card_solid: Color::rgb(0x11, 0x2a, 0x38),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xb4, 0xc9, 0xd6),
             faint: Color::rgb(0x8f, 0xa9, 0xb8),
-            line: Color::WHITE.with_alpha(36),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: TEAL_BRIGHT.lerp(pal.info, 0.30),
-            teal_soft: TEAL_BRIGHT.with_alpha(34),
-            shadow: pal.shadow,
         },
-        ThemeKind::Glass => PdfPalette {
-            bg_top: Color::rgb(0x0e, 0x33, 0x42),
-            bg_bottom: Color::rgb(0x05, 0x12, 0x1c),
-            chrome: Color::rgb(0x07, 0x20, 0x2c).with_alpha(212),
-            chrome_bottom: Color::rgb(0x0a, 0x2b, 0x38).with_alpha(212),
-            chrome_ink: Color::WHITE,
-            chrome_muted: Color::rgb(0xb8, 0xd2, 0xda),
-            sidebar: Color::rgb(0x0a, 0x2a, 0x38).with_alpha(178),
+        ThemeKind::Glass => {
+            base.chrome = base.chrome.with_alpha(212);
+            base.chrome_bottom = base.chrome_bottom.with_alpha(212);
+            base.sidebar = base.sidebar.with_alpha(178);
             // Canvas is opaque-enough by design (Glass rule):
             // page text contrast never depends on the glow
             // behind it, and no full-pane blur runs per frame.
-            canvas: Color::rgb(0x0d, 0x24, 0x31).with_alpha(232),
-            card: Color::WHITE.with_alpha(22),
-            card_solid: Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xc2, 0xd8, 0xde),
-            faint: Color::rgb(0x9d, 0xb8, 0xc2),
-            line: Color::WHITE.with_alpha(44),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: TEAL_BRIGHT.lerp(pal.info, 0.22),
-            teal_soft: TEAL_BRIGHT.with_alpha(42),
-            shadow: pal.shadow,
-        },
+            let canvas = base.content.with_alpha(232);
+            base.content = canvas;
+            PdfPalette {
+                base,
+                chrome_ink: Color::WHITE,
+                chrome_muted: Color::rgb(0xb8, 0xd2, 0xda),
+                canvas,
+                card_solid: Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
+                faint: Color::rgb(0x9d, 0xb8, 0xc2),
+            }
+        }
     }
 }
 

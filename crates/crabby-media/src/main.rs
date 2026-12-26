@@ -88,6 +88,7 @@ use crabby_media::{
     RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{app_palette, AppPalette, CRAB};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -95,98 +96,19 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 // ---------- brand palette (navy / crab / paper) ----------
+// Surface/ink tokens live in the shared suite palette
+// (`crabby_suite_ui::palette`, `color.*`); only the brand
+// anchors still drawn directly by Media art remain local.
 const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
-const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1f, 0x36);
-const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const PAPER: Color = Color::rgb(0xf7, 0xf2, 0xe9);
-const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
-/// Media's allowed per-app accent: deep teal, always blended
-/// with the suite palette's `info` token (never a Media-only
-/// palette). Coral (`suite::palette().accent`) stays primary.
+/// Deep teal for Media art gradients; palette teal tokens are
+/// the shared `AppPalette::teal` / `teal_soft`.
 const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
-const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
 
-/// Unified-system tokens for Media surfaces, derived from
-/// `suite::palette` + density metrics. One place computes every
-/// surface/ink so draw and contrast tests share the values.
-#[derive(Clone, Copy)]
-struct MediaPalette {
-    bg_top: Color,
-    bg_bottom: Color,
-    chrome: Color,
-    chrome_bottom: Color,
-    sidebar: Color,
-    content: Color,
-    card: Color,
-    ink: Color,
-    muted: Color,
-    line: Color,
-    accent: Color,
-    accent_ink: Color,
-    on_accent: Color,
-    teal: Color,
-    teal_soft: Color,
-    shadow: Color,
-}
+/// Media surfaces use the shared app palette verbatim.
+type MediaPalette = AppPalette;
 
 fn media_palette(kind: ThemeKind) -> MediaPalette {
-    let pal = suite::palette(kind);
-    match kind {
-        ThemeKind::Light => MediaPalette {
-            bg_top: PAPER,
-            bg_bottom: PAPER.lerp(TEAL_DEEP, 0.06),
-            chrome: NAVY_DEEP.lerp(TEAL_DEEP, 0.22),
-            chrome_bottom: NAVY.lerp(TEAL_DEEP, 0.30),
-            sidebar: NAVY.lerp(TEAL_DEEP, 0.26),
-            content: PAPER_CARD,
-            card: Color::WHITE,
-            ink: Color::rgb(0x1c, 0x2b, 0x3a),
-            muted: Color::rgb(0x4f, 0x5f, 0x6d),
-            line: Color::rgb(0xdf, 0xd6, 0xc4),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: pal.info.lerp(TEAL_DEEP, 0.25),
-            teal_soft: pal.info.with_alpha(30),
-            shadow: pal.shadow,
-        },
-        ThemeKind::Dark => MediaPalette {
-            bg_top: Color::rgb(0x0b, 0x1d, 0x29),
-            bg_bottom: Color::rgb(0x07, 0x14, 0x20),
-            chrome: Color::rgb(0x08, 0x18, 0x24),
-            chrome_bottom: Color::rgb(0x0c, 0x24, 0x31),
-            sidebar: Color::rgb(0x0d, 0x23, 0x30),
-            content: Color::rgb(0x10, 0x26, 0x33),
-            card: Color::WHITE.with_alpha(16),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xb4, 0xc9, 0xd6),
-            line: Color::WHITE.with_alpha(36),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: TEAL_BRIGHT.lerp(pal.info, 0.30),
-            teal_soft: TEAL_BRIGHT.with_alpha(34),
-            shadow: pal.shadow,
-        },
-        ThemeKind::Glass => MediaPalette {
-            bg_top: Color::rgb(0x0e, 0x33, 0x42),
-            bg_bottom: Color::rgb(0x05, 0x12, 0x1c),
-            chrome: Color::rgb(0x07, 0x20, 0x2c).with_alpha(205),
-            chrome_bottom: Color::rgb(0x0a, 0x2b, 0x38).with_alpha(205),
-            sidebar: Color::rgb(0x0a, 0x2a, 0x38).with_alpha(175),
-            content: Color::rgb(0x0d, 0x24, 0x31).with_alpha(228),
-            card: Color::WHITE.with_alpha(22),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xc2, 0xd8, 0xde),
-            line: Color::WHITE.with_alpha(44),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: TEAL_BRIGHT.lerp(pal.info, 0.22),
-            teal_soft: TEAL_BRIGHT.with_alpha(42),
-            shadow: pal.shadow,
-        },
-    }
+    app_palette(kind)
 }
 
 /// WCAG contrast ratio between two opaque colors.
