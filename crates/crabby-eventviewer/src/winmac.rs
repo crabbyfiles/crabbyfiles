@@ -149,7 +149,7 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
 fn xml_bad_char(c: char) -> bool {
     (c as u32 & 0xffff) >= 0xfffe
         || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
-        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{110bd}' | '\u{110cd}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
@@ -518,8 +518,14 @@ fn xml_elem_text(xml: &str, elem: &XmlElem, has_children: bool) -> Option<String
             out.push_str(&xml_unescape(&strip_xml_comments(before)?));
             let after = &rest[at + 9..];
             let end = after.find("]]>")?;
-            // CDATA is text, not markup; still sanitized.
-            out.push_str(&xml_unescape(&after[..end]));
+            // CDATA is literal text: entities are NOT decoded
+            // (that falsified the message); only bad chars are
+            // sanitized.
+            out.extend(
+                after[..end]
+                    .chars()
+                    .map(|c| if xml_bad_char(c) { '\u{fffd}' } else { c }),
+            );
             rest = &after[end + 3..];
         } else {
             out.push_str(&xml_unescape(&strip_xml_comments(rest)?));
@@ -633,9 +639,23 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
             const MAX_DATA_FIELDS: usize = 12;
             let mut fields: Vec<String> = Vec::new();
             let mut omitted = 0usize;
+            let containers = elems
+                .iter()
+                .filter(|e| {
+                    e.parent == Some(0) && matches!(e.name.as_str(), "EventData" | "UserData")
+                })
+                .count();
+            if containers > 1 {
+                // Duplicate data containers are spliced identity:
+                // refuse the payload rather than merging blocks.
+                fields.push("\u{2026}(duplicate EventData/UserData containers refused)".into());
+            }
             // Single pass over elements: rescanning all elems
             // per container was quadratic on many-container docs.
             for (di, data) in elems.iter().enumerate() {
+                if containers > 1 {
+                    break;
+                }
                 if data.name != "Data" {
                     continue;
                 }
@@ -648,6 +668,7 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
                 }
                 {
                     let Some(raw_value) = text_of(di, data) else {
+                        omitted += 1;
                         continue;
                     };
                     let value = raw_value.trim();
@@ -763,18 +784,19 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
             continue;
         }
         // No eventMessage = no event (`{}` mints nothing).
-        let Some(message) = crate::json_string(line, "eventMessage") else {
+        let Some(message) = crate::json_text_field(line, "eventMessage") else {
             continue;
         };
         let message = cap_sanitize(&message, crate::MAX_EVENT_MESSAGE_CHARS, false);
-        let message_type = crate::json_string(line, "messageType").unwrap_or_default();
-        let timestamp = crate::json_string(line, "timestamp").unwrap_or_default();
+        let message_type = crate::json_text_field(line, "messageType").unwrap_or_default();
+        let timestamp = crate::json_text_field(line, "timestamp").unwrap_or_default();
         let epoch = parse_iso8601_epoch(&timestamp);
-        let provider = crate::json_string(line, "subsystem")
+        let provider = crate::json_text_field(line, "subsystem")
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| crate::json_string(line, "process"))
+            .or_else(|| crate::json_text_field(line, "process").filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "macOS (unknown provider)".into());
-        let pid = crate::json_string(line, "processID").and_then(|v| crate::canonical_pid(&v));
+        let pid =
+            crate::json_numeric_field(line, "processID").and_then(|v| crate::canonical_pid(&v));
         if out.len() >= MAX_MAC_EVENTS {
             out.pop_front();
         }

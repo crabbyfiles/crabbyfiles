@@ -177,62 +177,73 @@ pub fn infer_level(message: &str) -> Level {
     // boundaries so "terror"/"fatality" mint no Error/Critical.
     let bounded: String = message.chars().take(8192).collect();
     let m = bounded.to_ascii_lowercase();
-    let has = |words: &[&str]| {
+    let has_in = |text: &str, words: &[&str]| {
         words.iter().any(|w| {
             if w.contains(' ') || w.contains('-') || w.ends_with(':') {
-                m.contains(w)
+                text.contains(w)
             } else {
-                m.split(|c: char| !c.is_ascii_alphanumeric())
+                text.split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|tok| tok == *w)
             }
         })
     };
-    let negated = [
+    // Negation suppresses only the phrase it negates: strip
+    // negated phrases, then judge what remains ("no error
+    // recovery: fatal failure" is still Critical).
+    let mut m = m;
+    for p in [
         "no error",
         "not fatal",
         "no failure",
         "not critical",
         "no warning",
-    ]
-    .iter()
-    .any(|p| m.contains(p));
-    if negated && !has(&["kernel panic", "segfault", "out of memory", "oom-kill"]) {
-        return Level::Info;
+    ] {
+        m = m.replace(p, " ");
     }
-    if has(&[
-        "kernel panic",
-        "fatal",
-        "critical",
-        "emergency",
-        "segfault",
-        "out of memory",
-        "oom-kill",
-    ]) {
+    let m = m;
+    if has_in(
+        &m,
+        &[
+            "kernel panic",
+            "fatal",
+            "critical",
+            "emergency",
+            "segfault",
+            "out of memory",
+            "oom-kill",
+        ],
+    ) {
         Level::Critical
-    } else if has(&[
-        "error",
-        "failed",
-        "failure",
-        "exception",
-        "traceback",
-        "cannot ",
-        "could not",
-        "no such file",
-        "permission denied",
-    ]) {
+    } else if has_in(
+        &m,
+        &[
+            "error",
+            "failed",
+            "failure",
+            "exception",
+            "traceback",
+            "cannot ",
+            "could not",
+            "no such file",
+            "permission denied",
+        ],
+    ) {
         Level::Error
-    } else if has(&[
-        "warning",
-        "warn:",
-        "deprecated",
-        "timeout",
-        "timed out",
-        "retrying",
-        "not found",
-        "refused",
-    ]) {
+    } else if has_in(
+        &m,
+        &[
+            "warning",
+            "warn:",
+            "deprecated",
+            "timeout",
+            "timed out",
+            "retrying",
+            "not found",
+            "refused",
+        ],
+    ) {
         Level::Warn
-    } else if has(&["debug", "trace:"]) {
+    } else if has_in(&m, &["debug", "trace:"]) {
         Level::Debug
     } else {
         Level::Info
@@ -610,21 +621,65 @@ pub fn validate_source(source: &Source) -> Result<(), String> {
             if source.detail == "Windows Event Log channel (wevtapi EvtQuery)" =>
         {
             match source.id.strip_prefix("win:") {
-                Some("Application" | "System" | "Security") => Ok(()),
-                // Malformed channel id refuses; never System fallback.
-                _ => Err(bad("unknown Windows event channel in id")),
+                Some(ch @ ("Application" | "System" | "Security"))
+                    if source.label == format!("{ch} log") =>
+                {
+                    Ok(())
+                }
+                // Malformed channel id / spoofed label refuses;
+                // never System fallback.
+                _ => Err(bad("unknown Windows event channel in id or label spoof")),
             }
         }
-        SourceKind::LogFile => file_path("file:"),
+        SourceKind::LogFile => {
+            // Placeholder from truncated discovery: unavailable only.
+            if source.id == "file:discovery-truncated" {
+                if !source.available
+                    && source.label == "Log file discovery"
+                    && source.detail == "discovery truncated"
+                {
+                    Ok(())
+                } else {
+                    Err(bad("discovery placeholder must be unavailable"))
+                }
+            } else {
+                file_path("file:")?;
+                let path = &source.id["file:".len()..];
+                let name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if source.label == name {
+                    Ok(())
+                } else {
+                    Err(bad("file label does not match file name"))
+                }
+            }
+        }
         SourceKind::CrabbyLog => {
             if source.id == "crabby:none" {
-                if source.available {
-                    Err(bad("crabby:none placeholder cannot be available"))
+                if source.available || source.label != "Crabby logs" {
+                    Err(bad(
+                        "crabby:none placeholder cannot be available or relabelled",
+                    ))
                 } else {
                     Ok(())
                 }
             } else {
-                file_path("crabby:")
+                file_path("crabby:")?;
+                let path = &source.id["crabby:".len()..];
+                let name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // Discovery labels are "Crabby · <name>" (name
+                // display-capped); a spoofed fixed-kind label
+                // must not pass.
+                let suffix = source.label.strip_prefix("Crabby \u{b7} ");
+                match suffix {
+                    Some(s) if !s.is_empty() && (name.starts_with(s) || s == name) => Ok(()),
+                    _ => Err(bad("crabby label does not match file name")),
+                }
             }
         }
         _ => Err(bad("id does not match source kind")),
@@ -1306,20 +1361,10 @@ fn sanitize_json_field(s: &str) -> String {
         .collect()
 }
 
-fn json_string(line: &str, key: &str) -> Option<String> {
-    match json_field(line, key) {
-        Some(JsonValue::Str(s) | JsonValue::Bytes(s)) if !s.is_empty() => {
-            Some(sanitize_json_field(&s))
-        }
-        Some(JsonValue::Raw(r)) if valid_json_raw(r) => Some(r.to_string()),
-        _ => None,
-    }
-}
-
 /// Textual field: a real JSON string only. A numeric/boolean/
 /// byte-array MESSAGE or provider is malformed journal output,
 /// never coerced into log identity.
-fn json_text_field(line: &str, key: &str) -> Option<String> {
+pub(crate) fn json_text_field(line: &str, key: &str) -> Option<String> {
     match json_field(line, key) {
         Some(JsonValue::Str(s)) if !s.is_empty() => Some(sanitize_json_field(&s)),
         _ => None,
@@ -1338,7 +1383,7 @@ fn json_message_field(line: &str) -> Option<String> {
 
 /// Numeric field as text: canonical string or raw number only
 /// (byte arrays / booleans mint no numeric identity).
-fn json_numeric_field(line: &str, key: &str) -> Option<String> {
+pub(crate) fn json_numeric_field(line: &str, key: &str) -> Option<String> {
     match json_field(line, key) {
         Some(JsonValue::Str(s)) if !s.is_empty() => Some(s),
         Some(JsonValue::Raw(r)) if valid_json_raw(r) => Some(r.to_string()),
@@ -1355,7 +1400,7 @@ pub const MAX_EVENT_RAW_CHARS: usize = 65_536;
 /// sanitizer (log text, terminal, JSON, CSV, audit).
 pub(crate) fn is_format_spoof_char(c: char) -> bool {
     (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{110bd}' | '\u{110cd}' | '\u{115f}'..='\u{1160}'
             | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
@@ -1380,7 +1425,16 @@ pub fn sanitize_terminal_text(text: &str, max_chars: usize) -> String {
 /// spoofing chars become U+FFFD, length capped. Applied at every
 /// parse boundary so no sink (stdout, export, GUI, a11y) can be
 /// driven by log content. Journal fields already got this via
-/// `json_string`; plain syslog/dmesg did not.
+/// `json_text_field`; plain syslog/dmesg did not.
+pub(crate) fn cap_message(text: &str) -> String {
+    if text.chars().count() > MAX_EVENT_MESSAGE_CHARS {
+        let mut out = sanitize_log_text(text, MAX_EVENT_MESSAGE_CHARS - 16);
+        out.push_str(" \u{2026}[truncated]");
+        out
+    } else {
+        sanitize_log_text(text, MAX_EVENT_MESSAGE_CHARS)
+    }
+}
 pub(crate) fn sanitize_log_text(text: &str, max_chars: usize) -> String {
     text.chars()
         .map(|c| {
@@ -1509,7 +1563,7 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
         source: source_id.into(),
         provider: String::new(),
         pid: None,
-        message: sanitize_log_text(message.trim(), MAX_EVENT_MESSAGE_CHARS),
+        message: cap_message(message.trim()),
         raw: raw.clone(),
     };
 
@@ -1597,7 +1651,7 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                         source: source_id.into(),
                         provider: sanitize_log_text(&provider, 256),
                         pid,
-                        message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
+                        message: cap_message(&message),
                         raw,
                     };
                 }
@@ -1651,7 +1705,7 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                     source: source_id.into(),
                     provider: sanitize_log_text(&provider, 256),
                     pid,
-                    message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
+                    message: cap_message(&message),
                     raw,
                 };
             }
@@ -1784,7 +1838,7 @@ fn parse_dmesg_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
             source: source_id.into(),
             provider: "kernel".into(),
             pid: None,
-            message: sanitize_log_text(&message, MAX_EVENT_MESSAGE_CHARS),
+            message: cap_message(&message),
             raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
         });
         while out.len() > limit {
@@ -1848,15 +1902,15 @@ impl Filter {
         if terms.is_empty() {
             return true;
         }
-        let hay = format!(
-            "{} {} {} {}",
-            e.message,
-            e.provider,
-            e.source,
-            e.level.label()
-        )
-        .to_ascii_lowercase();
-        terms.iter().all(|term| hay.contains(term))
+        // Allocation-free ASCII-CI search per field (no lowered
+        // haystack copy per event). Agent paths refuse >64 terms
+        // in check_filter; direct callers pay per-term KMP.
+        terms.iter().all(|term| {
+            crate::correlate::ascii_ci_contains(&e.message, term)
+                || crate::correlate::ascii_ci_contains(&e.provider, term)
+                || crate::correlate::ascii_ci_contains(&e.source, term)
+                || crate::correlate::ascii_ci_contains(e.level.label(), term)
+        })
     }
 }
 
@@ -2000,9 +2054,12 @@ pub const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 pub fn export_events(events: &[&Event], format: ExportFormat) -> String {
     // Total-output cap: per-field caps alone allow GiB strings.
     let mut rows: Vec<&Event> = Vec::new();
-    let mut budget = MAX_EXPORT_BYTES;
+    // Budget on rendered (escaped) size, not raw field lengths:
+    // quote/backslash/control-heavy messages expand 2-12x under
+    // JSON/CSV escaping and previously doubled the cap.
+    let mut budget = MAX_EXPORT_BYTES.saturating_sub(256);
     for e in events {
-        let cost = e.time.len() + e.source.len() + e.provider.len() + e.message.len() + 64;
+        let cost = export_events_inner(&[e], format).len();
         if cost > budget {
             break;
         }
@@ -2012,12 +2069,40 @@ pub fn export_events(events: &[&Event], format: ExportFormat) -> String {
     let truncated = rows.len() < events.len();
     let mut out = export_events_inner(&rows, format);
     if truncated {
-        out.push_str(&format!(
-            "\n[export truncated: {} of {} events, {} byte cap]\n",
-            rows.len(),
-            events.len(),
-            MAX_EXPORT_BYTES
-        ));
+        match format {
+            ExportFormat::Json => {
+                // Keep the document valid JSON: marker object
+                // inside the array, not text after ']'.
+                if out.ends_with("]\n") {
+                    out.truncate(out.len() - 2);
+                }
+                if !rows.is_empty() {
+                    // last row has no trailing comma; add one
+                    if out.ends_with("\n") {
+                        out.truncate(out.len() - 1);
+                    }
+                    out.push_str(",\n");
+                }
+                out.push_str(&format!(
+                    "  {{\"truncated\": true, \"shown\": {}, \"total\": {}, \"byte_cap\": {}}}\n]\n",
+                    rows.len(),
+                    events.len(),
+                    MAX_EXPORT_BYTES
+                ));
+            }
+            ExportFormat::Csv => out.push_str(&format!(
+                "# export truncated: {} of {} events, {} byte cap\n",
+                rows.len(),
+                events.len(),
+                MAX_EXPORT_BYTES
+            )),
+            ExportFormat::Text => out.push_str(&format!(
+                "[export truncated: {} of {} events, {} byte cap]\n",
+                rows.len(),
+                events.len(),
+                MAX_EXPORT_BYTES
+            )),
+        }
     }
     out
 }
@@ -2301,6 +2386,8 @@ impl AgentApi {
     fn check_filter(&mut self, action: &str, filter: &Filter) -> Result<(), String> {
         let bad = if filter.query.len() > MAX_QUERY_LEN {
             Some(format!("query exceeds {MAX_QUERY_LEN} bytes"))
+        } else if filter.query.split_whitespace().count() > 64 {
+            Some("query exceeds 64 search terms".into())
         } else if filter
             .from_key
             .zip(filter.to_key)
@@ -2726,18 +2813,25 @@ impl AgentApi {
                 return Err(msg);
             }
         }
-        if let Some(src) = &view.source {
-            if self.sources.iter().any(|s| &s.id == src) {
-                if let Err(e) = self.load(src, limit) {
-                    self.record("apply_view", "source load failed".into(), false);
-                    return Err(e);
-                }
-            } else {
-                // Never silently apply over the previous source's
-                // stale events and report success.
-                let msg = format!("saved view names unknown source (id_len={})", src.len());
+        if limit == 0 || limit > 20_000 {
+            let msg = format!("invalid load limit {limit} (1..=20000)");
+            self.record("apply_view", msg.clone(), false);
+            return Err(msg);
+        }
+        // Effective load target: view source, else the filter's
+        // own source restriction. Loading a different source
+        // than filter.source silently yielded empty success.
+        if let (Some(a), Some(b)) = (&view.source, &view.filter.source) {
+            if a != b {
+                let msg = "saved view source and filter_source disagree; refusing".to_string();
                 self.record("apply_view", msg.clone(), false);
                 return Err(msg);
+            }
+        }
+        if let Some(src) = view.source.clone().or_else(|| view.filter.source.clone()) {
+            if let Err(e) = self.load(&src, limit) {
+                self.record("apply_view", "source load failed".into(), false);
+                return Err(e);
             }
         }
         self.record("apply_view", "applied".into(), true);
@@ -5286,5 +5380,140 @@ mod event5_tests {
         let out = export_events(&rows, ExportFormat::Text);
         assert!(out.len() <= MAX_EXPORT_BYTES + 200, "{}", out.len());
         assert!(out.contains("export truncated"));
+    }
+}
+
+#[cfg(test)]
+mod event6_tests {
+    use super::*;
+    fn ev(message: String) -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 1,
+            level: Level::Info,
+            source: "s".into(),
+            provider: "p".into(),
+            pid: None,
+            message,
+            raw: String::new(),
+        }
+    }
+    #[test]
+    fn negation_scoped_and_label_pinned() {
+        assert_eq!(
+            infer_level("no error recovery available: fatal failure"),
+            Level::Critical
+        );
+        assert_eq!(infer_level("no error found"), Level::Info);
+        let s = Source::new(
+            "file:/var/log/auth.log",
+            "System journal",
+            SourceKind::LogFile,
+            "/var/log/auth.log",
+        );
+        assert!(validate_source(&s).is_err());
+        let s = Source::new(
+            "file:/var/log/auth.log",
+            "auth.log",
+            SourceKind::LogFile,
+            "/var/log/auth.log",
+        );
+        assert!(validate_source(&s).is_ok());
+        let s = Source::new(
+            "win:Security",
+            "Application log",
+            SourceKind::WindowsEventLog,
+            "Windows Event Log channel (wevtapi EvtQuery)",
+        );
+        assert!(validate_source(&s).is_err());
+    }
+    #[test]
+    fn export_escape_expansion_capped_valid_json() {
+        let e = ev("\"".repeat(60_000));
+        let rows: Vec<&Event> = (0..1000).map(|_| &e).collect();
+        for fmt in [ExportFormat::Json, ExportFormat::Csv, ExportFormat::Text] {
+            let out = export_events(&rows, fmt);
+            assert!(out.len() <= MAX_EXPORT_BYTES, "{fmt:?} {}", out.len());
+            assert!(out.contains("truncated"));
+        }
+        let out = export_events(&rows, ExportFormat::Json);
+        assert!(out.trim_end().ends_with(']'));
+        assert!(out.contains("\"truncated\": true"));
+    }
+    #[test]
+    fn long_line_truncation_marker() {
+        let text = "x".repeat(100_000);
+        let events = parse_log_text(&text, "file:/var/log/x.log");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].message.contains("[truncated]"));
+        assert!(events[0].message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+    }
+    #[test]
+    fn query_depth_and_fingerprint_leaks() {
+        let q = vec!["level>=debug"; 100].join(" AND ");
+        let view = crate::correlate::parse_view_query(&q, 0).unwrap();
+        let e = ev("hello".into());
+        assert!(view.matches(&e));
+        assert_eq!(view.evaluate(&[e.clone()]).len(), 1);
+        for leak in [
+            "pass\u{200b}word=SECRETVALUE",
+            "{\"api key\": \"SECRETVALUE\"}",
+            "pass word: SECRETVALUE",
+            "Bearer\nSECRETVALUE",
+            "Authorization: Bearer\nSECRETVALUE",
+            "Authorization: \"Bearer\" SECRETVALUE",
+            "cookie: \"a=b\" SECRETVALUE",
+            "open users/bob/.ssh/id_rsa failed",
+        ] {
+            let fp = crate::correlation::fingerprint(leak);
+            assert!(
+                !fp.contains("SECRETVALUE") && !fp.contains("id_rsa"),
+                "{leak:?} -> {fp}"
+            );
+        }
+    }
+    #[test]
+    fn saved_views_unloadable_refused_and_mac_strict() {
+        let dir = std::env::temp_dir().join(format!("crabby-ev6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("views.txt");
+        let views: Vec<SavedView> = (0..64)
+            .map(|i| {
+                let mut f = Filter::default();
+                f.query = "\\".repeat(512);
+                f.provider = Some("\\".repeat(512));
+                SavedView::new(
+                    &format!("v{i}"),
+                    Some("\\".repeat(512)),
+                    f,
+                    EventSort::Newest,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(save_views(&path, &views).is_err());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            parse_mac_log_ndjson("{\"eventMessage\":123,\"subsystem\":true}", "mac:unified")
+                .is_empty()
+        );
+        let evs = parse_mac_log_ndjson(
+            "{\"eventMessage\":\"hi\",\"process\":\"   \"}",
+            "mac:unified",
+        );
+        assert_eq!(evs[0].provider, "macOS (unknown provider)");
+    }
+    #[test]
+    fn cdata_literal_and_retention_labels() {
+        let xml = "<Event><System><Provider Name=\"P\"/></System><RenderingInfo><Message><![CDATA[&amp; &lt;x&gt;]]></Message></RenderingInfo></Event>";
+        let e = parse_windows_event_xml(xml, "win:System", 1).unwrap();
+        assert!(e.message.contains("&amp; &lt;x&gt;"), "{}", e.message);
+        let mut a = ev("x".into());
+        a.provider = "my-no-provider".into();
+        let counts = crate::retention::provider_counts(&[a]);
+        assert_eq!(counts, vec![("my-no-provider".to_string(), 1)]);
     }
 }

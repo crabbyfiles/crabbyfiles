@@ -33,14 +33,15 @@ use crate::{Event, Level};
 /// `SSHD`, ` sshd ` and `sshd` are the same provider in bursts,
 /// pairing, escalation and health alike.
 fn provider_key(provider: &str) -> Option<String> {
-    let cleaned = crate::sanitize_log_text(provider, 1024);
+    let joined_raw = provider.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::sanitize_log_text(&joined_raw, 1024);
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         None
-    } else if provider.chars().count() > 1024 {
+    } else if joined_raw.chars().count() > 1024 {
         // Providers differing only past the cap must not merge.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in provider.bytes() {
+        for b in joined_raw.bytes() {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -63,10 +64,20 @@ fn provider_group_key(provider: &str) -> String {
 /// capped, honestly labelling the anonymous. Raw provider text
 /// (ESC/newline/bidi) never reaches a summary verbatim.
 fn provider_display(provider: &str) -> String {
-    let cleaned = crate::sanitize_log_text(provider, 256);
+    let joined_raw = provider.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::sanitize_log_text(&joined_raw, 256);
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         "(unknown)".to_string()
+    } else if joined_raw.chars().count() > 256 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in joined_raw.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{joined}#{hash:016x}")
+    } else if joined == "(unknown)" {
+        "(unknown) (named provider)".to_string()
     } else {
         joined
     }
@@ -861,6 +872,9 @@ pub const MAX_QUERY_DEPTH: usize = 64;
 /// matching/explaining/dropping a parsed query cannot recurse
 /// without limit.
 pub const MAX_QUERY_TERMS: usize = 128;
+/// Evaluation recursion bound: flat AND/OR chains of
+/// MAX_QUERY_TERMS leaves nest that deep, plus NOT/paren nesting.
+const MAX_EVAL_DEPTH: usize = MAX_QUERY_TERMS + MAX_QUERY_DEPTH + 8;
 
 /// Comparison operators for ordered fields (`level`, `pid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -942,7 +956,7 @@ impl TextOp {
 /// the haystack is compared in place, never lowercased per event.
 /// (Non-ASCII bytes compare exactly; needles are pre-lowercased
 /// once per bulk evaluation, see `CompiledView::evaluate`.)
-fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
+pub(crate) fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
     // KMP: windows().any(eq) was O(haystack x needle) per term
     // on adversarial aaaa...b needles.
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
@@ -1114,7 +1128,7 @@ pub enum ViewExpr {
 impl ViewExpr {
     pub fn matches(&self, event: &Event, now_key: i64) -> bool {
         fn go(e: &ViewExpr, event: &Event, now: i64, depth: usize) -> bool {
-            if depth > MAX_QUERY_DEPTH {
+            if depth > MAX_EVAL_DEPTH {
                 return false;
             }
             match e {
@@ -1131,7 +1145,7 @@ impl ViewExpr {
     /// rather than implied.
     pub fn explain(&self, now_key: i64) -> String {
         fn go(e: &ViewExpr, now: i64, depth: usize) -> String {
-            if depth > MAX_QUERY_DEPTH {
+            if depth > MAX_EVAL_DEPTH {
                 return "<too deep>".into();
             }
             match e {
@@ -1272,7 +1286,7 @@ fn lex(input: &str) -> Result<Vec<Lexed>, QueryParseError> {
                                 other => {
                                     return Err(parse_err(
                                         esc_pos,
-                                        format!("unknown escape \\{other} in quoted value"),
+                                        format!("unknown escape \\{other:?} in quoted value"),
                                     ))
                                 }
                             }
@@ -1667,7 +1681,7 @@ impl CompiledExpr {
         Self::compile_depth(expr, 0)
     }
     fn compile_depth(expr: &ViewExpr, depth: usize) -> CompiledExpr {
-        if depth > MAX_QUERY_DEPTH {
+        if depth > MAX_EVAL_DEPTH {
             return CompiledExpr::Term(CompiledTerm::Pid {
                 op: CmpOp::Eq,
                 value: u32::MAX,
@@ -1702,8 +1716,8 @@ impl CompiledExpr {
                 Box::new(CompiledExpr::compile_depth(b, depth + 1)),
             ),
             ViewExpr::Or(a, b) => CompiledExpr::Or(
-                Box::new(CompiledExpr::compile(a)),
-                Box::new(CompiledExpr::compile(b)),
+                Box::new(CompiledExpr::compile_depth(a, depth + 1)),
+                Box::new(CompiledExpr::compile_depth(b, depth + 1)),
             ),
             ViewExpr::Not(inner) => {
                 CompiledExpr::Not(Box::new(CompiledExpr::compile_depth(inner, depth + 1)))
@@ -1852,6 +1866,8 @@ impl CorrelationConfig {
 /// bundle for a triage pane or agent summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CorrelationPlan {
+    pub considered: usize,
+    pub dropped_events: usize,
     pub bursts: BurstReport,
     pub recoveries: RecoveryReport,
     pub escalations: EscalationReport,
@@ -1889,6 +1905,12 @@ impl CorrelationPlan {
                 self.bursts.incidents.len() - 100
             ));
         }
+        if self.dropped_events > 0 {
+            out.push_str(&format!(
+                "note: analysis capped at {} events; {} older event(s) dropped\n",
+                self.considered, self.dropped_events
+            ));
+        }
         for provider in self.health.providers.iter().take(5) {
             out.push_str(&format!("- {}\n", provider.summary()));
         }
@@ -1907,8 +1929,11 @@ pub fn plan_correlation(
     // Shared analysis cap (see correlation::MAX_ANALYSED_EVENTS):
     // threshold-1 configs otherwise mint an incident per event
     // over unbounded input.
-    let events = &events[events.len().saturating_sub(200_000)..];
+    let dropped_events = events.len().saturating_sub(200_000);
+    let events = &events[dropped_events..];
     CorrelationPlan {
+        considered: events.len(),
+        dropped_events,
         bursts: detect_incidents(events, &config.burst),
         recoveries: pair_recoveries(events, config.recovery_horizon_secs),
         escalations: find_escalations(events, config.escalation_window_secs),

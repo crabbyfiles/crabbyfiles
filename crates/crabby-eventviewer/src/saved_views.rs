@@ -47,14 +47,14 @@ impl SavedView {
             v.chars().any(|c| {
                 c.is_control()
                     || (c as u32 & 0xffff) >= 0xfffe
-                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{110bd}' | '\u{110cd}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
             })
         };
         if bad_text(name) || name.contains(['[', ']']) {
             return Err("view name contains illegal characters".into());
         }
         let check_field = |v: &str| -> Result<String, String> {
-            if v.is_empty() {
+            if v.trim().is_empty() {
                 // Empty optional (source=/provider=) round-trips
                 // into an unknown-source hard error at apply time
                 // instead of meaning "any". Refuse, don't repair.
@@ -117,17 +117,17 @@ impl SavedView {
         // like `x sort=Severity` minted a second apparent sort=
         // field in list/agent output.
         format!(
-            "{:?}: source={:?} filter_source={:?} levels={} query={:?} provider={:?} sort={} from={:?} to={:?}",
+            "{:?}: source={} filter_source={} levels={} query={:?} provider={} sort={} from={:?} to={:?}",
             clean(&self.name, MAX_NAME),
-            self.source.as_deref().map(|s| clean(s, MAX_FIELD)).unwrap_or_else(|| "<any>".into()),
-            self.filter.source.as_deref().map(|s| clean(s, MAX_FIELD)).unwrap_or_else(|| "<any>".into()),
+            self.source.as_deref().map(|s| format!("{:?}", clean(s, MAX_FIELD))).unwrap_or_else(|| "<any>".into()),
+            self.filter.source.as_deref().map(|s| format!("{:?}", clean(s, MAX_FIELD))).unwrap_or_else(|| "<any>".into()),
             if levels.is_empty() {
                 "none".into()
             } else {
                 levels.join("+")
             },
             clean(&self.filter.query, MAX_FIELD),
-            self.filter.provider.as_deref().map(|s| clean(s, MAX_FIELD)).unwrap_or_else(|| "<any>".into()),
+            self.filter.provider.as_deref().map(|s| format!("{:?}", clean(s, MAX_FIELD))).unwrap_or_else(|| "<any>".into()),
             self.sort.label(), self.filter.from_key, self.filter.to_key,
         )
     }
@@ -247,7 +247,7 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             // Only the writer's exact v1 header is a comment;
             // any other #-line is foreign content a save would
             // silently drop, so it counts as skipped/malformed.
-            if line != "# Crabby Event Viewer saved views v1" {
+            if line != "# Crabby Event Viewer saved views v1" || cur.is_some() {
                 skipped += 1;
             }
             continue;
@@ -606,9 +606,16 @@ pub fn save_views(path: &Path, views: &[SavedView]) -> Result<(), String> {
     }
     let mut file =
         file.ok_or_else(|| format!("cannot create temp file beside {}", path.display()))?;
+    let serialized = serialize_views(&normalized);
+    if serialized.len() as u64 > MAX_VIEWS_BYTES {
+        return Err(format!(
+            "saved views serialize to {} bytes, over the {MAX_VIEWS_BYTES} load cap; refusing to replace a loadable file with an unloadable one",
+            serialized.len()
+        ));
+    }
     use std::io::Write;
     if let Err(e) = file
-        .write_all(serialize_views(&normalized).as_bytes())
+        .write_all(serialized.as_bytes())
         .and_then(|()| file.sync_all())
     {
         drop(file);
