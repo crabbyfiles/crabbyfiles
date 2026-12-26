@@ -44,7 +44,7 @@ use crabby_calendar::demo::{demo_store, DEMO_BADGE};
 use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, year_view, DayColumn};
 use crabby_calendar::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::chrome::{DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{theme_from_str, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB as BRAND};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event as WindowEvent, Key, Modifiers, MouseButton, WindowConfig};
@@ -3693,11 +3693,8 @@ impl App {
             return;
         }
         if let Some(name) = id.strip_prefix("theme:") {
-            let kind = match name {
-                "light" => ThemeKind::Light,
-                "dark" => ThemeKind::Dark,
-                "glass" => ThemeKind::Glass,
-                _ => return,
+            let Some(kind) = theme_from_str(name) else {
+                return;
             };
             self.set_theme_kind(kind);
             return;
