@@ -33,9 +33,9 @@ pub mod png;
 pub use chrome::{
     button, button_ex, button_surface, button_width, card, card_selected, chip, draw_background,
     draw_dialog, draw_scrollbar, draw_statusbar, draw_titlebar, field_surface, heading, list_row,
-    motion, palette, panel, panel_gradient, radius, search_bar, space, status_h, status_pill,
-    tab_strip, theme_for, theme_from_str, theme_name, title_h, type_scale, Btn, BtnState, HitMeta,
-    Hits, Pal, PillTone, Text, CRAB, NAVY, STATUS_H, TITLE_H,
+    palette, panel, panel_gradient, radius, search_bar, status_h, status_pill, tab_strip,
+    theme_for, theme_from_str, theme_name, title_h, type_scale, Btn, BtnState, HitMeta, Hits, Pal,
+    PillTone, Text, CRAB, NAVY, STATUS_H, TITLE_H,
 };
 pub use density::load_shared as load_density_settings;
 pub use density::{
@@ -44,7 +44,10 @@ pub use density::{
 };
 pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, SUITE_ICONS};
 pub use os::{default_tokens, tokens, OsTokens};
-pub use palette::{app_pal, app_palette, AppPalette};
+pub use palette::{
+    accent_from_config, accent_from_config_str, app_pal, app_pal_with_accent, app_palette,
+    app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
