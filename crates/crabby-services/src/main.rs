@@ -7,9 +7,15 @@
 //! failures are reported honestly; nothing runs through sudo.
 //!
 //!   crabby-services [--theme light|dark|glass]
-//!   crabby-services --render out.png [--confirm-dialog]
+//!   crabby-services --render out.png [--demo] [--confirm-dialog]
 //!   crabby-services --once | --json
-//! Env equivalents: CRABBY_SERVICES_THEME, CRABBY_SERVICES_RENDER.
+//! Env equivalents: CRABBY_SERVICES_THEME, CRABBY_SERVICES_RENDER,
+//! CRABBY_SERVICES_LOCALE. CRABBY_SERVICES_RENDER_SIZE=2560x1440
+//! sizes the render frame; CRABBY_SERVICES_STATE=empty|error|
+//! loading forces that state in-frame (render only; refresh is
+//! synchronous, so loading never claims async progress live);
+//! CRABBY_SERVICES_ACCENT=coral|teal|navy picks the accent token
+//! (command-pill dot cycles it live). All strict-validated.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,16 +23,116 @@ use std::time::{Duration, Instant};
 
 use crabby_services::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{app_palette, AppPalette};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const GREEN: Color = Color::rgb(0x22, 0xc5, 0x5e);
-const AMBER: Color = Color::rgb(0xf5, 0x9e, 0x0b);
-const BLUE: Color = Color::rgb(0x4c, 0xc2, 0xff);
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent resolves from the shared
+// `AppPalette` (`color.*`) plus suite `Pal` semantic tokens;
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            AccentChoice::Coral => AccentChoice::Teal,
+            AccentChoice::Teal => AccentChoice::Navy,
+            AccentChoice::Navy => AccentChoice::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AccentChoice::Coral => "coral",
+            AccentChoice::Teal => "teal",
+            AccentChoice::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(AccentChoice::Coral),
+            "teal" => Some(AccentChoice::Teal),
+            "navy" => Some(AccentChoice::Navy),
+            _ => None,
+        }
+    }
+    /// (fill, ink) from shared tokens only. Navy ink is the
+    /// palette ink, not the rail colour (invisible on the rail,
+    /// low contrast on dark content).
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            AccentChoice::Coral => (pal.accent, pal.accent_ink),
+            AccentChoice::Teal => (pal.teal, pal.teal),
+            AccentChoice::Navy => (pal.sidebar, pal.ink),
+        }
+    }
+}
+
+/// Render-only forced UI state (refresh is synchronous, so
+/// loading never claims async progress in the live app).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+}
+
+/// Map shared `AppPalette` onto engine `Theme` roles so every
+/// surface/dialog recolours from one token change.
+fn services_theme(kind: ThemeKind, accent: AccentChoice) -> Theme {
+    let pal = app_palette(kind);
+    let suite_pal = suite::palette(kind);
+    let (accent_fill, accent_ink) = accent.tokens(&pal);
+    let mut t = suite::theme_for(kind);
+    t.background = pal.bg_bottom;
+    t.surface = pal.sidebar;
+    t.content = pal.card;
+    t.control = pal.teal_soft;
+    t.control_hover = pal.teal_soft;
+    t.control_pressed = pal.teal_soft;
+    t.surface_hover = pal.teal_soft;
+    t.surface_selected = pal.teal_soft;
+    t.border = pal.line;
+    t.text = pal.ink;
+    t.text_muted = pal.muted;
+    t.text_faint = pal.muted;
+    t.accent = accent_ink;
+    t.accent_hover = accent_fill;
+    t.accent_pressed = accent_fill;
+    t.accent_text = pal.on_accent;
+    t.focus_ring = suite_pal.focus;
+    t.divider = pal.line;
+    t.shadow = pal.shadow;
+    t.danger = suite_pal.danger;
+    t
+}
+
+/// Semantic status ink from shared suite tokens; accent choice
+/// never overrides severity colours.
+fn good(app: &App) -> Color {
+    suite::palette(app.theme.kind).good
+}
+fn warn(app: &App) -> Color {
+    suite::palette(app.theme.kind).warn
+}
+fn info(app: &App) -> Color {
+    suite::palette(app.theme.kind).info
+}
+fn accent_fill(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.theme.kind)).0
+}
+fn accent_ink(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.theme.kind)).1
+}
 /// Density-scaled (was const 42.0 at 100%).
 fn row_h() -> f32 {
     42.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
@@ -174,6 +280,69 @@ fn env_locale(raw: Option<std::ffi::OsString>) -> Result<Option<Locale>, String>
             parse_locale(&v)
                 .map(Some)
                 .ok_or_else(|| format!("unknown CRABBY_SERVICES_LOCALE {v:?} (en|fr|de|es)"))
+        }
+    }
+}
+
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_SERVICES_ACCENT is not valid UTF-8".to_string())?;
+            AccentChoice::from_name(&v)
+                .map(Some)
+                .ok_or_else(|| format!("unknown CRABBY_SERVICES_ACCENT {v:?} (coral|teal|navy)"))
+        }
+    }
+}
+
+fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_SERVICES_STATE is not valid UTF-8".to_string())?;
+            match v.as_str() {
+                "empty" => Ok(Some(UiState::Empty)),
+                "error" => Ok(Some(UiState::Error)),
+                "loading" => Ok(Some(UiState::Loading)),
+                _ => Err(format!(
+                    "unknown CRABBY_SERVICES_STATE {v:?} (empty|error|loading)"
+                )),
+            }
+        }
+    }
+}
+
+fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    if w.is_empty()
+        || h.is_empty()
+        || !w.bytes().all(|b| b.is_ascii_digit())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (1000..=3840)
+        .contains(&w)
+        .then_some(())
+        .and((720..=2160).contains(&h).then_some((w, h)))
+}
+
+fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_SERVICES_RENDER_SIZE is not valid UTF-8".to_string())?;
+            parse_render_size(&v).map(Some).ok_or_else(|| {
+                format!("invalid CRABBY_SERVICES_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+            })
         }
     }
 }
@@ -502,8 +671,27 @@ impl Text {
 }
 
 // ---------- app state ----------
+/// Derived view data cached between frames: counts and the
+/// visible-row indices, keyed by (services generation, query,
+/// filter). Previously counts + filter scan ran every frame.
+struct Derived {
+    generation: u64,
+    query: String,
+    filter: StateFilter,
+    counts: Counts,
+    disabled: usize,
+    visible: Vec<usize>,
+}
+
 struct App {
     theme: Theme,
+    accent: AccentChoice,
+    ui_state: UiState,
+    /// Cached once: is_elevated reads /proc on Linux and was
+    /// called every frame (and again per dialog frame).
+    elevated: bool,
+    generation: u64,
+    derived: RefCell<Option<Derived>>,
     services: Vec<Service>,
     backend: Backend,
     source_note: String,
@@ -540,6 +728,9 @@ struct App {
     /// click/key/text/wheel was aimed at the dialog and must
     /// be swallowed, not fall through to the UI beneath.
     swallow_next_input: bool,
+    /// Render-only dialog QA override (demo gate refuses demo
+    /// units; this is never confirmable, process exits after).
+    render_dialog: Option<PendingAction>,
 }
 
 impl App {
@@ -547,6 +738,11 @@ impl App {
         let prefs = if demo { Prefs::default() } else { load_prefs() };
         let mut app = Self {
             theme,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
+            elevated: is_elevated(),
+            generation: 0,
+            derived: RefCell::new(None),
             services: Vec::new(),
             backend: Backend::native(),
             source_note: String::new(),
@@ -570,6 +766,7 @@ impl App {
             persist_error_shown: false,
             no_persist: true,
             swallow_next_input: false,
+            render_dialog: None,
         };
         app.refresh();
         if app.selected.is_none() {
@@ -582,6 +779,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         if self.demo {
             self.services = demo_services();
             sort_services(&mut self.services);
@@ -690,8 +888,67 @@ impl App {
             }
         }
     }
+    fn ensure_derived(&self) {
+        let stale = {
+            let d = self.derived.borrow();
+            d.as_ref().is_none_or(|d| {
+                d.generation != self.generation || d.query != self.query || d.filter != self.filter
+            })
+        };
+        if stale {
+            let visible = filter_services(&self.services, &self.query, self.filter)
+                .iter()
+                .map(|svc| {
+                    self.services
+                        .iter()
+                        .position(|s| std::ptr::eq(s, *svc))
+                        .unwrap_or(0)
+                })
+                .collect();
+            *self.derived.borrow_mut() = Some(Derived {
+                generation: self.generation,
+                query: self.query.clone(),
+                filter: self.filter,
+                counts: counts(&self.services),
+                disabled: self
+                    .services
+                    .iter()
+                    .filter(|s| StateFilter::Disabled.matches(s))
+                    .count(),
+                visible,
+            });
+        }
+    }
+
+    fn counts(&self) -> Counts {
+        self.ensure_derived();
+        self.derived.borrow().as_ref().unwrap().counts
+    }
+
     fn visible(&self) -> Vec<&Service> {
-        filter_services(&self.services, &self.query, self.filter)
+        self.ensure_derived();
+        let d = self.derived.borrow();
+        d.as_ref()
+            .unwrap()
+            .visible
+            .iter()
+            .filter_map(|&i| self.services.get(i))
+            .collect()
+    }
+
+    fn filter_count(&self, filter: StateFilter) -> usize {
+        let c = self.counts();
+        match filter {
+            StateFilter::All => c.total,
+            StateFilter::Running => c.running,
+            StateFilter::Stopped => c.stopped,
+            StateFilter::Failed => c.failed,
+            StateFilter::Enabled => c.enabled,
+            StateFilter::Disabled => {
+                self.ensure_derived();
+                self.derived.borrow().as_ref().unwrap().disabled
+            }
+        }
     }
 
     fn selected_service(&self) -> Option<&Service> {
@@ -838,11 +1095,14 @@ impl App {
 
 // ---------- layout (shared by draw + click) ----------
 struct Layout {
+    accent_btn: Rect,
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
+    sidebar: Rect,
+    nav: [Rect; 6],
+    content: Rect,
     cards: [Rect; 4],
     search: Rect,
-    chips: [Rect; 6],
     table: Rect,
     detail: Rect,
     action_btns: [Rect; 7],
@@ -850,42 +1110,40 @@ struct Layout {
 }
 
 fn layout(w: f32, h: f32) -> Layout {
-    let pad = 24.0;
-    let refresh_btn = Rect::new(w - pad - 92.0, 20.0, 92.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 64.0 * 3.0;
+    // Deep navy rail (264) + content capped at 1720 and centred
+    // on desktop widths; full-frame on laptop widths.
+    let sidebar = Rect::new(0.0, 0.0, 264.0, h);
+    let mut nav = [Rect::ZERO; 6];
+    for i in 0..6 {
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+    }
+    let avail = (w - 264.0 - 48.0).max(320.0);
+    let cw = avail.min(1720.0);
+    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
+    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let card_y = 76.0;
+    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let card_h = 86.0;
-    let card_w = (w - pad * 2.0 - 36.0) / 4.0;
+    let card_w = (cw - 36.0) / 4.0;
     let cards = [
-        Rect::new(pad, card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0), card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0) * 2.0, card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0) * 3.0, card_y, card_w, card_h),
+        Rect::new(cx, content.y(), card_w, card_h),
+        Rect::new(cx + (card_w + 12.0), content.y(), card_w, card_h),
+        Rect::new(cx + (card_w + 12.0) * 2.0, content.y(), card_w, card_h),
+        Rect::new(cx + (card_w + 12.0) * 3.0, content.y(), card_w, card_h),
     ];
-    let search = Rect::new(pad, card_y + card_h + 14.0, 320.0, 38.0);
-    let chip_w = 88.0;
-    let mut chips = [Rect::new(0.0, 0.0, 0.0, 0.0); 6];
-    for (i, chip) in chips.iter_mut().enumerate() {
-        *chip = Rect::new(
-            search.right() + 12.0 + i as f32 * (chip_w + 8.0),
-            search.y(),
-            chip_w,
-            38.0,
-        );
-    }
+    let search = Rect::new(cx, content.y() + card_h + 14.0, 360.0_f32.min(cw), 38.0);
     let main_y = search.bottom() + 14.0;
-    let footer_h = 54.0;
-    let main_h = h - main_y - footer_h - 14.0;
-    let detail_w = 368.0;
-    let table = Rect::new(pad, main_y, w - pad * 2.0 - detail_w - 16.0, main_h);
+    let footer = Rect::new(cx, h - 48.0, cw, 36.0);
+    let main_h = (footer.y() - 12.0 - main_y).max(80.0);
+    let detail_w = 368.0_f32.min(cw * 0.42);
+    let table = Rect::new(cx, main_y, (cw - detail_w - 16.0).max(160.0), main_h);
     let detail = Rect::new(table.right() + 16.0, main_y, detail_w, main_h);
-    // Action buttons pinned to the detail pane bottom: 2 + 2 + 2 + 1,
-    // generous 40px height with 10px gaps (density scale).
     let bw = (detail_w - 36.0) / 2.0;
     let bh = 40.0;
     let by = detail.bottom() - 16.0 - bh * 4.0 - 30.0;
@@ -899,13 +1157,15 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(bx + bw + 12.0, by + (bh + 10.0) * 2.0, bw, bh),
         Rect::new(bx, by + (bh + 10.0) * 3.0, detail_w - 32.0, bh),
     ];
-    let footer = Rect::new(pad, h - footer_h - 6.0, w - pad * 2.0, footer_h);
     Layout {
+        accent_btn,
         theme_btns,
         refresh_btn,
+        sidebar,
+        nav,
+        content,
         cards,
         search,
-        chips,
         table,
         detail,
         action_btns,
@@ -953,11 +1213,11 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 
 fn state_color(app: &App, state: ServiceState) -> Color {
     match state {
-        ServiceState::Running => GREEN,
+        ServiceState::Running => good(app),
         ServiceState::Failed => app.theme.danger,
-        ServiceState::Starting | ServiceState::Stopping => AMBER,
-        ServiceState::Exited => BLUE,
-        ServiceState::Paused => AMBER,
+        ServiceState::Starting | ServiceState::Stopping => warn(app),
+        ServiceState::Exited => info(app),
+        ServiceState::Paused => warn(app),
         _ => app.theme.text_faint,
     }
 }
@@ -1038,53 +1298,110 @@ fn action_icon(p: &mut Painter, action: Action, cx: f32, cy: f32, color: Color) 
 }
 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    draw_clipped(app, text, fb, w, h, scale, None)
+}
+
+/// Full frame, optionally clipped to a damage rect (hover
+/// repaint into the retained framebuffer).
+fn draw_clipped(
+    app: &App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
     let t = &app.theme;
+    let pal = app_palette(t.kind);
     let l = layout(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
 
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
+    // Deep navy rail in every theme (shared chrome tokens):
+    // small 18px crab mark, no tile, coral-active filters.
+    p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
+    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    text.draw(&mut p, "Services", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        &mut p,
+        "Crabby service manager",
+        28.0,
+        72.0,
+        12.5,
+        Color::WHITE.with_alpha(200),
+    );
+    draw_sidebar(app, text, &mut p, &l);
 
-    // OS header band (shared suite chrome) drawn after subtitle below.
-    let c = counts(&app.services);
-    let privilege = if is_elevated() {
-        "running as root".to_string()
+    let c = app.counts();
+    let privilege = if app.elevated {
+        "running as root"
     } else {
-        "not elevated: control may need administrator approval".to_string()
+        "not elevated: control may need administrator approval"
     };
     let sub = format!(
-        "{} services  ·  {}  ·  {}",
+        "{} services  \u{b7}  {}  \u{b7}  {}",
         c.total, app.source_note, privilege
     );
-
-    suite::draw_os_header(
+    let title_max = (l.accent_btn.x() - l.content.x() - 24.0).max(80.0);
+    text.draw(
         &mut p,
-        w,
-        "Crabby Services",
-        &sub,
-        t.kind,
-        &suite::palette(t.kind),
-        l.theme_btns,
-        l.refresh_btn,
-        l.refresh_btn.contains(app.hover),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+        &text.fit("Crabby Services", 26.0, title_max),
+        l.content.x(),
+        44.0,
+        26.0,
+        pal.ink,
     );
+    text.draw(
+        &mut p,
+        &text.fit(&sub, 13.0, title_max),
+        l.content.x(),
+        66.0,
+        13.0,
+        pal.muted,
+    );
+    if app.demo {
+        let bw = text.width("DEMO DATA", 11.5) + 20.0;
+        let badge = Rect::new(
+            l.content.x() + text.width(&text.fit(&sub, 13.0, title_max), 13.0) + 14.0,
+            50.0,
+            bw,
+            22.0,
+        );
+        if badge.right() < l.accent_btn.x() - 8.0 {
+            p.rounded_rect(badge, 11.0, warn(app).with_alpha(64));
+            p.border(badge, 11.0, 1.0, warn(app).with_alpha(180));
+            text.draw_center(
+                &mut p,
+                "DEMO DATA",
+                badge.center().x,
+                badge.center().y + 4.0,
+                11.5,
+                warn(app),
+            );
+        }
+    }
+    draw_command_pill(app, text, &mut p, &l);
 
     draw_cards(app, text, &mut p, &l, &c);
 
-    // Search.
-    let s = l.search;
-    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
+    // Search pill.
+    let sr = l.search;
+    p.rounded_rect(sr, 19.0, pal.card);
+    p.border(sr, 19.0, 1.0, pal.line);
     p.circle_border(
-        Point::new(s.x() + 20.0, s.center().y - 2.0),
+        Point::new(sr.x() + 20.0, sr.center().y - 2.0),
         6.0,
         1.8,
         t.text_faint,
     );
     p.line(
-        Point::new(s.x() + 24.5, s.center().y + 2.5),
-        Point::new(s.x() + 29.0, s.center().y + 7.0),
+        Point::new(sr.x() + 24.5, sr.center().y + 2.5),
+        Point::new(sr.x() + 29.0, sr.center().y + 7.0),
         1.8,
         t.text_faint,
     );
@@ -1092,61 +1409,240 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         text.draw(
             &mut p,
             labels(app.locale).search,
-            s.x() + 38.0,
-            s.center().y + 5.0,
+            sr.x() + 38.0,
+            sr.center().y + 5.0,
             14.0,
             t.text_faint,
         );
     } else {
         text.draw(
             &mut p,
-            &text.fit(&app.query, 14.0, s.width() - 52.0),
-            s.x() + 38.0,
-            s.center().y + 5.0,
+            &text.fit(&app.query, 14.0, sr.width() - 52.0),
+            sr.x() + 38.0,
+            sr.center().y + 5.0,
             14.0,
             t.text,
         );
     }
-
-    // Filter chips.
-    for (i, filter) in StateFilter::ALL.iter().enumerate() {
-        let r = l.chips[i];
-        let on = app.filter == *filter;
-        p.rounded_rect(
-            r,
-            19.0,
-            if on {
-                if t.is_glass() {
-                    BRAND
-                } else {
-                    t.accent
-                }
-            } else if r.contains(app.hover) {
-                t.control_hover
-            } else {
-                t.control
-            },
-        );
-        p.border(r, 19.0, 1.0, if on { Color::TRANSPARENT } else { t.border });
-        text.draw_center(
-            &mut p,
-            filter.label(),
-            r.center().x,
-            r.center().y + 5.0,
-            13.0,
-            if on { Color::WHITE } else { t.text_muted },
-        );
-    }
+    // Active filter summary beside search.
+    text.draw(
+        &mut p,
+        &format!(
+            "{} \u{b7} {} shown",
+            app.filter.label(),
+            app.visible().len()
+        ),
+        sr.right() + 16.0,
+        sr.center().y + 5.0,
+        13.0,
+        accent_ink(app),
+    );
 
     let vis = app.visible();
     draw_table(app, text, &mut p, &l, &vis);
     draw_detail(app, text, &mut p, &l);
+    if app.ui_state != UiState::Normal {
+        draw_state(app, text, &mut p, &l);
+    }
+    draw_footer(app, text, &mut p, &l, vis.len());
 
-    // Footer status / hint.
+    if let Some(pending) = app.gate.pending().or(app.render_dialog.as_ref()) {
+        draw_confirm_dialog(app, text, &mut p, w, h, pending);
+    }
+}
+
+fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let pill_r = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        44.0,
+    );
+    p.rounded_rect(pill_r, 22.0, pal.card);
+    p.border(pill_r, 22.0, 1.0, pal.line);
+    p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
+    for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
+        let r = l.theme_btns[i];
+        let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        if active {
+            p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.gate.pending().is_none() {
+            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+        }
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if active { pal.on_accent } else { pal.ink },
+        );
+    }
+    let r = l.refresh_btn;
+    if r.contains(app.hover) && app.gate.pending().is_none() {
+        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+    }
+    text.draw_center(
+        p,
+        "Refresh",
+        r.center().x,
+        r.center().y + 5.0,
+        13.0,
+        pal.ink,
+    );
+}
+
+fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let white_a = Color::WHITE.with_alpha(200);
+    text.draw(p, "FILTERS", 28.0, 112.0, 12.0, white_a);
+    for (i, filter) in StateFilter::ALL.iter().enumerate() {
+        let r = l.nav[i];
+        let active = app.filter == *filter;
+        if active {
+            p.rounded_rect(r, 12.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.gate.pending().is_none() {
+            p.rounded_rect(r, 12.0, pal.teal_soft);
+        }
+        let fg = if active { pal.on_accent } else { Color::WHITE };
+        let dot = match filter {
+            StateFilter::Running => good(app),
+            StateFilter::Failed => app.theme.danger,
+            StateFilter::Enabled => info(app),
+            _ => white_a,
+        };
+        p.circle(
+            Point::new(r.x() + 24.0, r.center().y),
+            4.5,
+            if active { fg } else { dot },
+        );
+        text.draw(
+            p,
+            filter.label(),
+            r.x() + 42.0,
+            r.center().y + 5.0,
+            14.0,
+            fg,
+        );
+        text.draw_right(
+            p,
+            &app.filter_count(*filter).to_string(),
+            r.right() - 16.0,
+            r.center().y + 5.0,
+            13.0,
+            if active { fg } else { white_a },
+        );
+    }
+    // Backend mini-list pinned to the rail foot.
+    let base = l.sidebar.bottom() - 92.0;
+    text.draw(p, "BACKEND", 28.0, base, 11.5, white_a);
+    p.circle(
+        Point::new(34.0, base + 18.0),
+        4.5,
+        if discovery_failure(&app.source_note).is_some() {
+            warn(app)
+        } else {
+            good(app)
+        },
+    );
+    text.draw(
+        p,
+        &text.fit(app.backend.label(), 13.0, 200.0),
+        48.0,
+        base + 22.0,
+        13.0,
+        Color::WHITE,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            if app.elevated {
+                "running as root"
+            } else {
+                "not elevated"
+            },
+            12.0,
+            220.0,
+        ),
+        28.0,
+        base + 44.0,
+        12.0,
+        white_a,
+    );
+    text.draw(
+        p,
+        "Actions always ask first",
+        28.0,
+        base + 64.0,
+        12.0,
+        white_a,
+    );
+}
+
+/// Empty/error/loading overlay card (render-only forced;
+/// error Refresh is the real refresh click target in pill).
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let card = Rect::new(l.content.center().x - 300.0, 300.0, 600.0, 220.0);
+    p.rounded_rect(card, 18.0, pal.content.with_alpha(255));
+    p.border(card, 18.0, 1.0, pal.line);
+    suite::crab_mark(
+        p,
+        Point::new(card.center().x, card.y() + 52.0),
+        13.0,
+        accent_fill(app),
+    );
+    let (title, body) = match app.ui_state {
+        UiState::Empty => (
+            "No services to show",
+            "Nothing was discovered on this machine yet. Check the service backend, then press Refresh.",
+        ),
+        UiState::Error => (
+            "Service discovery could not be read",
+            "The backend could not be enumerated. Check it is available, then press Refresh to try again.",
+        ),
+        UiState::Loading => (
+            "Discovering services\u{2026}",
+            "Reading service state from the backend. Large unit lists can take a moment.",
+        ),
+        UiState::Normal => return,
+    };
+    text.draw_center(p, title, card.center().x, card.y() + 104.0, 19.0, pal.ink);
+    for (i, line) in text
+        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw_center(
+            p,
+            line,
+            card.center().x,
+            card.y() + 134.0 + i as f32 * 19.0,
+            13.5,
+            pal.muted,
+        );
+    }
+    if app.ui_state == UiState::Loading {
+        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        p.rounded_rect(bar, 3.0, pal.line);
+        p.rounded_rect(
+            Rect::new(bar.x(), bar.y(), 88.0, 6.0),
+            3.0,
+            accent_fill(app),
+        );
+    }
+}
+
+fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: usize) {
+    let t = &app.theme;
+    let pal = app_palette(t.kind);
+    p.rounded_rect(l.footer, 18.0, pal.card);
+    p.border(l.footer, 18.0, 1.0, pal.line);
     let hint = if app.status.is_empty() {
         format!(
-            "{} of {} services shown  ·  type to search  ·  Up/Down select  ·  F5 refresh  ·  actions always ask first",
-            vis.len(),
+            "{shown} of {} services shown  \u{b7}  type to search  \u{b7}  Up/Down select  \u{b7}  F5 refresh  \u{b7}  actions always ask first",
             app.services.len()
         )
     } else {
@@ -1166,18 +1662,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         ]
         .iter()
         .any(|m| app.status.contains(m));
-    text.draw(
-        &mut p,
-        &text.fit(&hint, 13.0, l.footer.width()),
-        l.footer.x(),
-        l.footer.y() + 26.0,
-        13.0,
-        if is_error { t.danger } else { t.text_faint },
+    p.circle(
+        Point::new(l.footer.x() + 20.0, l.footer.center().y),
+        4.0,
+        if is_error { t.danger } else { accent_fill(app) },
     );
-
-    if let Some(pending) = app.gate.pending() {
-        draw_confirm_dialog(app, text, &mut p, w, h, pending);
-    }
+    text.draw(
+        p,
+        &text.fit(&hint, 13.0, l.footer.width() - 48.0),
+        l.footer.x() + 34.0,
+        l.footer.center().y + 5.0,
+        13.0,
+        if is_error { t.danger } else { pal.muted },
+    );
 }
 
 fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
@@ -1186,7 +1683,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         (
             labels(app.locale).running,
             c.running,
-            GREEN,
+            good(app),
             format!("of {} services", c.total),
         ),
         (
@@ -1208,7 +1705,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
         (
             labels(app.locale).enabled_boot,
             c.enabled,
-            BLUE,
+            info(app),
             "start automatically".to_string(),
         ),
     ];
@@ -1305,15 +1802,16 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             row_h() - 2.0,
         );
         let selected = app.selected.as_deref() == Some(svc.identity_key().as_str());
-        suite::list_row(
-            p,
-            r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
-        );
-        if !(selected) && !(r.contains(app.hover)) && idx % 2 == 1 && !t.is_glass() {
-            p.rounded_rect(r, 8.0, t.surface_hover.with_alpha(90));
+        let _ = idx;
+        if selected {
+            p.rounded_rect(r, 8.0, app_palette(t.kind).teal_soft);
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
+                1.5,
+                accent_fill(app),
+            );
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, app_palette(t.kind).teal_soft.with_alpha(120));
         }
 
         let color = state_color(app, svc.state);
@@ -1596,7 +2094,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 t.control.with_alpha(110)
             }
         } else if destructive {
-            Color::rgb(0xdc, 0x26, 0x26)
+            // Tinted fill + danger ink: suite danger is a pale
+            // ink token in Dark/Glass, white-on-pink otherwise.
+            t.danger.with_alpha(if t.is_dark() { 64 } else { 40 })
         } else if r.contains(app.hover) {
             t.control_hover
         } else {
@@ -1604,7 +2104,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         };
         p.rounded_rect(r, 10.0, fill);
         if app.focus_action == Some(i) {
-            p.border(r, 10.0, 2.5, BRAND);
+            p.border(r, 10.0, 2.5, accent_fill(app));
         }
         if !(destructive && available) {
             p.border(
@@ -1615,7 +2115,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
         }
         let fg = if destructive && available {
-            Color::WHITE
+            t.danger
         } else if available {
             t.text
         } else {
@@ -1655,7 +2155,7 @@ fn draw_confirm_dialog(
         24.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(panel_r, 16.0, t.dialog_surface());
+    p.rounded_rect(panel_r, 16.0, app_palette(t.kind).content.with_alpha(255));
     p.border(panel_r, 16.0, 1.0, t.border.with_alpha(255));
     let fits = dialog_fits(w, h) && confirm_text_fits(pending, w, &|s, size| text.width(s, size));
     if !fits {
@@ -1688,15 +2188,15 @@ fn draw_confirm_dialog(
             Point::new(cx - 15.0, cy + 12.0),
             Point::new(cx + 15.0, cy + 12.0),
         ],
-        AMBER,
+        warn(app),
     );
     p.line(
         Point::new(cx, cy - 4.0),
         Point::new(cx, cy + 4.0),
         2.6,
-        Color::rgb(0x1b, 0x1b, 0x1b),
+        app_palette(t.kind).ink,
     );
-    p.circle(Point::new(cx, cy + 8.0), 1.6, Color::rgb(0x1b, 0x1b, 0x1b));
+    p.circle(Point::new(cx, cy + 8.0), 1.6, app_palette(t.kind).ink);
 
     let title = format!("{} {}?", pending.action.label(), pending.service_id);
     text.draw(
@@ -1716,7 +2216,7 @@ fn draw_confirm_dialog(
     y += 8.0;
     // Exact command, in an opaque inset.
     let cmd_r = Rect::new(x, y, inner_w, 38.0);
-    p.rounded_rect(cmd_r, 8.0, t.dialog_card());
+    p.rounded_rect(cmd_r, 8.0, app_palette(t.kind).bg_bottom.with_alpha(255));
     p.border(cmd_r, 8.0, 1.0, t.border.with_alpha(255));
     text.draw(
         p,
@@ -1735,7 +2235,7 @@ fn draw_confirm_dialog(
         13.0,
         t.text_faint,
     );
-    if !is_elevated() {
+    if !app.elevated {
         text.draw(
             p,
             "Administrator approval may be required.",
@@ -1752,7 +2252,7 @@ fn draw_confirm_dialog(
         if cancel.contains(app.hover) {
             t.control_hover.with_alpha(255)
         } else {
-            t.dialog_card()
+            app_palette(t.kind).bg_bottom.with_alpha(255)
         },
     );
     p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
@@ -1775,11 +2275,9 @@ fn draw_confirm_dialog(
         if !fits {
             t.text_faint
         } else if destructive {
-            Color::rgb(0xdc, 0x26, 0x26)
-        } else if t.is_glass() {
-            BRAND
+            t.danger.with_alpha(if t.is_dark() { 64 } else { 40 })
         } else {
-            t.accent
+            accent_fill(app)
         },
     );
     text.draw_center(
@@ -1788,7 +2286,11 @@ fn draw_confirm_dialog(
         confirm.center().x,
         confirm.center().y + 5.0,
         14.0,
-        Color::WHITE,
+        if destructive && fits {
+            t.danger
+        } else {
+            app_palette(t.kind).on_accent
+        },
     );
 }
 
@@ -1819,16 +2321,18 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    if l.accent_btn.contains(pt) {
+        app.accent = app.accent.next();
+        app.theme = services_theme(app.theme.kind, app.accent);
+        app.status = format!("Accent: {}", app.accent.name());
+        return;
+    }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
     {
         if l.theme_btns[i].contains(pt) {
-            app.theme = theme_from(match kind {
-                ThemeKind::Light => ThemeChoice::Light,
-                ThemeKind::Dark => ThemeChoice::Dark,
-                ThemeKind::Glass => ThemeChoice::Glass,
-            });
+            app.theme = services_theme(*kind, app.accent);
             // An explicit click is the one theme change that
             // persists (CLI/env themes do not).
             app.theme_choice = Some(match kind {
@@ -1846,7 +2350,7 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     for (i, filter) in StateFilter::ALL.iter().enumerate() {
-        if l.chips[i].contains(pt) {
+        if l.nav[i].contains(pt) {
             app.filter = *filter;
             app.scroll = 0;
             app.persist();
@@ -1872,10 +2376,36 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
 }
 
 fn theme_from(choice: ThemeChoice) -> Theme {
-    match choice {
-        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
-        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
-        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
+    services_theme(
+        match choice {
+            ThemeChoice::Light => ThemeKind::Light,
+            ThemeChoice::Dark => ThemeKind::Dark,
+            ThemeChoice::Glass => ThemeKind::Glass,
+        },
+        AccentChoice::Coral,
+    )
+}
+
+/// Pending redraw flags hoisted outside the event loop: hover
+/// damage can never downgrade a pending full redraw, and a
+/// click/key coalescing inside one pacer interval cannot lose
+/// its full frame (e.g. an opened confirmation dialog).
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+impl PendingRedraw {
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
     }
 }
 
@@ -1928,7 +2458,13 @@ fn print_once(json: bool) -> i32 {
     0
 }
 
-fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) -> i32 {
+fn render_png(
+    app: &mut App,
+    text: &Text,
+    path: &str,
+    confirm_dialog: bool,
+    size: (u32, u32),
+) -> i32 {
     if confirm_dialog && !text.available() {
         eprintln!(
             "crabby-services: --confirm-dialog render needs text rendering, which is unavailable; \
@@ -1941,9 +2477,26 @@ fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) -> i
         // the opaque dialog is part of visual QA.
         if let Some(svc) = app.services.iter().find(|s| s.state.is_running()).cloned() {
             app.select(&svc.identity_key());
-            app.request(Action::Stop);
+            if app.demo {
+                // Demo gate refuses demo units; render-only QA
+                // override, never confirmable (process exits).
+                app.render_dialog = Some(PendingAction {
+                    backend: svc.backend,
+                    launchd_domain: None,
+                    action: Action::Stop,
+                    service_id: svc.id.clone(),
+                    command: format!("systemctl stop {}", svc.id),
+                    consequence: format!("{} will stop now (demo).", svc.id),
+                    undo_note: format!("Undo: start {}", svc.id),
+                    armed_state: svc.state,
+                    armed_startup: svc.startup,
+                    armed_main_pid: svc.main_pid,
+                });
+            } else {
+                app.request(Action::Stop);
+            }
         }
-        if app.gate.pending().is_none() {
+        if app.gate.pending().is_none() && app.render_dialog.is_none() {
             // No dialog was armed (nothing running, or the arm was
             // refused): a render without it must not claim success.
             eprintln!(
@@ -1958,7 +2511,7 @@ fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) -> i
             return 1;
         }
     }
-    let (w, h) = (1180u32, 760u32);
+    let (w, h) = size;
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -2010,6 +2563,35 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let env_accent_choice = match env_accent(std::env::var_os("CRABBY_SERVICES_ACCENT")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-services: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_state = match env_ui_state(std::env::var_os("CRABBY_SERVICES_STATE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-services: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_size = match env_render_size(std::env::var_os("CRABBY_SERVICES_RENDER_SIZE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-services: {e}");
+            std::process::exit(2);
+        }
+    };
+    if (env_state.is_some() || env_size.is_some()) && args.render.is_none() && env_render.is_none()
+    {
+        eprintln!(
+            "crabby-services: CRABBY_SERVICES_STATE/RENDER_SIZE require --render: \
+             they fabricate a screenshot state/size"
+        );
+        std::process::exit(2);
+    }
     if let Err(e) = validate_mode_args(&args, env_render.is_some()) {
         eprintln!("crabby-services: {e}");
         std::process::exit(2);
@@ -2100,6 +2682,13 @@ fn main() {
         .or(persisted_theme)
         .unwrap_or(ThemeChoice::Glass);
     let mut app = App::new(theme_from(choice), args.demo, persisted_theme);
+    if let Some(accent) = env_accent_choice {
+        app.accent = accent;
+        app.theme = services_theme(app.theme.kind, accent);
+    }
+    if let Some(state) = env_state {
+        app.ui_state = state;
+    }
     app.no_persist = args.demo || args.render.is_some() || env_render.is_some();
     if let Some(loc) = args.locale.or(env_locale_choice) {
         // Run-only override; persist() writes saved_locale.
@@ -2127,6 +2716,7 @@ fn main() {
                 svc.main_pid = None;
             }
             app.source_note = "demo offline unit-file listing (state unknown)".into();
+            app.generation = app.generation.wrapping_add(1);
         }
         Some(other) => {
             eprintln!("crabby-services: unknown --state {other:?}");
@@ -2137,7 +2727,13 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = args.render.clone().or(env_render) {
-        std::process::exit(render_png(&mut app, &text, &path, args.confirm_dialog));
+        std::process::exit(render_png(
+            &mut app,
+            &text,
+            &path,
+            args.confirm_dialog,
+            env_size.unwrap_or((1366, 768)),
+        ));
     }
 
     let config = WindowConfig {
@@ -2153,18 +2749,50 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // Shared frame pacing + damage: hover moves repaint/present
+    // only the damaged region into a retained framebuffer;
+    // everything else is a full frame. Pending flags live
+    // outside the loop (see PendingRedraw). 1s tick keeps
+    // confirmation expiry live (was a 200ms full repaint with a
+    // fresh framebuffer every iteration).
+    let mut pacer = suite::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut retained: Option<Framebuffer> = None;
+    let mut pending = PendingRedraw::default();
+    pending.request_full();
     loop {
-        let mut dirty = true;
         if app.expire_pending(Instant::now()) {
             app.swallow_next_input = true;
+            pending.request_full();
         }
-        match window.next_event(Duration::from_millis(200)) {
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(1000))
+            .min(Duration::from_millis(1000));
+        match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                retained = None;
+                pending.request_full();
             }
-            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
+                app.hover = Point::new(x as f32, y as f32);
+                if app.gate.pending().is_none() {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 280.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            560,
+                            96,
+                        ));
+                    }
+                    pending.request_damage();
+                }
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -2175,6 +2803,7 @@ fn main() {
                     app.swallow_next_input = false;
                 } else {
                     click(&mut app, &text, x as f32, y as f32, w as f32, h as f32);
+                    pending.request_full();
                 }
             }
             Some(Event::Wheel { delta_y, .. }) => {
@@ -2186,6 +2815,7 @@ fn main() {
                     let max_scroll = n.saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
                     app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    pending.request_full();
                 }
             }
             Some(Event::Text(s)) => {
@@ -2198,6 +2828,7 @@ fn main() {
                     app.query.extend(s.chars().take(room));
                     app.scroll = 0;
                     app.persist();
+                    pending.request_full();
                 }
             }
             Some(Event::Key {
@@ -2232,7 +2863,7 @@ fn main() {
                         }
                         Key::Enter => app.confirm(&text, w as f32, h as f32),
                         Key::Escape => app.cancel_pending(),
-                        _ => dirty = false,
+                        _ => {}
                     }
                 } else {
                     let page = page_size(&layout(w as f32, h as f32));
@@ -2277,18 +2908,56 @@ fn main() {
                             app.refresh();
                             app.status = app.refresh_status();
                         }
-                        _ => dirty = false,
+                        _ => {}
                     }
                 }
+                pending.request_full();
             }
             _ => {}
         }
-        if dirty {
+        if pending.dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) && pending.dirty {
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let scale = if scale.is_finite() {
+                scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).clamp(1, 8192),
+                ((h as f32 * scale) as u32).clamp(1, 8192),
+            );
+            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+                pending.full = true;
+            }
+            if pending.full || damage.is_empty() {
+                draw(&app, &text, fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(&app, &text, fb, w as f32, h as f32, scale, Some(clip));
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
+            pending.clear_after_present();
         }
     }
 }
@@ -2599,5 +3268,109 @@ mod services6_tests {
         assert!(state_guidance(ServiceState::Paused).contains("Paused"));
         assert!(state_guidance(ServiceState::Failed).contains("Failed"));
         assert!(state_guidance(ServiceState::Stopped).contains("Not running"));
+    }
+}
+
+#[cfg(test)]
+mod services_ui_tests {
+    use super::*;
+
+    #[test]
+    fn accent_and_render_size_strict() {
+        for (name, accent) in [
+            ("coral", AccentChoice::Coral),
+            ("teal", AccentChoice::Teal),
+            ("navy", AccentChoice::Navy),
+        ] {
+            assert_eq!(AccentChoice::from_name(name), Some(accent));
+            assert_eq!(accent.name(), name);
+        }
+        assert_eq!(AccentChoice::from_name("amber"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next(),
+            AccentChoice::Coral
+        );
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        for bad in [
+            "999x768", "1366x719", "3841x768", "1366", "x768", "1366x", "13a6x768",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad}");
+        }
+        use std::ffi::OsString;
+        assert!(env_accent(Some(OsString::new())).is_err());
+        assert!(env_ui_state(Some(OsString::from("bogus"))).is_err());
+        assert_eq!(
+            env_ui_state(Some(OsString::from("empty"))).unwrap(),
+            Some(UiState::Empty)
+        );
+        assert!(env_render_size(Some(OsString::from("10x10"))).is_err());
+    }
+
+    #[test]
+    fn shared_palette_theme_mapping() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let pal = app_palette(kind);
+            let t = services_theme(kind, AccentChoice::Coral);
+            assert_eq!(t.content, pal.card);
+            assert_eq!(t.text, pal.ink);
+            assert_eq!(t.border, pal.line);
+            assert_eq!(t.accent, pal.accent_ink);
+            assert_eq!(t.accent_hover, pal.accent);
+            // Navy ink is palette ink, never the rail colour.
+            let navy = services_theme(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, pal.ink);
+            assert_eq!(navy.accent_hover, pal.sidebar);
+        }
+    }
+
+    #[test]
+    fn layout_caps_content_and_fits_laptop() {
+        let l = layout(2560.0, 1440.0);
+        assert!(l.content.width() <= 1720.0);
+        assert_eq!(l.sidebar.width(), 264.0);
+        assert!(l.accent_btn.x() > l.content.x());
+        assert!(l.refresh_btn.right() <= l.content.right() + 0.5);
+        assert!(l.footer.bottom() <= 1440.0);
+        for nav in l.nav {
+            assert!(nav.right() <= l.sidebar.right());
+        }
+        let l = layout(1366.0, 768.0);
+        assert!(l.content.width() > 1000.0);
+        assert!(l.table.right() < l.detail.x());
+        assert!(l.detail.right() <= 1366.0);
+        assert!(l.footer.bottom() <= 768.0);
+        assert!(l.action_btns[6].bottom() <= l.detail.bottom());
+    }
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        pending.request_damage();
+        pending.request_full();
+        assert!(pending.dirty && pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
+        pending.request_full();
+        pending.request_damage();
+        assert!(pending.full, "hover must not downgrade full");
+    }
+
+    #[test]
+    fn derived_cache_invalidation() {
+        let mut app = App::new(theme_from(ThemeChoice::Dark), true, None);
+        let total = app.counts().total;
+        assert!(total > 0);
+        assert_eq!(app.visible().len(), total);
+        app.filter = StateFilter::Failed;
+        assert_eq!(app.visible().len(), app.counts().failed);
+        app.filter = StateFilter::All;
+        app.query = "zzz-no-such-service".into();
+        assert!(app.visible().is_empty());
+        app.query.clear();
+        app.generation = app.generation.wrapping_add(1);
+        assert_eq!(app.visible().len(), total);
     }
 }
