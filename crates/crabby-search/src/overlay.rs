@@ -436,9 +436,18 @@ pub const MAX_RECENT_QUERIES: usize = 20;
 /// Recent search queries, most recent first, deduplicated
 /// case-insensitively. Queries are user text: stored locally
 /// only, never sent anywhere, and clearable in one call.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RecentQueries {
     queries: Vec<String>,
+}
+
+impl std::fmt::Debug for RecentQueries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Query text must not leak into logs via {:?}.
+        f.debug_struct("RecentQueries")
+            .field("count", &self.queries.len())
+            .finish()
+    }
 }
 
 impl RecentQueries {
@@ -449,7 +458,8 @@ impl RecentQueries {
         // Trim before the cap so padding cannot eat the budget.
         let q = sanitize_query_text(query.trim());
         let q = q.trim();
-        if q.is_empty() {
+        if q.is_empty() || crate::providers::looks_sensitive(q) {
+            // Secret-shaped queries are never retained.
             return;
         }
         self.queries
@@ -736,5 +746,20 @@ mod resume2_tests {
             sanitize_terminal_text(&"x".repeat(2_000)).chars().count(),
             512
         );
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    #[test]
+    fn secret_query_not_retained_or_debugged() {
+        let mut r = RecentQueries::new();
+        r.record("ghp_1234567890abcdefghij");
+        r.record("report");
+        assert_eq!(r.list(), ["report"]);
+        assert!(!format!("{r:?}").contains("report"));
+        assert!(!r.serialize().contains("ghp_"));
     }
 }

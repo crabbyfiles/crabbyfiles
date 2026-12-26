@@ -1084,15 +1084,23 @@ fn bound_item_fields(mut item: SearchItem) -> SearchItem {
 /// shadowed Entry/Program/Query would silently retarget
 /// launch/apply to something other than what was displayed.
 fn target_meta_invalid(item: &SearchItem) -> bool {
+    // Linear: a hostile item with 200k meta entries must not
+    // turn validation quadratic before bounding truncates.
+    let mut seen: [Option<&str>; 4] = [None; 4];
     for (i, (k, v)) in item.preview.meta.iter().enumerate() {
-        if !matches!(k.as_str(), "Entry" | "Program" | "Query" | "Kind") {
-            continue;
-        }
+        let slot = match k.as_str() {
+            "Entry" => 0,
+            "Program" => 1,
+            "Query" => 2,
+            "Kind" => 3,
+            _ => continue,
+        };
         if i >= 32 || v.chars().take(4_097).count() > 4_096 {
             return true;
         }
-        if item.preview.meta.iter().any(|(k2, v2)| k2 == k && v2 != v) {
-            return true;
+        match seen[slot] {
+            Some(prev) if prev != v.as_str() => return true,
+            _ => seen[slot] = Some(v.as_str()),
         }
     }
     false
@@ -1194,10 +1202,9 @@ impl Engine {
                 }
                 if exclude_sensitive
                     && (item.sensitive
-                        || (item.category == Category::SavedSearch
-                            && (crate::providers::looks_sensitive(&item.title)
-                                || crate::providers::looks_sensitive(&item.subtitle)
-                                || crate::providers::looks_sensitive(&item.id))))
+                        || crate::providers::looks_sensitive(&item.title)
+                        || crate::providers::looks_sensitive(&item.subtitle)
+                        || crate::providers::looks_sensitive(&item.id))
                 {
                     continue;
                 }
@@ -1295,10 +1302,16 @@ impl Engine {
         if parsed.text.is_empty() {
             // Recents first (in recency order), then the rest
             // by frecency + category weight.
+            // Renumber over visible items only: global rank
+            // would leak how many withheld (clipboard/
+            // sensitive) recents sit ahead via score gaps.
+            let visible_ids: std::collections::HashSet<&str> =
+                items.iter().map(|i| i.id.as_str()).collect();
             let recent_rank: HashMap<String, usize> = self
                 .history
                 .recents()
                 .into_iter()
+                .filter(|id| visible_ids.contains(id.as_str()))
                 .enumerate()
                 .map(|(i, id)| (id, i))
                 .collect();
@@ -2283,5 +2296,63 @@ mod hardening_tests {
         );
         let engine = Engine::new(vec![Box::new(Fixed(vec![item]))]);
         assert!(engine.search("bigcopy", None, 10, 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod search6_tests {
+    use super::*;
+
+    struct One(SearchItem);
+    impl Provider for One {
+        fn id(&self) -> &'static str {
+            "one"
+        }
+        fn label(&self) -> &'static str {
+            "One"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            "one".into()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[test]
+    fn secret_shaped_file_title_excluded_without_sensitive() {
+        let item = SearchItem {
+            id: "files:token".into(),
+            title: "ghp_1234567890abcdefghij.txt".into(),
+            subtitle: String::new(),
+            category: Category::File,
+            keywords: Vec::new(),
+            provider: "One".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: String::new(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint: None,
+        };
+        let engine = Engine::new(vec![Box::new(One(item))]);
+        assert!(engine
+            .search_filtered("ghp", None, 10, 0, false, true)
+            .is_empty());
+        assert_eq!(
+            engine
+                .search_filtered("ghp", None, 10, 0, false, false)
+                .len(),
+            1
+        );
     }
 }

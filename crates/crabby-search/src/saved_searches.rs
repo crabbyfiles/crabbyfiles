@@ -327,6 +327,12 @@ impl Inner {
                     .into(),
             );
         }
+        if self.refresh_failed {
+            return Err(
+                "saved-searches file could not be re-read; refusing to overwrite it from a stale copy"
+                    .into(),
+            );
+        }
         Ok(())
     }
 }
