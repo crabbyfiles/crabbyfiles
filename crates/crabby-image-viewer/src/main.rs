@@ -80,13 +80,12 @@ use crabby_image_viewer::{
     parse_orientation, scan_gallery, scan_gallery_capped, synthetic_photo, tiff_info,
     tiff_page_info, Rotation, ViewTransform,
 };
-use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::chrome::{self as suite, parse_render_size, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{
     A11yKey, A11yKeyOutcome, AccentChoice, AppPalette, HitMeta, Hits, HoverFades, SuiteA11y, Text,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
-use render::framebuffer::{partial_present_region, DamageSet};
 use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -262,32 +261,6 @@ fn image_palette(a11y: &SuiteA11y, kind: ThemeKind, accent: AccentChoice) -> Ima
         design.surface_field,
         design.surface_card_opaque,
     )
-}
-
-/// WCAG contrast ratio between two opaque colors.
-#[cfg(test)]
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
-/// Strict `CRABBY_IMAGE_RENDER_SIZE` parse: exactly
-/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
-/// sane window bounds. Anything else is refused, never
-/// guessed (mirrors PDF). `--size` stays lenient compat.
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    let parse = |t: &str| -> Option<u32> {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if t.len() > 1 && t.starts_with('0') {
-            return None;
-        }
-        t.parse().ok()
-    };
-    let (w, h) = (parse(w)?, parse(h)?);
-    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
 }
 
 /// Headless render bytes: PNG when the path ends in `.png`
@@ -4626,38 +4599,6 @@ fn apply_render_state(app: &mut App, state: &str) {
     }
 }
 
-/// Damage-present decision: `None` = full present,
-/// `Some(region)` = present only that region.
-fn present_region_for(damage: &DamageSet, pw: u32, ph: u32) -> Option<(u32, u32, u32, u32)> {
-    partial_present_region(damage, pw, ph)
-}
-
-/// Present `fb` against the previously presented frame:
-/// region-only when damage is bounded, skip identical frames,
-/// full present as fallback. Buffers swap; draw() repaints fully.
-fn present_damage(
-    window: &mut dyn Window,
-    fb: &mut Framebuffer,
-    presented: &mut Framebuffer,
-    pw: u32,
-    ph: u32,
-) {
-    if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
-        fb.resize(pw.max(1), ph.max(1));
-    }
-    if presented.width() != pw.max(1) || presented.height() != ph.max(1) {
-        presented.resize(pw.max(1), ph.max(1));
-    }
-    let damage = fb.compute_damage(presented);
-    if !damage.is_empty() {
-        match present_region_for(&damage, pw, ph) {
-            Some(region) => window.present_region(fb.pixels(), pw, ph, region),
-            None => window.present(fb.pixels(), pw, ph),
-        }
-    }
-    std::mem::swap(fb, presented);
-}
-
 fn main() {
     // Shared density/scale/text settings drive chrome text,
     // buttons and rows (Text::load publishes them once too).
@@ -5025,14 +4966,13 @@ fn main() {
     // click/keyboard/AT command already has a registry.
     sync_a11y(&mut app, w as f32, h as f32);
     let mut last_title = String::new();
-    // Reused frame buffers (previously allocated per present).
-    let mut fb = Framebuffer::new(w.max(1), h.max(1));
-    let mut presented = Framebuffer::new(w.max(1), h.max(1));
+    // Shared damage presenter owns reused back+presented buffers.
+    let mut presenter = DamagePresenter::new(w, h);
     // Shared frame pacer: pointer-motion-only redraws
     // (hover fades) pace to display rate; discrete actions
     // present immediately. Damage present is unchanged
     // (shared partial_present_region, full damage never
-    // downgraded — see present_damage).
+    // downgraded — see DamagePresenter).
     let mut pacer = suite::motion::frame_pacer();
     let mut pointer_dirty = false;
     let mut hover_last_tick = Instant::now();
@@ -5134,11 +5074,22 @@ fn main() {
                         }
                         let scale = window.scale_factor();
                         let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-                        if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
-                            fb.resize(pw.max(1), ph.max(1));
+                        draw(
+                            &mut app,
+                            &text,
+                            presenter.frame(pw, ph),
+                            w as f32,
+                            h as f32,
+                            scale,
+                        );
+                        let (decision, pixels) = presenter.finish(pw, ph);
+                        match decision {
+                            PresentDecision::Skip => {}
+                            PresentDecision::Region(x, y, rw, rh) => {
+                                window.present_region(pixels, pw, ph, (x, y, rw, rh))
+                            }
+                            PresentDecision::Full => window.present(pixels, pw, ph),
                         }
-                        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-                        present_damage(&mut *window, &mut fb, &mut presented, pw, ph);
                     }
                     continue;
                 }
@@ -5302,11 +5253,22 @@ fn main() {
             }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            if fb.width() != pw.max(1) || fb.height() != ph.max(1) {
-                fb.resize(pw.max(1), ph.max(1));
+            draw(
+                &mut app,
+                &text,
+                presenter.frame(pw, ph),
+                w as f32,
+                h as f32,
+                scale,
+            );
+            let (decision, pixels) = presenter.finish(pw, ph);
+            match decision {
+                PresentDecision::Skip => {}
+                PresentDecision::Region(x, y, rw, rh) => {
+                    window.present_region(pixels, pw, ph, (x, y, rw, rh))
+                }
+                PresentDecision::Full => window.present(pixels, pw, ph),
             }
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            present_damage(&mut *window, &mut fb, &mut presented, pw, ph);
             pacer.record_present(Instant::now());
             pointer_dirty = false;
         }
@@ -5322,13 +5284,15 @@ mod gui_wiring_tests {
         let a = Framebuffer::new(64, 48);
         let b = Framebuffer::new(64, 48);
         assert!(a.compute_damage(&b).is_empty());
-        let mut c = Framebuffer::new(64, 48);
-        c.set_pixel(10, 12, Color::WHITE);
-        let region = present_region_for(&c.compute_damage(&b), 64, 48).expect("small");
-        assert!(region.2 < 64 && region.3 < 48, "{region:?}");
-        let mut d = Framebuffer::new(64, 48);
-        d.fill(Color::WHITE);
-        assert!(present_region_for(&d.compute_damage(&b), 64, 48).is_none());
+        let mut presenter = DamagePresenter::new(64, 48);
+        presenter.frame(64, 48).set_pixel(10, 12, Color::WHITE);
+        match presenter.finish(64, 48).0 {
+            PresentDecision::Region(_, _, rw, rh) => assert!(rw < 64 && rh < 48),
+            other => panic!("small damage must be region, got {other:?}"),
+        }
+        let mut full = DamagePresenter::new(64, 48);
+        full.frame(64, 48).fill(Color::WHITE);
+        assert_eq!(full.finish(64, 48).0, PresentDecision::Full);
     }
 
     #[test]
@@ -6448,45 +6412,45 @@ mod gui_wiring_tests {
                 }
             };
             let content = over(ip.content);
-            assert!(contrast_ratio(ip.ink, content) >= 7.0, "{kind:?} ink");
+            assert!(ip.ink.contrast_ratio(content) >= 7.0, "{kind:?} ink");
             assert!(
-                contrast_ratio(ip.muted, content) >= 4.5,
+                ip.muted.contrast_ratio(content) >= 4.5,
                 "{kind:?} muted {}",
-                contrast_ratio(ip.muted, content)
+                ip.muted.contrast_ratio(content)
             );
             assert!(
-                contrast_ratio(ip.faint, content) >= 3.0,
+                ip.faint.contrast_ratio(content) >= 3.0,
                 "{kind:?} faint {}",
-                contrast_ratio(ip.faint, content)
+                ip.faint.contrast_ratio(content)
             );
-            assert!(contrast_ratio(ip.teal, content) >= 3.0, "{kind:?} teal");
+            assert!(ip.teal.contrast_ratio(content) >= 3.0, "{kind:?} teal");
             assert!(
-                contrast_ratio(ip.accent_ink, content) >= 3.0,
+                ip.accent_ink.contrast_ratio(content) >= 3.0,
                 "{kind:?} accent_ink"
             );
             assert!(
-                contrast_ratio(ip.on_accent, ip.accent) >= 4.5,
+                ip.on_accent.contrast_ratio(ip.accent) >= 4.5,
                 "{kind:?} on_accent"
             );
             // Chrome is dark teal-navy in every theme.
             let chrome = over(ip.chrome_bottom);
             assert!(
-                contrast_ratio(ip.chrome_ink, chrome) >= 7.0,
+                ip.chrome_ink.contrast_ratio(chrome) >= 7.0,
                 "{kind:?} chrome ink"
             );
             assert!(
-                contrast_ratio(ip.chrome_muted, chrome) >= 4.5,
+                ip.chrome_muted.contrast_ratio(chrome) >= 4.5,
                 "{kind:?} chrome muted {}",
-                contrast_ratio(ip.chrome_muted, chrome)
+                ip.chrome_muted.contrast_ratio(chrome)
             );
             // Neutral photo canvas: identical literal surround
             // in every theme, pill ink readable on it.
             canvases.push((ip.canvas, ip.checker_a, ip.checker_b, ip.error_card));
             assert_ne!(ip.checker_a, ip.checker_b);
             let pill = ip.pill.blend_over(ip.canvas);
-            assert!(contrast_ratio(ip.on_pill, pill) >= 7.0, "{kind:?} pill");
+            assert!(ip.on_pill.contrast_ratio(pill) >= 7.0, "{kind:?} pill");
             assert!(
-                contrast_ratio(ip.on_pill, ip.error_card) >= 7.0,
+                ip.on_pill.contrast_ratio(ip.error_card) >= 7.0,
                 "{kind:?} error card"
             );
         }
@@ -6510,7 +6474,7 @@ mod gui_wiring_tests {
         assert_eq!(ip.on_accent, pal.on_accent);
         assert_eq!(ip.chrome_ink, pal.on_chrome);
         assert_eq!(ip.canvas, Color::rgb(0x10, 0x10, 0x13));
-        assert!(contrast_ratio(ip.ink, ip.content) >= 7.0);
+        assert!(ip.ink.contrast_ratio(ip.content) >= 7.0);
     }
 
     #[test]
