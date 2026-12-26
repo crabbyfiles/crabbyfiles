@@ -8,6 +8,11 @@
 //!   crabby-firewall [--theme light|dark|glass] [--demo]
 //!   crabby-firewall --render out.png   (headless screenshot)
 //!   crabby-firewall --once [--json]    (text/JSON snapshot, then exit)
+//! CRABBY_FW_RENDER_SIZE=2560x1440|1366x768 sizes the frame;
+//! CRABBY_FW_STATE=empty|error|loading|unavailable forces that
+//! state in-frame (render/demo only); CRABBY_FW_ACCENT=
+//! coral|teal|navy|amber picks the accent token (command-pill
+//! dot cycles it live).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,13 +23,215 @@ use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const GREEN: Color = Color::rgb(0x1f, 0x9d, 0x55);
-const RED: Color = Color::rgb(0xdc, 0x26, 0x26);
-const AMBER: Color = Color::rgb(0xd9, 0x77, 0x06);
+// ---------- design tokens (unified Crabby: navy / coral / teal) ----------
+// Same token values as the Disk Manager overhaul, derived from
+// the shared suite palette (`Pal` crab accent, sea-teal info,
+// density metrics) tinted to the navy reference brief. NOTE for
+// chief: shared Pal Dark/Glass are neutral charcoal, not navy —
+// this app follows the reference brief with a documented local
+// token fork; if Pal moves navy, these collapse into it. Shared
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+    Amber,
+}
+impl AccentChoice {
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "coral" => Some(Self::Coral),
+            "teal" => Some(Self::Teal),
+            "navy" => Some(Self::Navy),
+            "amber" => Some(Self::Amber),
+            _ => None,
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Coral => Self::Teal,
+            Self::Teal => Self::Navy,
+            Self::Navy => Self::Amber,
+            Self::Amber => Self::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Coral => "coral",
+            Self::Teal => "teal",
+            Self::Navy => "navy",
+            Self::Amber => "amber",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Tokens {
+    bg_top: Color,
+    bg_bottom: Color,
+    rail: Color,
+    rail_ink: Color,
+    rail_muted: Color,
+    panel: Color,
+    panel2: Color,
+    ink: Color,
+    muted: Color,
+    faint: Color,
+    border: Color,
+    accent: Color,
+    accent_ink: Color,
+    accent_soft: Color,
+    teal: Color,
+    navy: Color,
+    warn: Color,
+    danger: Color,
+    good: Color,
+    track: Color,
+}
+fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
+    let (a_fill, a_ink) = match (kind, accent) {
+        (_, AccentChoice::Coral) => (
+            Color::rgb(0xd9, 0x4f, 0x30),
+            if kind == ThemeKind::Light {
+                Color::rgb(0xb9, 0x3f, 0x0c)
+            } else {
+                Color::rgb(0xff, 0x8a, 0x66)
+            },
+        ),
+        (_, AccentChoice::Teal) => (
+            Color::rgb(0x0f, 0x76, 0x6e),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x0b, 0x6e, 0x7a)
+            } else {
+                Color::rgb(0x2d, 0xd4, 0xbf)
+            },
+        ),
+        (_, AccentChoice::Navy) => (
+            Color::rgb(0x1d, 0x4e, 0x89),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x1d, 0x4e, 0x89)
+            } else {
+                Color::rgb(0x7d, 0xb8, 0xf0)
+            },
+        ),
+        (_, AccentChoice::Amber) => (
+            Color::rgb(0xb4, 0x53, 0x09),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x8a, 0x52, 0x00)
+            } else {
+                Color::rgb(0xf5, 0xc2, 0x6b)
+            },
+        ),
+    };
+    // Deep navy rail in every theme (reference brief); content
+    // surfaces follow the theme so Light stays readable.
+    let rail = Color::rgb(0x0a, 0x1c, 0x33);
+    let rail_ink = Color::rgb(0xf2, 0xf6, 0xfb);
+    let rail_muted = Color::rgb(0x9d, 0xb3, 0xcc);
+    match kind {
+        ThemeKind::Light => Tokens {
+            bg_top: Color::rgb(0xe8, 0xee, 0xf6),
+            bg_bottom: Color::rgb(0xf4, 0xf6, 0xfa),
+            rail,
+            rail_ink,
+            rail_muted,
+            panel: Color::WHITE,
+            panel2: Color::rgb(0xf0, 0xf4, 0xf9),
+            ink: Color::rgb(0x12, 0x23, 0x3d),
+            muted: Color::rgb(0x4c, 0x60, 0x78),
+            faint: Color::rgb(0x5d, 0x71, 0x8a),
+            border: Color::rgb(0xd5, 0xde, 0xea),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(28),
+            teal: Color::rgb(0x0b, 0x6e, 0x7a),
+            navy: Color::rgb(0x1d, 0x4e, 0x89),
+            warn: Color::rgb(0x8a, 0x52, 0x00),
+            danger: Color::rgb(0xb3, 0x26, 0x1e),
+            good: Color::rgb(0x14, 0x6c, 0x43),
+            track: Color::rgb(0xdd, 0xe6, 0xf0),
+        },
+        ThemeKind::Dark => Tokens {
+            bg_top: Color::rgb(0x0a, 0x15, 0x26),
+            bg_bottom: Color::rgb(0x0d, 0x1c, 0x33),
+            rail: Color::rgb(0x07, 0x14, 0x26),
+            rail_ink,
+            rail_muted,
+            panel: Color::rgb(0x12, 0x23, 0x3d),
+            panel2: Color::rgb(0x17, 0x2d, 0x4c),
+            ink: Color::rgb(0xf2, 0xf6, 0xfb),
+            muted: Color::rgb(0xa9, 0xbc, 0xd2),
+            faint: Color::rgb(0x8b, 0xa3, 0xbf),
+            border: Color::rgb(0x24, 0x40, 0x5f),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(56),
+            teal: Color::rgb(0x2d, 0xd4, 0xbf),
+            navy: Color::rgb(0x3b, 0x82, 0xc4),
+            warn: Color::rgb(0xf0, 0xb3, 0x5e),
+            danger: Color::rgb(0xf5, 0xa4, 0x9a),
+            good: Color::rgb(0x6c, 0xcb, 0x8f),
+            track: Color::rgb(0x1e, 0x36, 0x56),
+        },
+        ThemeKind::Glass => Tokens {
+            bg_top: Color::rgb(0x13, 0x2a, 0x4a),
+            bg_bottom: Color::rgb(0x07, 0x12, 0x22),
+            rail: Color::rgb(0x08, 0x18, 0x30).with_alpha(215),
+            rail_ink,
+            rail_muted,
+            panel: Color::WHITE.with_alpha(26),
+            panel2: Color::WHITE.with_alpha(38),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xc7, 0xd6, 0xe8),
+            faint: Color::rgb(0xa8, 0xbd, 0xd4),
+            border: Color::WHITE.with_alpha(52),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(72),
+            teal: Color::rgb(0x5e, 0xea, 0xd4),
+            navy: Color::rgb(0x7d, 0xb8, 0xf0),
+            warn: Color::rgb(0xf5, 0xc2, 0x6b),
+            danger: Color::rgb(0xff, 0xa7, 0x9c),
+            good: Color::rgb(0x7f, 0xd6, 0xa4),
+            track: Color::WHITE.with_alpha(36),
+        },
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Ready,
+    Loading,
+    Empty,
+    Error,
+}
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once('x')?;
+    let (w, h): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    if (900..=3840).contains(&w) && (600..=2160).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+/// Cached derived view data: visible-rule indices, action /
+/// direction counts and the analysis finding count. Recomputed
+/// only when the snapshot, query or profile filter changes
+/// (see `invalidate_cache`), never per frame — `analyze_rules`
+/// and the rule scans used to run on every repaint.
+#[derive(Default)]
+struct ViewCache {
+    visible_idx: Vec<usize>,
+    allow: usize,
+    block: usize,
+    disabled: usize,
+    inbound: usize,
+    outbound: usize,
+    findings: usize,
+}
 /// Density-scaled (was const 36.0 at 100%).
 fn row_h() -> f32 {
     36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
@@ -321,6 +528,9 @@ struct App {
     /// mutations (blind confirmation) are blocked and render
     /// fails instead of writing a textless screenshot.
     font_missing: bool,
+    accent: AccentChoice,
+    ui_state: UiState,
+    cache: RefCell<Option<ViewCache>>,
 }
 
 impl App {
@@ -349,6 +559,9 @@ impl App {
             audit_load_failed: false,
             audit_block: None,
             font_missing: false,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Ready,
+            cache: RefCell::new(None),
         };
         if !demo {
             // Mutations are blocked when the audit trail cannot
@@ -396,6 +609,52 @@ impl App {
         app.refresh();
         app
     }
+    fn tk(&self) -> Tokens {
+        tokens(self.theme.kind, self.accent)
+    }
+    fn invalidate_cache(&self) {
+        *self.cache.borrow_mut() = None;
+    }
+    fn view_cache(&self) -> std::cell::Ref<'_, ViewCache> {
+        if self.cache.borrow().is_none() {
+            let visible_idx = self
+                .snap
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.matches(&self.query)
+                        && (self.profile_filter == Profile::All
+                            || r.profile == self.profile_filter
+                            || r.profile == Profile::All)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let mut c = ViewCache {
+                visible_idx,
+                findings: crabby_firewall::analysis::analyze_rules(&self.snap.rules).len(),
+                ..Default::default()
+            };
+            for r in &self.snap.rules {
+                if !r.enabled {
+                    c.disabled += 1;
+                } else if r.action == Action::Allow {
+                    c.allow += 1;
+                } else if r.action == Action::Block {
+                    c.block += 1;
+                }
+            }
+            for &i in &c.visible_idx {
+                match self.snap.rules[i].direction {
+                    Direction::Inbound => c.inbound += 1,
+                    Direction::Outbound => c.outbound += 1,
+                    _ => {}
+                }
+            }
+            *self.cache.borrow_mut() = Some(c);
+        }
+        std::cell::Ref::map(self.cache.borrow(), |c| c.as_ref().unwrap())
+    }
     fn refreshed_status(&self) -> String {
         if let Some(block) = &self.audit_block {
             return block.clone();
@@ -436,6 +695,7 @@ impl App {
                 "New-rule form cancelled — firewall data was refreshed; review and retry".into();
         }
         self.snap = snap;
+        self.invalidate_cache();
         let n = self.visible().len();
         if self.scroll >= n {
             self.scroll = n.saturating_sub(1);
@@ -580,14 +840,10 @@ impl App {
         None
     }
     fn visible(&self) -> Vec<&Rule> {
-        self.snap
-            .search(&self.query)
-            .into_iter()
-            .filter(|r| {
-                self.profile_filter == Profile::All
-                    || r.profile == self.profile_filter
-                    || r.profile == Profile::All
-            })
+        self.view_cache()
+            .visible_idx
+            .iter()
+            .map(|&i| &self.snap.rules[i])
             .collect()
     }
     /// Selection must stay visible under query/profile:
@@ -801,6 +1057,7 @@ impl App {
                 return;
             }
             self.snap = fresh;
+            self.invalidate_cache();
         }
         // Preview/demo plans are non-executable, full stop, and
         // the audit gate is rechecked at confirm time.
@@ -888,15 +1145,25 @@ impl App {
 }
 
 // ---------- layout (shared by draw + click) ----------
+// Deep navy rail (brand + profile nav + backend) | content
+// column capped at 1720 and centred in the remaining width, so
+// 2560 desktop frames do not stretch cards edge to edge while
+// laptop frames stay full-bleed. Command pill top-right:
+// accent dot | Light/Dark/Glass | Refresh.
 struct Layout {
+    rail: Rect,
+    rail_btns: [Rect; 3], // All / Home / Public
+    content: Rect,
+    accent_btn: Rect,
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
-    cards: [Rect; 3],
-    profile_btns: [Rect; 3], // All / Home / Public inside card 2
+    hero: Rect,
+    cards: [Rect; 2], // profile, rules
+    profile_btns: [Rect; 3],
     toggle_btn: Rect,
     search: Rect,
     table: Rect,
-    header: Rect,
+    table_header: Rect,
     rows_area: Rect,
     footer: Rect,
     new_btn: Rect,
@@ -904,72 +1171,90 @@ struct Layout {
 }
 
 fn layout(w: f32, h: f32) -> Layout {
-    let pad = 24.0;
-    let refresh_btn = Rect::new(w - pad - 92.0, 20.0, 92.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 64.0 * 3.0;
+    let rail_w = if w >= 1500.0 { 236.0 } else { 204.0 };
+    let rail = Rect::new(0.0, 0.0, rail_w, h);
+    let rail_btns = [
+        Rect::new(16.0, 132.0, rail_w - 32.0, 40.0),
+        Rect::new(16.0, 178.0, rail_w - 32.0, 40.0),
+        Rect::new(16.0, 224.0, rail_w - 32.0, 40.0),
+    ];
+    let avail = w - rail_w;
+    let content_w = avail.min(1720.0);
+    let cx = rail_w + (avail - content_w) / 2.0;
+    let pad = 28.0;
+    let content = Rect::new(cx + pad, 0.0, content_w - pad * 2.0, h);
+    // Command pill segments.
+    let refresh_btn = Rect::new(content.right() - 96.0, 24.0, 88.0, 36.0);
+    let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 24.0, 62.0, 36.0),
+        Rect::new(tx + 62.0, 24.0, 62.0, 36.0),
+        Rect::new(tx + 124.0, 24.0, 62.0, 36.0),
     ];
-    let card_y = 84.0;
+    let accent_btn = Rect::new(tx - 8.0 - 36.0, 24.0, 36.0, 36.0);
+    let hero = Rect::new(content.x(), 86.0, content.width(), 132.0);
+    let card_y = hero.bottom() + 16.0;
     let card_h = 118.0;
-    let card_w = (w - pad * 2.0 - 24.0) / 3.0;
+    let card_w = (content.width() - 16.0) / 2.0;
     let cards = [
-        Rect::new(pad, card_y, card_w, card_h),
-        Rect::new(pad + card_w + 12.0, card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0) * 2.0, card_y, card_w, card_h),
+        Rect::new(content.x(), card_y, card_w, card_h),
+        Rect::new(content.x() + card_w + 16.0, card_y, card_w, card_h),
     ];
-    let seg_w = (cards[1].width() - 32.0) / 3.0;
+    let seg_w = (cards[0].width() - 32.0) / 3.0;
     let profile_btns = [
-        Rect::new(cards[1].x() + 16.0, cards[1].y() + 44.0, seg_w, 32.0),
+        Rect::new(cards[0].x() + 16.0, cards[0].y() + 44.0, seg_w, 32.0),
         Rect::new(
-            cards[1].x() + 16.0 + seg_w,
-            cards[1].y() + 44.0,
+            cards[0].x() + 16.0 + seg_w,
+            cards[0].y() + 44.0,
             seg_w,
             32.0,
         ),
         Rect::new(
-            cards[1].x() + 16.0 + seg_w * 2.0,
-            cards[1].y() + 44.0,
+            cards[0].x() + 16.0 + seg_w * 2.0,
+            cards[0].y() + 44.0,
             seg_w,
             32.0,
         ),
     ];
-    let toggle_btn = Rect::new(
-        cards[0].right() - 116.0,
-        cards[0].bottom() - 48.0,
-        100.0,
-        34.0,
-    );
-    let search = Rect::new(pad, card_y + card_h + 16.0, 380.0, 38.0);
-    let footer_h = 84.0;
+    let toggle_btn = Rect::new(hero.right() - 148.0, hero.center().y - 20.0, 124.0, 40.0);
+    let search = Rect::new(content.x(), card_y + card_h + 16.0, 420.0, 40.0);
+    let footer_h = 76.0;
     let table_y = search.bottom() + 14.0;
-    let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
-    let header = Rect::new(table.x(), table.y(), table.width(), 34.0);
+    let table = Rect::new(
+        content.x(),
+        table_y,
+        content.width(),
+        (h - table_y - footer_h - 20.0).max(120.0),
+    );
+    let table_header = Rect::new(table.x(), table.y(), table.width(), 34.0);
     let rows_area = Rect::new(
         table.x(),
         table.y() + 34.0,
         table.width(),
         table.height() - 34.0,
     );
-    let footer = Rect::new(pad, h - footer_h - 8.0, w - pad * 2.0, footer_h);
-    let delete_btn = Rect::new(footer.right() - 132.0, footer.bottom() - 42.0, 132.0, 38.0);
+    let footer = Rect::new(content.x(), h - footer_h - 12.0, content.width(), footer_h);
+    let delete_btn = Rect::new(footer.right() - 140.0, footer.bottom() - 52.0, 124.0, 40.0);
     let new_btn = Rect::new(
-        delete_btn.x() - 12.0 - 132.0,
-        footer.bottom() - 42.0,
-        132.0,
-        38.0,
+        delete_btn.x() - 12.0 - 140.0,
+        footer.bottom() - 52.0,
+        140.0,
+        40.0,
     );
     Layout {
+        rail,
+        rail_btns,
+        content,
+        accent_btn,
         theme_btns,
         refresh_btn,
+        hero,
         cards,
         profile_btns,
         toggle_btn,
         search,
         table,
-        header,
+        table_header,
         rows_area,
         footer,
         new_btn,
@@ -990,8 +1275,8 @@ fn dialog_rect(w: f32, h: f32, tall: bool) -> Rect {
 
 // ---------- drawing ----------
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
-    let t = &app.theme;
-    if t.is_glass() {
+    let tk = app.tk();
+    if app.theme.is_glass() {
         p.shadow(
             r,
             radius,
@@ -999,11 +1284,11 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
             18.0,
             Color::BLACK.with_alpha(90),
         );
-        p.glass_panel(r, radius, t.content, 6.0);
+        p.glass_panel(r, radius, tk.panel, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.rounded_rect(r, radius, tk.panel);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, tk.border);
 }
 
 /// Vector shield icon (no emoji, no glyph font dependency).
@@ -1047,49 +1332,207 @@ fn shield(p: &mut Painter, cx: f32, cy: f32, s: f32, fill: Color, mark: Color, o
 }
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u8) {
-    // kind: 0 normal, 1 primary/brand, 2 danger outline, 3 disabled
-    let t = &app.theme;
+    // kind: 0 normal, 1 primary/accent, 2 danger outline, 3 disabled
+    let tk = app.tk();
     let hover = r.contains(app.hover) && kind != 3;
-    let pal = suite::palette(t.kind);
-    let style = match kind {
-        1 => suite::Btn::Accent,
-        2 => suite::Btn::Danger,
-        3 => suite::Btn::Disabled,
-        _ => suite::Btn::Normal,
+    let (fill, ink) = match kind {
+        1 => (tk.accent, Color::WHITE),
+        2 => (tk.danger.with_alpha(28), tk.danger),
+        3 => (tk.track, tk.faint),
+        _ => (tk.panel2, tk.ink),
     };
-    let (ink, _) = suite::button_surface(
-        p,
-        r,
-        style,
-        &pal,
-        suite::BtnState {
-            hover,
-            ..Default::default()
-        },
-    );
+    p.rounded_rect(r, r.height() / 2.0, fill);
+    if kind != 1 {
+        p.border(r, r.height() / 2.0, 1.0, tk.border);
+    }
+    if hover && kind == 0 {
+        p.rounded_rect(r, r.height() / 2.0, tk.accent_soft);
+    }
     text.draw_center(p, label, r.center().x, r.center().y + 5.0, 14.0, ink);
 }
 
-fn action_color(a: Action) -> Color {
+fn action_color(app: &App, a: Action) -> Color {
+    let tk = app.tk();
     match a {
-        Action::Allow => GREEN,
-        Action::Block => RED,
-        Action::Limit => AMBER,
-        Action::Log => Color::rgb(0x6b, 0x72, 0x80),
+        Action::Allow => tk.good,
+        Action::Block => tk.danger,
+        Action::Limit => tk.warn,
+        Action::Log => tk.teal,
     }
 }
 
+fn draw_rail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    p.fill_rect(l.rail, tk.rail);
+    // Coral edge hairline where rail meets content.
+    p.fill_rect(
+        Rect::new(l.rail.right() - 2.0, 0.0, 2.0, l.rail.height()),
+        tk.accent,
+    );
+    // Small 18px crab mark, no tile.
+    suite::crab_mark(p, Point::new(34.0, 36.0), 9.0, tk.accent);
+    text.draw(p, "Firewall", 52.0, 42.0, 19.0, tk.rail_ink);
+    text.draw(p, "CRABBY SUITE", 52.0, 60.0, 10.5, tk.rail_muted);
+    text.draw(p, "PROFILES", 20.0, 112.0, 11.0, tk.rail_muted);
+    for (i, (label, prof)) in [
+        (bundle::t(app.locale, "all"), Profile::All),
+        (bundle::t(app.locale, "home"), Profile::Home),
+        (bundle::t(app.locale, "public"), Profile::Public),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let b = l.rail_btns[i];
+        let active = app.profile_filter == *prof;
+        if active {
+            p.rounded_rect(b, 12.0, tk.accent);
+        } else if b.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(b, 12.0, Color::WHITE.with_alpha(18));
+        }
+        shield(
+            p,
+            b.x() + 22.0,
+            b.center().y,
+            8.0,
+            if active { Color::WHITE } else { tk.teal },
+            tk.rail,
+            true,
+        );
+        text.draw(
+            p,
+            label,
+            b.x() + 40.0,
+            b.center().y + 5.0,
+            14.0,
+            if active { Color::WHITE } else { tk.rail_ink },
+        );
+    }
+    // Backend card pinned to rail foot.
+    let st = &app.snap.status;
+    let card = Rect::new(16.0, l.rail.bottom() - 132.0, l.rail.width() - 32.0, 112.0);
+    p.rounded_rect(card, 14.0, Color::WHITE.with_alpha(14));
+    p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(36));
+    text.draw(
+        p,
+        "BACKEND",
+        card.x() + 14.0,
+        card.y() + 24.0,
+        10.5,
+        tk.rail_muted,
+    );
+    text.draw(
+        p,
+        &text.fit(st.backend.label(), 15.0, card.width() - 28.0),
+        card.x() + 14.0,
+        card.y() + 48.0,
+        15.0,
+        tk.rail_ink,
+    );
+    let (dot, label) = match (st.available, st.enabled) {
+        (true, Some(true)) => (tk.good, "Protecting"),
+        (true, Some(false)) => (tk.danger, "Turned off"),
+        (true, None) => (tk.warn, "Present"),
+        _ => (tk.warn, "Unavailable"),
+    };
+    p.circle(Point::new(card.x() + 20.0, card.y() + 72.0), 5.0, dot);
+    text.draw(
+        p,
+        label,
+        card.x() + 32.0,
+        card.y() + 77.0,
+        13.0,
+        tk.rail_ink,
+    );
+    text.draw(
+        p,
+        if st.privileged {
+            "Elevated"
+        } else {
+            "Asks before changes"
+        },
+        card.x() + 14.0,
+        card.y() + 98.0,
+        11.5,
+        tk.rail_muted,
+    );
+}
+
+fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    let pill = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        52.0,
+    );
+    panel(app, p, pill, 26.0);
+    // Accent dot (cycles coral/teal/navy/amber).
+    p.circle(l.accent_btn.center(), 10.0, tk.accent);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, tk.border);
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let b = l.theme_btns[i];
+        if app.theme.kind == *kind {
+            p.rounded_rect(
+                Rect::new(b.x() + 2.0, b.y() + 2.0, b.width() - 4.0, b.height() - 4.0),
+                16.0,
+                tk.accent,
+            );
+        }
+        text.draw_center(
+            p,
+            label,
+            b.center().x,
+            b.center().y + 5.0,
+            13.0,
+            if app.theme.kind == *kind {
+                Color::WHITE
+            } else {
+                tk.muted
+            },
+        );
+    }
+    let r = l.refresh_btn;
+    if r.contains(app.hover) && app.dialog.is_none() {
+        p.rounded_rect(
+            Rect::new(r.x() + 2.0, r.y() + 2.0, r.width() - 4.0, r.height() - 4.0),
+            16.0,
+            tk.accent_soft,
+        );
+    }
+    text.draw_center(p, "Refresh", r.center().x, r.center().y + 5.0, 13.0, tk.ink);
+}
+
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let t = &app.theme;
+    draw_clipped(app, text, fb, w, h, scale, None)
+}
+fn draw_clipped(
+    app: &App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
+    let tk = app.tk();
     let l = layout(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, tk.bg_top, tk.bg_bottom);
+    draw_rail(app, text, &mut p, &l);
 
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
-
-    // OS header band (shared suite chrome) drawn after subtitle below.
-    let findings = crabby_firewall::analysis::analyze_rules(&app.snap.rules);
-    let issue_note = if findings.is_empty() {
+    let cache = app.view_cache();
+    let issue_note = if cache.findings == 0 {
         if app.snap.rules.len() > crabby_firewall::analysis::MAX_ANALYZE_RULES {
             format!(
                 " · analysis capped at first {} of {} rules",
@@ -1102,8 +1545,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     } else {
         format!(
             " · {} rule issue{} (duplicate/redundant/shadowed/conflicting, analysis only{})",
-            findings.len(),
-            if findings.len() == 1 { "" } else { "s" },
+            cache.findings,
+            if cache.findings == 1 { "" } else { "s" },
             if app.snap.rules.len() > crabby_firewall::analysis::MAX_ANALYZE_RULES {
                 format!(
                     ", first {} of {} rules",
@@ -1115,6 +1558,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             }
         )
     };
+    drop(cache);
     let warn_note = if app.snap.warnings.is_empty() {
         String::new()
     } else {
@@ -1140,55 +1584,61 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             warn_note
         )
     };
-
-    suite::draw_os_header(
+    text.draw(&mut p, "Crabby Firewall", l.content.x(), 44.0, 26.0, tk.ink);
+    text.draw(
         &mut p,
-        w,
-        "Crabby Firewall",
-        &sub,
-        t.kind,
-        &suite::palette(t.kind),
-        l.theme_btns,
-        l.refresh_btn,
-        l.refresh_btn.contains(app.hover),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+        &text.fit(&sub, 13.0, l.accent_btn.x() - l.content.x() - 24.0),
+        l.content.x(),
+        66.0,
+        13.0,
+        tk.muted,
     );
+    draw_command_pill(app, text, &mut p, &l);
 
+    if app.ui_state == UiState::Loading {
+        draw_state(app, text, &mut p, &l);
+        draw_footer(app, text, &mut p, &l);
+        if let Some(dialog) = &app.dialog {
+            draw_dialog(app, text, &mut p, w, h, dialog);
+        }
+        return;
+    }
+
+    draw_hero(app, text, &mut p, &l);
     draw_cards(app, text, &mut p, &l);
 
-    // Search.
+    // Search pill.
     let s = l.search;
-    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
+    panel(app, &mut p, s, 20.0);
     p.circle_border(
-        Point::new(s.x() + 20.0, s.center().y - 2.0),
+        Point::new(s.x() + 22.0, s.center().y - 2.0),
         6.0,
         1.8,
-        t.text_faint,
+        tk.faint,
     );
     p.line(
-        Point::new(s.x() + 24.5, s.center().y + 2.5),
-        Point::new(s.x() + 29.0, s.center().y + 7.0),
+        Point::new(s.x() + 26.5, s.center().y + 2.5),
+        Point::new(s.x() + 31.0, s.center().y + 7.0),
         1.8,
-        t.text_faint,
+        tk.faint,
     );
     if app.query.is_empty() {
         text.draw(
             &mut p,
             "Search name, port, app, action…",
-            s.x() + 38.0,
+            s.x() + 40.0,
             s.center().y + 5.0,
             14.0,
-            t.text_faint,
+            tk.faint,
         );
     } else {
         text.draw(
             &mut p,
-            &text.fit_tail(&clean(&app.query), 14.0, s.width() - 52.0),
-            s.x() + 38.0,
+            &text.fit_tail(&clean(&app.query), 14.0, s.width() - 56.0),
+            s.x() + 40.0,
             s.center().y + 5.0,
             14.0,
-            t.text,
+            tk.ink,
         );
     }
     let vis = app.visible();
@@ -1199,7 +1649,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         l.table.right(),
         s.center().y + 5.0,
         13.0,
-        t.text_muted,
+        tk.accent_ink,
     );
 
     draw_table(app, text, &mut p, &l, &vis);
@@ -1210,20 +1660,57 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 }
 
-fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
-    let st = &app.snap.status;
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    // Loading state (render/demo forced; refresh is synchronous
+    // in the live app, so this never claims async progress).
+    let tk = app.tk();
+    let r = Rect::new(l.content.x(), 86.0, l.content.width(), 420.0);
+    panel(app, p, r, 20.0);
+    let cx = r.center().x;
+    let cy = r.y() + 150.0;
+    shield(p, cx, cy, 44.0, tk.teal, Color::WHITE, true);
+    text.draw_center(p, "Reading firewall state…", cx, cy + 92.0, 20.0, tk.ink);
+    text.draw_center(
+        p,
+        "Rules appear only when a backend actually answers.",
+        cx,
+        cy + 120.0,
+        13.0,
+        tk.muted,
+    );
+    for i in 0..3 {
+        p.circle(
+            Point::new(cx - 28.0 + i as f32 * 28.0, cy + 158.0),
+            6.0,
+            if i == 1 { tk.accent } else { tk.track },
+        );
+    }
+}
 
-    // Status card.
-    let r = l.cards[0];
-    panel(app, p, r, t.radius_lg);
-    text.draw(p, "STATUS", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+fn draw_hero(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    let st = &app.snap.status;
+    let r = l.hero;
+    panel(app, p, r, 20.0);
+    // Coral status strip clipped to the hero's left edge.
+    p.rounded_rect(Rect::new(r.x(), r.y(), 8.0, r.height()), 4.0, tk.accent);
     let (fill, ok) = match (st.available, st.enabled) {
-        (true, Some(true)) => (GREEN, true),
-        (true, Some(false)) => (RED, false),
-        _ => (AMBER, false),
+        (true, Some(true)) => (tk.good, true),
+        (true, Some(false)) => (tk.danger, false),
+        _ => (tk.warn, false),
     };
-    shield(p, r.x() + 34.0, r.y() + 62.0, 17.0, fill, Color::WHITE, ok);
+    // Shield medallion.
+    p.circle(Point::new(r.x() + 72.0, r.center().y), 44.0, tk.accent_soft);
+    p.circle_border(Point::new(r.x() + 72.0, r.center().y), 44.0, 1.5, tk.navy);
+    shield(p, r.x() + 72.0, r.center().y, 30.0, fill, Color::WHITE, ok);
+    text.draw(
+        p,
+        "SHIELD STATUS",
+        r.x() + 140.0,
+        r.y() + 36.0,
+        11.0,
+        tk.faint,
+    );
     let headline = if st.available && st.enabled == Some(true) {
         "Firewall is on"
     } else if st.available && st.enabled == Some(false) {
@@ -1233,22 +1720,22 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         "Status unavailable"
     };
-    text.draw(p, headline, r.x() + 62.0, r.y() + 58.0, 19.0, t.text);
+    text.draw(p, headline, r.x() + 140.0, r.y() + 70.0, 28.0, tk.ink);
     let defaults = format!(
-        "in: {} · out: {}",
+        "{} · in: {} · out: {} · profile {}",
+        st.backend.label(),
         st.default_inbound.map(|a| a.label()).unwrap_or("unknown"),
-        st.default_outbound.map(|a| a.label()).unwrap_or("unknown")
+        st.default_outbound.map(|a| a.label()).unwrap_or("unknown"),
+        st.profile.label()
     );
     text.draw(
         p,
-        &text.fit(&defaults, 12.0, r.width() - 78.0),
-        r.x() + 62.0,
-        r.y() + 78.0,
-        12.0,
-        t.text_muted,
+        &text.fit(&defaults, 13.0, l.toggle_btn.x() - r.x() - 164.0),
+        r.x() + 140.0,
+        r.y() + 96.0,
+        13.0,
+        tk.muted,
     );
-    // Same eligibility request_toggle enforces: available,
-    // supported backend, known on/off state, mutations allowed.
     let can_toggle = app.toggle_target().is_ok();
     button(
         app,
@@ -1260,29 +1747,26 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             Some(false) => "Turn on",
             None => "Unknown",
         },
-        if can_toggle { 0 } else { 3 },
+        if can_toggle { 1 } else { 3 },
     );
-    text.draw(
-        p,
-        &text.fit(st.backend.label(), 12.0, l.toggle_btn.x() - r.x() - 24.0),
-        r.x() + 16.0,
-        r.bottom() - 18.0,
-        12.0,
-        t.text_faint,
-    );
+}
+
+fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    let st = &app.snap.status;
 
     // Profile card.
-    let r = l.cards[1];
-    panel(app, p, r, t.radius_lg);
-    text.draw(p, "PROFILE", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+    let r = l.cards[0];
+    panel(app, p, r, 18.0);
+    text.draw(p, "PROFILE", r.x() + 16.0, r.y() + 26.0, 11.0, tk.faint);
     let seg = Rect::new(
         l.profile_btns[0].x(),
         l.profile_btns[0].y(),
         r.width() - 32.0,
         32.0,
     );
-    p.rounded_rect(seg, 9.0, t.control);
-    p.border(seg, 9.0, 1.0, t.border);
+    p.rounded_rect(seg, 16.0, tk.panel2);
+    p.border(seg, 16.0, 1.0, tk.border);
     for (i, (label, prof)) in [
         (bundle::t(app.locale, "all"), Profile::All),
         (bundle::t(app.locale, "home"), Profile::Home),
@@ -1295,16 +1779,22 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         if app.profile_filter == *prof {
             p.rounded_rect(
                 Rect::new(b.x() + 3.0, b.y() + 3.0, b.width() - 6.0, b.height() - 6.0),
-                7.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                13.0,
+                tk.accent,
             );
         }
-        let col = if app.profile_filter == *prof {
-            Color::WHITE
-        } else {
-            t.text_muted
-        };
-        text.draw_center(p, label, b.center().x, b.center().y + 5.0, 13.0, col);
+        text.draw_center(
+            p,
+            label,
+            b.center().x,
+            b.center().y + 5.0,
+            13.0,
+            if app.profile_filter == *prof {
+                Color::WHITE
+            } else {
+                tk.muted
+            },
+        );
     }
     let desc = match app.profile_filter {
         Profile::All => "Showing rules for every profile",
@@ -1323,47 +1813,37 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.x() + 16.0,
             r.y() + 96.0 + i as f32 * 16.0,
             12.0,
-            t.text_muted,
+            tk.muted,
         );
     }
 
-    // Rules card.
-    let r = l.cards[2];
-    panel(app, p, r, t.radius_lg);
-    text.draw(p, "RULES", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
-    let (total, _, _) = app.snap.counts();
-    let allow = app
-        .snap
-        .rules
-        .iter()
-        .filter(|r| r.enabled && r.action == Action::Allow)
-        .count();
-    let block = app
-        .snap
-        .rules
-        .iter()
-        .filter(|r| r.enabled && r.action == Action::Block)
-        .count();
-    let disabled = app.snap.rules.iter().filter(|r| !r.enabled).count();
+    // Rules card (counts from the view cache).
+    let r = l.cards[1];
+    panel(app, p, r, 18.0);
+    text.draw(p, "RULES", r.x() + 16.0, r.y() + 26.0, 11.0, tk.faint);
+    let cache = app.view_cache();
+    let (allow, block, disabled) = (cache.allow, cache.block, cache.disabled);
+    drop(cache);
+    let total = app.snap.rules.len();
     text.draw(
         p,
         &total.to_string(),
         r.x() + 16.0,
-        r.y() + 66.0,
-        32.0,
-        t.text,
+        r.y() + 68.0,
+        34.0,
+        tk.ink,
     );
-    let bx = r.x() + 16.0 + text.width(&total.to_string(), 32.0) + 18.0;
-    p.circle(Point::new(bx, r.y() + 52.0), 5.0, GREEN);
+    let bx = r.x() + 16.0 + text.width(&total.to_string(), 34.0) + 22.0;
+    p.circle(Point::new(bx, r.y() + 52.0), 5.0, tk.good);
     text.draw(
         p,
         &format!("{allow} allow"),
         bx + 12.0,
         r.y() + 57.0,
         13.0,
-        t.text,
+        tk.ink,
     );
-    p.circle(Point::new(bx, r.y() + 76.0), 5.0, RED);
+    p.circle(Point::new(bx, r.y() + 76.0), 5.0, tk.danger);
     text.draw(
         p,
         &format!(
@@ -1377,27 +1857,33 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         bx + 12.0,
         r.y() + 81.0,
         13.0,
-        t.text,
+        tk.ink,
     );
+    // Allow/block proportion bar.
+    let bar = Rect::new(r.x() + 16.0, r.bottom() - 26.0, r.width() - 32.0, 8.0);
+    p.rounded_rect(bar, 4.0, tk.track);
+    let denom = (allow + block).max(1) as f32;
+    let aw = bar.width() * allow as f32 / denom;
+    if aw > 0.0 {
+        p.rounded_rect(Rect::new(bar.x(), bar.y(), aw, bar.height()), 4.0, tk.teal);
+    }
     let priv_label = if st.privileged {
         "Running with root/admin rights"
     } else {
         "Not elevated: changes ask for root/admin"
     };
-    text.draw(
+    text.draw_right(
         p,
-        &text.fit(priv_label, 12.0, r.width() - 32.0),
-        r.x() + 16.0,
-        r.bottom() - 14.0,
-        12.0,
-        t.text_faint,
+        &text.fit(priv_label, 11.5, r.width() / 2.0),
+        r.right() - 16.0,
+        r.y() + 26.0,
+        11.5,
+        tk.faint,
     );
 }
 
 fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]) {
-    let t = &app.theme;
-    panel(app, p, l.table, t.radius_lg);
-    // Header.
+    let tk = app.tk();
     let cols = columns(l.table);
     for (label, x) in [
         ("ACTION", cols.action_x),
@@ -1407,45 +1893,54 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         ("PROFILE", cols.profile_x),
         ("SOURCE / REMOTE", cols.remote_x),
     ] {
-        text.draw(p, label, x, l.header.y() + 22.0, 11.0, t.text_faint);
+        text.draw(p, label, x, l.table_header.y() + 22.0, 11.0, tk.faint);
     }
-    p.line(
-        Point::new(l.table.x() + 12.0, l.header.bottom()),
-        Point::new(l.table.right() - 12.0, l.header.bottom()),
-        1.0,
-        t.border,
-    );
-
     if vis.is_empty() {
+        panel(
+            app,
+            p,
+            Rect::new(
+                l.table.x(),
+                l.rows_area.y(),
+                l.table.width(),
+                l.rows_area.height(),
+            ),
+            18.0,
+        );
         draw_empty(app, text, p, l);
         return;
     }
     let page = visible_count(l);
     for (i, rule) in vis.iter().skip(app.scroll).take(page).enumerate() {
-        let y = l.rows_area.y() + 4.0 + i as f32 * row_h();
-        let row = Rect::new(l.table.x() + 8.0, y, l.table.width() - 16.0, row_h() - 4.0);
+        let y = l.rows_area.y() + 2.0 + i as f32 * row_h();
+        let row = Rect::new(l.table.x(), y, l.table.width() - 12.0, row_h() - 6.0);
         let selected = app.selected.as_deref() == Some(rule.id.as_str());
-        suite::list_row(
-            p,
-            row,
-            &suite::palette(t.kind),
-            row.contains(app.hover) && app.dialog.is_none(),
-            selected,
-        );
-        let base = y + row_h() / 2.0 + 4.0;
-        // Action pill.
-        let pill = Rect::new(cols.action_x, y + 5.0, 64.0, 22.0);
-        p.rounded_rect(
-            pill,
-            11.0,
-            action_color(rule.action).with_alpha(if t.is_dark() { 64 } else { 36 }),
-        );
+        // Rule card: panel fill, coral edge + soft tint selected.
+        if app.theme.is_glass() {
+            p.glass_panel(row, 14.0, tk.panel, 4.0);
+        } else {
+            p.rounded_rect(row, 14.0, tk.panel);
+        }
+        if selected {
+            p.rounded_rect(row, 14.0, tk.accent_soft);
+            p.rounded_rect(
+                Rect::new(row.x(), row.y() + 6.0, 5.0, row.height() - 12.0),
+                2.5,
+                tk.accent,
+            );
+        } else if row.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(row, 14.0, tk.panel2.with_alpha(160));
+        }
+        p.border(row, 14.0, 1.0, if selected { tk.accent } else { tk.border });
+        let base = y + row_h() / 2.0 + 3.0;
+        let pill = Rect::new(cols.action_x, y + 4.0, 68.0, 22.0);
+        p.rounded_rect(pill, 11.0, action_color(app, rule.action).with_alpha(36));
         p.circle(
             Point::new(pill.x() + 13.0, pill.center().y),
             4.0,
-            action_color(rule.action),
+            action_color(app, rule.action),
         );
-        text.draw(p, rule.action.label(), pill.x() + 22.0, base, 12.0, t.text);
+        text.draw(p, rule.action.label(), pill.x() + 22.0, base, 12.0, tk.ink);
         let display_name = if rule.enabled {
             clean(&rule.name)
         } else {
@@ -1457,23 +1952,16 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             cols.name_x,
             base,
             14.0,
-            t.text,
+            tk.ink,
         );
-        text.draw(
-            p,
-            rule.direction.label(),
-            cols.dir_x,
-            base,
-            13.0,
-            t.text_muted,
-        );
+        text.draw(p, rule.direction.label(), cols.dir_x, base, 13.0, tk.muted);
         text.draw(
             p,
             &text.fit(&clean(&rule.target_label()), 13.0, cols.target_w),
             cols.target_x,
             base,
             13.0,
-            t.text,
+            tk.ink,
         );
         text.draw(
             p,
@@ -1481,7 +1969,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             cols.profile_x,
             base,
             13.0,
-            t.text_muted,
+            tk.muted,
         );
         let remote = rule.remote.as_deref().unwrap_or("Anywhere");
         text.draw(
@@ -1490,31 +1978,18 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             cols.remote_x,
             base,
             13.0,
-            t.text_muted,
+            tk.muted,
         );
     }
-    // Summary strip in the unused table space (short rule lists
-    // otherwise leave a large blank panel): direction/profile
-    // counts for the visible rules, pinned to the table foot.
+    // Summary strip under short rule lists.
     let shown = vis.len().min(page);
-    let used_h = 4.0 + shown as f32 * row_h();
-    if l.rows_area.height() - used_h > 36.0 {
-        let inbound = vis
-            .iter()
-            .filter(|r| r.direction == Direction::Inbound)
-            .count();
-        let outbound = vis
-            .iter()
-            .filter(|r| r.direction == Direction::Outbound)
-            .count();
+    let used_h = 2.0 + shown as f32 * row_h();
+    if l.rows_area.height() - used_h > 40.0 {
+        let cache = app.view_cache();
+        let (inbound, outbound) = (cache.inbound, cache.outbound);
+        drop(cache);
         let other_dir = vis.len() - inbound - outbound;
-        let sy = l.table.bottom() - 46.0;
-        p.line(
-            Point::new(l.table.x() + 12.0, sy - 18.0),
-            Point::new(l.table.right() - 12.0, sy - 18.0),
-            1.0,
-            t.border,
-        );
+        let sy = l.table.bottom() - 18.0;
         text.draw(
             p,
             &format!(
@@ -1530,13 +2005,12 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             l.table.x() + 16.0,
             sy,
             12.5,
-            t.text_muted,
+            tk.muted,
         );
     }
-    // Scrollbar thumb.
     if vis.len() > page {
         let track = Rect::new(
-            l.table.right() - 10.0,
+            l.table.right() - 8.0,
             l.rows_area.y() + 6.0,
             4.0,
             l.rows_area.height() - 12.0,
@@ -1547,7 +2021,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
         p.rounded_rect(
             Rect::new(track.x(), thumb_y, 4.0, thumb_h),
             2.0,
-            t.text_faint.with_alpha(140),
+            tk.faint.with_alpha(140),
         );
     }
 }
@@ -1566,11 +2040,11 @@ struct Cols {
 
 fn columns(table: Rect) -> Cols {
     let action_x = table.x() + 16.0;
-    let name_x = action_x + 80.0;
-    let remote_w = 180.0;
+    let name_x = action_x + 84.0;
+    let remote_w = 190.0;
     let remote_x = table.right() - 16.0 - remote_w;
     let profile_x = remote_x - 110.0;
-    let target_x = profile_x - 230.0;
+    let target_x = profile_x - 240.0;
     let dir_x = target_x - 110.0;
     Cols {
         action_x,
@@ -1578,7 +2052,7 @@ fn columns(table: Rect) -> Cols {
         name_w: (dir_x - name_x - 12.0).max(80.0),
         dir_x,
         target_x,
-        target_w: 218.0,
+        target_w: 228.0,
         profile_x,
         remote_x,
         remote_w,
@@ -1586,22 +2060,22 @@ fn columns(table: Rect) -> Cols {
 }
 
 fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
+    let tk = app.tk();
     let cx = l.table.center().x;
-    let cy = l.rows_area.y() + 92.0;
-    if !app.snap.status.available {
-        shield(p, cx, cy, 30.0, AMBER, Color::WHITE, false);
+    let cy = l.rows_area.y() + 58.0;
+    if !app.snap.status.available || app.ui_state == UiState::Error {
+        shield(p, cx, cy, 30.0, tk.warn, Color::WHITE, false);
         text.draw_center(
             p,
             "No firewall could be read on this machine",
             cx,
-            cy + 62.0,
+            cy + 50.0,
             17.0,
-            t.text,
+            tk.ink,
         );
-        let mut y = cy + 90.0;
+        let mut y = cy + 72.0;
         for line in text.wrap(&clean(&app.snap.status.detail), 13.0, 640.0) {
-            text.draw_center(p, &line, cx, y, 13.0, t.text_muted);
+            text.draw_center(p, &line, cx, y, 13.0, tk.muted);
             y += 20.0;
         }
         y += 8.0;
@@ -1610,7 +2084,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 continue;
             }
             for line in text.wrap(&clean(warn), 12.0, 640.0) {
-                text.draw_center(p, &line, cx, y, 12.0, t.text_faint);
+                text.draw_center(p, &line, cx, y, 12.0, tk.faint);
                 y += 18.0;
             }
         }
@@ -1620,34 +2094,37 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             cx,
             y + 14.0,
             12.0,
-            t.text_faint,
+            tk.faint,
         );
+        // Working Refresh in the error state.
+        let btn = Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0);
+        button(app, text, p, btn, "Refresh", 1);
     } else if app.snap.rules.is_empty() && !app.snap.warnings.is_empty() {
-        shield(p, cx, cy, 30.0, AMBER, Color::WHITE, false);
+        shield(p, cx, cy, 30.0, tk.warn, Color::WHITE, false);
         text.draw_center(
             p,
             "No rules could be read (partial snapshot)",
             cx,
             cy + 62.0,
             17.0,
-            t.text,
+            tk.ink,
         );
         let mut y = cy + 90.0;
         for warn in app.snap.warnings.iter().take(3) {
             for line in text.wrap(&clean(warn), 12.0, 640.0) {
-                text.draw_center(p, &line, cx, y, 12.0, t.text_muted);
+                text.draw_center(p, &line, cx, y, 12.0, tk.muted);
                 y += 18.0;
             }
         }
     } else if app.snap.rules.is_empty() {
-        shield(p, cx, cy, 30.0, AMBER, Color::WHITE, true);
+        shield(p, cx, cy, 30.0, tk.teal, Color::WHITE, true);
         text.draw_center(
             p,
             "The firewall has no rules yet",
             cx,
             cy + 62.0,
             17.0,
-            t.text,
+            tk.ink,
         );
         text.draw_center(
             p,
@@ -1655,7 +2132,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             cx,
             cy + 90.0,
             13.0,
-            t.text_muted,
+            tk.muted,
         );
     } else {
         text.draw_center(
@@ -1668,7 +2145,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             cx,
             cy + 40.0,
             16.0,
-            t.text,
+            tk.ink,
         );
         text.draw_center(
             p,
@@ -1676,14 +2153,38 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             cx,
             cy + 68.0,
             13.0,
-            t.text_muted,
+            tk.muted,
         );
     }
 }
 
+/// Error-state Refresh button geometry (shared draw + click).
+fn error_refresh_btn(app: &App, text: &Text, l: &Layout) -> Option<Rect> {
+    if app.visible().is_empty() && (!app.snap.status.available || app.ui_state == UiState::Error) {
+        let cx = l.table.center().x;
+        let cy = l.rows_area.y() + 58.0;
+        let mut y = cy + 72.0;
+        y += text
+            .wrap(&clean(&app.snap.status.detail), 13.0, 640.0)
+            .len() as f32
+            * 20.0;
+        y += 8.0;
+        for warn in app.snap.warnings.iter().take(3) {
+            if warn == &app.snap.status.detail {
+                continue;
+            }
+            y += text.wrap(&clean(warn), 12.0, 640.0).len() as f32 * 18.0;
+        }
+        Some(Rect::new(cx - 70.0, y + 20.0, 140.0, 36.0))
+    } else {
+        None
+    }
+}
+
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
+    let tk = app.tk();
     let f = l.footer;
+    panel(app, p, f, 20.0);
     let detail = match app.selected_rule() {
         Some(r) => {
             let raw = if r.raw.is_empty() {
@@ -1703,11 +2204,11 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw(
         p,
-        &text.fit(&detail, 13.0, f.width()),
-        f.x(),
-        f.y() + 18.0,
+        &text.fit(&detail, 13.0, l.new_btn.x() - f.x() - 32.0),
+        f.x() + 18.0,
+        f.y() + 28.0,
         13.0,
-        t.text_muted,
+        tk.muted,
     );
     let hint = if app.status.is_empty() {
         "Type to search · Up/Down select · N new rule · Delete removes (asks first) · F5 refresh"
@@ -1717,14 +2218,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     };
     text.draw(
         p,
-        &text.fit(&hint, 13.0, l.new_btn.x() - f.x() - 16.0),
-        f.x(),
+        &text.fit(&hint, 12.5, l.new_btn.x() - f.x() - 32.0),
+        f.x() + 18.0,
         f.bottom() - 18.0,
-        13.0,
+        12.5,
         if app.status.is_empty() {
-            t.text_faint
+            tk.faint
         } else {
-            t.text
+            tk.ink
         },
     );
     let can_mutate = app.mutation_block().is_none();
@@ -1803,15 +2304,16 @@ fn confirm_layout(d: Rect) -> (Rect, Rect) {
 
 fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, active: bool) {
     let t = &app.theme;
+    let tk = app.tk();
     // Dialog surfaces are opaque; use solid fills derived from theme.
     let base = if t.is_dark() {
         Color::rgb(0x2d, 0x2d, 0x2d)
     } else {
         Color::rgb(0xf0, 0xf0, 0xf0)
     };
-    p.rounded_rect(r, 9.0, if active { BRAND } else { base });
+    p.rounded_rect(r, 9.0, if active { tk.accent } else { base });
     if !active {
-        p.border(r, 9.0, 1.0, t.border.with_alpha(255));
+        p.border(r, 9.0, 1.0, tk.border.with_alpha(255));
     }
     text.draw_center(
         p,
@@ -1819,12 +2321,13 @@ fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, act
         r.center().x,
         r.center().y + 5.0,
         13.0,
-        if active { Color::WHITE } else { t.text },
+        if active { Color::WHITE } else { tk.ink },
     );
 }
 
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: &Dialog) {
     let t = &app.theme;
+    let tk = app.tk();
     // Dim backdrop, then a fully opaque card: table text must never
     // bleed through a confirmation that changes the firewall.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
@@ -1837,8 +2340,21 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(d, 16.0, t.dialog_surface());
-    p.border(d, 16.0, 1.0, t.border.with_alpha(255));
+    p.rounded_rect(
+        d,
+        16.0,
+        if t.is_dark() {
+            Color::rgb(0x12, 0x23, 0x3d)
+        } else {
+            Color::WHITE
+        },
+    );
+    p.rounded_rect(
+        Rect::new(d.x() + 20.0, d.y(), d.width() - 40.0, 5.0),
+        2.5,
+        tk.accent,
+    );
+    p.border(d, 16.0, 1.0, tk.border.with_alpha(255));
 
     match dialog {
         Dialog::Confirm {
@@ -1852,14 +2368,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 d.x() + 44.0,
                 d.y() + 44.0,
                 16.0,
-                if plan.destructive() { RED } else { BRAND },
+                if plan.destructive() {
+                    tk.danger
+                } else {
+                    tk.accent
+                },
                 Color::WHITE,
                 !plan.destructive(),
             );
-            text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, t.text);
+            text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, tk.ink);
             let mut y = d.y() + 88.0;
             for line in text.wrap(&clean(plan.summary()), 14.0, d.width() - 56.0) {
-                text.draw(p, &line, d.x() + 28.0, y, 14.0, t.text);
+                text.draw(p, &line, d.x() + 28.0, y, 14.0, tk.ink);
                 y += 21.0;
             }
             y += 6.0;
@@ -1869,7 +2389,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 d.x() + 28.0,
                 y,
                 12.0,
-                t.text_muted,
+                tk.muted,
             );
             y += 10.0;
             let cmd_lines = text.wrap(&clean(&plan.display()), 13.0, d.width() - 80.0);
@@ -1884,7 +2404,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     Color::rgb(0xee, 0xee, 0xee)
                 },
             );
-            p.border(code, 10.0, 1.0, t.border.with_alpha(255));
+            p.border(code, 10.0, 1.0, tk.border.with_alpha(255));
             for (i, line) in cmd_lines.iter().enumerate() {
                 text.draw(
                     p,
@@ -1892,13 +2412,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     code.x() + 14.0,
                     code.y() + 26.0 + i as f32 * 20.0,
                     13.0,
-                    t.text,
+                    tk.ink,
                 );
             }
             y += box_h + 26.0;
             for warn in plan.warnings() {
                 for line in text.wrap(&clean(warn), 13.0, d.width() - 56.0) {
-                    text.draw(p, &line, d.x() + 28.0, y, 13.0, AMBER);
+                    text.draw(p, &line, d.x() + 28.0, y, 13.0, tk.warn);
                     y += 19.0;
                 }
             }
@@ -1909,13 +2429,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     d.x() + 28.0,
                     y + 2.0,
                     12.0,
-                    AMBER,
+                    tk.warn,
                 );
                 y += 20.0;
             }
             if let Some(block) = &app.audit_block {
                 for line in text.wrap(block, 12.0, d.width() - 56.0) {
-                    text.draw(p, &line, d.x() + 28.0, y + 2.0, 12.0, AMBER);
+                    text.draw(p, &line, d.x() + 28.0, y + 2.0, 12.0, tk.warn);
                     y += 18.0;
                 }
             }
@@ -1932,7 +2452,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     d.x() + 28.0,
                     y + 2.0,
                     12.0,
-                    t.text_muted,
+                    tk.muted,
                 );
             }
             let (cancel, confirm) = confirm_layout(d);
@@ -1964,7 +2484,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 d.x() + 28.0,
                 d.y() + 42.0,
                 19.0,
-                t.text,
+                tk.ink,
             );
             text.draw(
                 p,
@@ -1975,7 +2495,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 d.x() + 28.0,
                 d.y() + 66.0,
                 12.0,
-                t.text_muted,
+                tk.muted,
             );
             let labels = [
                 "Name",
@@ -1998,7 +2518,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             ];
             for i in 0..3 {
                 let f = fl.fields[i];
-                text.draw(p, labels[i], f.x(), f.y() - 8.0, 12.0, t.text_muted);
+                text.draw(p, labels[i], f.x(), f.y() - 8.0, 12.0, tk.muted);
                 let fill = if t.is_dark() {
                     Color::rgb(0x22, 0x22, 0x22)
                 } else {
@@ -2010,9 +2530,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                     10.0,
                     if form.focus == i { 2.0 } else { 1.0 },
                     if form.focus == i {
-                        BRAND
+                        tk.accent
                     } else {
-                        t.border.with_alpha(255)
+                        tk.border.with_alpha(255)
                     },
                 );
                 if values[i].is_empty() {
@@ -2022,7 +2542,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                         f.x() + 14.0,
                         f.center().y + 5.0,
                         13.0,
-                        t.text_faint,
+                        tk.faint,
                     );
                 } else {
                     text.draw(
@@ -2031,7 +2551,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                         f.x() + 14.0,
                         f.center().y + 5.0,
                         14.0,
-                        t.text,
+                        tk.ink,
                     );
                 }
             }
@@ -2115,7 +2635,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                         d.x() + 28.0,
                         d.bottom() - 70.0 + i as f32 * 16.0,
                         12.0,
-                        RED,
+                        tk.danger,
                     );
                 }
             }
@@ -2126,7 +2646,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
 }
 
 // ---------- input ----------
-fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     // Dialogs capture all clicks.
     if app.dialog.is_some() {
@@ -2184,6 +2704,19 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 
     let l = layout(w, h);
+    if l.accent_btn.contains(pt) {
+        app.accent = app.accent.next();
+        app.status = format!("accent: {}", app.accent.name());
+        return;
+    }
+    if let Some(btn) = error_refresh_btn(app, text, &l) {
+        if btn.contains(pt) {
+            app.ui_state = UiState::Ready;
+            app.refresh();
+            app.status = app.refreshed_status();
+            return;
+        }
+    }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
@@ -2210,8 +2743,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         .iter()
         .enumerate()
     {
-        if l.profile_btns[i].contains(pt) {
+        if l.profile_btns[i].contains(pt) || l.rail_btns[i].contains(pt) {
             app.profile_filter = *prof;
+            app.invalidate_cache();
             app.scroll = 0;
             if app
                 .selected
@@ -2464,8 +2998,8 @@ fn main() {
     }
     let state_env = env_string("CRABBY_FW_STATE");
     if let Some(v) = &state_env {
-        if v != "unavailable" {
-            fail("CRABBY_FW_STATE must be unavailable");
+        if !matches!(v.as_str(), "empty" | "error" | "loading" | "unavailable") {
+            fail("CRABBY_FW_STATE must be empty, error, loading or unavailable");
         }
         if render_path.is_none() && !demo {
             fail("CRABBY_FW_STATE is a preview state and requires --render or --demo");
@@ -2496,6 +3030,19 @@ fn main() {
     if let Some(v) = env_string("CRABBY_FW_LOCALE") {
         if bundle::Locale::parse(&v).is_none() {
             fail("CRABBY_FW_LOCALE is not a recognised locale");
+        }
+    }
+    if let Some(v) = env_string("CRABBY_FW_ACCENT") {
+        if AccentChoice::parse(&v).is_none() {
+            fail("CRABBY_FW_ACCENT must be coral, teal, navy or amber");
+        }
+    }
+    if let Some(v) = env_string("CRABBY_FW_RENDER_SIZE") {
+        if parse_render_size(&v).is_none() {
+            fail("CRABBY_FW_RENDER_SIZE must be WxH within 900x600..3840x2160");
+        }
+        if render_path.is_none() {
+            fail("CRABBY_FW_RENDER_SIZE requires --render");
         }
     }
     if args.once {
@@ -2597,14 +3144,29 @@ fn main() {
     });
     if !demo && render_path.is_none() {
         app.profile_filter = prefs.profile;
+        app.invalidate_cache();
     }
-    if state_env.is_some() {
-        let mut snap = Snapshot::default();
-        snap.status.detail =
-            "No firewall backend could be read on this machine (demo of the unavailable state)."
-                .into();
-        snap.warnings = vec![snap.status.detail.clone()];
-        app.replace_snapshot(snap);
+    if let Some(v) = env_string("CRABBY_FW_ACCENT") {
+        app.accent = AccentChoice::parse(&v).unwrap_or(AccentChoice::Coral);
+    }
+    match state_env.as_deref() {
+        Some("loading") => app.ui_state = UiState::Loading,
+        Some("empty") => {
+            app.ui_state = UiState::Empty;
+            let mut snap = demo_snapshot();
+            snap.rules.clear();
+            app.replace_snapshot(snap);
+        }
+        Some("error" | "unavailable") => {
+            app.ui_state = UiState::Error;
+            let mut snap = Snapshot::default();
+            snap.status.detail =
+                "No firewall backend could be read on this machine (demo of the unavailable state)."
+                    .into();
+            snap.warnings = vec![snap.status.detail.clone()];
+            app.replace_snapshot(snap);
+        }
+        _ => {}
     }
     // Dialog preview for screenshots (render-only, enforced
     // above): the delete preview is built from a synthetic demo
@@ -2656,7 +3218,10 @@ fn main() {
     }
 
     if let Some(path) = &render_path {
-        let (w, h) = (1180u32, 760u32);
+        let (w, h) = env_string("CRABBY_FW_RENDER_SIZE")
+            .as_deref()
+            .and_then(parse_render_size)
+            .unwrap_or((1180, 760));
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -2681,22 +3246,60 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // Shared frame pacing + damage: hover moves repaint/present
+    // only the damaged region into a retained framebuffer;
+    // everything else is a full frame. A 1s tick keeps the
+    // "captured Ns ago" subtitle and confirm-TTL expiry honest
+    // without repainting on every timeout.
+    let mut pacer = suite::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut retained: Option<Framebuffer> = None;
+    let mut last_tick = Instant::now();
     loop {
-        let mut dirty = true;
-        match window.next_event(Duration::from_millis(250)) {
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
+        let mut dirty = false;
+        let mut full = false;
+        match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                retained = None;
+                dirty = true;
+                full = true;
             }
-            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
+                app.hover = Point::new(x as f32, y as f32);
+                if app.dialog.is_none() {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 220.0) as i32,
+                            (pt.y - 40.0) as i32,
+                            440,
+                            80,
+                        ));
+                    }
+                    dirty = true;
+                }
+            }
             Some(Event::MouseDown {
                 x,
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                click(&mut app, &text, x as f32, y as f32, w as f32, h as f32);
+                dirty = true;
+                full = true;
+            }
             Some(Event::Wheel { delta_y, .. }) => {
+                dirty = true;
+                full = true;
                 if app.dialog.is_none() {
                     let page = visible_count(&layout(w as f32, h as f32));
                     let n = app.visible().len();
@@ -2706,6 +3309,8 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
+                dirty = true;
+                full = true;
                 // Over-cap or control/format input is rejected
                 // whole and visibly: silently truncating a paste
                 // would leave a different rule/search than typed.
@@ -2735,6 +3340,7 @@ fn main() {
                             "Search input rejected: limit is 512 bytes; search unchanged".into();
                     } else {
                         app.query.push_str(&s);
+                        app.invalidate_cache();
                         app.scroll = 0;
                         app.revalidate_selection();
                     }
@@ -2745,6 +3351,8 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
+                dirty = true;
+                full = true;
                 let page = visible_count(&layout(w as f32, h as f32));
                 match key {
                     Key::Escape => {
@@ -2753,6 +3361,7 @@ fn main() {
                             app.status = "Cancelled — nothing was changed".into();
                         } else {
                             app.query.clear();
+                            app.invalidate_cache();
                             app.scroll = 0;
                             app.revalidate_selection();
                         }
@@ -2762,6 +3371,7 @@ fn main() {
                             form.field_mut().pop();
                         } else if app.dialog.is_none() {
                             app.query.pop();
+                            app.invalidate_cache();
                             app.scroll = 0;
                             app.revalidate_selection();
                         }
@@ -2808,15 +3418,28 @@ fn main() {
                             app.status = app.refreshed_status();
                         }
                     }
-                    _ => dirty = false,
+                    _ => {}
                 }
             }
             _ => {}
         }
         // A confirmation left open past its TTL cancels itself
         // visibly, even without further input.
+        let had_dialog = app.dialog.is_some();
         app.expire_confirmation();
+        if had_dialog && app.dialog.is_none() {
+            dirty = true;
+            full = true;
+        }
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            last_tick = Instant::now();
+            dirty = true;
+            full = true;
+        }
         if dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) {
             let scale = window.scale_factor();
             let scale = if scale.is_finite() {
                 scale.clamp(0.25, 4.0)
@@ -2827,9 +3450,34 @@ fn main() {
                 ((w as f32 * scale) as u32).clamp(1, 8192),
                 ((h as f32 * scale) as u32).clamp(1, 8192),
             );
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw.max(1), ph.max(1)));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw.max(1), ph.max(1));
+                full = true;
+            }
+            if full || damage.is_empty() {
+                draw(&app, &text, fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(&app, &text, fb, w as f32, h as f32, scale, Some(clip));
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
         }
     }
 }
@@ -2893,7 +3541,7 @@ fn click_new_rule(app: &mut App) {
 }
 
 #[cfg(test)]
-mod firewall6_tests {
+mod firewall_ui_tests {
     use super::*;
 
     #[test]
@@ -2926,5 +3574,50 @@ mod firewall6_tests {
         snap.rules[0].app = Some(String::new());
         let b = App::snapshot_fingerprint(&snap);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn tokens_accent_and_render_size() {
+        let tk = tokens(ThemeKind::Dark, AccentChoice::Coral);
+        assert_ne!(tk.accent, tk.teal);
+        assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::parse("pink"), None);
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("10x10"), None);
+        assert_eq!(parse_render_size("2560"), None);
+    }
+
+    #[test]
+    fn layout_fits_laptop_and_desktop() {
+        for (w, h) in [(1366.0, 768.0), (2560.0, 1440.0), (1100.0, 720.0)] {
+            let l = layout(w, h);
+            assert!(l.rail.right() <= l.content.x());
+            assert!(l.content.right() <= w);
+            assert!(l.hero.bottom() < l.cards[0].y());
+            assert!(l.search.bottom() < l.table.y());
+            assert!(l.table.bottom() <= l.footer.y() + 1.0);
+            assert!(l.footer.bottom() <= h);
+            assert!(l.accent_btn.x() > l.content.x());
+            assert!(visible_count(&l) >= 3);
+        }
+        // Desktop content is capped, not stretched edge to edge.
+        assert!(layout(2560.0, 1440.0).content.width() <= 1720.0);
+    }
+
+    #[test]
+    fn view_cache_invalidates_on_query_and_profile() {
+        let mut app = App::new(Theme::light(), true);
+        let all = app.visible().len();
+        assert!(all > 0);
+        app.query = "ssh".into();
+        app.invalidate_cache();
+        assert!(app.visible().len() < all);
+        app.query.clear();
+        app.invalidate_cache();
+        assert_eq!(app.visible().len(), all);
+        app.profile_filter = Profile::Public;
+        app.invalidate_cache();
+        assert!(app.visible().iter().all(|r| r.profile != Profile::Home));
     }
 }
