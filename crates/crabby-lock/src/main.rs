@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, sidebar_token,
+    wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -335,7 +335,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
 }
 
 /// Frame geometry shared by draw and tests: deep navy sidebar
-/// (density `sidebar_w`, 264 at 100%) on wide windows,
+/// (density `sidebar_w`, 232 at 100%) on wide windows,
 /// collapsing away below 1100px; content capped at 1720 and
 /// centred on desktop widths, full-frame on laptop widths;
 /// panel height capped so the PIN pad and unlock button do
@@ -357,7 +357,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar_w = if w >= 1100.0 {
         crabby_suite_ui::density_metrics()
             .sidebar_w
-            .clamp(232.0, 300.0)
+            .clamp(sidebar_token(232.0), sidebar_token(300.0))
     } else {
         0.0
     };
@@ -1644,7 +1644,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
         p.circle_border(
             Point::new(x + w / 2.0, y + h + 120.0),
             r,
-            stroke::SOFT,
+            1.4,
             pal.accent.with_alpha(alpha),
         );
     }
@@ -1684,7 +1684,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             radius_token(8.0),
             pal.warn.with_alpha(wash_alpha::WARN),
         );
-        p.border(chip, radius_token(8.0), stroke::SOFT, pal.warn);
+        p.border(chip, radius_token(8.0), 1.4, pal.warn);
         text.draw_center(
             p,
             "CAPS",
@@ -1695,12 +1695,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             true,
         );
     } else {
-        p.border(
-            chip,
-            radius_token(8.0),
-            stroke::HAIRLINE,
-            pal.border.with_alpha(150),
-        );
+        p.border(chip, radius_token(8.0), 1.0, pal.border.with_alpha(150));
         text.draw_center(
             p,
             "caps",
@@ -1932,9 +1927,9 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
-    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
+    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
-    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, app_pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
@@ -1991,12 +1986,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         radius_token(18.0),
         app_pal.content.with_alpha(255),
     );
-    p.border(
-        l.status_bar,
-        radius_token(18.0),
-        stroke::HAIRLINE,
-        app_pal.line,
-    );
+    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -2043,7 +2033,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cx = l.content_x + l.content_w / 2.0;
     let card = Rect::new(cx - 300.0, l.panel_y + 120.0, 600.0, 220.0);
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
-    p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -2139,12 +2129,7 @@ fn draw_lock_panel(
         radius_token(11.0),
         pal.accent.with_alpha(wash_alpha::TINT),
     );
-    p.border(
-        chip,
-        radius_token(11.0),
-        stroke::HAIRLINE,
-        pal.accent.with_alpha(150),
-    );
+    p.border(chip, radius_token(11.0), 1.0, pal.accent.with_alpha(150));
     text.draw_center(
         p,
         chip_label,
@@ -2205,13 +2190,8 @@ fn draw_lock_panel(
         let center = Point::new(cx, yy(172.0));
         p.circle(center, 42.0 * sc, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 36.0 * sc, pal.accent);
-        p.circle_border(
-            center,
-            36.0 * sc,
-            stroke::FOCUS,
-            Color::WHITE.with_alpha(200),
-        );
-        p.circle_border(center, 42.0 * sc, stroke::FINE, pal.accent.with_alpha(120));
+        p.circle_border(center, 36.0 * sc, 2.0, Color::WHITE.with_alpha(200));
+        p.circle_border(center, 42.0 * sc, 1.2, pal.accent.with_alpha(120));
         text.draw_center(
             p,
             &user.initials(),
@@ -2253,11 +2233,11 @@ fn draw_lock_panel(
         EntryFeedback::WrongEntry { .. } | EntryFeedback::LockedOut { .. } => pal.danger,
         EntryFeedback::Ready => pal.accent,
     };
-    p.border(field, radius_token(10.0), stroke::EMPHASIS, field_border);
+    p.border(field, radius_token(10.0), 1.8, field_border);
     // Lock mark: shackle + body.
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
-    p.circle_border(Point::new(lx, ly - 5.0), 7.0, stroke::CHECK, pal.muted);
+    p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);
     p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
     p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
     let entry = &app.controller.entry;
@@ -2404,7 +2384,7 @@ fn draw_lock_panel(
     } else {
         let panel = Rect::new(cx - 164.0, pad_y, 328.0, 188.0 * sc);
         p.rounded_rect(panel, radius_token(10.0), pal.chip);
-        p.border(panel, radius_token(10.0), stroke::HAIRLINE, pal.border);
+        p.border(panel, radius_token(10.0), 1.0, pal.border);
         let lines: [&str; 7] = if app.auth_chkpwd {
             [
                 "Type your password on the keyboard.",
@@ -2444,7 +2424,7 @@ fn draw_lock_panel(
     let unlock = Rect::new(cx - 164.0, yy(584.0), 328.0, 46.0 * sc);
     if remaining > 0 {
         p.rounded_rect(unlock, radius_token(9.0), pal.chip);
-        p.border(unlock, radius_token(9.0), stroke::FINE, pal.border);
+        p.border(unlock, radius_token(9.0), 1.2, pal.border);
         text.draw_center(
             p,
             &format!("Try again in {}", format_countdown(remaining)),
@@ -2777,13 +2757,13 @@ fn draw_side_cards(
         p.line(
             Point::new(tile.x() + 33.0, tile.y() + 46.0),
             Point::new(tile.x() + 33.0, tile.y() + 20.0),
-            stroke::DISPLAY,
+            3.0,
             pal.accent,
         );
         p.line(
             Point::new(tile.x() + 33.0, tile.y() + 20.0),
             Point::new(tile.x() + 46.0, tile.y() + 26.0),
-            stroke::DISPLAY,
+            3.0,
             pal.accent,
         );
         text.draw_bold(
@@ -2895,13 +2875,13 @@ fn draw_side_cards(
         p.line(
             Point::new(pc.x - 6.0, pc.y),
             Point::new(pc.x + 6.0, pc.y),
-            stroke::GLYPH_BOLD,
+            2.2,
             pal.ink,
         );
         p.line(
             Point::new(pc.x, pc.y - 6.0),
             Point::new(pc.x, pc.y + 6.0),
-            stroke::GLYPH_BOLD,
+            2.2,
             pal.ink,
         );
         app.hits.push(minus, "vol-down");
@@ -2939,7 +2919,7 @@ fn draw_side_cards(
     // Battery bar + label.
     let by = sy + 52.0 * sc;
     let batt = Rect::new(x + 20.0, by, 64.0, 26.0);
-    p.border(batt, radius_token(5.0), stroke::GLYPH, pal.muted);
+    p.border(batt, radius_token(5.0), 1.6, pal.muted);
     p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
     let fill_w = 60.0 * app.battery.percent.unwrap_or(0) as f32 / 100.0;
     let fill_color = if app.battery.is_low() {
@@ -3068,13 +3048,13 @@ fn draw_side_cards(
     p.line(
         Point::new(pc.x - 6.0, pc.y),
         Point::new(pc.x + 6.0, pc.y),
-        stroke::GLYPH_BOLD,
+        2.2,
         pal.ink,
     );
     p.line(
         Point::new(pc.x, pc.y - 6.0),
         Point::new(pc.x, pc.y + 6.0),
-        stroke::GLYPH_BOLD,
+        2.2,
         pal.ink,
     );
     app.hits.push(minus, "idle-prev");
@@ -3196,7 +3176,7 @@ fn draw_switch(app: &App, p: &mut Painter, r: Rect, on: bool, pal: &Pal) {
         radius_token(14.0),
         if on { pal.accent } else { pal.chip },
     );
-    p.border(r, radius_token(14.0), stroke::HAIRLINE, pal.border);
+    p.border(r, radius_token(14.0), 1.0, pal.border);
     let knob_x = if on {
         r.x() + r.width() - 14.0
     } else {
@@ -3243,7 +3223,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         radius_token(14.0),
         app_palette(app.kind).sidebar.with_alpha(255),
     );
-    p.border(r, radius_token(14.0), stroke::GLYPH, pal.accent);
+    p.border(r, radius_token(14.0), 1.6, pal.accent);
     chrome::crab_mark(
         p,
         Point::new(r.x() + 52.0, r.y() + 58.0),
@@ -4902,23 +4882,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::FINE, 1.2);
-        assert_eq!(stroke::SOFT, 1.4);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::GLYPH, 1.6);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::GLYPH_BOLD, 2.2);
-        assert_eq!(stroke::CHECK, 2.4);
-        assert_eq!(stroke::DISPLAY, 3.0);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [232.0, 300.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
