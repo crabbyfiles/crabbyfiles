@@ -81,7 +81,21 @@ States for QA: `locked`, `pin`, `password`, `lockout`,
 
 ## Window
 
-Light, Dark and Glass themes (dialogs stay opaque in Glass).
+Light, Dark and Glass themes (dialogs stay opaque in Glass),
+on the shared `AppPalette` tokens (no local palette fork):
+deep navy rail with section counts and feed sources, small
+crab mark, command pill (accent coral/teal/navy via
+`CRABBY_LOCK_ACCENT`, theme switch, feed refresh), footer
+status pill, content capped and centred on desktop widths.
+Hover repaints only the damaged region through the shared
+density/FramePacer/DamageSet pacing; notification previews
+are cached per feed generation + privacy. Screenshot QA:
+`CRABBY_LOCK_RENDER_SIZE=WxH` (1000x720..3840x2160) and
+render-only `CRABBY_LOCK_STATE=empty|error|loading|dialog`
+force those states for `--render` only — they are refused
+without `--render` so a live lock screen is never faked.
+Bundled screenshots live in `screenshots/`
+(`lock-<theme>-<size>-<state>.png`).
 Left: clock/date, avatar and user switching, PIN pad or
 password field, announcement line, unlock button with lockout
 countdown. Right: notifications with a privacy cycle (hide
