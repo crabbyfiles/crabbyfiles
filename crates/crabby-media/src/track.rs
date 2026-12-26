@@ -1310,6 +1310,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// densities (agreeing with a stated BitsPerSample),
 /// InterColorProfile states a structurally exact ICC
 /// profile as UNDEFINED bytes in a main IFD,
+/// CFARepeatPatternDim/CFAPattern state the TIFF/EP
+/// colour filter array there (two positive SHORT
+/// repeat dimensions, that many BYTE colour codes
+/// 0..=6 beside them),
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together (never beside Thresholding 1, no
@@ -1793,6 +1797,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
         let (mut sensing_value, mut cfa_stated) = (None::<u16>, false);
+        let (mut cfa_grid, mut cfa_pattern_count) = (None::<u64>, None::<u64>);
         let mut sensitivity_type: Option<u16> = None;
         let (mut sos_stated, mut rei_stated, mut iso_stated) = (false, false, false);
         let mut sensitivity_ratings: Option<Vec<u16>> = None;
@@ -2022,6 +2027,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0212
                     | 0x0213
                     | 0x0214
+                    | 0x828D
+                    | 0x828E
                     | 0x8298
                     | 0x8773
                     | 0x9C9B..=0x9C9F
@@ -2299,6 +2306,29 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // as an iCCP profile states. Placement
                 // above states it in a main IFD only.
                 0x8773 => ty == 7 && icc_profile_exact(value).is_some(),
+                // CFARepeatPatternDim/CFAPattern: the
+                // TIFF/EP colour filter array split
+                // across two tags, as Exif CFAPattern
+                // states it in one — the repeat rows
+                // and columns as two positive SHORTs,
+                // then BYTE colour codes 0..=6 (red,
+                // green, blue, cyan, magenta, yellow,
+                // white). Their agreement (rows *
+                // columns codes beside both) is
+                // checked below; either alone states
+                // as before. Placement above states
+                // them in a main IFD only.
+                0x828D => {
+                    let v = shorts(value);
+                    if ty == 3 && n == 2 {
+                        cfa_grid = Some(u64::from(v[0]) * u64::from(v[1]));
+                    }
+                    ty == 3 && n == 2 && v[0] > 0 && v[1] > 0
+                }
+                0x828E => {
+                    cfa_pattern_count = Some(n);
+                    ty == 1 && value.iter().all(|b| *b <= 6)
+                }
                 0x0111 => {
                     strip_offsets = Some(match ty {
                         3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
@@ -3873,6 +3903,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // as before.
         if cfa_stated && sensing_value.is_some_and(|v| matches!(v, 3 | 4 | 5 | 7 | 8)) {
             return false;
+        }
+        // CFARepeatPatternDim states the repeat
+        // grid and CFAPattern its codes, so beside
+        // both the pattern holds rows * columns
+        // codes; either alone states as before.
+        if let (Some(grid), Some(count)) = (cfa_grid, cfa_pattern_count) {
+            if grid != count {
+                return false;
+            }
         }
         // SensitivityType states which sensitivity
         // parameter(s) are recorded: 1 SOS, 2 REI, 3
