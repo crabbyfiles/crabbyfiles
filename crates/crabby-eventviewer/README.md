@@ -24,3 +24,17 @@ formatting is arithmetic only (no DST/timezone-database claim).
 Reports export as text/CSV with spreadsheet-formula guarding.
 Events without epoch timestamps are counted and excluded from
 time-window math, never silently placed.
+
+UI overhaul: navy rail (sources + level toggles), command
+pill (accent dot | Light/Dark/Glass | Refresh), shared
+`AppPalette` tokens (no local fork), content capped at
+1720 on desktop, cached visible/analytics derivation, and
+shared FramePacer/DamageSet hover damage with pending full
+redraws surviving coalesced hover. Screenshots in
+`screenshots/` (Light/Dark/Glass desktop, laptop, and
+empty/error/loading/dialog states; sample data, labelled
+in-frame). Render QA env: `CRABBY_EV_RENDER_SIZE=WxH`,
+`CRABBY_EV_ACCENT=coral|teal|navy`,
+`CRABBY_EV_STATE=empty|error|loading` (render-only;
+loading never claims async progress — reload is
+synchronous).
