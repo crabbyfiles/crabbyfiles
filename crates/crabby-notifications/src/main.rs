@@ -24,8 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -208,7 +208,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
+    let sidebar_w = if w >= 1100.0 {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
@@ -1168,7 +1168,7 @@ fn draw_clipped(
 ) {
     let app_pal = app_palette(app.kind);
     let pal = notifications_pal(app.kind, app.accent);
-    if w < breakpoint::COMPACT_W || h < breakpoint::COMPACT_H {
+    if w < 720.0 || h < 520.0 {
         // Below this, dialog buttons/toggles clip or overlap
         // and hits would be confirmable blind. Draw only an
         // honest resize message, register no hits.
@@ -1652,11 +1652,7 @@ fn draw_inbox(
     glass: bool,
 ) {
     let now = app.now();
-    let side_w = if w >= breakpoint::SIDE_PANEL_WIDE_W {
-        340.0
-    } else {
-        292.0
-    };
+    let side_w = if w >= 1400.0 { 340.0 } else { 292.0 };
     // ---- left column: focus + summary + actions ----
     let focus_card = Rect::new(x, y, side_w, 216.0);
     chrome::card(p, focus_card, pal, glass);
@@ -2602,8 +2598,8 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     if !app.toast_eligible(&n) {
         return;
     }
-    let tw = 384.0f32.min(l.content_w);
-    let th = 114.0;
+    let tw = dialog::TOAST.width.min(l.content_w);
+    let th = dialog::TOAST.height;
     let x = l.content_x + l.content_w - tw;
     let y = l.content_y + 8.0;
     let r = Rect::new(x, y, tw, th);
@@ -2735,8 +2731,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let Some(n) = app.center.get(*nid).cloned() else {
                 return;
             };
-            let dw = 580.0f32.min(w - 48.0);
-            let dh = 416.0;
+            let dw = dialog::DETAILS.width.min(w - dialog::EDGE_MARGIN);
+            let dh = dialog::DETAILS.height;
             let x = (w - dw) / 2.0;
             let y = (h - dh) / 2.0;
             let r = Rect::new(x, y, dw, dh);
@@ -2984,8 +2980,8 @@ fn confirm_dialog(
     body: &str,
     buttons: &[(&str, &str, Btn)],
 ) {
-    let dw = 520.0f32.min(w - 48.0);
-    let dh = 212.0;
+    let dw = dialog::CONFIRM_SM.width.min(w - dialog::EDGE_MARGIN);
+    let dh = dialog::CONFIRM_SM.height;
     let x = (w - dw) / 2.0;
     let y = (h - dh) / 2.0;
     let r = Rect::new(x, y, dw, dh);
@@ -4865,47 +4861,30 @@ fn main() {
                             app.toast = None;
                         }
                     }
-                    PKey::Tab
-                        if w >= breakpoint::COMPACT_W as u32
-                            && h >= breakpoint::COMPACT_H as u32 =>
-                    {
+                    PKey::Tab if w >= 720 && h >= 520 => {
                         if app.dialog == Dialog::None {
                             app.tab = (app.tab + 1) % TABS.len();
                             app.scroll = 0.0;
                         }
                     }
                     PKey::Down
-                        if app.dialog == Dialog::None
-                            && app.tab == 0
-                            && w >= breakpoint::COMPACT_W as u32
-                            && h >= breakpoint::COMPACT_H as u32 =>
+                        if app.dialog == Dialog::None && app.tab == 0 && w >= 720 && h >= 520 =>
                     {
                         app.move_selection(1)
                     }
                     PKey::Up
-                        if app.dialog == Dialog::None
-                            && app.tab == 0
-                            && w >= breakpoint::COMPACT_W as u32
-                            && h >= breakpoint::COMPACT_H as u32 =>
+                        if app.dialog == Dialog::None && app.tab == 0 && w >= 720 && h >= 520 =>
                     {
                         app.move_selection(-1)
                     }
-                    PKey::Delete | PKey::Backspace
-                        if w >= breakpoint::COMPACT_W as u32
-                            && h >= breakpoint::COMPACT_H as u32
-                            && app.tab == 0 =>
-                    {
+                    PKey::Delete | PKey::Backspace if w >= 720 && h >= 520 && app.tab == 0 => {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
                                 app.activate(&format!("dismiss:{id}"));
                             }
                         }
                     }
-                    PKey::Enter
-                        if w >= breakpoint::COMPACT_W as u32
-                            && h >= breakpoint::COMPACT_H as u32
-                            && app.tab == 0 =>
-                    {
+                    PKey::Enter if w >= 720 && h >= 520 && app.tab == 0 => {
                         if app.dialog == Dialog::None {
                             if let Some(id) = app.selected {
                                 app.dialog = Dialog::Details(id);
@@ -5845,17 +5824,20 @@ mod content_token_tests {
 }
 
 #[cfg(test)]
-mod breakpoint_token_tests {
-    use super::breakpoint;
+mod dialog_token_tests {
+    use super::dialog;
 
     #[test]
-    fn breakpoint_levels_pinned() {
-        // Shared layout.breakpoint.* levels pin the exact
-        // thresholds this app compared against before
-        // adoption; nominal logical pixels.
-        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
-        assert_eq!(breakpoint::COMPACT_W, 720.0);
-        assert_eq!(breakpoint::COMPACT_H, 520.0);
-        assert_eq!(breakpoint::SIDE_PANEL_WIDE_W, 1400.0);
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::DETAILS.width, 580.0);
+        assert_eq!(dialog::DETAILS.height, 416.0);
+        assert_eq!(dialog::CONFIRM_SM.width, 520.0);
+        assert_eq!(dialog::CONFIRM_SM.height, 212.0);
+        assert_eq!(dialog::TOAST.width, 384.0);
+        assert_eq!(dialog::TOAST.height, 114.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
