@@ -13,6 +13,14 @@
 //! Consumers must draw from these tokens, never hardcode hex:
 //! that is what lets one design-system change lift every app.
 //!
+//! WARNING, opposite meanings: `AppPalette::accent_ink` /
+//! `Pal::accent_ink` is `color.accent.ink` (accent as text on
+//! resting surfaces), while `OsTokens::accent_ink` is a legacy
+//! alias of `OsTokens::on_accent` (ink ON the accent fill).
+//! Map by token name (`color.accent.ink` vs
+//! `color.accent.on-accent`), never by the Rust field name
+//! alone across those types.
+//!
 //! Apps whose surface is built on the shared chrome helpers
 //! (`chrome::Pal` / `Btn` / `Hits`, e.g. Clipboard) take
 //! [`app_pal`] instead: the same tokens bridged into `Pal`
@@ -66,7 +74,9 @@ pub struct AppPalette {
     /// [`crate::chrome::palette`]; `on_accent` text on it is AA).
     pub accent: Color,
     /// `color.accent.ink` — accent as text/icon ink on resting
-    /// surfaces (from [`crate::chrome::palette`]).
+    /// surfaces (from [`crate::chrome::palette`]). NOT
+    /// `OsTokens::accent_ink` (legacy alias of `on_accent`;
+    /// opposite meaning).
     pub accent_ink: Color,
     /// `color.accent.on-accent` — text/icon ink on `accent`.
     pub on_accent: Color,

@@ -28,16 +28,23 @@ pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 6.0;
 pub const RADIUS_LG: f32 = 8.0;
 pub const RADIUS_XL: f32 = 12.0;
-/// Nominal type scale (logical px); canonical owner is
-/// `crate::chrome::type_scale` (same values).
-pub const TYPE_CAPTION: f32 = 12.0;
-pub const TYPE_BODY: f32 = 14.0;
-pub const TYPE_BODY_LG: f32 = 16.0;
-pub const TYPE_TITLE: f32 = 16.0;
-pub const TYPE_DISPLAY: f32 = 32.0;
-/// Nominal window title-bar height. [`draw_window_chrome`]
-/// itself uses the density-scaled `density::metrics().title_h`
-/// (48 at 100%); kept for nominal-value compatibility.
+/// Nominal type scale (`type.*`, logical px): aliases of the
+/// canonical owner `crate::chrome::type_scale`, wired to the
+/// same constants so the two spellings cannot drift apart.
+/// Only the steps OS chrome historically read are aliased;
+/// `type.subtitle`/`type.heading`/`type.body-sm`/`type.micro`
+/// live only on `chrome::type_scale`.
+pub const TYPE_CAPTION: f32 = crate::chrome::type_scale::CAPTION;
+pub const TYPE_BODY: f32 = crate::chrome::type_scale::BODY;
+pub const TYPE_BODY_LG: f32 = crate::chrome::type_scale::BODY_LG;
+pub const TYPE_TITLE: f32 = crate::chrome::type_scale::TITLE;
+pub const TYPE_DISPLAY: f32 = crate::chrome::type_scale::DISPLAY;
+/// Legacy nominal window title-bar height (44). TRAP: this is
+/// NOT the height [`draw_window_chrome`] uses — that is the
+/// density-scaled `density::metrics().title_h` (48 at 100%,
+/// matching `chrome::TITLE_H`). Kept only for nominal-value
+/// compatibility with existing readers; new layout code must
+/// use `density::metrics().title_h` / `chrome::title_h()`.
 pub const WINDOW_TITLE_H: f32 = 44.0;
 
 /// Minimal text surface window chrome needs, so the shell (which
@@ -76,7 +83,15 @@ impl ChromeText for crate::chrome::Text {
 /// `color.stroke.strong`, `text`/`muted`/`faint` =
 /// `color.text.ink`/`color.text.muted`/`color.text.faint`,
 /// `shadow` = `color.elevation.shadow`, `danger` =
-/// `color.semantic.danger`.
+/// `color.semantic.danger`. Remaining fields: `accent_soft` =
+/// `color.accent.soft` (translucent accent wash; cf.
+/// `Pal::accent_soft`, a different value), `acrylic`/
+/// `acrylic_strong` = `color.surface.acrylic`/
+/// `color.surface.acrylic-strong`, `kind` is the theme
+/// selector, not a token. There is no `color.accent.ink`
+/// (accent-as-text) token on this type: `accent_ink` below is
+/// the legacy `on_accent` alias, opposite in meaning to
+/// `Pal::accent_ink`/`AppPalette::accent_ink`.
 #[derive(Clone, Copy, Debug)]
 pub struct OsTokens {
     pub kind: ThemeKind,
