@@ -12,6 +12,7 @@
 //!   crabby-task-manager --render out.png   (headless screenshot)
 //!   crabby-task-manager --once             (text table, then exit)
 //! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
+//! CRABBY_TM_RENDER_SIZE=WxH sets the bounded screenshot size.
 //! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|end-confirm
 //! renders the armed (first-click) confirmation state; it arms only
 //! and never signals or renices the selected process.
@@ -96,6 +97,8 @@ use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
+
+mod design;
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 /// Density-scaled (was const 30.0 at 100%).
@@ -186,12 +189,20 @@ impl Text {
         if self.width(s, size) <= max {
             return s.into();
         }
+        // Incremental advance widths: re-measuring the whole
+        // prefix per char was quadratic on long command lines
+        // (every visible row, every frame).
+        let ellipsis = self.width("…", size);
         let mut out = String::new();
+        let mut out_w = 0.0f32;
+        let mut buf = [0u8; 4];
         for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
+            let w = self.width(ch.encode_utf8(&mut buf), size);
+            if out_w + w + ellipsis > max {
                 break;
             }
             out.push(ch);
+            out_w += w;
         }
         out.push('…');
         out
@@ -238,6 +249,10 @@ enum ConfirmAction {
 
 struct App {
     theme: Theme,
+    /// Unified `app_pal` bridge resolved once per frame in
+    /// `draw` (was `suite::palette(kind)` rebuilt per button/row).
+    pal: suite::Pal,
+    design: design::TasksDesign,
     snap: SystemSnapshot,
     tracker: Tracker,
     rows: Vec<ProcRow>, // sorted, unfiltered
@@ -312,8 +327,12 @@ impl App {
     fn new(theme: Theme, tab: TabChoice) -> Self {
         let a11y = SuiteA11y::load();
         let theme = a11y.theme(theme.kind);
+        let pal = crabby_suite_ui::app_pal(&a11y, theme.kind);
+        let design = design::TasksDesign::from(theme.kind, a11y.palette(theme.kind));
         let mut app = Self {
             theme,
+            pal,
+            design,
             snap: SystemSnapshot::default(),
             tracker: Tracker::new(),
             rows: Vec::new(),
@@ -1994,20 +2013,43 @@ fn visible_count(l: &Layout) -> usize {
 
 // ---------- drawing ----------
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
-    let t = &app.theme;
-    if t.is_glass() {
-        p.shadow(
-            r,
-            radius,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(90),
-        );
-        p.glass_panel(r, radius, t.content, 6.0);
+    let d = app.design;
+    p.shadow(r, radius, Point::new(0.0, 3.0), 10.0, d.shadow);
+    if app.theme.is_glass() {
+        p.glass_panel(r, radius, d.content, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.rounded_rect(r, radius, d.content);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, d.line);
+}
+
+/// Pill button surface in the unified language: coral active
+/// pill (AA white ink) or quiet card pill with hairline.
+fn pill_button(app: &App, p: &mut Painter, r: Rect, on: bool) {
+    let d = app.design;
+    if on {
+        p.shadow(r, design::RADIUS_PILL, Point::new(0.0, 2.0), 8.0, d.shadow);
+        p.rounded_rect(
+            r,
+            design::RADIUS_PILL,
+            if r.contains(app.hover) {
+                d.active_pill.lerp(Color::WHITE, 0.12)
+            } else {
+                d.active_pill
+            },
+        );
+    } else {
+        p.rounded_rect(
+            r,
+            design::RADIUS_PILL,
+            if r.contains(app.hover) {
+                d.teal_soft
+            } else {
+                d.card
+            },
+        );
+        p.border(r, design::RADIUS_PILL, 1.0, d.line);
+    }
 }
 
 fn sparkline(p: &mut Painter, r: Rect, history: &[f32], color: Color, grid: Color) {
@@ -2677,43 +2719,61 @@ fn register_hits(
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let t = &app.theme;
     let l = layout(w, h);
-    let pal = app.a11y.palette(t.kind);
+    // Resolve the unified design once per frame (shared
+    // `app_palette`; a11y palettes win verbatim) and map it
+    // onto the theme the draw code reads. Restored at the end
+    // so stored state keeps the user's chosen kind/density.
+    let kind = app.theme.kind;
+    let pal = crabby_suite_ui::app_pal(&app.a11y, kind);
+    let d = design::TasksDesign::from(kind, app.a11y.palette(kind));
+    app.pal = pal;
+    app.design = d;
+    let saved_theme = app.theme;
+    d.apply_to_theme(&mut app.theme);
+    let t = app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    suite::draw_background(&mut p, w, h, t.kind, &pal);
+    // Unified canvas, whole frame clipped to the window
+    // radius: no square background corners in a rounded host.
+    p.push_rounded_clip(
+        Rect::new(0.0, 0.0, w, h),
+        render::CornerRadii::uniform(design::WINDOW_RADIUS),
+    );
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        design::WINDOW_RADIUS,
+        d.canvas,
+        d.canvas_bottom,
+    );
+    if t.is_glass() {
+        p.circle(Point::new(w * 0.92, h * 0.05), 150.0, d.teal.with_alpha(26));
+        p.circle(Point::new(w * 0.03, h * 0.97), 120.0, BRAND.with_alpha(18));
+    }
 
-    // OS header band (shared suite chrome) drawn after subtitle below.
     let sub = format!(
-        "{}  ·  {} processes  ·  {} threads  ·  up {}",
+        "{}  \u{b7}  {} processes  \u{b7}  {} threads  \u{b7}  up {}",
         hostname(),
         app.snap.procs.len(),
         app.snap.thread_count(),
         human_duration(app.snap.uptime_secs)
     );
-
-    suite::draw_os_header(
-        &mut p,
-        w,
-        "Crabby Task Manager",
-        &sub,
-        t.kind,
-        &pal,
-        l.theme_btns,
-        l.refresh_btn,
-        l.refresh_btn.contains(app.hover),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
-    );
+    draw_command_pill(app, text, &mut p, &l, w, &sub);
 
     draw_cards(app, text, &mut p, &l);
     draw_tabs(app, text, &mut p, &l);
 
     // Search + result count.
     let s = l.search;
-    suite::field_surface(&mut p, s, &pal, app.search_focus);
+    p.shadow(s, design::RADIUS_PILL, Point::new(0.0, 2.0), 8.0, d.shadow);
+    p.rounded_rect(s, design::RADIUS_PILL, d.card);
+    p.border(
+        s,
+        design::RADIUS_PILL,
+        if app.search_focus { 1.5 } else { 1.0 },
+        if app.search_focus { d.teal } else { d.line },
+    );
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -2816,18 +2876,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     if app.tab == TabChoice::Processes {
         let b = l.tree_btn;
-        if app.tree_mode {
-            suite::button_surface(
-                &mut p,
-                b,
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        } else {
-            p.rounded_rect(b, 10.0, t.control);
-            p.border(b, 10.0, 1.0, t.border);
-        }
+        pill_button(app, &mut p, b, app.tree_mode);
         text.draw_center(
             &mut p,
             if app.tree_mode {
@@ -2851,18 +2900,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             (l.details_btn, tr(app.locale, "details"), app.details_open),
             (l.export_btn, tr(app.locale, "export"), false),
         ] {
-            if on {
-                suite::button_surface(
-                    &mut p,
-                    b,
-                    suite::Btn::Accent,
-                    &suite::palette(t.kind),
-                    suite::BtnState::default(),
-                );
-            } else {
-                p.rounded_rect(b, 10.0, t.control);
-                p.border(b, 10.0, 1.0, t.border);
-            }
+            pill_button(app, &mut p, b, on);
             text.draw_center(
                 &mut p,
                 label,
@@ -2889,18 +2927,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             false,
         ),
     ] {
-        if on {
-            suite::button_surface(
-                &mut p,
-                b,
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        } else {
-            p.rounded_rect(b, 10.0, t.control);
-            p.border(b, 10.0, 1.0, t.border);
-        }
+        pill_button(app, &mut p, b, on);
         text.draw_center(
             &mut p,
             &label,
@@ -2956,13 +2983,103 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         app.a11y_shared.set(node);
     }
+    p.pop_clip();
+    app.theme = saved_theme;
+}
+
+/// Floating navy command pill: small crab mark, title/subtitle,
+/// coral theme segmented pill and pill Refresh. Hit rects are
+/// the layout's existing theme/refresh rects, unchanged.
+fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f32, sub: &str) {
+    let d = app.design;
+    let pill = Rect::new(16.0, 10.0, w - 32.0, 56.0);
+    p.shadow(
+        pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 4.0),
+        14.0,
+        d.shadow,
+    );
+    p.rounded_rect_gradient(pill, design::RADIUS_PILL, d.chrome, d.chrome_bottom);
+    p.border(pill, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(36));
+    suite::crab_mark(
+        p,
+        Point::new(42.0, pill.center().y),
+        design::LOGO_PX / 2.0,
+        BRAND,
+    );
+    let max_w = (l.theme_btns[0].x() - 84.0).max(0.0);
+    text.draw(
+        p,
+        &text.fit("Crabby Task Manager", 19.0, max_w),
+        62.0,
+        pill.y() + 26.0,
+        19.0,
+        d.on_chrome,
+    );
+    text.draw(
+        p,
+        &text.fit(sub, 12.5, max_w),
+        63.0,
+        pill.y() + 46.0,
+        12.5,
+        d.on_chrome_muted,
+    );
+    // Theme segmented pill on a quiet track.
+    let seg = Rect::new(
+        l.theme_btns[0].x(),
+        l.theme_btns[0].y(),
+        l.theme_btns[2].right() - l.theme_btns[0].x(),
+        l.theme_btns[0].height(),
+    );
+    p.rounded_rect(seg, design::RADIUS_PILL, Color::WHITE.with_alpha(18));
+    p.border(seg, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(36));
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = l.theme_btns[i];
+        let on = app.theme.kind == *kind;
+        if on {
+            let inner = Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0);
+            p.rounded_rect(inner, design::RADIUS_PILL, d.active_pill);
+        }
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            13.0,
+            if on { d.on_accent } else { d.on_chrome_muted },
+        );
+    }
+    // Refresh pill.
+    let r = l.refresh_btn;
+    p.rounded_rect(
+        r,
+        design::RADIUS_PILL,
+        Color::WHITE.with_alpha(if r.contains(app.hover) { 44 } else { 24 }),
+    );
+    p.border(r, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(44));
+    text.draw_center(
+        p,
+        tr(app.locale, "refresh"),
+        r.center().x,
+        r.center().y + 4.5,
+        13.0,
+        d.on_chrome,
+    );
 }
 
 fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let mem = &app.snap.mem;
     let accent = if t.is_glass() { BRAND } else { t.accent };
-    let blue = Color::rgb(0x4c, 0xc2, 0xff);
+    let blue = app.design.teal;
 
     // CPU card.
     let r = l.cards[0];
@@ -3083,7 +3200,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             Rect::new(r.x() + 16.0, r.bottom() - 22.0, r.width() - 32.0, 8.0),
             mem.swap_used_pct(),
-            Color::rgb(0xa7, 0x8b, 0xfa),
+            app.design.teal.lerp(app.design.active_pill, 0.45),
             t.control_hover,
         );
     } else {
@@ -3159,18 +3276,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     {
         let r = l.tabs[i];
         let on = app.tab == *tab;
-        if on {
-            suite::button_surface(
-                p,
-                r,
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        } else {
-            p.rounded_rect(r, 10.0, t.control);
-            p.border(r, 10.0, 1.0, t.border);
-        }
+        pill_button(app, p, r, on);
         text.draw_center(
             p,
             tr(app.locale, tab.name()),
@@ -3237,8 +3343,8 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let area = l.table;
     panel(app, p, area, t.radius_lg);
     let accent = if t.is_glass() { BRAND } else { t.accent };
-    let blue = Color::rgb(0x4c, 0xc2, 0xff);
-    let purple = Color::rgb(0xa7, 0x8b, 0xfa);
+    let blue = app.design.teal;
+    let purple = app.design.teal.lerp(app.design.active_pill, 0.45);
     let left_w = area.width() * 0.62;
     // CPU big graph. Header carries the history window's
     // average/peak and the busiest core's peak, so a spike
@@ -3465,10 +3571,10 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let area = l.table;
     panel(app, p, area, t.radius_lg);
-    let blue = Color::rgb(0x4c, 0xc2, 0xff);
+    let blue = app.design.teal;
     let green = Color::rgb(0x22, 0xc5, 0x5e);
     let orange = if t.is_glass() { BRAND } else { t.accent };
-    let purple = Color::rgb(0xa7, 0x8b, 0xfa);
+    let purple = app.design.teal.lerp(app.design.active_pill, 0.45);
     let res = &app.resources;
     // Both sources missing: one explicit state, no zeroed graphs.
     if !res.available {
@@ -3773,12 +3879,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pts: Vec<_> = app.history.points.iter().rev().take(120).collect();
     let cpu: Vec<f32> = pts.iter().rev().map(|pt| pt.cpu_pct).collect();
     let mem: Vec<f32> = pts.iter().rev().map(|pt| pt.mem_pct).collect();
-    area_graph(
-        p,
-        graph,
-        &[(cpu, accent), (mem, Color::rgb(0x4c, 0xc2, 0xff))],
-        t.border,
-    );
+    area_graph(p, graph, &[(cpu, accent), (mem, app.design.teal)], t.border);
     let rx = graph.right() + 18.0;
     let rw = area.right() - rx - 18.0;
     let stats = [
@@ -3905,17 +4006,9 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         (export, tr(app.locale, "export").to_string(), false, false),
     ] {
-        if on {
-            suite::button_surface(
-                p,
-                b,
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        } else {
-            p.rounded_rect(b, 10.0, t.control);
-            p.border(b, 10.0, 1.0, if danger { t.danger } else { t.border });
+        pill_button(app, p, b, on);
+        if danger && !on {
+            p.border(b, design::RADIUS_PILL, 1.0, t.danger);
         }
         text.draw_center(
             p,
@@ -4107,7 +4200,7 @@ fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 t.control
             },
         );
-        p.border(b, 10.0, 1.0, t.border);
+        p.border(b, design::RADIUS_PILL, 1.0, t.border);
         text.draw_center(p, label, b.center().x, b.center().y + 5.0, 14.0, t.text);
     }
     text.draw(
@@ -4252,15 +4345,16 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             row_h() - 2.0,
         );
         let selected = app.selected == Some(row.proc.pid);
-        suite::list_row(
-            p,
-            r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
-        );
+        suite::list_row(p, r, &app.pal, r.contains(app.hover), selected);
+        if selected {
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 4.0, 4.0, r.height() - 8.0),
+                2.0,
+                app.design.active_pill,
+            );
+        }
         if !(selected) && !(r.contains(app.hover)) && idx % 2 == 1 && !t.is_glass() {
-            p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
+            p.rounded_rect(r, design::RADIUS_ROW / 2.0, app.design.teal_soft);
         }
         // Heat tints behind CPU / memory numbers.
         let cpu_heat = (row.cpu_pct / 100.0).clamp(0.0, 1.0);
@@ -4276,7 +4370,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             p.rounded_rect(
                 Rect::new(cols.mem_r - 78.0, r.y() + 3.0, 84.0, r.height() - 6.0),
                 6.0,
-                Color::rgb(0x4c, 0xc2, 0xff).with_alpha((mem_heat * 48.0) as u8),
+                app.design.teal.with_alpha((mem_heat * 48.0) as u8),
             );
         }
 
@@ -4286,7 +4380,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[Tr
             'R' => Color::rgb(0x22, 0xc5, 0x5e),
             'D' => Color::rgb(0xf5, 0x9e, 0x0b),
             'Z' => t.danger,
-            'T' | 't' => Color::rgb(0xa7, 0x8b, 0xfa),
+            'T' | 't' => app.design.teal.lerp(app.design.active_pill, 0.45),
             _ => t.text_faint,
         };
         // Tree mode indents by depth (capped so deep chains
@@ -4519,15 +4613,9 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             row_h() - 2.0,
         );
         let selected = app.startup_selected.as_deref() == Some(entry.id.as_str());
-        suite::list_row(
-            p,
-            r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
-        );
+        suite::list_row(p, r, &app.pal, r.contains(app.hover), selected);
         if !selected && !r.contains(app.hover) && idx % 2 == 1 && !t.is_glass() {
-            p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
+            p.rounded_rect(r, design::RADIUS_ROW / 2.0, app.design.teal_soft);
         }
         let base = r.center().y + 5.0;
         let enabled = entry.status.is_enabled();
@@ -5004,7 +5092,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 t.control
             },
         );
-        p.border(b, 10.0, 1.0, t.border);
+        p.border(b, design::RADIUS_PILL, 1.0, t.border);
         text.draw_center(
             p,
             label,
@@ -5065,6 +5153,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .as_ref()
         .map(|label| format!("  ·  priority {label}"))
         .unwrap_or_default();
+    let descendants = app
+        .selected
+        .map(|pid| descendant_count(&app.rows, pid))
+        .unwrap_or(0);
     let detail = match app.selected_row() {
         Some(r) => format!(
             "{}  ·  pid {} (parent {})  ·  {}  ·  {} {}  ·  {} {}  ·  {} RSS{}{}{}  ·  {}",
@@ -5074,8 +5166,8 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.proc.state_label(),
             r.proc.threads,
             if r.proc.threads == 1 { "thread" } else { "threads" },
-            descendant_count(&app.rows, r.proc.pid),
-            if descendant_count(&app.rows, r.proc.pid) == 1 {
+            descendants,
+            if descendants == 1 {
                 "child"
             } else {
                 "children"
@@ -5150,10 +5242,26 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         app.status.clone()
     };
+    // Status pill behind the hint/status line.
+    {
+        let pill_w = (l.suspend_btn.x() - f.x() - 8.0).max(80.0);
+        let pill = Rect::new(f.x() - 4.0, f.bottom() - 40.0, pill_w, 32.0);
+        p.rounded_rect(pill, design::RADIUS_PILL, app.design.card);
+        p.border(pill, design::RADIUS_PILL, 1.0, app.design.line);
+        p.circle(
+            Point::new(pill.x() + 16.0, pill.center().y),
+            4.0,
+            if app.confirm.is_some() {
+                t.danger
+            } else {
+                app.design.teal
+            },
+        );
+    }
     text.draw(
         p,
-        &text.fit(&hint, 13.0, (l.suspend_btn.x() - f.x() - 16.0).max(80.0)),
-        f.x(),
+        &text.fit(&hint, 13.0, (l.suspend_btn.x() - f.x() - 48.0).max(80.0)),
+        f.x() + 28.0,
         f.bottom() - 18.0,
         13.0,
         if app.confirm.is_some() {
@@ -5175,14 +5283,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let neutral = |p: &mut Painter, r: Rect, label: &str, enabled: bool| {
         p.rounded_rect(
             r,
-            10.0,
+            design::RADIUS_PILL,
             if enabled && r.contains(app.hover) {
                 t.control_hover
             } else {
                 t.control
             },
         );
-        p.border(r, 10.0, 1.0, t.border);
+        p.border(r, design::RADIUS_PILL, 1.0, t.border);
         text.draw_center(
             p,
             label,
@@ -5245,7 +5353,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.rounded_rect(
         eb,
         10.0,
-        Color::rgb(0xdc, 0x26, 0x26).with_alpha(if has_sel { 255 } else { 90 }),
+        app.design
+            .danger_fill
+            .with_alpha(if has_sel { 255 } else { 90 }),
     );
     text.draw_center(
         p,
@@ -5270,7 +5380,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         etb,
         10.0,
         if end_tree_armed {
-            Color::rgb(0xdc, 0x26, 0x26).with_alpha(if has_sel { 255 } else { 90 })
+            app.design
+                .danger_fill
+                .with_alpha(if has_sel { 255 } else { 90 })
         } else if etb.contains(app.hover) && has_sel {
             t.danger.with_alpha(36)
         } else {
@@ -5281,7 +5393,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         etb,
         10.0,
         1.0,
-        t.danger.with_alpha(if has_sel { 255 } else { 90 }),
+        app.design
+            .danger_fill
+            .with_alpha(if has_sel { 255 } else { 90 }),
     );
     text.draw_center(
         p,
@@ -5310,7 +5424,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ftb,
         10.0,
         if force_tree_armed {
-            Color::rgb(0xdc, 0x26, 0x26).with_alpha(if has_sel { 255 } else { 90 })
+            app.design
+                .danger_fill
+                .with_alpha(if has_sel { 255 } else { 90 })
         } else if ftb.contains(app.hover) && has_sel {
             t.danger.with_alpha(36)
         } else {
@@ -5321,7 +5437,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ftb,
         10.0,
         1.0,
-        t.danger.with_alpha(if has_sel { 255 } else { 90 }),
+        app.design
+            .danger_fill
+            .with_alpha(if has_sel { 255 } else { 90 }),
     );
     text.draw_center(
         p,
@@ -5354,7 +5472,9 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         fb2,
         10.0,
         1.0,
-        t.danger.with_alpha(if has_sel { 255 } else { 90 }),
+        app.design
+            .danger_fill
+            .with_alpha(if has_sel { 255 } else { 90 }),
     );
     text.draw_center(
         p,
@@ -6105,7 +6225,17 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }
     }
     apply_render_state(app, std::env::var("CRABBY_TM_RENDER_STATE").ok().as_deref());
-    let (w, h) = (1180u32, 760u32);
+    // Bounded screenshot size QA (strict WxH, fail closed).
+    let (w, h) = match std::env::var("CRABBY_TM_RENDER_SIZE") {
+        Ok(v) => match design::parse_render_size(&v) {
+            Some(size) => size,
+            None => {
+                eprintln!("crabby-task-manager: invalid CRABBY_TM_RENDER_SIZE {v:?} (want WxH)");
+                std::process::exit(2);
+            }
+        },
+        Err(_) => (1180u32, 760u32),
+    };
     let mut fb = Framebuffer::new(w, h);
     if std::env::var("CRABBY_TM_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         if let Some(pid) = app.rows.first().map(|r| r.proc.pid) {
