@@ -311,10 +311,10 @@ fn open_ca_bundle(path: &str) -> std::io::Result<std::fs::File> {
                 "CA bundle is not a regular file",
             ));
         }
-        if metadata.mode() & 0o002 != 0 {
+        if metadata.mode() & 0o022 != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "CA bundle is world-writable",
+                "CA bundle is group/world-writable",
             ));
         }
         Ok(file)
@@ -336,13 +336,31 @@ fn open_ca_bundle(path: &str) -> std::io::Result<std::fs::File> {
 fn libc_o_nonblock() -> i32 {
     // O_NONBLOCK value by platform family (no libc dep in
     // this quarantined crate): Linux/Android 0o4000,
-    // macOS/iOS/FreeBSD 0x0004.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // macOS/iOS/FreeBSD/DragonFly 0x0004. Unknown Unixes get
+    // 0 (blocking open) rather than a wrong flag with
+    // different semantics; the regular-file fstat still runs.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
     {
         0x0004
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
     }
 }
