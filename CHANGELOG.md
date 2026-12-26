@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-26 02:41 EST: sort-header predicate, backup resume shape
+
+- Files: one `sort_headers_visible()` predicate (single-pane
+  local List only) gates column-header draw, mouse
+  sort/columns-menu, Tab stops, the a11y tree, focus rect,
+  keyboard activation, and AT `sort:` resolution. Stale Sort
+  focus after switching view/dual/archive/network no longer
+  rings or sorts invisibly, and sort buttons are no longer
+  announced over archive/network headers. Same stale class:
+  AT `place:` resolution while the sidebar is collapsed, and
+  disabled nav activation/resolution.
+- Backup: resume adoption now requires the exact crashed-run
+  partial shape (checkpoint + real `files/` dir only),
+  rebuilds `files/` from the fresh scan on adoption so stale
+  or foreign content cannot ride the rename into a landed
+  snapshot, and refuses hardlinked checkpoints on Unix
+  (Windows link-count check remains a documented residual).
+- Calendar sub-daily COUNT credit: see the entry below.
+  Headless/offline proof only; real Windows/macOS retest
+  still owed generally.
+
 ### Calendar: old sub-daily limiting COUNT series reach current windows
 
 - Sub-daily recurrence with weekday/time-of-day limiting
