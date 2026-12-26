@@ -196,10 +196,14 @@ pub struct AccessNode {
 impl AccessNode {
     /// Full announcement a screen reader would speak.
     pub fn announcement(&self) -> String {
-        let mut out = format!("{}, {}, {}", self.label, self.role.label(), self.value);
-        if !self.detail.is_empty() {
+        // wm6: pub fields may be forged; sanitise on emit.
+        let label = sanitize_display_text(&self.label, 128);
+        let value = sanitize_display_text(&self.value, 128);
+        let detail = sanitize_display_text(&self.detail, 256);
+        let mut out = format!("{label}, {}, {value}", self.role.label());
+        if !detail.is_empty() {
             out.push_str(". ");
-            out.push_str(&self.detail);
+            out.push_str(&detail);
         }
         if !self.enabled {
             out.push_str(". Unavailable");

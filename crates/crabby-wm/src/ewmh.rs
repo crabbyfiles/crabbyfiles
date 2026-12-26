@@ -1038,12 +1038,9 @@ pub(crate) mod linux {
         pub(crate) fn wm_class(&self, win: Xid) -> String {
             match self.prop(win, XA_WM_CLASS) {
                 Some((8, bytes, _)) => {
-                    let (instance, class) = parse_wm_class(&bytes);
-                    if class.is_empty() {
-                        instance
-                    } else {
-                        class
-                    }
+                    // wm6: class only; instance is not identity.
+                    let (_instance, class) = parse_wm_class(&bytes);
+                    class
                 }
                 _ => String::new(),
             }
