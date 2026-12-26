@@ -6,6 +6,7 @@
 //! gutter tint and washes come from the design tokens.
 
 use super::*;
+use crate::theme::LOGO_PX;
 
 pub(crate) fn draw_content(
     app: &mut TextEditorState,
@@ -21,6 +22,8 @@ pub(crate) fn draw_content(
     let _ = (design, pal, t, w, h, blink_on, modal);
     // ---- editor area
     let area = editor_rect(app, w, h);
+    // Opaque paper in every theme (Glass rule); the
+    // canvas surround shows only around the command pill.
     p.fill_rect(area, t.content);
     if !modal {
         let (line, col) = app.editor.doc().line_col(app.editor.doc().cursor);
@@ -68,7 +71,14 @@ pub(crate) fn draw_content(
         (probe, other)
     });
 
-    p.fill_rect(Rect::new(0.0, area.y(), gutter_w, area.height()), t.surface);
+    p.fill_rect(
+        Rect::new(0.0, area.y(), gutter_w, area.height()),
+        if ctx.high_contrast {
+            t.surface
+        } else {
+            design.surface_gutter
+        },
+    );
     p.fill_rect(
         Rect::new(gutter_w - 1.0, area.y(), 1.0, area.height()),
         t.border,
@@ -127,14 +137,29 @@ pub(crate) fn draw_content(
         let y = area.y() + 6.0 + row as f32 * lh;
         let baseline = y + lh * 0.72;
         if line_idx == cur_line {
-            p.fill_rect(
-                Rect::new(gutter_w, y, area.width() - gutter_w, lh),
-                if app.dark {
-                    hex(0x2a2d2e)
+            // Rounded current-line wash, inset from the
+            // gutter hairline; accent tick in the gutter.
+            p.rounded_rect(
+                Rect::new(
+                    gutter_w + 4.0,
+                    y + 1.0,
+                    area.width() - gutter_w - 8.0,
+                    lh - 2.0,
+                ),
+                6.0,
+                if ctx.high_contrast {
+                    t.surface_selected
                 } else {
-                    hex(0xf0f4fa)
+                    design.current_line
                 },
             );
+            if first_seg {
+                p.rounded_rect(
+                    Rect::new(2.0, y + 4.0, 3.0, lh - 8.0),
+                    1.5,
+                    ctx.accent_mark(),
+                );
+            }
         }
         // Line number (first wrapped segment only).
         if first_seg {
@@ -147,7 +172,7 @@ pub(crate) fn draw_content(
                 baseline,
                 app.font_size - 1.5,
                 if line_idx == cur_line {
-                    t.text
+                    pal.accent_ink
                 } else {
                     t.text_faint
                 },
@@ -193,9 +218,9 @@ pub(crate) fn draw_content(
                 Rect::new(x - 1.0, y + 2.0, mw + 2.0, lh - 4.0),
                 3.0,
                 if current {
-                    hex(0xf06423).with_alpha(110)
+                    design.match_current
                 } else {
-                    hex(0xffd54d).with_alpha(if app.dark { 55 } else { 90 })
+                    design.match_wash
                 },
             );
         }
@@ -212,8 +237,9 @@ pub(crate) fn draw_content(
             let sw = (visual_col(line, b.min(line.chars().count())) - visual_col(line, a)) as f32
                 * char_w
                 + if sel_b > le { char_w * 0.6 } else { 0.0 };
-            p.fill_rect(
+            p.rounded_rect(
                 Rect::new(x, y + 1.0, sw.max(2.0), lh - 2.0),
+                3.0,
                 t.surface_selected,
             );
         }
@@ -230,8 +256,9 @@ pub(crate) fn draw_content(
                     let b = doc.line_col(sb.min(le)).1;
                     let x = x0 + visual_col(line, a) as f32 * char_w;
                     let sw = (visual_col(line, b) - visual_col(line, a)) as f32 * char_w;
-                    p.fill_rect(
+                    p.rounded_rect(
                         Rect::new(x, y + 1.0, sw.max(2.0), lh - 2.0),
+                        3.0,
                         t.surface_selected.with_alpha(170),
                     );
                 }
@@ -340,7 +367,7 @@ pub(crate) fn draw_content(
                         Rect::new(bx - 1.0, y + 1.0, char_w + 2.0, lh - 2.0),
                         3.0,
                         1.2,
-                        hex(0xf06423).with_alpha(190),
+                        ctx.teal_mark().with_alpha(200),
                     );
                 }
             }
@@ -353,7 +380,11 @@ pub(crate) fn draw_content(
                         && (seg_end >= line.chars().count() || caret_upstream(app)))));
         if line_idx == cur_line && caret_here && blink_on && app.focus == Focus::Editor {
             let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
-            p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
+            p.rounded_rect(
+                Rect::new(cx, y + 2.0, 2.0, lh - 4.0),
+                1.0,
+                ctx.accent_mark(),
+            );
         }
         // Extra multi-cursor carets.
         if blink_on && app.focus == Focus::Editor && doc.multi.is_multi() {
@@ -367,7 +398,11 @@ pub(crate) fn draw_content(
                         || (c >= seg_start && (c < seg_end || seg_end >= line.chars().count())))
                 {
                     let cx = x0 + visual_col(line, c) as f32 * char_w;
-                    p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
+                    p.rounded_rect(
+                        Rect::new(cx, y + 2.0, 2.0, lh - 4.0),
+                        1.0,
+                        ctx.accent_mark(),
+                    );
                 }
             }
         }
@@ -419,8 +454,14 @@ pub(crate) fn draw_content(
             };
             let lx = x0 + chip_v as f32 * char_w + 10.0;
             let lw = ui_text.width(&label, 11.5) + 14.0;
-            p.rounded_rect(Rect::new(lx, y + 2.0, lw, lh - 4.0), 5.0, t.control);
-            ui_text.draw(p, &label, lx + 7.0, baseline, 11.5, t.text_muted);
+            p.rounded_rect(Rect::new(lx, y + 2.0, lw, lh - 4.0), 5.0, pal.accent_soft);
+            p.border(
+                Rect::new(lx, y + 2.0, lw, lh - 4.0),
+                5.0,
+                1.0,
+                pal.accent_ink,
+            );
+            ui_text.draw(p, &label, lx + 7.0, baseline, 11.5, pal.accent_ink);
         }
         if app.wrap {
             p.pop_clip();
@@ -428,8 +469,14 @@ pub(crate) fn draw_content(
     }
     p.pop_clip();
 
-    // Empty-document ghost hints.
+    // Empty-document ghost hints (real empty state: a fresh
+    // untitled buffer, not a render-only overlay).
     if doc.text.is_empty() {
+        chrome::draw_crab_mark(
+            p,
+            Rect::new(gutter_w + 28.0, area.y() + 18.0, LOGO_PX, LOGO_PX),
+            ctx.accent_mark(),
+        );
         let hints = [
             app.s("start_typing").to_string(),
             String::new(),
@@ -456,7 +503,7 @@ pub(crate) fn draw_content(
                 p,
                 hint.as_str(),
                 gutter_w + 28.0,
-                area.y() + 44.0 + i as f32 * (lh + 4.0),
+                area.y() + 66.0 + i as f32 * (lh + 4.0),
                 app.font_size,
                 t.text_faint,
             );
@@ -475,11 +522,11 @@ pub(crate) fn draw_content(
         let thumb_h = (track.height() * visible as f32 / total as f32).max(28.0);
         let max_scroll = (total - visible).max(1) as f32;
         let thumb_y = track.y() + (track.height() - thumb_h) * (first as f32 / max_scroll).min(1.0);
-        p.rounded_rect(track, 3.0, t.control);
+        p.rounded_rect(track, 3.0, design.chip);
         p.rounded_rect(
             Rect::new(track.x(), thumb_y, 6.0, thumb_h),
             3.0,
-            t.text_faint.with_alpha(160),
+            ctx.teal_mark().with_alpha(170),
         );
     }
 

@@ -231,22 +231,56 @@ pub(crate) fn draw_tab_bar(
     let t = ctx.theme;
     let (w, h, blink_on, modal) = (ctx.w, ctx.h, ctx.blink_on, ctx.modal);
     let _ = (design, pal, t, w, h, blink_on, modal);
-    // ---- tab bar (flat shared chrome)
-    suite::panel(p, Rect::new(0.0, 0.0, w, tab_h()), pal.chrome, t.is_glass());
-    p.fill_rect(Rect::new(0.0, tab_h() - 1.0, w, 1.0), pal.divider);
+    // ---- tab band: navy chrome in every theme (translucent
+    // in Glass), small crab mark left, coral hairline below.
+    if t.is_glass() && pal.chrome.a < 255 {
+        p.glass_panel(Rect::new(0.0, 0.0, w, tab_h()), 0.0, pal.chrome, 7.0);
+    } else {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, tab_h()),
+            0.0,
+            pal.chrome_top,
+            pal.chrome_bottom,
+        );
+    }
+    p.fill_rect(Rect::new(0.0, tab_h() - 2.0, w, 2.0), ctx.accent_mark());
+    draw_crab_mark(
+        p,
+        Rect::new(
+            suite::space::lg(),
+            tab_h() / 2.0 - LOGO_PX / 2.0,
+            LOGO_PX,
+            LOGO_PX,
+        ),
+        ctx.accent_mark(),
+    );
     let tabs = tab_rects(app, w);
     for (i, rect) in tabs.iter().enumerate() {
         let doc = &app.editor.tabs[i];
         let active = i == app.editor.active;
         let hovered = rect.contains(app.hover);
+        // Active tab is the raised paper pill; inactive tabs
+        // are quiet white-alpha chips on the navy band.
         let fill = if active {
-            t.content
+            if ctx.high_contrast {
+                pal.card
+            } else {
+                design.surface_paper
+            }
         } else if hovered {
-            pal.hover
+            Color::WHITE.with_alpha(34)
         } else {
-            pal.chip
+            Color::WHITE.with_alpha(16)
         };
-        p.rounded_rect(*rect, 8.0, fill);
+        p.rounded_rect(*rect, design.radius_control, fill);
+        if !active {
+            p.border(
+                *rect,
+                design.radius_control,
+                1.0,
+                Color::WHITE.with_alpha(36),
+            );
+        }
         if !modal {
             app.hits.push_semantic(
                 *rect,
@@ -278,23 +312,30 @@ pub(crate) fn draw_tab_bar(
             }
         }
         if active {
-            p.fill_rect(
+            p.rounded_rect(
                 Rect::new(
-                    rect.x() + 10.0,
-                    rect.bottom() - 3.0,
-                    rect.width() - 20.0,
+                    rect.x() + 12.0,
+                    rect.bottom() - 4.0,
+                    rect.width() - 24.0,
                     3.0,
                 ),
-                hex(0xf06423),
+                1.5,
+                ctx.accent_mark(),
             );
         }
-        // Language dot.
+        // Language dot (design-token hues, no forked palette).
         let dot = match doc.language() {
-            Language::Rust => hex(0xf06423),
-            Language::Python => hex(0x3776ab),
-            Language::Markdown => hex(0x569cd6),
-            Language::Json | Language::Toml | Language::Yaml => hex(0xdcdcaa),
-            _ => t.text_faint,
+            Language::Rust => ctx.accent_mark(),
+            Language::Python => pal.info,
+            Language::Markdown => ctx.teal_mark(),
+            Language::Json | Language::Toml | Language::Yaml => pal.warn,
+            _ => {
+                if active {
+                    t.text_faint
+                } else {
+                    pal.on_chrome_muted
+                }
+            }
         };
         p.circle(Point::new(rect.x() + 16.0, rect.center().y), 4.0, dot);
         let title = ui_text.fit(&doc.title(), 13.0, rect.width() - 62.0);
@@ -310,7 +351,7 @@ pub(crate) fn draw_tab_bar(
             p.circle(
                 Point::new(rect.right() - 16.0, rect.center().y),
                 4.0,
-                hex(0xf06423),
+                ctx.accent_mark(),
             );
         } else {
             ui_text.draw(
@@ -329,7 +370,21 @@ pub(crate) fn draw_tab_bar(
     }
     if let Some(last) = tabs.last() {
         let plus = Rect::new(last.right() + 6.0, 7.0, 34.0, 32.0);
-        suite::list_row(p, plus, &pal, plus.contains(app.hover), false);
+        p.rounded_rect(
+            plus,
+            design.radius_control,
+            if plus.contains(app.hover) {
+                Color::WHITE.with_alpha(34)
+            } else {
+                Color::WHITE.with_alpha(16)
+            },
+        );
+        p.border(
+            plus,
+            design.radius_control,
+            1.0,
+            Color::WHITE.with_alpha(36),
+        );
         if !modal {
             app.hits.push_semantic(
                 plus,
@@ -343,7 +398,7 @@ pub(crate) fn draw_tab_bar(
             plus.center().x - 5.0,
             plus.center().y + 6.0,
             18.0,
-            pal.on_chrome_muted,
+            pal.on_chrome,
         );
     }
 }
@@ -362,15 +417,24 @@ pub(crate) fn draw_status_bar(
     let _ = (design, pal, t, w, h, blink_on, modal);
     let doc = app.editor.doc();
     let (cur_line, cur_col) = (frame.cur_line, frame.cur_col);
-    // ---- status bar
+    // ---- status bar: navy band, teal status dot (coral
+    // stays on the tab hairline / active states).
     let sy = h - status_h();
-    suite::panel(
-        p,
-        Rect::new(0.0, sy, w, status_h()),
-        pal.chrome,
-        t.is_glass(),
+    if t.is_glass() && pal.chrome.a < 255 {
+        p.glass_panel(Rect::new(0.0, sy, w, status_h()), 0.0, pal.chrome, 7.0);
+    } else {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, sy, w, status_h()),
+            0.0,
+            pal.chrome_top,
+            pal.chrome_bottom,
+        );
+    }
+    p.circle(
+        Point::new(suite::space::lg() + 3.0, sy + status_h() / 2.0),
+        3.0,
+        ctx.teal_mark(),
     );
-    p.fill_rect(Rect::new(0.0, sy, w, 1.0), pal.divider);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
         "{}{}{}   ·   {}",
@@ -394,8 +458,8 @@ pub(crate) fn draw_status_bar(
     ui_text.draw(
         p,
         &ui_text.fit(&left, 12.0, w * 0.58),
-        12.0,
-        sy + 17.5,
+        suite::space::lg() + 14.0,
+        sy + status_h() / 2.0 + 4.0,
         12.0,
         pal.on_chrome,
     );
@@ -444,11 +508,13 @@ pub(crate) fn draw_status_bar(
     ui_text.draw(
         p,
         &right,
-        w - rw - 12.0,
-        sy + 17.5,
+        w - rw - suite::space::lg(),
+        sy + status_h() / 2.0 + 4.0,
         12.0,
         if doc.dirty {
-            pal.accent_ink
+            // Dirty marker reads on navy: brand accent, not
+            // the paper-AA accent ink.
+            ctx.accent_mark()
         } else {
             pal.on_chrome_muted
         },

@@ -27,13 +27,22 @@ pub(crate) fn draw_find_card(
         let (card, find_f, repl_f, buttons) = find_layout(area.right(), &app.lang);
         p.shadow(
             card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
+            design.radius_card,
+            Point::new(0.0, 6.0),
+            20.0,
+            design.shadow,
         );
-        p.rounded_rect(card, 10.0, t.surface);
-        p.border(card, 10.0, 1.0, t.border);
+        chrome::begin_card(
+            p,
+            card,
+            design.radius_card,
+            if ctx.high_contrast {
+                pal.paper
+            } else {
+                design.surface_dialog
+            },
+            false,
+        );
         for (field, value, placeholder, focused) in [
             (
                 find_f,
@@ -57,13 +66,7 @@ pub(crate) fn draw_find_card(
                 app.hits
                     .push_semantic(field, id, HitMeta::button(name).role(ui::Role::TextField));
             }
-            p.rounded_rect(field, 6.0, t.content);
-            p.border(
-                field,
-                6.0,
-                if focused { 2.0 } else { 1.0 },
-                if focused { t.accent } else { t.border },
-            );
+            chrome::draw_field(p, field, ctx, focused);
             if value.is_empty() {
                 ui_text.draw(
                     p,
@@ -129,23 +132,18 @@ pub(crate) fn draw_find_card(
                 || (action == Action::ToggleWord && app.whole_word)
                 || (action == Action::ToggleRegex && app.regex_find);
             let hovered = rect.contains(app.hover);
-            let fill = if toggled {
-                t.surface_selected
-            } else if hovered {
-                t.control_hover
-            } else {
-                t.control
-            };
-            p.rounded_rect(rect, 6.0, fill);
-            p.border(rect, 6.0, 1.0, if toggled { t.accent } else { t.border });
-            let lw = ui_text.width(label, 12.5);
-            ui_text.draw(
+            chrome::small_button(
+                ui_text,
                 p,
+                rect,
                 label,
-                rect.center().x - lw / 2.0,
-                rect.center().y + 4.5,
-                12.5,
-                t.text,
+                if toggled {
+                    suite::Btn::Accent
+                } else {
+                    suite::Btn::Normal
+                },
+                pal,
+                hovered,
             );
         }
         if !modal {
@@ -160,10 +158,11 @@ pub(crate) fn draw_find_card(
             p,
             "×",
             card.right() - 20.0,
-            card.y() + 2.0,
-            1.0,
+            card.y() + 17.0,
+            14.0,
             t.text_faint,
         );
+        chrome::end_card(p, card, design.radius_card, pal.border_strong);
     }
 }
 
@@ -181,15 +180,7 @@ pub(crate) fn draw_path_card(
     // ---- path card (open / save as)
     if let Some(mode) = app.path_mode {
         let (card, field) = path_layout(w);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.surface);
-        p.border(card, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, card, ctx);
         let label = match mode {
             PathMode::Open => app.s("open_file_card"),
             PathMode::SaveAs => app.s("save_as_card"),
@@ -211,8 +202,7 @@ pub(crate) fn draw_path_card(
             })
             .role(ui::Role::TextField),
         );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
+        chrome::draw_field(p, field, ctx, true);
         let shown = ui_text.fit(&app.path_text, 13.5, field.width() - 24.0);
         ui_text.draw(
             p,
@@ -229,6 +219,7 @@ pub(crate) fn draw_path_card(
                 t.accent,
             );
         }
+        chrome::end_dialog(p, card, ctx);
     }
 }
 
@@ -249,15 +240,7 @@ pub(crate) fn draw_goto_card(
         let cw = 380.0f32.min(w - 24.0);
         let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 76.0);
         let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, card, ctx);
         ui_text.draw(
             p,
             &app.s("goto_card")
@@ -272,8 +255,7 @@ pub(crate) fn draw_goto_card(
             "goto-field",
             HitMeta::button(app.s("goto_line")).role(ui::Role::TextField),
         );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
+        chrome::draw_field(p, field, ctx, true);
         ui_text.draw(
             p,
             &app.goto_text,
@@ -289,6 +271,7 @@ pub(crate) fn draw_goto_card(
                 t.accent,
             );
         }
+        chrome::end_dialog(p, card, ctx);
     }
 }
 
@@ -314,23 +297,14 @@ pub(crate) fn draw_palette(
             cw,
             54.0 + shown.max(1) as f32 * 30.0 + 10.0,
         );
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, card, ctx);
         let field = Rect::new(card.x() + 14.0, card.y() + 12.0, cw - 28.0, 32.0);
         app.hits.push_semantic(
             field,
             "palette-field",
             HitMeta::button(app.s("command_palette")).role(ui::Role::TextField),
         );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
+        chrome::draw_field(p, field, ctx, true);
         if app.palette_query.is_empty() {
             ui_text.draw(
                 p,
@@ -394,7 +368,7 @@ pub(crate) fn draw_palette(
                 HitMeta::button(name).group(app.s("command_palette")),
             );
             if start + row == app.palette_selected {
-                p.rounded_rect(rect, 6.0, t.surface_selected);
+                p.rounded_rect(rect, design.radius_control, pal.accent_soft);
             }
             ui_text.draw(
                 p,
@@ -416,6 +390,7 @@ pub(crate) fn draw_palette(
                 );
             }
         }
+        chrome::end_dialog(p, card, ctx);
     }
 }
 
@@ -435,15 +410,7 @@ pub(crate) fn draw_rename_card(
         let cw = 440.0f32.min(w - 24.0);
         let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 96.0);
         let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, card, ctx);
         ui_text.draw(
             p,
             &ui_text.fit(
@@ -462,8 +429,7 @@ pub(crate) fn draw_rename_card(
             HitMeta::button(app.s("new_name_for").replacen("{}", &prompt.old, 1))
                 .role(ui::Role::TextField),
         );
-        p.rounded_rect(field, 6.0, t.content);
-        p.border(field, 6.0, 2.0, t.accent);
+        chrome::draw_field(p, field, ctx, true);
         let shown = ui_text.fit(&app.rename_text, 13.5, field.width() - 24.0);
         ui_text.draw(
             p,
@@ -488,6 +454,7 @@ pub(crate) fn draw_rename_card(
             11.5,
             t.text_faint,
         );
+        chrome::end_dialog(p, card, ctx);
     }
 }
 
@@ -511,8 +478,15 @@ pub(crate) fn draw_problems_panel(
             w,
             problems_h(app),
         );
-        p.fill_rect(panel, t.surface);
-        p.fill_rect(Rect::new(0.0, panel.y(), w, 1.0), t.border);
+        p.fill_rect(
+            panel,
+            if ctx.high_contrast {
+                t.surface
+            } else {
+                design.surface_card
+            },
+        );
+        p.fill_rect(Rect::new(0.0, panel.y(), w, 2.0), pal.danger);
         let errors = app
             .lsp_diags
             .iter()
@@ -606,8 +580,15 @@ pub(crate) fn draw_refs_panel(
     // ---- LSP references panel (Shift+F12)
     if let Some(panel_rect) = refs_panel_rect(app, w, h) {
         let panel = app.lsp_refs.as_ref().expect("rect implies panel");
-        p.fill_rect(panel_rect, t.surface);
-        p.fill_rect(Rect::new(0.0, panel_rect.y(), w, 1.0), t.border);
+        p.fill_rect(
+            panel_rect,
+            if ctx.high_contrast {
+                t.surface
+            } else {
+                design.surface_card
+            },
+        );
+        p.fill_rect(Rect::new(0.0, panel_rect.y(), w, 2.0), ctx.teal_mark());
         let files = {
             let mut uris: Vec<&str> = panel.rows.iter().map(|r| r.location.uri.as_str()).collect();
             uris.dedup();
@@ -674,13 +655,13 @@ pub(crate) fn draw_refs_panel(
                 );
             }
             if idx == panel.selected {
-                p.rounded_rect(rect, 6.0, t.surface_selected);
+                p.rounded_rect(rect, design.radius_control, pal.accent_soft);
                 p.fill_rect(
                     Rect::new(rect.x(), rect.y() + 4.0, 3.0, rect.height() - 8.0),
-                    hex(0xf06423),
+                    ctx.accent_mark(),
                 );
             } else if rect.contains(app.hover) {
-                p.rounded_rect(rect, 6.0, t.control_hover);
+                p.rounded_rect(rect, design.radius_control, pal.hover);
             }
             let where_label = format!(
                 "{}:{}:{}",
@@ -756,15 +737,7 @@ pub(crate) fn draw_hover_card(
             cw,
             34.0 + lines.len().max(1) as f32 * 19.0,
         );
-        p.shadow(
-            card,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(card, 10.0, t.dialog_surface());
-        p.border(card, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, card, ctx);
         ui_text.draw(
             p,
             app.s("hover_dismiss"),
@@ -784,6 +757,7 @@ pub(crate) fn draw_hover_card(
                 t.text,
             );
         }
+        chrome::end_dialog(p, card, ctx);
     }
 }
 
@@ -826,15 +800,7 @@ pub(crate) fn draw_completion_popup(
             cw,
             shown as f32 * 26.0 + 8.0,
         );
-        p.shadow(
-            popup,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(popup, 10.0, t.dialog_surface());
-        p.border(popup, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, popup, ctx);
         for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
             let idx = start + vi;
             let row = Rect::new(
@@ -844,7 +810,7 @@ pub(crate) fn draw_completion_popup(
                 24.0,
             );
             if idx == *selected {
-                p.rounded_rect(row, 6.0, t.surface_selected);
+                p.rounded_rect(row, design.radius_control, pal.accent_soft);
             }
             let label = ui_text.fit(&item.label, 12.5, cw * 0.55);
             ui_text.draw(p, &label, row.x() + 9.0, row.center().y + 4.5, 12.5, t.text);
@@ -861,6 +827,7 @@ pub(crate) fn draw_completion_popup(
                 );
             }
         }
+        chrome::end_dialog(p, popup, ctx);
     }
 }
 
@@ -903,15 +870,7 @@ pub(crate) fn draw_actions_popup(
             cw,
             shown as f32 * 26.0 + 8.0,
         );
-        p.shadow(
-            popup,
-            10.0,
-            Point::new(0.0, 4.0),
-            14.0,
-            Color::BLACK.with_alpha(70),
-        );
-        p.rounded_rect(popup, 10.0, t.dialog_surface());
-        p.border(popup, 10.0, 1.0, t.border);
+        chrome::begin_dialog(p, popup, ctx);
         for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
             let idx = start + vi;
             let row = Rect::new(
@@ -921,7 +880,7 @@ pub(crate) fn draw_actions_popup(
                 24.0,
             );
             if idx == *selected {
-                p.rounded_rect(row, 6.0, t.surface_selected);
+                p.rounded_rect(row, design.radius_control, pal.accent_soft);
             }
             let disabled = item.disabled_reason.is_some();
             let label = ui_text.fit(&item.title, 12.5, cw * 0.68);
@@ -951,5 +910,6 @@ pub(crate) fn draw_actions_popup(
                 );
             }
         }
+        chrome::end_dialog(p, popup, ctx);
     }
 }

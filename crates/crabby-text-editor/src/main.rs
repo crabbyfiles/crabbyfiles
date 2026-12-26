@@ -3371,14 +3371,20 @@ fn minimap_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
 const OUTLINE_ROW_H: f32 = 30.0;
 const OUTLINE_HEAD_H: f32 = 52.0;
 
+/// Tab geometry: the 18px crab mark owns the left of the
+/// navy tab band; tabs start after it. One definition for
+/// draw + click (handle_click reads the same rects).
 fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
     let n = app.editor.tabs.len().max(1);
-    let avail = (w - 64.0).max(120.0);
+    let avail = (w - 64.0 - TAB_BAND_LEFT).max(120.0);
     let tw = (avail / n as f32).clamp(110.0, 196.0);
     (0..n)
-        .map(|i| Rect::new(10.0 + i as f32 * (tw + 4.0), 7.0, tw, 32.0))
+        .map(|i| Rect::new(TAB_BAND_LEFT + i as f32 * (tw + 4.0), 7.0, tw, 32.0))
         .collect()
 }
+
+/// Left inset of the first tab (logo + spacing tokens).
+const TAB_BAND_LEFT: f32 = 46.0;
 
 fn toolbar_buttons(w: f32, lang: &str) -> Vec<(Rect, Action, &'static str)> {
     // Widths are the English minimums; longer localized labels
@@ -3397,7 +3403,7 @@ fn toolbar_buttons(w: f32, lang: &str) -> Vec<(Rect, Action, &'static str)> {
         (Action::Wrap, "wrap", 58.0),
     ];
     let mut out = Vec::new();
-    let mut x = 10.0;
+    let mut x = 18.0;
     for (i, (action, key, min_w)) in items.into_iter().enumerate() {
         let label = strings::tr(lang, key);
         let bw = min_w.max(label.chars().count() as f32 * 7.2 + 20.0);
@@ -3418,7 +3424,7 @@ fn toolbar_buttons(w: f32, lang: &str) -> Vec<(Rect, Action, &'static str)> {
         .map(|(a, l, min_w)| (a, l, min_w.max(l.chars().count() as f32 * 7.2 + 20.0)))
         .collect();
     let total: f32 = right.iter().map(|r| r.2 + 4.0).sum();
-    let mut x = w - 10.0 - total;
+    let mut x = w - 18.0 - total;
     for (action, label, bw) in right {
         out.push((Rect::new(x, tab_h() + 5.0, bw, 28.0), action, label));
         x += bw + 4.0;

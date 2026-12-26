@@ -21,31 +21,41 @@ pub(crate) fn draw_outline(
     let cur_line = frame.cur_line;
     // ---- outline sidebar (lexical symbols, click to jump)
     if let Some(panel) = outline_rect(app, w, h) {
-        p.fill_rect(panel, t.surface);
-        p.fill_rect(
-            Rect::new(panel.x(), panel.y(), 1.0, panel.height()),
-            t.border,
-        );
-        ui_text.draw(
+        // Navy rail in every theme (translucent in Glass);
+        // sidebar_pal carries ink that stays AA on it (AAA
+        // palette untouched in high contrast).
+        let spal = &ctx.sidebar_pal;
+        if design.is_glass() && !ctx.high_contrast && design.surface_sidebar.a < 255 {
+            p.glass_panel(panel, 0.0, design.surface_sidebar, 7.0);
+        } else {
+            p.rounded_rect_gradient(panel, 0.0, spal.sidebar_top, spal.sidebar_bottom);
+        }
+        chrome::draw_section_heading(
+            ui_text,
             p,
             app.s("outline_title"),
             panel.x() + 16.0,
             panel.y() + 24.0,
-            12.0,
-            t.text_muted,
+            spal.ink,
+            ctx.teal_mark(),
         );
         let items = doc.outline();
         let count = app
             .s("symbols_count")
             .replacen("{}", &items.len().to_string(), 1);
         let cw = ui_text.width(&count, 11.5);
+        p.rounded_rect(
+            Rect::new(panel.right() - cw - 26.0, panel.y() + 10.0, cw + 16.0, 20.0),
+            10.0,
+            spal.chip,
+        );
         ui_text.draw(
             p,
             &count,
             panel.right() - cw - 14.0,
             panel.y() + 24.0,
             11.5,
-            t.text_faint,
+            spal.faint,
         );
         ui_text.draw(
             p,
@@ -53,7 +63,7 @@ pub(crate) fn draw_outline(
             panel.x() + 16.0,
             panel.y() + 42.0,
             11.0,
-            t.text_faint,
+            spal.faint,
         );
         p.fill_rect(
             Rect::new(
@@ -62,7 +72,7 @@ pub(crate) fn draw_outline(
                 panel.width() - 24.0,
                 1.0,
             ),
-            t.border,
+            spal.divider,
         );
         if items.is_empty() {
             ui_text.draw(
@@ -71,7 +81,7 @@ pub(crate) fn draw_outline(
                 panel.x() + 16.0,
                 panel.y() + OUTLINE_HEAD_H + 24.0,
                 12.5,
-                t.text_muted,
+                spal.muted,
             );
             ui_text.draw(
                 p,
@@ -79,7 +89,7 @@ pub(crate) fn draw_outline(
                 panel.x() + 16.0,
                 panel.y() + OUTLINE_HEAD_H + 44.0,
                 12.0,
-                t.text_faint,
+                spal.faint,
             );
             ui_text.draw(
                 p,
@@ -87,7 +97,7 @@ pub(crate) fn draw_outline(
                 panel.x() + 16.0,
                 panel.y() + OUTLINE_HEAD_H + 62.0,
                 12.0,
-                t.text_faint,
+                spal.faint,
             );
         }
         let current = doc.outline_index_at(&items, cur_line);
@@ -130,13 +140,10 @@ pub(crate) fn draw_outline(
             }
             let is_current = current == Some(idx);
             if is_current {
-                p.rounded_rect(row, 7.0, t.surface_selected);
-                p.fill_rect(
-                    Rect::new(row.x(), row.y() + 5.0, 3.0, row.height() - 10.0),
-                    hex(0xf06423),
-                );
+                // Active symbol: accent pill, white ink.
+                p.rounded_rect(row, design.radius_control, pal.accent);
             } else if row.contains(app.hover) {
-                p.rounded_rect(row, 7.0, t.control_hover);
+                p.rounded_rect(row, design.radius_control, spal.hover);
             }
             let indent = item.depth as f32 * 14.0;
             // Kind badge chip.
@@ -147,9 +154,9 @@ pub(crate) fn draw_outline(
                 chip,
                 5.0,
                 if is_current {
-                    hex(0xf06423).with_alpha(46)
+                    Color::WHITE.with_alpha(46)
                 } else {
-                    t.control
+                    spal.chip
                 },
             );
             ui_text.draw(
@@ -158,11 +165,7 @@ pub(crate) fn draw_outline(
                 chip.center().x - ui_text.width(badge, 10.5) / 2.0,
                 chip.center().y + 3.5,
                 10.5,
-                if is_current {
-                    hex(0xf06423)
-                } else {
-                    t.text_muted
-                },
+                if is_current { Color::WHITE } else { spal.muted },
             );
             let line_label = format!("{}", item.line + 1);
             let lw = ui_text.width(&line_label, 11.0);
@@ -178,7 +181,7 @@ pub(crate) fn draw_outline(
                 name_x,
                 row.center().y + 4.5,
                 12.5,
-                if is_current { t.text } else { t.text_muted },
+                if is_current { Color::WHITE } else { spal.muted },
             );
             ui_text.draw(
                 p,
@@ -186,7 +189,7 @@ pub(crate) fn draw_outline(
                 row.right() - lw - 10.0,
                 row.center().y + 4.0,
                 11.0,
-                t.text_faint,
+                spal.faint,
             );
         }
         p.pop_clip();
@@ -220,7 +223,14 @@ pub(crate) fn draw_minimap(
                 .role(ui::Role::Image),
             );
         }
-        p.fill_rect(strip, t.surface);
+        p.fill_rect(
+            strip,
+            if ctx.high_contrast {
+                t.surface
+            } else {
+                design.surface_gutter
+            },
+        );
         p.fill_rect(
             Rect::new(strip.x(), strip.y(), 1.0, strip.height()),
             t.border,
@@ -247,8 +257,8 @@ pub(crate) fn draw_minimap(
             let bw = ((row.max_len as f32 / 110.0) * inner.width())
                 .clamp(5.0, inner.width() - (x - inner.x()));
             let color = match row.kind {
-                MinimapKind::Heading => hex(0x569cd6),
-                MinimapKind::Comment => hex(0x6a9955).with_alpha(170),
+                MinimapKind::Heading => ctx.accent_mark(),
+                MinimapKind::Comment => ctx.teal_mark().with_alpha(170),
                 _ => t.text_faint.with_alpha(if app.dark { 150 } else { 190 }),
             };
             p.fill_rect(Rect::new(x, y, bw, (row_h - 1.0).max(1.0)), color);
@@ -260,12 +270,12 @@ pub(crate) fn draw_minimap(
             + (inner.height() - view_h)
                 * (first as f32 / (total - visible as f32).max(1.0)).min(1.0);
         let view = Rect::new(strip.x() + 3.0, view_y, strip.width() - 6.0, view_h);
-        p.rounded_rect(view, 4.0, t.accent.with_alpha(16));
-        p.border(view, 4.0, 1.0, t.accent.with_alpha(110));
+        p.rounded_rect(view, 4.0, ctx.teal_mark().with_alpha(28));
+        p.border(view, 4.0, 1.0, ctx.teal_mark().with_alpha(160));
         let caret_y = inner.y() + inner.height() * (cur_line as f32 / total);
         p.fill_rect(
             Rect::new(strip.x() + 3.0, caret_y, strip.width() - 6.0, 1.6),
-            hex(0xf06423),
+            ctx.accent_mark(),
         );
     }
 }
