@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
+    row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -839,11 +839,11 @@ struct Layout {
 
 /// Density-scaled (was const 58.0 at 100%).
 fn disk_row_h() -> f32 {
-    58.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::DISK)
 }
 /// Density-scaled (was const 36.0 at 100%).
 fn part_row_h() -> f32 {
-    36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::PARTITION)
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
@@ -3722,5 +3722,20 @@ mod panel_token_tests {
         assert_eq!(panel_size::MAP_BAR_H, 48.0);
         assert_eq!(panel_size::VOLUMES_H_MIN, 104.0);
         assert_eq!(panel_size::VOLUMES_H_MAX, 380.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::DISK, 58.0);
+        assert_eq!(row_pitch::PARTITION, 36.0);
     }
 }
