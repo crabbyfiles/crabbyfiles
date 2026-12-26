@@ -1352,7 +1352,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// fewer stated samples than stated inks, and
 /// photometric 5, so never beside a stated
 /// photometric, which this profile states only as
-/// 0/1/2/3/6),
+/// 0/1/2/3/6; InkSet 1 states the CMYK
+/// separations, so beside it a stated
+/// InterColorProfile in the same IFD states a
+/// CMYK data colour space, never RGB or GRAY,
+/// while InkSet 2 states no profile space here),
 /// NumberOfInks states a positive count, InkNames
 /// states one NUL-terminated name per ink (agreeing
 /// with a stated NumberOfInks), DotRange
@@ -5022,6 +5026,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
             if !stated {
                 return false;
             }
+        }
+        // InkSet 1 states the CMYK ink set: cyan,
+        // magenta, yellow, and key, the inks of a
+        // separated image whose samples are those
+        // four separations, and InterColorProfile
+        // in this IFD states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside
+        // InkSet 1 the profile states CMYK, never
+        // RGB or GRAY. InkSet 2 states an ink set
+        // that is not CMYK and states no profile
+        // space here; either tag alone states as
+        // before, and an InkSet in another IFD
+        // states that image's inks.
+        if ink_set_value == Some(1) && icc_space.is_some_and(|space| &space != b"CMYK") {
+            return false;
         }
         // The CCITT option words and fax line tags
         // state their Group 3 / Group 4 encoding, so
