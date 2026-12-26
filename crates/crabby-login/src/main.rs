@@ -109,6 +109,35 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 // `appearance.accent`) and app_palette_with_accent are
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
     Normal,
@@ -2047,7 +2076,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     if !glass {
         p.rounded_rect_gradient(
             inset,
-            14.0,
+            radius_token(14.0),
             pal.surface2.with_alpha(120),
             pal.surface0.with_alpha(40),
         );
@@ -2118,8 +2147,8 @@ fn draw_caps_chip_label(
 ) -> Rect {
     let chip = Rect::new(field.right() - 64.0, field.y() + 11.0, 52.0, 26.0);
     if caps_on {
-        p.rounded_rect(chip, 8.0, pal.warn.with_alpha(46));
-        p.border(chip, 8.0, 1.4, pal.warn);
+        p.rounded_rect(chip, radius_token(8.0), pal.warn.with_alpha(46));
+        p.border(chip, radius_token(8.0), 1.4, pal.warn);
         text.draw_center(
             p,
             label,
@@ -2130,7 +2159,7 @@ fn draw_caps_chip_label(
             true,
         );
     } else {
-        p.border(chip, 8.0, 1.0, pal.border.with_alpha(150));
+        p.border(chip, radius_token(8.0), 1.0, pal.border.with_alpha(150));
         text.draw_center(
             p,
             label,
@@ -2214,7 +2243,7 @@ fn draw_clipped(
         for (i, label) in sections.iter().enumerate() {
             let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, sidebar_w - 28.0, 36.0);
             if i == 0 {
-                p.rounded_rect(row, 10.0, Color::WHITE.with_alpha(26));
+                p.rounded_rect(row, radius_token(10.0), Color::WHITE.with_alpha(26));
                 p.fill_rect(Rect::new(row.x(), row.y() + 8.0, 3.0, 20.0), pal.accent);
             }
             text.draw_bold(
@@ -2296,7 +2325,7 @@ fn draw_clipped(
     }
     // Footer status pill.
     let pill = Rect::new(x0 + 16.0, h - 44.0, cw - 32.0, 32.0);
-    p.rounded_rect(pill, 16.0, pal.sidebar);
+    p.rounded_rect(pill, radius_token(16.0), pal.sidebar);
     p.circle(
         Point::new(pill.x() + 18.0, pill.y() + 16.0),
         4.0,
@@ -2333,7 +2362,7 @@ fn draw_clipped(
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal: &Pal) {
     let pill_w = 320.0;
     let pill = Rect::new(right - pill_w, 20.0, pill_w, 40.0);
-    p.rounded_rect(pill, 20.0, pal.sidebar);
+    p.rounded_rect(pill, radius_token(20.0), pal.sidebar);
     let dot = Rect::new(pill.x() + 8.0, pill.y() + 8.0, 24.0, 24.0);
     p.circle(
         Point::new(dot.x() + 12.0, dot.y() + 12.0),
@@ -2361,7 +2390,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
             28.0,
         );
         if app.kind == *kind {
-            p.rounded_rect(r, 14.0, pal.accent);
+            p.rounded_rect(r, radius_token(14.0), pal.accent);
         }
         text.draw_center(
             p,
@@ -2394,8 +2423,8 @@ fn draw_state_overlay(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, p
     };
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(70));
     let card = Rect::new((w - 460.0) / 2.0, (h - 200.0) / 2.0, 460.0, 200.0);
-    p.rounded_rect(card, 16.0, pal.paper);
-    p.border(card, 16.0, 1.2, pal.border);
+    p.rounded_rect(card, radius_token(16.0), pal.paper);
+    p.border(card, radius_token(16.0), 1.2, pal.border);
     chrome::crab_mark(
         p,
         Point::new(card.x() + 40.0, card.y() + 44.0),
@@ -2440,8 +2469,13 @@ fn draw_greeter_panel(
     };
     let cw = text.width(chip_label, 11.0) + 18.0;
     let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
-    p.rounded_rect(chip, 11.0, pal.accent.with_alpha(36));
-    p.border(chip, 11.0, 1.0, pal.accent_ink.with_alpha(150));
+    p.rounded_rect(chip, radius_token(11.0), pal.accent.with_alpha(36));
+    p.border(
+        chip,
+        radius_token(11.0),
+        1.0,
+        pal.accent_ink.with_alpha(150),
+    );
     text.draw_center(
         p,
         chip_label,
@@ -2551,17 +2585,17 @@ fn draw_greeter_panel(
     let field = Rect::new(cx - field_w / 2.0 + shake, y + 252.0, field_w, 48.0);
     p.shadow(
         field,
-        10.0,
+        radius_token(10.0),
         Point::new(0.0, 3.0),
         8.0,
         Color::BLACK.with_alpha(36),
     );
-    p.rounded_rect(field, 10.0, pal.paper);
+    p.rounded_rect(field, radius_token(10.0), pal.paper);
     let field_border = match feedback {
         EntryFeedback::WrongEntry { .. } | EntryFeedback::LockedOut { .. } => pal.danger,
         EntryFeedback::Ready => pal.accent_ink,
     };
-    p.border(field, 10.0, 1.8, field_border);
+    p.border(field, radius_token(10.0), 1.8, field_border);
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
     p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);
@@ -2756,8 +2790,8 @@ fn draw_greeter_panel(
     } else {
         let panel_h = (h - 146.0 - 378.0 - 12.0).clamp(60.0, 181.0);
         let panel = Rect::new(cx - 164.0, pad_y, 328.0, panel_h);
-        p.rounded_rect(panel, 10.0, pal.chip);
-        p.border(panel, 10.0, 1.0, pal.border);
+        p.rounded_rect(panel, radius_token(10.0), pal.chip);
+        p.border(panel, radius_token(10.0), 1.0, pal.border);
         let session_name = app
             .controller
             .current_session()
@@ -2850,8 +2884,8 @@ fn draw_greeter_panel(
     let signin_w = 328.0f32.min((w - 32.0).max(140.0));
     let signin = Rect::new(cx - signin_w / 2.0, y + h - 104.0, signin_w, 46.0);
     if remaining > 0 {
-        p.rounded_rect(signin, 9.0, pal.chip);
-        p.border(signin, 9.0, 1.2, pal.border);
+        p.rounded_rect(signin, radius_token(9.0), pal.chip);
+        p.border(signin, radius_token(9.0), 1.2, pal.border);
         text.draw_center(
             p,
             &format!("Try again in {}", format_countdown(remaining)),
@@ -3054,7 +3088,7 @@ fn draw_side_cards(
         }
         p.border(
             row,
-            8.0,
+            radius_token(8.0),
             if selected { 1.6 } else { 1.0 },
             if selected { pal.accent_ink } else { pal.border },
         );
@@ -3335,13 +3369,13 @@ fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.shadow(
         r,
-        14.0,
+        radius_token(14.0),
         Point::new(0.0, 6.0),
         16.0,
         Color::BLACK.with_alpha(80),
     );
-    p.rounded_rect(r, 14.0, pal.sidebar.with_alpha(255));
-    p.border(r, 14.0, 1.6, pal.accent);
+    p.rounded_rect(r, radius_token(14.0), pal.sidebar.with_alpha(255));
+    p.border(r, radius_token(14.0), 1.6, pal.accent);
     r
 }
 
@@ -3356,7 +3390,7 @@ fn dialog_button(
     pal: &Pal,
 ) {
     if accent {
-        p.rounded_rect(r, 9.0, pal.accent);
+        p.rounded_rect(r, radius_token(9.0), pal.accent);
         text.draw_center(
             p,
             label,
@@ -3367,8 +3401,8 @@ fn dialog_button(
             true,
         );
     } else {
-        p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(22));
-        p.border(r, 9.0, 1.0, Color::WHITE.with_alpha(60));
+        p.rounded_rect(r, radius_token(9.0), Color::WHITE.with_alpha(22));
+        p.border(r, radius_token(9.0), 1.0, Color::WHITE.with_alpha(60));
         text.draw_center(
             p,
             label,
@@ -5304,5 +5338,24 @@ mod ui_overhaul_tests {
         assert!(!pending.dirty && !pending.full);
         pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }
