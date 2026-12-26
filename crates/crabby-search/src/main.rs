@@ -129,6 +129,35 @@ fn hover_fill(color: Color, fade: f32) -> Color {
     color.scale_alpha(fade)
 }
 
+/// `type.*` adoption: nominal font size as nearest shared
+/// `crabby_suite_ui::type_scale` token at/below it plus its
+/// offset (e.g. 13 = CAPTION + 1, 26 = TITLE + 10), so call
+/// sites name their token provenance instead of bare literals.
+/// Returns the NOMINAL size: `Text::width`/`draw` already
+/// multiply by `current_density().text()` (UI scale × text
+/// scale), so scaling here would double-apply. Pixel-identical
+/// at every density; text-scale responsive downstream.
+fn type_token(nominal: f32) -> f32 {
+    use crabby_suite_ui::type_scale as ts;
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let base = if nominal >= ts::DISPLAY {
+        ts::DISPLAY
+    } else if nominal >= ts::TITLE {
+        ts::TITLE
+    } else if nominal >= ts::BODY {
+        ts::BODY
+    } else if nominal >= ts::BODY_SM {
+        ts::BODY_SM
+    } else if nominal >= ts::CAPTION {
+        ts::CAPTION
+    } else {
+        ts::MICRO
+    };
+    base + (nominal - base)
+}
+
 /// Render-only forced UI state (search is synchronous, so
 /// loading never claims async progress in the live app;
 /// dialog arms the real confirmation card for visual QA and
@@ -1130,19 +1159,19 @@ fn draw_clipped(
     let title_max = (l.accent_btn.x() - x - 24.0).max(80.0);
     text.draw(
         &mut p,
-        &text.fit("Crabby Search", 26.0, title_max),
+        &text.fit("Crabby Search", type_token(26.0), title_max),
         x,
         44.0,
-        26.0,
+        type_token(26.0),
         app_pal.ink,
     );
     let sub = "Apps, files, settings, actions, calculator and clipboard in one place";
     text.draw(
         &mut p,
-        &text.fit(sub, 13.0, title_max),
+        &text.fit(sub, type_token(13.0), title_max),
         x,
         66.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1186,17 +1215,19 @@ fn draw_clipped(
     } else {
         "LIVE FILE SCAN"
     };
-    let badge_w = text.width(badge, 11.0) + 20.0;
+    let badge_w = text.width(badge, type_token(11.0)) + 20.0;
     text.draw(
         &mut p,
-        &text.fit(shown, 21.0, width - 110.0 - badge_w),
+        &text.fit(shown, type_token(21.0), width - 110.0 - badge_w),
         x + 64.0,
         y + 39.0,
-        21.0,
+        type_token(21.0),
         if placeholder { pal.faint } else { pal.ink },
     );
     if !placeholder {
-        let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
+        let qw = text
+            .width(shown, type_token(21.0))
+            .min(width - 120.0 - badge_w);
         p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), pal.accent);
     }
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
@@ -1207,7 +1238,7 @@ fn draw_clipped(
         badge,
         badge_r.x() + badge_w / 2.0,
         y + 35.0,
-        11.0,
+        type_token(11.0),
         pal.accent_ink,
         true,
     );
@@ -1220,10 +1251,10 @@ fn draw_clipped(
         .collect();
     text.draw(
         &mut p,
-        &text.fit(&strip.join("   \u{b7}   "), 12.0, width),
+        &text.fit(&strip.join("   \u{b7}   "), type_token(12.0), width),
         x + 2.0,
         y + 12.0,
-        12.0,
+        type_token(12.0),
         pal.muted,
     );
     y += 26.0;
@@ -1233,7 +1264,7 @@ fn draw_clipped(
         let mut cx = x;
         for (i, chip) in CHIPS.iter().enumerate() {
             let (label, enabled) = facet_label(app, &facets, chip);
-            let cw = text.width(&label, 13.0) + 30.0;
+            let cw = text.width(&label, type_token(13.0)) + 30.0;
             if cx + cw > x + width {
                 break;
             }
@@ -1250,7 +1281,7 @@ fn draw_clipped(
                 &label,
                 cx + cw / 2.0,
                 y + 21.0,
-                13.0,
+                type_token(13.0),
                 if active {
                     app_pal.on_accent
                 } else if enabled {
@@ -1292,10 +1323,10 @@ fn draw_clipped(
             if !chips.diagnostics.is_empty() && !results.is_empty() {
                 text.draw(
                     &mut p,
-                    &text.fit(headline, 12.5, width),
+                    &text.fit(headline, type_token(12.5), width),
                     x + 2.0,
                     y + 14.0,
-                    12.5,
+                    type_token(12.5),
                     pal.muted,
                 );
                 y += 24.0;
@@ -1375,17 +1406,17 @@ fn draw_sidebar(
     // small 18px crab mark, no tile, coral-active categories.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
-    text.draw(p, "Search", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Search", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby unified search",
         28.0,
         72.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(200),
     );
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "CATEGORIES", 28.0, 112.0, 12.0, white_a);
+    text.draw(p, "CATEGORIES", 28.0, 112.0, type_token(12.0), white_a);
     for (i, chip) in CHIPS.iter().enumerate() {
         let r = l.nav[i];
         let active = app.filter == *chip;
@@ -1426,10 +1457,10 @@ fn draw_sidebar(
         };
         text.draw(
             p,
-            &text.fit(&name, 14.0, 150.0),
+            &text.fit(&name, type_token(14.0), 150.0),
             r.x() + 48.0,
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             if enabled || active { fg } else { white_a },
         );
         if let Some(count) = count {
@@ -1438,7 +1469,7 @@ fn draw_sidebar(
                 &count,
                 r.right() - 16.0,
                 r.center().y + 5.0,
-                13.0,
+                type_token(13.0),
                 if active { fg } else { white_a },
                 false,
             );
@@ -1449,7 +1480,7 @@ fn draw_sidebar(
     // source status, always visible.
     let shown = notes.len().min(8);
     let base = sidebar.bottom() - 24.0 - shown as f32 * 18.0 - 22.0;
-    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    text.draw(p, "SOURCES", 28.0, base, type_token(11.5), white_a);
     for (i, (label, status, _)) in notes.iter().take(8).enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, status_color(*status, &pal));
@@ -1457,12 +1488,12 @@ fn draw_sidebar(
             p,
             &text.fit(
                 &format!("{label}: {}", status.label().to_lowercase()),
-                12.0,
+                type_token(12.0),
                 200.0,
             ),
             48.0,
             ry,
-            12.0,
+            type_token(12.0),
             Color::WHITE,
         );
     }
@@ -1500,7 +1531,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1520,7 +1551,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Clear",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1541,7 +1572,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         accent_fill(app),
     );
     let hint = "Up/Down select  \u{b7}  Enter run  \u{b7}  Tab category  \u{b7}  Ctrl+S save  \u{b7}  Alt+1-8 fix  \u{b7}  Esc clear/close";
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
         l.status_bar.width() - hint_w - 64.0
@@ -1550,10 +1581,10 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
@@ -1562,7 +1593,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             hint,
             l.status_bar.right() - 18.0,
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -1603,12 +1634,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - 80.0, 3)
         .iter()
         .enumerate()
     {
@@ -1617,7 +1648,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
@@ -1678,15 +1709,22 @@ fn draw_confirm_dialog(
     };
     text.draw_bold(
         p,
-        &text.fit(&title, 19.0, dw - 48.0),
+        &text.fit(&title, type_token(19.0), dw - 48.0),
         panel.x() + 24.0,
         panel.y() + 44.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
     );
     let mut cy = panel.y() + 76.0;
-    for line in text.wrap(&body, 14.0, dw - 48.0, 4) {
-        text.draw(p, &line, panel.x() + 24.0, cy, 14.0, app_pal.muted);
+    for line in text.wrap(&body, type_token(14.0), dw - 48.0, 4) {
+        text.draw(
+            p,
+            &line,
+            panel.x() + 24.0,
+            cy,
+            type_token(14.0),
+            app_pal.muted,
+        );
         cy += 21.0;
     }
     let confirm = Rect::new(
@@ -1710,7 +1748,7 @@ fn draw_confirm_dialog(
         text,
         p,
         confirm,
-        &text.fit(&verb, 14.0, 170.0),
+        &text.fit(&verb, type_token(14.0), 170.0),
         Btn::Danger,
         pal,
         confirm.contains(app.hover),
@@ -1776,8 +1814,8 @@ fn draw_query_chips(
         } else {
             chip.label.clone()
         };
-        let label = text.fit(&label, 12.5, width - 28.0);
-        let cw = text.width(&label, 12.5) + 24.0;
+        let label = text.fit(&label, type_token(12.5), width - 28.0);
+        let cw = text.width(&label, type_token(12.5)) + 24.0;
         if cx > x && cx + cw > x + width {
             cx = x;
             cy += chip_h + row_gap;
@@ -1794,7 +1832,7 @@ fn draw_query_chips(
             &label,
             cx + cw / 2.0,
             cy + 17.5,
-            12.5,
+            type_token(12.5),
             ink,
             chip.action.is_some(),
         );
@@ -1838,7 +1876,7 @@ fn draw_list(
         ),
         x + w,
         y + 16.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -1851,8 +1889,8 @@ fn draw_list(
         // chips; only a query with neither keeps the old text.
         let mut cy = y + 62.0;
         if let Some(headline) = &chips.headline {
-            for line in text.wrap(headline, 14.5, w - 44.0, 3) {
-                text.draw_bold(p, &line, x + 22.0, cy, 14.5, pal.ink);
+            for line in text.wrap(headline, type_token(14.5), w - 44.0, 3) {
+                text.draw_bold(p, &line, x + 22.0, cy, type_token(14.5), pal.ink);
                 cy += 22.0;
             }
             cy += 6.0;
@@ -1876,11 +1914,11 @@ fn draw_list(
         } else {
             "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
         };
-        for line in text.wrap(hint, 14.0, w - 44.0, 6) {
+        for line in text.wrap(hint, type_token(14.0), w - 44.0, 6) {
             if cy > y + h - 24.0 {
                 break;
             }
-            text.draw(p, &line, x + 22.0, cy, 14.0, pal.muted);
+            text.draw(p, &line, x + 22.0, cy, type_token(14.0), pal.muted);
             cy += 21.0;
         }
         return;
@@ -1926,7 +1964,7 @@ fn draw_list(
                 &format!("{}", i + 1),
                 x + 18.0,
                 cy + 32.0,
-                12.0,
+                type_token(12.0),
                 pal.faint,
                 false,
             );
@@ -1934,7 +1972,7 @@ fn draw_list(
         let disc = Point::new(x + 52.0, cy + 26.0);
         item_icon(text, p, item, disc, 34.0, pal, selected);
         // Title with matched-letter highlighting.
-        let title = text.fit(&item.title, 15.5, w - 300.0);
+        let title = text.fit(&item.title, type_token(15.5), w - 300.0);
         draw_highlighted(
             text,
             p,
@@ -1942,7 +1980,7 @@ fn draw_list(
             &scored.matched,
             x + 82.0,
             cy + 24.0,
-            15.5,
+            type_token(15.5),
             pal,
         );
         let mut subtitle = item.subtitle.clone();
@@ -1955,10 +1993,10 @@ fn draw_list(
         }
         text.draw(
             p,
-            &text.fit(&subtitle, 12.0, w - 300.0),
+            &text.fit(&subtitle, type_token(12.0), w - 300.0),
             x + 82.0,
             cy + 43.0,
-            12.0,
+            type_token(12.0),
             pal.muted,
         );
         // Right: category + honest status; verb on selection.
@@ -1968,12 +2006,12 @@ fn draw_list(
             item.category.singular(),
             right_x,
             cy + 21.0,
-            12.0,
+            type_token(12.0),
             pal.muted,
             true,
         );
         let status = item.status.label();
-        let sw = text.width(status, 11.0);
+        let sw = text.width(status, type_token(11.0));
         p.circle(
             Point::new(right_x - sw - 9.0, cy + 36.0),
             3.5,
@@ -1984,7 +2022,7 @@ fn draw_list(
             status,
             right_x,
             cy + 40.0,
-            11.0,
+            type_token(11.0),
             status_color(item.status, pal),
             false,
         );
@@ -2000,7 +2038,7 @@ fn draw_list(
             ),
             x + w / 2.0,
             y + h - 4.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
             false,
         );
@@ -2070,7 +2108,7 @@ fn draw_preview(
             "Select a result to preview it.",
             x + 22.0,
             y + 42.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
         );
         return;
@@ -2079,20 +2117,20 @@ fn draw_preview(
     // Header: icon disc + heading + chips.
     let disc = Point::new(x + 42.0, y + 44.0);
     item_icon(text, p, item, disc, 48.0, pal, false);
-    let heading = text.fit(&item.preview.heading, 19.0, w - 110.0);
-    text.draw_bold(p, &heading, x + 80.0, y + 42.0, 19.0, pal.ink);
+    let heading = text.fit(&item.preview.heading, type_token(19.0), w - 110.0);
+    text.draw_bold(p, &heading, x + 80.0, y + 42.0, type_token(19.0), pal.ink);
     text.draw(
         p,
-        &text.fit(&item.subtitle, 12.5, w - 110.0),
+        &text.fit(&item.subtitle, type_token(12.5), w - 110.0),
         x + 80.0,
         y + 64.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     let mut chip_x = x + 22.0;
     chip_x += chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + 8.0;
     let status = item.status.label();
-    let sw = text.width(status, 11.5) + 18.0;
+    let sw = text.width(status, type_token(11.5)) + 18.0;
     p.rounded_rect(
         Rect::new(chip_x, y + 84.0, sw, 22.0),
         radius_token(11.0),
@@ -2103,7 +2141,7 @@ fn draw_preview(
         status,
         chip_x + 9.0,
         y + 99.5,
-        11.5,
+        type_token(11.5),
         status_color(item.status, pal),
     );
     chip_x += sw + 8.0;
@@ -2121,11 +2159,11 @@ fn draw_preview(
     // Body.
     let mut cy = y + 140.0;
     for para in &item.preview.body {
-        for line in text.wrap(para, 14.0, w - 44.0, 4) {
+        for line in text.wrap(para, type_token(14.0), w - 44.0, 4) {
             if cy > y + h - 210.0 {
                 break;
             }
-            text.draw(p, &line, x + 22.0, cy, 14.0, pal.ink);
+            text.draw(p, &line, x + 22.0, cy, type_token(14.0), pal.ink);
             cy += 20.0;
         }
         cy += 8.0;
@@ -2141,8 +2179,8 @@ fn draw_preview(
         cy += 10.0;
         chrome::heading(text, p, "Source", x + 22.0, cy, pal);
         cy += 22.0;
-        for line in text.wrap(&note, 12.5, w - 44.0, 3) {
-            text.draw(p, &line, x + 22.0, cy, 12.5, pal.muted);
+        for line in text.wrap(&note, type_token(12.5), w - 44.0, 3) {
+            text.draw(p, &line, x + 22.0, cy, type_token(12.5), pal.muted);
             cy += 18.0;
         }
         cy += 6.0;
@@ -2160,7 +2198,7 @@ fn draw_preview(
             &format!("Provider: {}  ·  {rank_note}", item.provider),
             x + 22.0,
             cy,
-            12.5,
+            type_token(12.5),
             pal.faint,
         );
     }
@@ -2173,13 +2211,13 @@ fn draw_preview(
     );
     for (i, (label, value)) in item.preview.meta.iter().take(5).enumerate() {
         let ry = meta_y + i as f32 * 23.0;
-        text.draw(p, label, x + 22.0, ry, 12.5, pal.faint);
+        text.draw(p, label, x + 22.0, ry, type_token(12.5), pal.faint);
         text.draw_right(
             p,
-            &text.fit(value, 12.5, w - 170.0),
+            &text.fit(value, type_token(12.5), w - 170.0),
             x + w - 22.0,
             ry,
-            12.5,
+            type_token(12.5),
             pal.muted,
             false,
         );
@@ -4169,5 +4207,30 @@ mod search6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn type_token_offset_preserves_nominal() {
+        use crabby_suite_ui::type_scale as ts;
+        // Pixel-identical to the literals at every density:
+        // type_token returns the nominal size (density scaling
+        // happens inside Text::width/draw).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed to zero.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(f32::INFINITY), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-13.0), 0.0);
     }
 }
