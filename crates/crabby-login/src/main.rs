@@ -48,7 +48,7 @@ use crabby_login::model::{
 };
 use crabby_login::persist::{default_path, GreeterPrefs, PrefsLoadStatus};
 use crabby_login::sanitize_display_text;
-use crabby_suite_ui::{app_palette, AppPalette};
+use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -105,43 +105,10 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 // `AppPalette` (`color.*`, bridged into `Pal` for the chrome
 // helpers) plus suite `Pal` semantic tokens;
 // density/FramePacer/DamageSet are picked up, not forked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AccentChoice {
-    Coral,
-    Teal,
-    Navy,
-}
-impl AccentChoice {
-    fn next(self) -> Self {
-        match self {
-            Self::Coral => Self::Teal,
-            Self::Teal => Self::Navy,
-            Self::Navy => Self::Coral,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            Self::Coral => "coral",
-            Self::Teal => "teal",
-            Self::Navy => "navy",
-        }
-    }
-    fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "coral" => Some(Self::Coral),
-            "teal" => Some(Self::Teal),
-            "navy" => Some(Self::Navy),
-            _ => None,
-        }
-    }
-    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
-        match self {
-            Self::Coral => (pal.accent, pal.accent_ink),
-            Self::Teal => (pal.teal, pal.teal),
-            Self::Navy => (pal.sidebar, pal.ink),
-        }
-    }
-}
+// AccentChoice, load_shared_accent (shared
+// `appearance.accent`) and app_palette_with_accent are
+// shared crabby-suite-ui tokens, not a per-app copy;
+// the per-app CRABBY_<APP>_ACCENT env still wins.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
     Normal,
@@ -151,16 +118,16 @@ enum UiState {
     Dialog,
 }
 fn login_pal(kind: ThemeKind, accent: AccentChoice) -> Pal {
-    let app = app_palette(kind);
+    let app = app_palette_with_accent(kind, accent);
     let mut pal = Pal::from_app_palette(&app, &chrome::palette(kind));
-    let (fill, ink) = accent.tokens(&app);
-    pal.accent = fill;
-    pal.accent_ink = ink;
-    pal.focus = ink;
+    if accent != AccentChoice::Coral {
+        pal.accent_top = app.accent.lerp(Color::BLACK, 0.12);
+    }
+    pal.focus = app.accent_ink;
     pal
 }
 fn accent_fill(app: &App) -> Color {
-    app.accent.tokens(&app_palette(app.kind)).0
+    app_palette_with_accent(app.kind, app.accent).accent
 }
 /// Content column cap: centred at desktop, full-frame laptop.
 fn content_layout(w: f32) -> (f32, f32) {
@@ -4067,7 +4034,8 @@ fn main() {
     crabby_suite_ui::load_and_publish_density();
     let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
     let accent = match env_accent(std::env::var_os("CRABBY_LOGIN_ACCENT")) {
-        Ok(v) => v.unwrap_or(AccentChoice::Coral),
+        // Shared appearance.accent seeds; per-app env wins.
+        Ok(v) => v.unwrap_or_else(load_shared_accent),
         Err(e) => {
             eprintln!("crabby-login: {e}");
             std::process::exit(2);

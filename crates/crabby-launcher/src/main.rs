@@ -40,7 +40,7 @@ use crabby_launcher::persist::{
 use crabby_launcher::registry::{AppEntry, AppSource, Category, IconGlyph, Registry};
 use crabby_launcher::start::StartLayout;
 use crabby_launcher::{encode_png_argb, now_unix};
-use crabby_suite_ui::{app_palette, AppPalette};
+use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::framebuffer::{DamageRect, DamageSet};
@@ -56,45 +56,10 @@ const DETAIL_H: f32 = 66.0;
 // `AppPalette` (`color.*`, bridged into `Pal` for the chrome
 // helpers) plus suite `Pal` semantic tokens;
 // density/FramePacer/DamageSet are picked up, not forked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AccentChoice {
-    Coral,
-    Teal,
-    Navy,
-}
-impl AccentChoice {
-    fn next(self) -> Self {
-        match self {
-            AccentChoice::Coral => AccentChoice::Teal,
-            AccentChoice::Teal => AccentChoice::Navy,
-            AccentChoice::Navy => AccentChoice::Coral,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            AccentChoice::Coral => "coral",
-            AccentChoice::Teal => "teal",
-            AccentChoice::Navy => "navy",
-        }
-    }
-    fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "coral" => Some(AccentChoice::Coral),
-            "teal" => Some(AccentChoice::Teal),
-            "navy" => Some(AccentChoice::Navy),
-            _ => None,
-        }
-    }
-    /// (fill, ink) from shared tokens only. Navy ink is the
-    /// palette ink, not the rail colour (invisible on the rail).
-    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
-        match self {
-            AccentChoice::Coral => (pal.accent, pal.accent_ink),
-            AccentChoice::Teal => (pal.teal, pal.teal),
-            AccentChoice::Navy => (pal.sidebar, pal.ink),
-        }
-    }
-}
+// AccentChoice, load_shared_accent (shared
+// `appearance.accent`) and app_palette_with_accent are
+// shared crabby-suite-ui tokens, not a per-app copy;
+// the per-app CRABBY_<APP>_ACCENT env still wins.
 
 /// Render-only forced UI state (discovery/refresh is
 /// synchronous, so loading never claims async progress in the
@@ -113,17 +78,17 @@ enum UiState {
 /// applied to the accent roles only; semantic good/warn/
 /// danger/info stay suite tokens in every accent.
 fn launcher_pal(kind: ThemeKind, accent: AccentChoice) -> Pal {
-    let app = app_palette(kind);
+    let app = app_palette_with_accent(kind, accent);
     let mut pal = Pal::from_app_palette(&app, &chrome::palette(kind));
-    let (fill, ink) = accent.tokens(&app);
-    pal.accent = fill;
-    pal.accent_ink = ink;
-    pal.focus = ink;
+    if accent != AccentChoice::Coral {
+        pal.accent_top = app.accent.lerp(Color::BLACK, 0.12);
+    }
+    pal.focus = app.accent_ink;
     pal
 }
 
 fn accent_fill(app: &App) -> Color {
-    app.accent.tokens(&app_palette(app.kind)).0
+    app_palette_with_accent(app.kind, app.accent).accent
 }
 
 /// Pending redraw flags hoisted outside the event loop: hover
@@ -2960,9 +2925,8 @@ fn main() {
         std::process::exit(2);
     }
     let mut app = App::new(kind, style, demo, store);
-    if let Some(accent) = env_accent {
-        app.accent = accent;
-    }
+    // Shared appearance.accent seeds; per-app env wins.
+    app.accent = env_accent.unwrap_or_else(load_shared_accent);
     if let Some(state) = env_state {
         app.ui_state = state;
     }
