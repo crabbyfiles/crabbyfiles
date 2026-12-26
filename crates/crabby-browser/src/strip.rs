@@ -534,6 +534,15 @@ pub enum DragEffect {
 /// target tracking, and the outcome. Leap-17 payloads: one
 /// tab, a multi-selection block, or a whole group dragged by
 /// its chip (`group_drag`).
+/// Strip orientation: classic top strip or the vertical tab
+/// rail. Drop rules are identical; only the axis changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StripOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabDrag {
     pub tab_index: usize,
@@ -547,6 +556,12 @@ pub struct TabDrag {
     /// detection. The shell sets it from the painted strip;
     /// the default matches the 100%-density strip height.
     pub strip_bottom: f32,
+    /// Rail mode: physical x of the rail's trailing edge and
+    /// the tear-off direction (+1 LTR, -1 RTL). Unused in
+    /// horizontal mode.
+    pub orientation: StripOrientation,
+    pub tear_edge: f32,
+    pub tear_dir: f32,
     pub start: (f32, f32),
     pub current: (f32, f32),
     pub active: bool,
@@ -567,6 +582,9 @@ impl TabDrag {
             payload_ids: vec![tab_id],
             group_drag: None,
             strip_bottom: 44.0,
+            orientation: StripOrientation::Horizontal,
+            tear_edge: 0.0,
+            tear_dir: 1.0,
             start: (x, y),
             current: (x, y),
             active: false,
@@ -649,8 +667,31 @@ impl TabDrag {
             }
             self.active = true;
         }
-        self.target = if y > self.strip_bottom + TEAR_OFF_DY || y < -TEAR_OFF_DY {
+        let torn_off = match self.orientation {
+            StripOrientation::Horizontal => y > self.strip_bottom + TEAR_OFF_DY || y < -TEAR_OFF_DY,
+            StripOrientation::Vertical => (x - self.tear_edge) * self.tear_dir > TEAR_OFF_DY,
+        };
+        self.target = if torn_off {
             DropTarget::TearOff
+        } else if self.orientation == StripOrientation::Vertical {
+            // Transpose the rail into strip coordinates: the
+            // tested horizontal rules (middle-third group join,
+            // leading-half reorder, pinned guard) read top-to-
+            // bottom exactly as they read leading-to-trailing.
+            let cells = transposed_cells(cells);
+            if self.group_drag.is_some() || self.payload_ids.len() > 1 {
+                resolve_block_drop(y, x, self, first_unpinned, false, &cells)
+            } else {
+                resolve_drop(
+                    y,
+                    x,
+                    self.tab_index,
+                    dragged_group,
+                    first_unpinned,
+                    false,
+                    &cells,
+                )
+            }
         } else if self.group_drag.is_some() || self.payload_ids.len() > 1 {
             resolve_block_drop(x, y, self, first_unpinned, rtl, cells)
         } else {
@@ -676,6 +717,39 @@ impl TabDrag {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
     }
+}
+
+/// Rail cells transposed into strip coordinates (x<->y).
+fn transposed_cells(cells: &[DropCell]) -> Vec<DropCell> {
+    let t = |r: StripRect| StripRect::new(r.y, r.x, r.h, r.w);
+    cells
+        .iter()
+        .map(|cell| match *cell {
+            DropCell::Chip {
+                group_id,
+                first_index,
+                rect,
+            } => DropCell::Chip {
+                group_id,
+                first_index,
+                rect: t(rect),
+            },
+            DropCell::Tab {
+                index,
+                id,
+                group_id,
+                pinned,
+                rect,
+            } => DropCell::Tab {
+                index,
+                id,
+                group_id,
+                pinned,
+                rect: t(rect),
+            },
+            DropCell::NewTab { rect } => DropCell::NewTab { rect: t(rect) },
+        })
+        .collect()
 }
 
 /// Drop resolution for block payloads (multi-select or whole
@@ -2072,5 +2146,62 @@ mod tests {
         s.toggle_pin(3);
         assert!(plan_tear_off(&s, &pinned, None).is_none());
         let _ = gid;
+    }
+
+    #[test]
+    fn rail_drag_reorders_groups_and_tears_off_vertically() {
+        let mut s = session_with_tabs(4);
+        let gid = s.create_group(&[1, 2], "Work", GroupColor::Blue).unwrap();
+        // Rail cells: chip, then tab cards stacked top-to-bottom.
+        let mut cells = vec![DropCell::Chip {
+            group_id: gid,
+            first_index: 1,
+            rect: StripRect::new(14.0, 160.0, 228.0, 38.0),
+        }];
+        for (i, tab) in s.tabs().iter().enumerate() {
+            cells.push(DropCell::Tab {
+                index: i,
+                id: tab.id,
+                group_id: tab.group_id,
+                pinned: tab.pinned,
+                rect: StripRect::new(14.0, 210.0 + i as f32 * 60.0, 228.0, 54.0),
+            });
+        }
+        cells.push(DropCell::NewTab {
+            rect: StripRect::new(14.0, 520.0, 228.0, 42.0),
+        });
+        let rail = |drag: &mut TabDrag| {
+            drag.orientation = StripOrientation::Vertical;
+            drag.tear_edge = 256.0;
+            drag.tear_dir = 1.0;
+        };
+        // Top edge of tab 0 reorders before it.
+        let mut drag = TabDrag::begin(4, s.tabs()[4].id, false, 100.0, 460.0).unwrap();
+        rail(&mut drag);
+        drag.move_to(100.0, 214.0, None, 0, false, &cells);
+        assert_eq!(
+            drag.target,
+            DropTarget::Reorder {
+                target: 0,
+                before: true
+            }
+        );
+        // Middle of grouped tab 1 joins the group.
+        let mut drag = TabDrag::begin(4, s.tabs()[4].id, false, 100.0, 460.0).unwrap();
+        rail(&mut drag);
+        drag.move_to(100.0, 297.0, None, 0, false, &cells);
+        assert_eq!(drag.target, DropTarget::Group(gid));
+        // Dragging right out of the rail tears off; inside does not.
+        let mut drag = TabDrag::begin(4, s.tabs()[4].id, false, 100.0, 460.0).unwrap();
+        rail(&mut drag);
+        drag.move_to(300.0, 460.0, None, 0, false, &cells);
+        assert_ne!(drag.target, DropTarget::TearOff);
+        drag.move_to(420.0, 460.0, None, 0, false, &cells);
+        assert_eq!(drag.target, DropTarget::TearOff);
+        // New-tab row ungroups to the end.
+        let mut drag = TabDrag::begin(4, s.tabs()[4].id, false, 100.0, 460.0).unwrap();
+        rail(&mut drag);
+        drag.move_to(100.0, 540.0, None, 0, false, &cells);
+        assert_eq!(drag.target, DropTarget::UngroupToEnd);
     }
 }

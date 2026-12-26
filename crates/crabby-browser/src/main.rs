@@ -19,13 +19,16 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry]//!       [--width PX] [--height PX] (render size, default 1280x800)
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow]//!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
-//! Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
+//! Keys: Ctrl+T/W/L/K/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
 //! restore closed, Ctrl+Shift+L reading list, Alt+Left/Right,
 //! Ctrl +/-/0 zoom, F5 reload.
+
+#[path = "ui/mod.rs"]
+mod browser_ui;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -42,7 +45,6 @@ use ui::{Theme, ThemeKind};
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY2: Color = Color::rgb(0x1e, 0x3a, 0x5f);
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
 const GREEN: Color = Color::rgb(0x2e, 0x9e, 0x5b);
 
 /// Density-scaled (was const 44.0 at 100%).
@@ -575,6 +577,9 @@ enum Action {
     PickerCancel,
     ScriptDialogOk,
     LanguageCycle,
+    TabSearchFocus,
+    TabSearchClear,
+    RailOverflow(usize),
 }
 
 struct App {
@@ -624,6 +629,17 @@ struct App {
     print_settings: PrintSettings,
     manager_query: String,
     manager_focused: bool,
+    /// Vertical-rail tab search (filters rail cards live).
+    tab_query: String,
+    tab_search_focused: bool,
+    /// Last painted chrome layout (rail/strip geometry for
+    /// drag orientation + damage regions between frames).
+    chrome_layout: Option<browser_ui::chrome::ChromeLayout>,
+    /// Region damage accumulated between presents.
+    damage: browser_ui::damage::DamageTracker,
+    /// Hover-frame pacing (60 Hz coalescing; drags bypass).
+    frame_pacer: browser_ui::damage::FramePacer,
+    pacer_epoch: std::time::Instant,
     /// Engine-loaded page for the active tab, if any.
     page: Option<LoadedPage>,
     page_error: Option<String>,
@@ -880,6 +896,12 @@ impl App {
             print_settings: PrintSettings::default(),
             manager_query: String::new(),
             manager_focused: false,
+            tab_query: String::new(),
+            tab_search_focused: false,
+            chrome_layout: None,
+            damage: browser_ui::damage::DamageTracker::default(),
+            frame_pacer: browser_ui::damage::FramePacer::new(60),
+            pacer_epoch: std::time::Instant::now(),
             page: None,
             page_error: None,
             page_scroll: 0.0,
@@ -2436,17 +2458,22 @@ impl App {
     /// page clock has active-phase work, one wake at a long
     /// delay's end, otherwise the idle 200ms poll.
     fn animation_timeout(&self) -> Duration {
+        let pacer_wait = self
+            .frame_pacer
+            .next_wait_ms(self.pacer_epoch.elapsed().as_millis() as u64)
+            .map(Duration::from_millis);
         let Some(page) = self.page_for_current() else {
-            return Duration::from_millis(200);
+            return pacer_wait.unwrap_or(Duration::from_millis(200));
         };
         let now_ms = page.anim_now_ms();
-        match page.anim.next_wakeup_ms(now_ms) {
+        let page_wait = match page.anim.next_wakeup_ms(now_ms) {
             Some(wake) => {
                 let wait = (wake - now_ms).clamp(1.0, 200.0);
                 Duration::from_millis(wait as u64)
             }
             None => Duration::from_millis(200),
-        }
+        };
+        pacer_wait.map_or(page_wait, |wait| wait.min(page_wait))
     }
 
     /// A clock wake came due (timeout with no input event):
@@ -3599,6 +3626,7 @@ impl App {
             } => self.navigate_link(&url, download, referrer_policy, &path),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
+                self.tab_search_focused = false;
                 self.address_focused = true;
                 if self.address.is_empty() {
                     self.address = self.session.active().current.url.clone();
@@ -3924,6 +3952,18 @@ impl App {
                 );
                 self.save_profile();
             }
+            Action::TabSearchFocus => {
+                self.tab_search_focused = true;
+                self.address_focused = false;
+                self.manager_focused = false;
+            }
+            Action::TabSearchClear => {
+                self.tab_query.clear();
+                self.tab_search_focused = false;
+            }
+            Action::RailOverflow(index) => {
+                self.apply(Action::Tab(index));
+            }
             Action::ZoomStep(delta) => self.apply_zoom_step(delta),
             Action::ZoomReset => self.apply_zoom_step(0),
             Action::HistoryRemove(url) => {
@@ -4093,7 +4133,7 @@ fn theme_for(kind: ThemeKind) -> Theme {
         ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
         ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
     };
-    base.with_accent(CRAB)
+    base.with_accent(browser_ui::theme::accent_from_env())
 }
 
 // ---------- drawing ----------
@@ -4101,12 +4141,16 @@ fn hit(app: &mut App, rect: Rect, action: Action) {
     app.hits.push((rect, action));
 }
 
+fn tokens(app: &App) -> browser_ui::theme::BrowserTokens {
+    browser_ui::theme::tokens_for(app.theme.kind, app.theme.accent)
+}
+
+fn ui_rect(r: browser_ui::chrome::UiRect) -> Rect {
+    Rect::new(r.x, r.y, r.w, r.h)
+}
+
 fn content_bg(app: &App) -> Color {
-    match app.theme.kind {
-        ThemeKind::Light => PAPER,
-        ThemeKind::Dark => Color::rgb(0x1a, 0x1d, 0x24),
-        ThemeKind::Glass => Color::rgb(0x16, 0x2c, 0x47),
-    }
+    tokens(app).surface_content
 }
 fn card_fill(app: &App) -> Color {
     match app.theme.kind {
@@ -4124,8 +4168,8 @@ fn card(p: &mut Painter, app: &App, rect: Rect) {
         10.0,
         Color::rgba(10, 18, 32, 36),
     );
-    p.rounded_rect(rect, 12.0, card_fill(app));
-    p.border(rect, 12.0, 1.0, app.theme.border);
+    p.rounded_rect(rect, browser_ui::theme::RADIUS_MD, card_fill(app));
+    p.border(rect, browser_ui::theme::RADIUS_MD, 1.0, tokens(app).border);
 }
 
 fn button(
@@ -4171,26 +4215,74 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
     app.control_rects.clear();
     app.page_scroll_boxes.clear();
-    let t = app.theme;
+    let layout = browser_ui::chrome::layout_chrome(
+        w,
+        h,
+        app.rtl(),
+        tab_bar_h(),
+        toolbar_h(),
+        bookmarks_h(),
+        status_h(),
+    );
+    app.chrome_layout = Some(layout);
+    let tok = tokens(app);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    if t.is_glass() {
+    // Static window background is a cached layer: gradient +
+    // teal glow rasterize once per theme/accent/size, later
+    // frames blit it instead of repainting the whole window.
+    let theme_tag = match app.theme.kind {
+        ThemeKind::Light => 1,
+        ThemeKind::Dark => 2,
+        ThemeKind::Glass => 3,
+    };
+    let key = browser_ui::damage::background_layer_key(theme_tag, tok.accent.to_argb_u32());
+    let kind = app.theme.kind;
+    p.cached_layer(key, w, h, |p| {
         p.rounded_rect_gradient(
             Rect::new(0.0, 0.0, w, h),
             0.0,
-            Color::rgb(0x0d, 0x1b, 0x30),
-            Color::rgb(0x24, 0x4a, 0x74),
+            tok.surface_window_top,
+            tok.surface_window_bottom,
         );
-    } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), t.background);
+        if kind != ThemeKind::Light {
+            // Soft teal aurora wash, top-trailing (reference).
+            p.circle(
+                Point::new(w * 0.92, h * 0.08),
+                w.max(h) * 0.42,
+                tok.teal.with_alpha(15),
+            );
+            p.circle(
+                Point::new(w * 0.55, h * 1.05),
+                w.max(h) * 0.36,
+                tok.teal.with_alpha(9),
+            );
+        }
+    });
+    match layout.mode {
+        browser_ui::chrome::ChromeMode::Strip => draw_tab_bar(app, text, &mut p, w),
+        _ => draw_sidebar(app, text, &mut p, &layout),
     }
-    draw_tab_bar(app, text, &mut p, w);
-    draw_toolbar(app, text, &mut p, w);
-    draw_bookmarks_bar(app, text, &mut p, w);
-    // Content.
-    let content = Rect::new(0.0, chrome_h(), w, h - chrome_h() - status_h());
-    p.fill_rect(content, content_bg(app));
-    p.push_clip(content);
+    draw_command_bar(app, text, &mut p, &layout);
+    draw_bookmarks_bar(app, text, &mut p, &layout);
+    // Content card: rounded + clipped properly (no square
+    // background cut into rounded corners).
+    let content = ui_rect(layout.content);
+    let radius = if layout.mode == browser_ui::chrome::ChromeMode::Strip {
+        0.0
+    } else {
+        browser_ui::theme::RADIUS_LG
+    };
+    if radius > 0.0 {
+        p.shadow(content, radius, Point::new(0.0, 3.0), 14.0, tok.shadow);
+    }
+    p.rounded_rect(content, radius, content_bg(app));
+    if radius > 0.0 {
+        p.border(content, radius, 1.0, tok.border);
+        p.push_rounded_clip(content, render::CornerRadii::uniform(radius));
+    } else {
+        p.push_clip(content);
+    }
     match app.current_internal() {
         Some(InternalPage::Start) => draw_start(app, text, &mut p, content),
         Some(InternalPage::History) => draw_history(app, text, &mut p, content),
@@ -4216,9 +4308,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_autofill_panel(app, text, &mut p, w, h);
     }
     if app.address_focused && app.omnibox.is_open() {
-        draw_omnibox(app, text, &mut p, w);
+        draw_omnibox(app, text, &mut p, &layout);
     }
-    draw_status(app, text, &mut p, w, h);
+    draw_status(app, text, &mut p, &layout);
     draw_drag_ghost(app, text, &mut p);
     if app.clear_dialog.is_some() {
         draw_clear_dialog(app, text, &mut p, w, h);
@@ -4435,6 +4527,9 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::PickerConfirm => ("Choose".into(), Role::Button),
         Action::ScriptDialogOk => (app.tr("ok"), Role::Button),
         Action::LanguageCycle => (app.tr("language"), Role::Button),
+        Action::TabSearchFocus => ("Search tabs".into(), Role::TextField),
+        Action::TabSearchClear => ("Clear tab search".into(), Role::Button),
+        Action::RailOverflow(_) => ("More tabs".into(), Role::Button),
     }
 }
 
@@ -4868,7 +4963,13 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let mpt = |x: f32| if rtl { w - x } else { x };
     let mrect = |r: Rect| Rect::new(mx(r.x(), r.width()), r.y(), r.width(), r.height());
     // Crab mark at the leading edge of the tab strip.
-    draw_crab(p, mpt(26.0), tab_bar_h() / 2.0 + 2.0, 11.0, CRAB);
+    draw_crab(
+        p,
+        mpt(26.0),
+        tab_bar_h() / 2.0 + 1.0,
+        browser_ui::theme::LOGO_SIZE / 2.0,
+        tokens(app).accent,
+    );
     let count = app.session.tabs().len();
     // Strip cells (Leap-8): group chips plus visible tabs;
     // collapsed groups hide their members except the active tab.
@@ -5232,6 +5333,971 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     }
 }
 
+/// Vertical tab rail (Rail + SlimRail modes): small crab mark,
+/// tab search, workspace summary, tab cards with host subtitle,
+/// dashed new-tab, pinned row, protection footer. Same cells,
+/// actions, drag payloads and drop targets as the top strip;
+/// only the axis changes.
+fn draw_sidebar(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    layout: &browser_ui::chrome::ChromeLayout,
+) {
+    let tok = tokens(app);
+    let rtl = app.rtl();
+    let slim = layout.mode == browser_ui::chrome::ChromeMode::SlimRail;
+    let rail = ui_rect(layout.sidebar);
+    // Rail panel: navy in every theme (identity), rounded on
+    // the content-facing edge, clipped properly.
+    let radius = browser_ui::theme::RADIUS_XL;
+    // Square edge flush with the window, rounded edge facing
+    // the content (mirrors with the rail in RTL).
+    let panel = if rtl {
+        Rect::new(
+            rail.x(),
+            rail.y() - radius,
+            rail.width() + radius,
+            rail.height() + radius * 2.0,
+        )
+    } else {
+        Rect::new(
+            rail.x() - radius,
+            rail.y() - radius,
+            rail.width() + radius,
+            rail.height() + radius * 2.0,
+        )
+    };
+    p.rounded_rect(panel, radius, tok.surface_sidebar);
+    if app.theme.is_glass() {
+        p.border(panel, radius, 1.0, tok.border);
+    }
+    let sections = browser_ui::sidebar::layout_rail(layout.sidebar, slim);
+    let ink = Color::rgb(0xec, 0xf3, 0xf8);
+    let ink_muted = Color::rgb(0x9f, 0xb6, 0xc9);
+    let ink_faint = Color::rgb(0x6e, 0x87, 0x9e);
+
+    // Header: 18px mark + wordmark (never a huge tile).
+    let header = ui_rect(sections.header);
+    draw_crab(
+        p,
+        if rtl {
+            header.right() - browser_ui::theme::LOGO_SIZE / 2.0 - 4.0
+        } else {
+            header.x() + browser_ui::theme::LOGO_SIZE / 2.0 + 4.0
+        },
+        header.center().y,
+        browser_ui::theme::LOGO_SIZE / 2.0,
+        tok.accent,
+    );
+    if !slim {
+        if rtl {
+            text.draw_right(
+                p,
+                "Crabby",
+                header.right() - 32.0,
+                header.center().y + 1.0,
+                19.0,
+                ink,
+            );
+            text.draw_right(
+                p,
+                "BROWSER",
+                header.right() - 33.0,
+                header.center().y + 16.0,
+                9.5,
+                tok.teal,
+            );
+        } else {
+            text.draw(
+                p,
+                "Crabby",
+                header.x() + browser_ui::theme::SPACE_4 * 2.0,
+                header.center().y + 1.0,
+                19.0,
+                ink,
+            );
+            text.draw(
+                p,
+                "BROWSER",
+                header.x() + 33.0,
+                header.center().y + 16.0,
+                9.5,
+                tok.teal,
+            );
+        }
+        let count = format!("{}", app.session.tabs().len());
+        if rtl {
+            text.draw(
+                p,
+                &count,
+                header.x(),
+                header.center().y + 5.0,
+                13.0,
+                ink_faint,
+            );
+        } else {
+            text.draw_right(
+                p,
+                &count,
+                header.right(),
+                header.center().y + 5.0,
+                13.0,
+                ink_faint,
+            );
+        }
+    }
+
+    // Tab search pill (real filter over rail cards).
+    if !slim {
+        let search = ui_rect(sections.search);
+        p.rounded_rect(
+            search,
+            browser_ui::theme::RADIUS_PILL.min(search.height() / 2.0),
+            Color::rgba(255, 255, 255, 18),
+        );
+        p.border(
+            search,
+            search.height() / 2.0,
+            if app.tab_search_focused { 1.8 } else { 1.0 },
+            if app.tab_search_focused {
+                tok.teal
+            } else {
+                Color::rgba(255, 255, 255, 36)
+            },
+        );
+        icon_search(
+            p,
+            Point::new(
+                if rtl {
+                    search.right() - 18.0
+                } else {
+                    search.x() + 18.0
+                },
+                search.center().y,
+            ),
+            7.5,
+            ink_muted,
+        );
+        let (shown, color) = if app.tab_query.is_empty() {
+            ("Search tabs".to_string(), ink_faint)
+        } else {
+            (app.tab_query.clone(), ink)
+        };
+        let shown = text.fit(&shown, 13.0, search.width() - 86.0);
+        if rtl {
+            text.draw_right(
+                p,
+                &shown,
+                search.right() - 34.0,
+                search.center().y + 4.5,
+                13.0,
+                color,
+            );
+        } else {
+            text.draw(
+                p,
+                &shown,
+                search.x() + 34.0,
+                search.center().y + 4.5,
+                13.0,
+                color,
+            );
+        }
+        if app.tab_search_focused {
+            let cx = if rtl {
+                search.right() - 36.0 - text.width(&shown, 13.0)
+            } else {
+                search.x() + 36.0 + text.width(&shown, 13.0)
+            };
+            p.fill_rect(Rect::new(cx, search.center().y - 8.0, 1.6, 16.0), tok.teal);
+        }
+        if app.tab_query.is_empty() {
+            if rtl {
+                text.draw(
+                    p,
+                    "Ctrl+K",
+                    search.x() + 14.0,
+                    search.center().y + 4.5,
+                    11.0,
+                    ink_faint,
+                );
+            } else {
+                text.draw_right(
+                    p,
+                    "Ctrl+K",
+                    search.right() - 14.0,
+                    search.center().y + 4.5,
+                    11.0,
+                    ink_faint,
+                );
+            }
+        } else {
+            let clear = Rect::new(
+                if rtl {
+                    search.x() + 10.0
+                } else {
+                    search.right() - 32.0
+                },
+                search.center().y - 11.0,
+                22.0,
+                22.0,
+            );
+            if clear.contains(app.hover) {
+                p.rounded_rect(clear, 6.0, Color::rgba(255, 255, 255, 36));
+            }
+            icon_x(p, clear.center(), 4.5, ink_muted);
+            hit(app, clear, Action::TabSearchClear);
+        }
+        hit(app, search, Action::TabSearchFocus);
+
+        // Workspace summary row.
+        let ws = ui_rect(sections.workspace);
+        let groups = app.session.groups().len();
+        let label = if groups > 0 {
+            format!("Workspace · {} groups", groups)
+        } else {
+            "Workspace".to_string()
+        };
+        if rtl {
+            text.draw_right(
+                p,
+                &label,
+                ws.right() - 2.0,
+                ws.center().y + 4.5,
+                13.0,
+                ink_muted,
+            );
+        } else {
+            text.draw(
+                p,
+                &label,
+                ws.x() + 2.0,
+                ws.center().y + 4.5,
+                13.0,
+                ink_muted,
+            );
+        }
+        let plus = Rect::new(
+            if rtl { ws.x() } else { ws.right() - 28.0 },
+            ws.center().y - 14.0,
+            28.0,
+            28.0,
+        );
+        if plus.contains(app.hover) {
+            p.rounded_rect(
+                plus,
+                browser_ui::theme::RADIUS_SM,
+                Color::rgba(255, 255, 255, 30),
+            );
+        }
+        icon_plus(p, plus.center(), 6.5, ink);
+        hit(app, plus, Action::NewTab);
+    }
+
+    // Cells in strip order, filtered by the tab search.
+    enum RailCell {
+        Chip {
+            id: u64,
+            label: String,
+            color: Color,
+            collapsed: bool,
+            members: usize,
+            first_index: usize,
+        },
+        Tab {
+            index: usize,
+            id: u64,
+            title: String,
+            host: String,
+            pinned: bool,
+            internal: bool,
+            group_id: Option<u64>,
+            group_color: Option<Color>,
+        },
+    }
+    let query = app.tab_query.trim().to_lowercase();
+    let matches = |title: &str, host: &str| {
+        query.is_empty()
+            || title.to_lowercase().contains(&query)
+            || host.to_lowercase().contains(&query)
+    };
+    let items = app.session.strip_items();
+    let active = app.session.active_index();
+    let mut cells: Vec<RailCell> = Vec::new();
+    for item in &items {
+        match item {
+            StripItem::Group(id) => {
+                if let Some(g) = app.session.group(*id) {
+                    if matches(&g.label(), "") {
+                        let (r, gr, b) = g.color.rgb();
+                        cells.push(RailCell::Chip {
+                            id: *id,
+                            label: g.label(),
+                            color: Color::rgb(r, gr, b),
+                            collapsed: g.collapsed,
+                            members: app.session.group_members(*id).len(),
+                            first_index: app
+                                .session
+                                .group_members(*id)
+                                .first()
+                                .copied()
+                                .unwrap_or(0),
+                        });
+                    }
+                }
+            }
+            StripItem::Tab(i) => {
+                if let Some(tab) = app.session.tabs().get(*i) {
+                    let host =
+                        host_key(&tab.current.url).unwrap_or_else(|| tab.current.url.clone());
+                    if matches(tab.title(), &host) {
+                        cells.push(RailCell::Tab {
+                            index: *i,
+                            id: tab.id,
+                            title: tab.title().to_string(),
+                            host,
+                            pinned: tab.pinned,
+                            internal: tab.current.url.starts_with("crabby://"),
+                            group_id: tab.group_id,
+                            group_color: tab.group_id.and_then(|id| app.session.group(id)).map(
+                                |g| {
+                                    let (r, gr, b) = g.color.rgb();
+                                    Color::rgb(r, gr, b)
+                                },
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let tabs_rect = ui_rect(sections.tabs);
+    if cells.is_empty() {
+        if !slim {
+            text.draw(
+                p,
+                "No tabs match",
+                tabs_rect.x() + 4.0,
+                tabs_rect.y() + 24.0,
+                13.0,
+                ink_muted,
+            );
+            let clear = Rect::new(tabs_rect.x(), tabs_rect.y() + 36.0, 110.0, 30.0);
+            p.rounded_rect(clear, 15.0, Color::rgba(255, 255, 255, 24));
+            text.draw_center(
+                p,
+                "Clear search",
+                clear.center().x,
+                clear.center().y + 4.5,
+                12.5,
+                ink,
+            );
+            hit(app, clear, Action::TabSearchClear);
+        }
+        app.strip_drop_cells = Vec::new();
+    } else {
+        let heights: Vec<f32> = cells
+            .iter()
+            .map(|c| match c {
+                RailCell::Chip { .. } => browser_ui::sidebar::GROUP_CHIP_H,
+                RailCell::Tab { .. } => {
+                    if slim {
+                        48.0
+                    } else {
+                        browser_ui::sidebar::TAB_CARD_H
+                    }
+                }
+            })
+            .collect();
+        let active_cell = cells
+            .iter()
+            .position(|c| matches!(c, RailCell::Tab { index, .. } if *index == active))
+            .unwrap_or(0);
+        let (start, end, hidden_before, hidden_after) =
+            browser_ui::sidebar::plan_rail_cells(&heights, tabs_rect.height(), active_cell);
+        let drag_target = app
+            .tab_drag
+            .as_ref()
+            .filter(|d| d.active && !d.is_cancelled())
+            .map(|d| d.target);
+        let dragged_payload: Vec<u64> = app
+            .tab_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.payload_ids.clone())
+            .unwrap_or_default();
+        let dragged_group = app
+            .tab_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| d.group_drag);
+        let mut drop_cells: Vec<DropCell> = Vec::new();
+        let mut y = tabs_rect.y();
+        for cell in &cells[start..end] {
+            match cell {
+                RailCell::Chip {
+                    id,
+                    label,
+                    color,
+                    collapsed,
+                    members,
+                    first_index,
+                } => {
+                    let rect = Rect::new(
+                        tabs_rect.x(),
+                        y,
+                        tabs_rect.width(),
+                        browser_ui::sidebar::GROUP_CHIP_H,
+                    );
+                    p.rounded_rect(
+                        rect,
+                        browser_ui::theme::RADIUS_MD,
+                        Color::rgba(255, 255, 255, 20),
+                    );
+                    p.circle(
+                        Point::new(
+                            if rtl {
+                                rect.right() - 16.0
+                            } else {
+                                rect.x() + 16.0
+                            },
+                            rect.center().y,
+                        ),
+                        6.0,
+                        *color,
+                    );
+                    if dragged_group == Some(*id) || drag_target == Some(DropTarget::Group(*id)) {
+                        p.border(rect, browser_ui::theme::RADIUS_MD, 2.0, tok.accent);
+                    }
+                    if !slim {
+                        let shown = if *collapsed {
+                            format!("{label} ({members})")
+                        } else {
+                            label.clone()
+                        };
+                        let shown = text.fit(&shown, 13.0, rect.width() - 76.0);
+                        if rtl {
+                            text.draw_right(
+                                p,
+                                &shown,
+                                rect.right() - 30.0,
+                                rect.center().y + 4.5,
+                                13.0,
+                                ink,
+                            );
+                        } else {
+                            text.draw(
+                                p,
+                                &shown,
+                                rect.x() + 30.0,
+                                rect.center().y + 4.0 + 0.5,
+                                13.0,
+                                ink,
+                            );
+                        }
+                        icon_chevron(
+                            p,
+                            Point::new(
+                                if rtl {
+                                    rect.x() + 38.0
+                                } else {
+                                    rect.right() - 38.0
+                                },
+                                rect.center().y,
+                            ),
+                            5.0,
+                            if *collapsed { 1.0 } else { -1.0 },
+                            ink_muted,
+                        );
+                        let edit = Rect::new(
+                            if rtl { rect.x() } else { rect.right() - 26.0 },
+                            rect.y(),
+                            26.0,
+                            rect.height(),
+                        );
+                        for dy in [-6.0, 0.0, 6.0] {
+                            p.circle(
+                                Point::new(edit.center().x, edit.center().y + dy),
+                                1.8,
+                                ink_muted,
+                            );
+                        }
+                        hit(app, rect, Action::GroupChip(*id));
+                        hit(app, edit, Action::GroupEdit(*id));
+                    } else {
+                        hit(app, rect, Action::GroupChip(*id));
+                    }
+                    drop_cells.push(DropCell::Chip {
+                        group_id: *id,
+                        first_index: *first_index,
+                        rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
+                    });
+                    y += browser_ui::sidebar::GROUP_CHIP_H + browser_ui::sidebar::CELL_GAP;
+                }
+                RailCell::Tab {
+                    index: i,
+                    id: tab_id,
+                    title,
+                    host,
+                    pinned,
+                    internal,
+                    group_id,
+                    group_color,
+                } => {
+                    let card_h = if slim {
+                        48.0
+                    } else {
+                        browser_ui::sidebar::TAB_CARD_H
+                    };
+                    let rect = Rect::new(tabs_rect.x(), y, tabs_rect.width(), card_h);
+                    let is_active = *i == active;
+                    let is_dragged = dragged_payload.contains(tab_id);
+                    let is_selected = app.selection.len() > 1 && app.selection.contains(*tab_id);
+                    let fill = if is_active {
+                        tok.surface_card_active
+                    } else if is_selected {
+                        tok.accent.with_alpha(52)
+                    } else if rect.contains(app.hover) {
+                        tok.surface_card_hover
+                    } else {
+                        tok.surface_card
+                    };
+                    p.rounded_rect(rect, browser_ui::theme::RADIUS_MD, fill);
+                    if is_active {
+                        p.border(
+                            rect,
+                            browser_ui::theme::RADIUS_MD,
+                            1.2,
+                            tok.teal.with_alpha(170),
+                        );
+                        p.rounded_rect(
+                            Rect::new(
+                                if rtl { rect.right() - 3.5 } else { rect.x() },
+                                rect.y() + 10.0,
+                                3.5,
+                                rect.height() - 20.0,
+                            ),
+                            2.0,
+                            tok.accent,
+                        );
+                    }
+                    if is_dragged || is_selected {
+                        p.border(rect, browser_ui::theme::RADIUS_MD, 1.8, tok.accent);
+                    }
+                    if let Some(color) = group_color {
+                        p.fill_rect(
+                            Rect::new(
+                                rect.x() + 12.0,
+                                rect.bottom() - 4.0,
+                                rect.width() - 24.0,
+                                3.0,
+                            ),
+                            *color,
+                        );
+                    }
+                    if let Some(DropTarget::Reorder { target, before }) = drag_target {
+                        if target == *i {
+                            let bar_y = if before {
+                                rect.y() - 4.0
+                            } else {
+                                rect.bottom() + 1.0
+                            };
+                            p.fill_rect(Rect::new(rect.x(), bar_y, rect.width(), 3.0), tok.accent);
+                        }
+                    }
+                    // Site tile.
+                    let tile = if slim {
+                        Rect::new(rect.center().x - 15.0, rect.center().y - 15.0, 30.0, 30.0)
+                    } else {
+                        Rect::new(
+                            if rtl {
+                                rect.right() - 42.0
+                            } else {
+                                rect.x() + 10.0
+                            },
+                            rect.center().y - 16.0,
+                            32.0,
+                            32.0,
+                        )
+                    };
+                    p.rounded_rect(tile, 9.0, Color::rgba(255, 255, 255, 30));
+                    if *internal {
+                        draw_crab(p, tile.center().x, tile.center().y + 1.0, 8.0, tok.accent);
+                    } else {
+                        icon_globe(p, tile.center(), 8.5, ink_muted);
+                    }
+                    hit(app, rect, Action::Tab(*i));
+                    if !slim {
+                        let title = text.fit(title, 13.5, rect.width() - 92.0);
+                        let host = text.fit(host, 11.5, rect.width() - 92.0);
+                        if rtl {
+                            text.draw_right(
+                                p,
+                                &title,
+                                rect.right() - 52.0,
+                                rect.center().y - 2.0,
+                                13.5,
+                                if is_active { ink } else { ink_muted },
+                            );
+                            text.draw_right(
+                                p,
+                                &host,
+                                rect.right() - 52.0,
+                                rect.center().y + 15.0,
+                                11.5,
+                                ink_faint,
+                            );
+                        } else {
+                            text.draw(
+                                p,
+                                &title,
+                                rect.x() + 52.0,
+                                rect.center().y - 2.0,
+                                13.5,
+                                if is_active { ink } else { ink_muted },
+                            );
+                            text.draw(
+                                p,
+                                &host,
+                                rect.x() + 52.0,
+                                rect.center().y + 15.0,
+                                11.5,
+                                ink_faint,
+                            );
+                        }
+                        if *pinned {
+                            icon_pin(
+                                p,
+                                Point::new(
+                                    if rtl {
+                                        rect.x() + 16.0
+                                    } else {
+                                        rect.right() - 16.0
+                                    },
+                                    rect.center().y,
+                                ),
+                                ink_faint,
+                            );
+                        } else {
+                            let close = Rect::new(
+                                if rtl {
+                                    rect.x() + 8.0
+                                } else {
+                                    rect.right() - 30.0
+                                },
+                                rect.center().y - 11.0,
+                                22.0,
+                                22.0,
+                            );
+                            if close.contains(app.hover) {
+                                p.rounded_rect(close, 6.0, Color::rgba(255, 255, 255, 40));
+                            }
+                            icon_x(p, close.center(), 4.5, ink_muted);
+                            hit(app, close, Action::CloseTab(*i));
+                        }
+                    }
+                    drop_cells.push(DropCell::Tab {
+                        index: *i,
+                        id: *tab_id,
+                        group_id: *group_id,
+                        pinned: *pinned,
+                        rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
+                    });
+                    y += card_h + browser_ui::sidebar::CELL_GAP;
+                }
+            }
+        }
+        let hidden = hidden_before + hidden_after;
+        if hidden > 0 {
+            let rect = Rect::new(tabs_rect.x(), y, tabs_rect.width(), 30.0);
+            if rect.bottom() <= tabs_rect.bottom() + 30.0 {
+                if rect.contains(app.hover) {
+                    p.rounded_rect(rect, 15.0, Color::rgba(255, 255, 255, 28));
+                }
+                let label = if slim {
+                    format!("+{hidden}")
+                } else {
+                    format!("+{hidden} more tabs")
+                };
+                text.draw_center(
+                    p,
+                    &label,
+                    rect.center().x,
+                    rect.center().y + 4.5,
+                    12.5,
+                    ink_muted,
+                );
+                // Activate the first hidden tab; the rail
+                // recenters on it next frame.
+                let first_hidden = if hidden_before > 0 {
+                    match &cells[hidden_before - 1] {
+                        RailCell::Tab { index, .. } => *index,
+                        RailCell::Chip { first_index, .. } => *first_index,
+                    }
+                } else {
+                    match &cells[end.min(cells.len() - 1)] {
+                        RailCell::Tab { index, .. } => *index,
+                        RailCell::Chip { first_index, .. } => *first_index,
+                    }
+                };
+                hit(app, rect, Action::RailOverflow(first_hidden));
+            }
+        }
+        // New-tab drop cell is registered with the button below.
+        app.strip_drop_cells = drop_cells;
+    }
+
+    // Dashed new-tab button.
+    let new_tab = ui_rect(sections.new_tab);
+    let drag_target = app
+        .tab_drag
+        .as_ref()
+        .filter(|d| d.active && !d.is_cancelled())
+        .map(|d| d.target);
+    if new_tab.contains(app.hover) || drag_target == Some(DropTarget::UngroupToEnd) {
+        p.rounded_rect(
+            new_tab,
+            browser_ui::theme::RADIUS_MD,
+            Color::rgba(255, 255, 255, 26),
+        );
+    }
+    p.border(
+        new_tab,
+        browser_ui::theme::RADIUS_MD,
+        1.0,
+        if drag_target == Some(DropTarget::UngroupToEnd) {
+            tok.accent
+        } else {
+            Color::rgba(255, 255, 255, 64)
+        },
+    );
+    icon_plus(
+        p,
+        Point::new(
+            if slim {
+                new_tab.center().x
+            } else {
+                new_tab.center().x - 34.0
+            },
+            new_tab.center().y,
+        ),
+        6.5,
+        tok.teal,
+    );
+    if !slim {
+        text.draw(
+            p,
+            "New tab",
+            new_tab.center().x - 20.0,
+            new_tab.center().y + 4.5,
+            13.0,
+            ink,
+        );
+    }
+    hit(app, new_tab, Action::NewTab);
+    app.strip_drop_cells.push(DropCell::NewTab {
+        rect: StripRect::new(new_tab.x(), new_tab.y(), new_tab.width(), new_tab.height()),
+    });
+
+    // Pinned row.
+    if !slim {
+        let pinned_rect = ui_rect(sections.pinned);
+        if rtl {
+            text.draw_right(
+                p,
+                "PINNED",
+                pinned_rect.right() - 2.0,
+                pinned_rect.y() + 12.0,
+                10.0,
+                ink_faint,
+            );
+        } else {
+            text.draw(
+                p,
+                "PINNED",
+                pinned_rect.x() + 2.0,
+                pinned_rect.y() + 12.0,
+                10.0,
+                ink_faint,
+            );
+        }
+        let pinned: Vec<usize> = app
+            .session
+            .tabs()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        if pinned.is_empty() {
+            text.draw(
+                p,
+                "No pinned tabs",
+                pinned_rect.x() + 2.0,
+                pinned_rect.y() + 34.0,
+                12.0,
+                ink_faint,
+            );
+        } else {
+            let mut x = if rtl {
+                pinned_rect.right() - 34.0
+            } else {
+                pinned_rect.x()
+            };
+            for i in pinned {
+                if x < pinned_rect.x() || x + 34.0 > pinned_rect.right() {
+                    break;
+                }
+                let chip = Rect::new(x, pinned_rect.y() + 18.0, 34.0, 30.0);
+                let is_active = i == active;
+                p.rounded_rect(
+                    chip,
+                    9.0,
+                    if is_active {
+                        tok.surface_card_active
+                    } else if chip.contains(app.hover) {
+                        tok.surface_card_hover
+                    } else {
+                        tok.surface_card
+                    },
+                );
+                let internal = app.session.tabs()[i].current.url.starts_with("crabby://");
+                if internal {
+                    draw_crab(p, chip.center().x, chip.center().y + 1.0, 7.5, tok.accent);
+                } else {
+                    icon_globe(p, chip.center(), 8.0, ink_muted);
+                }
+                hit(app, chip, Action::Tab(i));
+                x += if rtl { -40.0 } else { 40.0 };
+            }
+        }
+    }
+
+    // Footer: protection card + quick actions.
+    let footer = ui_rect(sections.footer);
+    if slim {
+        let actions: [(Action, fn(&mut Painter, Point, Color)); 3] = [
+            (Action::MenuItem("history"), |p, c, col| {
+                icon_clock(p, c, 8.5, col)
+            }),
+            (Action::DownloadsPage, |p, c, col| {
+                icon_download(p, c, 8.5, col)
+            }),
+            (Action::SettingsPage, |p, c, col| icon_menu_dots(p, c, col)),
+        ];
+        let mut y = footer.y();
+        for (action, draw_icon) in actions {
+            let rect = Rect::new(footer.center().x - 19.0, y, 38.0, 38.0);
+            if rect.contains(app.hover) {
+                p.rounded_rect(rect, 10.0, Color::rgba(255, 255, 255, 30));
+            }
+            draw_icon(p, rect.center(), ink_muted);
+            hit(app, rect, action);
+            y += 44.0;
+        }
+        icon_shield(
+            p,
+            Point::new(footer.center().x, footer.bottom() - 12.0),
+            9.0,
+            tok.teal,
+        );
+    } else {
+        let card = Rect::new(footer.x(), footer.y(), footer.width(), 62.0);
+        p.rounded_rect(
+            card,
+            browser_ui::theme::RADIUS_MD,
+            Color::rgba(20, 184, 166, 30),
+        );
+        p.border(
+            card,
+            browser_ui::theme::RADIUS_MD,
+            1.0,
+            tok.teal.with_alpha(110),
+        );
+        icon_shield(
+            p,
+            Point::new(
+                if rtl {
+                    card.right() - 22.0
+                } else {
+                    card.x() + 22.0
+                },
+                card.center().y,
+            ),
+            11.0,
+            tok.teal,
+        );
+        if rtl {
+            text.draw_right(
+                p,
+                "Protected",
+                card.right() - 42.0,
+                card.center().y - 2.0,
+                13.5,
+                ink,
+            );
+        } else {
+            text.draw(
+                p,
+                "Protected",
+                card.x() + 42.0,
+                card.center().y - 2.0,
+                13.5,
+                ink,
+            );
+        }
+        let detail = format!(
+            "Tracking: {} · {} history",
+            app.privacy.tracking_protection.label(),
+            app.history.len()
+        );
+        let detail = text.fit(&detail, 11.5, card.width() - 56.0);
+        if rtl {
+            text.draw_right(
+                p,
+                &detail,
+                card.right() - 42.0,
+                card.center().y + 15.0,
+                11.5,
+                ink_muted,
+            );
+        } else {
+            text.draw(
+                p,
+                &detail,
+                card.x() + 42.0,
+                card.center().y + 15.0,
+                11.5,
+                ink_muted,
+            );
+        }
+        let row_y = footer.y() + 72.0;
+        let actions: [(&str, Action); 3] = [
+            ("History", Action::MenuItem("history")),
+            ("Downloads", Action::DownloadsPage),
+            ("Settings", Action::SettingsPage),
+        ];
+        let bw = (footer.width() - 12.0) / 3.0;
+        for (i, (label, action)) in actions.into_iter().enumerate() {
+            let slot = if rtl { 2 - i } else { i };
+            let rect = Rect::new(footer.x() + slot as f32 * (bw + 6.0), row_y, bw, 38.0);
+            p.rounded_rect(
+                rect,
+                browser_ui::theme::RADIUS_MD,
+                if rect.contains(app.hover) {
+                    Color::rgba(255, 255, 255, 38)
+                } else {
+                    Color::rgba(255, 255, 255, 18)
+                },
+            );
+            let label = text.fit(label, 12.0, bw - 10.0);
+            text.draw_center(p, &label, rect.center().x, rect.center().y + 4.5, 12.0, ink);
+            hit(app, rect, action);
+        }
+    }
+}
+
 fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
     let t = app.theme;
     // Drag ghost: the payload follows the pointer so the drop
@@ -5315,168 +6381,244 @@ fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
     }
 }
 
-fn toolbar_button(
+fn command_button(
     app: &mut App,
     p: &mut Painter,
-    logical_x: f32,
-    w: f32,
+    rect: Rect,
     enabled: bool,
     action: Action,
     draw_icon: impl Fn(&mut Painter, Point, Color),
 ) {
-    let t = app.theme;
-    let x = if app.rtl() {
-        mirror_x(logical_x, 36.0, w)
-    } else {
-        logical_x
-    };
-    let rect = Rect::new(x, tab_bar_h() + 8.0, 36.0, 36.0);
+    let tok = tokens(app);
     if enabled && rect.contains(app.hover) {
-        p.rounded_rect(rect, 9.0, t.surface_hover);
+        p.rounded_rect(rect, browser_ui::theme::RADIUS_MD, tok.surface_card_hover);
+        if app.theme.kind == ThemeKind::Light {
+            p.rounded_rect(
+                rect,
+                browser_ui::theme::RADIUS_MD,
+                Color::rgba(16, 42, 68, 22),
+            );
+        }
     }
-    let color = if enabled { t.text } else { t.text_faint };
+    let color = if enabled { tok.text } else { tok.text_faint };
     draw_icon(p, rect.center(), color);
     if enabled {
         hit(app, rect, action);
     }
 }
 
-fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
-    let t = app.theme;
+/// Floating command pill: nav cluster + address pill + trailing
+/// actions inside one rounded glass bar (reference layout).
+/// In Strip mode the same pill sits full-width under the tabs.
+fn draw_command_bar(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    layout: &browser_ui::chrome::ChromeLayout,
+) {
+    let tok = tokens(app);
     let rtl = app.rtl();
-    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
-    let mpt = |x: f32| if rtl { w - x } else { x };
-    chrome_panel(app, p, Rect::new(0.0, tab_bar_h(), w, toolbar_h()));
+    let bar = ui_rect(layout.command_bar);
+    let pill = if layout.mode == browser_ui::chrome::ChromeMode::Strip {
+        Rect::new(
+            bar.x() + 8.0,
+            bar.y() + 6.0,
+            bar.width() - 16.0,
+            bar.height() - 12.0,
+        )
+    } else {
+        bar
+    };
+    p.shadow(
+        pill,
+        pill.height() / 2.0,
+        Point::new(0.0, 3.0),
+        14.0,
+        tok.shadow,
+    );
+    if app.theme.is_glass() {
+        p.glass_panel(pill, pill.height() / 2.0, tok.surface_command, 10.0);
+    } else {
+        p.rounded_rect(
+            pill,
+            browser_ui::theme::RADIUS_PILL.min(pill.height() / 2.0),
+            tok.surface_command,
+        );
+    }
+    p.border(
+        pill,
+        browser_ui::theme::RADIUS_PILL.min(pill.height() / 2.0),
+        1.0,
+        tok.border,
+    );
+    // Plan in logical coordinates, mirror rects for RTL.
+    let logical = browser_ui::chrome::UiRect::new(0.0, pill.y(), pill.width(), pill.height());
+    let plan = browser_ui::command_bar::layout_command_bar(logical);
+    let place = |r: browser_ui::chrome::UiRect| -> Rect {
+        let x = if rtl {
+            pill.right() - r.x - r.w
+        } else {
+            pill.x() + r.x
+        };
+        Rect::new(x, r.y, r.w, r.h)
+    };
     let (can_back, can_fwd) = {
         let tab = app.session.active();
         (tab.can_go_back(), tab.can_go_forward())
     };
-    // Back/forward chevrons point toward the leading/trailing
-    // edge, so they flip in RTL like every desktop browser.
     let back_dir = if rtl { -1.0 } else { 1.0 };
-    toolbar_button(app, p, 10.0, w, can_back, Action::Back, |p, c, col| {
-        icon_chevron(p, c, 8.0, back_dir, col)
-    });
-    toolbar_button(app, p, 50.0, w, can_fwd, Action::Forward, |p, c, col| {
-        icon_chevron(p, c, 8.0, -back_dir, col)
-    });
-    toolbar_button(app, p, 90.0, w, true, Action::Reload, |p, c, col| {
-        icon_reload(p, c, 8.0, col)
-    });
-    toolbar_button(app, p, 130.0, w, true, Action::Home, |p, c, col| {
-        icon_home(p, c, 9.0, col)
-    });
+    command_button(
+        app,
+        p,
+        place(plan.back),
+        can_back,
+        Action::Back,
+        |p, c, col| icon_chevron(p, c, 8.0, back_dir, col),
+    );
+    if let Some(forward) = plan.forward {
+        command_button(
+            app,
+            p,
+            place(forward),
+            can_fwd,
+            Action::Forward,
+            |p, c, col| icon_chevron(p, c, 8.0, -back_dir, col),
+        );
+    }
+    command_button(
+        app,
+        p,
+        place(plan.reload),
+        true,
+        Action::Reload,
+        |p, c, col| icon_reload(p, c, 8.0, col),
+    );
+    if let Some(home) = plan.home {
+        command_button(app, p, place(home), true, Action::Home, |p, c, col| {
+            icon_home(p, c, 9.0, col)
+        });
+    }
 
-    // Address pill (logical rect, mirrored for RTL).
-    let addr_logical = Rect::new(
-        176.0,
-        tab_bar_h() + 8.0,
-        (w - 176.0 - 150.0).max(200.0),
-        36.0,
-    );
-    let addr = Rect::new(
-        mx(addr_logical.x(), addr_logical.width()),
-        addr_logical.y(),
-        addr_logical.width(),
-        addr_logical.height(),
-    );
-    let addr_fill = if t.is_glass() {
-        Color::rgb(0x10, 0x24, 0x40)
-    } else {
-        t.content
+    // Address pill inside the command pill.
+    let addr = place(plan.address);
+    let addr_fill = match app.theme.kind {
+        ThemeKind::Light => Color::rgb(0xee, 0xf3, 0xf7),
+        ThemeKind::Dark => Color::rgb(0x0c, 0x1e, 0x33),
+        ThemeKind::Glass => Color::rgba(6, 24, 36, 190),
     };
-    p.rounded_rect(addr, 18.0, addr_fill);
+    p.rounded_rect(
+        addr,
+        browser_ui::theme::RADIUS_PILL.min(addr.height() / 2.0),
+        addr_fill,
+    );
     p.border(
         addr,
-        18.0,
+        addr.height() / 2.0,
         if app.address_focused { 2.0 } else { 1.0 },
-        if app.address_focused { CRAB } else { t.border },
+        if app.address_focused {
+            tok.accent
+        } else {
+            tok.border
+        },
     );
     let cy = addr.center().y;
     let url = app.session.active().current.url.clone();
     let secure = url.starts_with("https://");
     let internal = url.starts_with("crabby://");
-    let icon_cx = mpt(addr_logical.x() + 20.0);
+    let icon_cx = if rtl {
+        addr.right() - 20.0
+    } else {
+        addr.x() + 20.0
+    };
     if internal {
-        draw_crab(p, icon_cx, cy + 1.0, 7.5, CRAB);
+        draw_crab(p, icon_cx, cy + 1.0, 7.5, tok.accent);
     } else if secure {
         icon_lock(p, Point::new(icon_cx, cy), GREEN);
     } else {
-        icon_globe(p, Point::new(icon_cx, cy), 8.0, t.text_muted);
+        icon_globe(p, Point::new(icon_cx, cy), 8.0, tok.text_muted);
     }
     let (shown, color) = if app.address.is_empty() && !app.address_focused {
-        (app.tr("address_placeholder"), t.text_faint)
+        (app.tr("address_placeholder"), tok.text_faint)
     } else {
-        (app.address.clone(), t.text)
+        (app.address.clone(), tok.text)
     };
     let shown = text.fit(&shown, 14.0, addr.width() - 84.0);
     let shown_w = text.width(&shown, 14.0);
-    text.draw(
-        p,
-        &shown,
-        mx(addr_logical.x() + 38.0, shown_w),
-        cy + 5.0,
-        14.0,
-        color,
-    );
+    let text_x = if rtl {
+        addr.right() - 38.0 - shown_w
+    } else {
+        addr.x() + 38.0
+    };
+    text.draw(p, &shown, text_x, cy + 5.0, 14.0, color);
     if app.address_focused {
-        let cx = addr_logical.x() + 40.0 + shown_w;
-        // Ghost-text host completion (Leap-7): faint suffix,
-        // caret stays after the typed text; Enter still
-        // navigates the typed text unless a row is highlighted.
+        let caret_x = if rtl {
+            addr.right() - 40.0 - shown_w
+        } else {
+            addr.x() + 40.0 + shown_w
+        };
         if let Some(suffix) = app.omnibox.inline_completion() {
-            let suffix = text.fit(&suffix, 14.0, (addr_logical.right() - 44.0 - cx).max(0.0));
-            let suffix_w = text.width(&suffix, 14.0);
-            text.draw(
-                p,
-                &suffix,
-                mx(cx + 2.0, suffix_w),
-                cy + 5.0,
-                14.0,
-                t.text_faint,
-            );
+            if !rtl {
+                let suffix = text.fit(&suffix, 14.0, (addr.right() - 44.0 - caret_x).max(0.0));
+                text.draw(p, &suffix, caret_x + 2.0, cy + 5.0, 14.0, tok.text_faint);
+            }
         }
-        p.fill_rect(Rect::new(mpt(cx), cy - 9.0, 1.6, 18.0), CRAB);
+        p.fill_rect(Rect::new(caret_x, cy - 9.0, 1.6, 18.0), tok.accent);
     }
     hit(app, addr, Action::AddressFocus);
-    // Star inside the pill's trailing end.
-    let star_rect = Rect::new(mx(addr_logical.right() - 38.0, 28.0), cy - 14.0, 28.0, 28.0);
+    let star_rect = Rect::new(
+        if rtl {
+            addr.x() + 10.0
+        } else {
+            addr.right() - 38.0
+        },
+        cy - 14.0,
+        28.0,
+        28.0,
+    );
     let bookmarked = app.bookmarks.contains(&url);
     icon_star(
         p,
         star_rect.center(),
         9.0,
-        if bookmarked { CRAB } else { t.text_muted },
+        if bookmarked {
+            tok.accent
+        } else {
+            tok.text_muted
+        },
         bookmarked,
     );
     hit(app, star_rect, Action::Star);
 
-    // Trailing cluster: find, downloads, menu.
-    let rx = w - 138.0;
-    toolbar_button(app, p, rx, w, true, Action::FindToggle, |p, c, col| {
-        icon_search(p, c, 9.0, col)
-    });
-    toolbar_button(
+    if let Some(find) = plan.find {
+        command_button(
+            app,
+            p,
+            place(find),
+            true,
+            Action::FindToggle,
+            |p, c, col| icon_search(p, c, 9.0, col),
+        );
+    }
+    let downloads = place(plan.downloads);
+    command_button(
         app,
         p,
-        rx + 42.0,
-        w,
+        downloads,
         true,
         Action::DownloadsPage,
         |p, c, col| icon_download(p, c, 9.0, col),
     );
     if app.downloads.active_count() > 0 {
         p.circle(
-            Point::new(mpt(rx + 42.0 + 28.0), tab_bar_h() + 14.0),
+            Point::new(downloads.right() - 6.0, downloads.y() + 6.0),
             5.0,
-            CRAB,
+            tok.accent,
         );
     }
-    toolbar_button(
+    command_button(
         app,
         p,
-        rx + 84.0,
-        w,
+        place(plan.menu),
         true,
         Action::MenuToggle,
         |p, c, col| icon_menu_dots(p, c, col),
@@ -5488,17 +6630,29 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 /// fallback, highlighted row from keyboard or hover, source
 /// badge per row. Registered after page content so rows win
 /// hit-testing; Light/Dark/Glass via theme tokens only.
-fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+fn draw_omnibox(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    layout: &browser_ui::chrome::ChromeLayout,
+) {
     let t = app.theme;
     let rows: Vec<OmniboxRow> = app.omnibox.rows().to_vec();
     if rows.is_empty() {
         return;
     }
     let rtl = app.rtl();
-    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
-    let width = (w - 176.0 - 150.0).max(200.0);
-    let x = mx(176.0, width);
-    let y = tab_bar_h() + 48.0;
+    let bar = layout.command_bar;
+    let plan = browser_ui::command_bar::layout_command_bar(browser_ui::chrome::UiRect::new(
+        0.0, bar.y, bar.w, bar.h,
+    ));
+    let width = plan.address.w.max(200.0);
+    let x = if rtl {
+        bar.x + bar.w - plan.address.x - width
+    } else {
+        bar.x + plan.address.x
+    };
+    let y = bar.y + bar.h + 8.0;
     let row_h = 46.0;
     let panel = Rect::new(x, y, width, row_h * rows.len() as f32 + 8.0);
     card(p, app, panel);
@@ -5572,54 +6726,96 @@ fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     }
 }
 
-fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
-    let t = app.theme;
-    let y = tab_bar_h() + toolbar_h();
-    chrome_panel(app, p, Rect::new(0.0, y, w, bookmarks_h()));
-    p.fill_rect(Rect::new(0.0, y + bookmarks_h() - 1.0, w, 1.0), t.border);
+fn draw_bookmarks_bar(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    layout: &browser_ui::chrome::ChromeLayout,
+) {
+    let tok = tokens(app);
+    let bar = ui_rect(layout.bookmarks_bar);
+    let rtl = app.rtl();
+    // Logical x offsets inside the bar, mirrored for RTL.
+    let mx = |x: f32, width: f32| {
+        if rtl {
+            bar.right() - x - width
+        } else {
+            bar.x() + x
+        }
+    };
     let items: Vec<(String, String)> = app
         .bookmarks
         .items()
         .iter()
         .map(|b| (b.title.clone(), b.url.clone()))
         .collect();
-    let rtl = app.rtl();
-    let mx = |x: f32, width: f32| if rtl { mirror_x(x, width, w) } else { x };
-    let mut x = 12.0;
-    for (title, url) in items {
-        let label = text.fit(&title, 12.5, 150.0);
-        let chip_w = text.width(&label, 12.5) + 34.0;
-        if x + chip_w > w - 300.0 {
+    let seg_total = 64.0 * 3.0;
+    let mut x = 4.0;
+    let mut shown = 0usize;
+    for (title, url) in &items {
+        let label = text.fit(title, 12.5, 150.0);
+        let chip_w = text.width(&label, 12.5) + 36.0;
+        if x + chip_w > bar.width() - seg_total - 24.0 {
             break;
         }
-        let rect = Rect::new(mx(x, chip_w), y + 5.0, chip_w, 24.0);
-        if rect.contains(app.hover) {
-            p.rounded_rect(rect, 7.0, t.surface_hover);
+        let rect = Rect::new(mx(x, chip_w), bar.y() + 4.0, chip_w, bar.height() - 8.0);
+        p.rounded_rect(
+            rect,
+            rect.height() / 2.0,
+            if rect.contains(app.hover) {
+                tok.surface_card_hover
+            } else {
+                tok.surface_card
+            },
+        );
+        if app.theme.kind == ThemeKind::Light && !rect.contains(app.hover) {
+            p.rounded_rect(rect, rect.height() / 2.0, Color::rgba(255, 255, 255, 170));
         }
+        p.border(rect, rect.height() / 2.0, 1.0, tok.border);
         let icon_cx = if rtl {
-            rect.right() - 13.0
+            rect.right() - 14.0
         } else {
-            rect.x() + 13.0
+            rect.x() + 14.0
         };
-        icon_globe(p, Point::new(icon_cx, rect.center().y), 6.5, t.text_muted);
+        icon_globe(p, Point::new(icon_cx, rect.center().y), 6.5, tok.text_muted);
         let label_w = text.width(&label, 12.5);
         text.draw(
             p,
             &label,
-            mx(x + 24.0, label_w),
+            mx(x + 25.0, label_w),
             rect.center().y + 4.5,
             12.5,
-            t.text,
+            tok.text,
         );
-        hit(app, rect, Action::Bookmark(url));
-        x += chip_w + 4.0;
+        hit(app, rect, Action::Bookmark(url.clone()));
+        x += chip_w + 6.0;
+        shown += 1;
+    }
+    if shown < items.len() {
+        let label = format!("+{}", items.len() - shown);
+        text.draw(
+            p,
+            &label,
+            mx(x + 2.0, 30.0),
+            bar.center().y + 4.5,
+            12.0,
+            tok.text_muted,
+        );
     }
     // Theme segmented control, trailing aligned.
     let seg_w = 64.0;
-    let seg_x = w - 12.0 - seg_w * 3.0;
-    let track = Rect::new(mx(seg_x, seg_w * 3.0), y + 5.0, seg_w * 3.0, 24.0);
-    p.rounded_rect(track, 8.0, t.control);
-    p.border(track, 8.0, 1.0, t.border);
+    let seg_x = bar.width() - 4.0 - seg_total;
+    let track = Rect::new(
+        mx(seg_x, seg_total),
+        bar.y() + 4.0,
+        seg_total,
+        bar.height() - 8.0,
+    );
+    p.rounded_rect(track, track.height() / 2.0, tok.surface_card);
+    if app.theme.kind == ThemeKind::Light {
+        p.rounded_rect(track, track.height() / 2.0, Color::rgba(255, 255, 255, 170));
+    }
+    p.border(track, track.height() / 2.0, 1.0, tok.border);
     for (i, (kind, label)) in [
         (ThemeKind::Light, "theme_light"),
         (ThemeKind::Dark, "theme_dark"),
@@ -5628,22 +6824,22 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     .iter()
     .enumerate()
     {
-        let rect = Rect::new(mx(seg_x + i as f32 * seg_w, seg_w), y + 5.0, seg_w, 24.0);
+        let rect = Rect::new(
+            mx(seg_x + i as f32 * seg_w, seg_w),
+            bar.y() + 4.0,
+            seg_w,
+            bar.height() - 8.0,
+        );
         if app.theme.kind == *kind {
-            suite::button_surface(
-                p,
-                rect.inset(2.0, 2.0, 2.0, 2.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
+            let inner = rect.inset(2.0, 2.0, 2.0, 2.0);
+            p.rounded_rect(inner, inner.height() / 2.0, tok.accent);
             text.draw_center(
                 p,
                 &app.tr(label),
                 rect.center().x,
                 rect.center().y + 4.5,
                 12.5,
-                Color::WHITE,
+                tok.accent_text,
             );
         } else {
             text.draw_center(
@@ -5652,23 +6848,50 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 rect.center().x,
                 rect.center().y + 4.5,
                 12.5,
-                t.text_muted,
+                tok.text_muted,
             );
         }
         hit(app, rect, Action::Theme(*kind));
     }
 }
 
-fn draw_status(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let t = app.theme;
-    let y = h - status_h();
-    chrome_panel(app, p, Rect::new(0.0, y, w, status_h()));
-    p.fill_rect(Rect::new(0.0, y, w, 1.0), t.border);
-    let status = text.fit(&app.status, 12.0, (w - 460.0).max(120.0));
-    if app.rtl() {
-        text.draw_right(p, &status, w - 14.0, y + 18.0, 12.0, t.text_muted);
+fn draw_status(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    layout: &browser_ui::chrome::ChromeLayout,
+) {
+    let tok = tokens(app);
+    let bar = ui_rect(layout.status_bar);
+    if layout.mode != browser_ui::chrome::ChromeMode::Strip {
+        p.rounded_rect(bar, bar.height() / 2.0, tok.surface_card);
+        if app.theme.kind == ThemeKind::Light {
+            p.rounded_rect(bar, bar.height() / 2.0, Color::rgba(255, 255, 255, 150));
+        }
+        p.border(bar, bar.height() / 2.0, 1.0, tok.border);
     } else {
-        text.draw(p, &status, 14.0, y + 18.0, 12.0, t.text_muted);
+        chrome_panel(app, p, bar);
+        p.fill_rect(Rect::new(bar.x(), bar.y(), bar.width(), 1.0), tok.border);
+    }
+    let status = text.fit(&app.status, 12.0, (bar.width() - 460.0).max(120.0));
+    if app.rtl() {
+        text.draw_right(
+            p,
+            &status,
+            bar.right() - 14.0,
+            bar.center().y + 4.0,
+            12.0,
+            tok.text_muted,
+        );
+    } else {
+        text.draw(
+            p,
+            &status,
+            bar.x() + 14.0,
+            bar.center().y + 4.0,
+            12.0,
+            tok.text_muted,
+        );
     }
     let tab = app.session.active();
     let right = format!(
@@ -5679,9 +6902,23 @@ fn draw_status(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.privacy.tracking_protection.label()
     );
     if app.rtl() {
-        text.draw(p, &right, 14.0, y + 18.0, 12.0, t.text_faint);
+        text.draw(
+            p,
+            &right,
+            bar.x() + 14.0,
+            bar.center().y + 4.0,
+            12.0,
+            tok.text_faint,
+        );
     } else {
-        text.draw_right(p, &right, w - 14.0, y + 18.0, 12.0, t.text_faint);
+        text.draw_right(
+            p,
+            &right,
+            bar.right() - 14.0,
+            bar.center().y + 4.0,
+            12.0,
+            tok.text_faint,
+        );
     }
 }
 
@@ -5766,12 +7003,28 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // Leap-19: the whole body mirrors in RTL through the
     // mirror planner (hero leading, tiles flow, status
     // cards swap); LTR coordinates are unchanged.
-    let hero = Rect::new(col.x(), content.y() + 28.0, col.width(), 168.0);
+    let hero = Rect::new(
+        col.x(),
+        content.y() + browser_ui::theme::SPACE_6 - 4.0,
+        col.width(),
+        168.0,
+    );
     let tiles_y = hero.bottom() + 26.0;
     let cards_y = tiles_y + 140.0;
     let layout = start_layout(mr(col), mr(hero), cards_y, app.rtl());
-    p.rounded_rect_gradient(hero, 16.0, NAVY2, NAVY);
-    draw_crab(p, layout.hero_mark_cx, hero.center().y + 6.0, 42.0, CRAB);
+    p.rounded_rect_gradient(
+        hero,
+        browser_ui::theme::RADIUS_LG,
+        NAVY2,
+        browser_ui::theme::NAVY,
+    );
+    draw_crab(
+        p,
+        layout.hero_mark_cx,
+        hero.center().y + 4.0,
+        30.0,
+        tokens(app).accent,
+    );
     draw_anchor(
         text,
         p,
@@ -8275,7 +9528,7 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // start-aligned (right in RTL) through the planner.
     let layout = about_layout(mr(rect), app.rtl());
     card(p, app, rect);
-    draw_crab(p, layout.mark_cx, rect.y() + 84.0, 44.0, CRAB);
+    draw_crab(p, layout.mark_cx, rect.y() + 76.0, 36.0, tokens(app).accent);
     text.draw_center(
         p,
         "Crabby Browser",
@@ -8328,7 +9581,7 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let col = column(content, (prefs.column_px + 160.0).min(980.0));
     let rect = Rect::new(
         col.x(),
-        content.y() + 24.0,
+        content.y() + browser_ui::theme::SPACE_5,
         col.width(),
         content.height() - 48.0,
     );
@@ -8492,7 +9745,11 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     // Leap-18: the whole bar mirrors in RTL (planner in
     // mirror.rs) -- bar hugs the left, query at the right
     // end, chips/prev/next/close in logical order.
-    let layout = find_bar_layout(w, chrome_h() + 12.0, app.rtl());
+    let top = app
+        .chrome_layout
+        .map(|l| l.content.y + 12.0)
+        .unwrap_or_else(|| chrome_h() + 12.0);
+    let layout = find_bar_layout(w, top, app.rtl());
     let rect = rm(layout.bar);
     p.shadow(
         rect,
@@ -8654,7 +9911,9 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     // in RTL (under the mirrored menu button).
     let rect = Rect::new(
         if rtl { 16.0 } else { w - 272.0 },
-        tab_bar_h() + toolbar_h() - 4.0,
+        app.chrome_layout
+            .map(|l| l.command_bar.y + l.command_bar.h + 6.0)
+            .unwrap_or_else(|| tab_bar_h() + toolbar_h() - 4.0),
         256.0,
         items.len() as f32 * 36.0 + 16.0 + 46.0,
     );
@@ -8798,12 +10057,11 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
     // Leap-19: sheet hugs the trailing edge (left in RTL);
     // header/rows/chips mirror through the planner.
-    let layout = autofill_layout(
-        w,
-        chrome_h() + 18.0,
-        (h - chrome_h() - 64.0).min(584.0),
-        app.rtl(),
-    );
+    let top = app
+        .chrome_layout
+        .map(|l| l.content.y + 18.0)
+        .unwrap_or_else(|| chrome_h() + 18.0);
+    let layout = autofill_layout(w, top, (h - top - 46.0).min(584.0), app.rtl());
     let rect = rm(layout.panel);
     p.shadow(
         rect,
@@ -10187,7 +11445,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry|rail|rail-search|rail-overflow] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -10473,6 +11731,54 @@ fn apply_page(app: &mut App, page: &str) {
             app.refresh_omnibox();
             app.omnibox.move_next();
             app.status = app.tr("suggestions");
+        }
+        "rail" | "rail-search" | "rail-overflow" => {
+            // UI-overhaul screenshot seed: vertical rail with
+            // pinned tab, one group, varied hosts; overflow
+            // variant opens enough tabs to exercise +N more.
+            app.session = Session::new();
+            let tabs: &[(&str, &str)] = &[
+                (
+                    "https://crabbyfiles.com/",
+                    "CrabbyFiles - a pure Rust file explorer",
+                ),
+                (
+                    "https://github.com/crabbyfiles/crabbyfiles",
+                    "crabbyfiles/crabbyfiles on GitHub",
+                ),
+                ("https://www.rust-lang.org/", "Rust Programming Language"),
+                ("https://docs.rs/", "docs.rs - crate documentation"),
+                ("https://news.example/today", "Today - Example News"),
+                ("https://example.com/", "Example Domain"),
+            ];
+            for (url, title) in tabs {
+                let last = app.session.tabs().len() - 1;
+                app.session.activate(last);
+                app.session.open_tab(NavEntry::new(*url, *title), false);
+            }
+            if page == "rail-overflow" {
+                for i in 0..24 {
+                    let last = app.session.tabs().len() - 1;
+                    app.session.activate(last);
+                    app.session.open_tab(
+                        NavEntry::new(
+                            format!("https://site{i}.example/"),
+                            format!("Research tab {i}"),
+                        ),
+                        false,
+                    );
+                }
+            }
+            app.session
+                .create_group(&[2, 3], "Rust", GroupColor::Purple);
+            app.session.toggle_pin(1);
+            app.session.activate(1);
+            app.sync_address();
+            if page == "rail-search" {
+                app.tab_query = "rust".into();
+                app.tab_search_focused = true;
+            }
+            app.status = "Vertical tab rail - Ctrl+K searches tabs".into();
         }
         "tabgroups" => {
             // Leap-8 screenshot seed: fresh session (profile
@@ -10828,7 +12134,40 @@ fn render_png(app: &mut App, text: &Text, path: &str, width: u32, height: u32) {
     // strip QA (--width 760) is a real screenshot, not a claim.
     let (w, h) = (width.clamp(320, 3840), height.clamp(320, 2160));
     let mut fb = Framebuffer::new(w, h);
-    draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+    if std::env::var_os("CRABBY_BROWSER_PERF").is_some() {
+        // Frame-cost QA: 30 draws, then a hover-only change
+        // measured through the exact damage region.
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+        }
+        let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / 30.0;
+        let before = fb.pixels().to_vec();
+        // Hover the menu button: a real chrome hover state.
+        app.hover = app
+            .chrome_layout
+            .map(|l| {
+                Point::new(
+                    l.command_bar.x + l.command_bar.w - 30.0,
+                    l.command_bar.y + l.command_bar.h / 2.0,
+                )
+            })
+            .unwrap_or(Point::new(120.0, 30.0));
+        draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+        let damage = browser_ui::damage::damage_between(&before, fb.pixels(), w, h);
+        let fraction = damage
+            .map(|(_, _, dw, dh)| {
+                browser_ui::chrome::UiRect::new(0.0, 0.0, dw as f32, dh as f32).area() as f64
+                    / (w as f64 * h as f64)
+            })
+            .unwrap_or(0.0);
+        println!(
+            "perf: draw avg {avg_ms:.2} ms/frame at {w}x{h}; hover damage {damage:?} = {:.2}% of frame",
+            fraction * 100.0
+        );
+    } else {
+        draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+    }
     let png = encode_png_argb(fb.pixels(), w, h);
     std::fs::write(path, png).expect("write screenshot png");
     println!("rendered {path} ({w}x{h})");
@@ -10965,6 +12304,13 @@ fn main() {
     window.set_min_size(640, 400);
     let (mut w, mut h) = window.size();
     let mut dirty = true;
+    // Damage present: two framebuffers swap roles (current /
+    // previous), only the exact changed region is presented,
+    // identical frames present nothing, and neither buffer
+    // reallocates after the first frame at a given size.
+    let mut fb = Framebuffer::new(1, 1);
+    let mut prev_fb = Framebuffer::new(1, 1);
+    let mut prev_size = (0u32, 0u32);
     loop {
         match window.next_event(app.animation_timeout()) {
             Some(Event::Close) => {
@@ -10974,10 +12320,35 @@ fn main() {
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                app.damage
+                    .invalidate_kind(browser_ui::damage::DamageKind::Full, Default::default());
                 dirty = true;
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if let Some(layout) = app.chrome_layout {
+                    use browser_ui::damage::DamageKind;
+                    let overlay_open = app.menu_open
+                        || app.find_open
+                        || app.clear_dialog.is_some()
+                        || app.autofill_open
+                        || app.print_open;
+                    let (kind, region) =
+                        if overlay_open && layout.content.contains(app.hover.x, app.hover.y) {
+                            (DamageKind::Overlay, layout.content)
+                        } else if layout.sidebar.contains(app.hover.x, app.hover.y) {
+                            (DamageKind::Sidebar, layout.sidebar)
+                        } else if layout.command_bar.contains(app.hover.x, app.hover.y) {
+                            (DamageKind::CommandBar, layout.command_bar)
+                        } else if layout.bookmarks_bar.contains(app.hover.x, app.hover.y) {
+                            (DamageKind::BookmarksBar, layout.bookmarks_bar)
+                        } else if layout.content.contains(app.hover.x, app.hover.y) {
+                            (DamageKind::Content, layout.content)
+                        } else {
+                            (DamageKind::StatusBar, layout.status_bar)
+                        };
+                    app.damage.invalidate_kind(kind, region);
+                }
                 if app.scroll_drag.is_some() {
                     app.scrollbar_drag_to(app.hover);
                 }
@@ -11040,7 +12411,16 @@ fn main() {
                         }
                     }
                 }
-                dirty = true;
+                // Hover repaints coalesce to 60 Hz; tab and
+                // scrollbar drags always paint immediately.
+                if app.tab_drag.is_some() || app.scroll_drag.is_some() {
+                    dirty = true;
+                } else {
+                    app.frame_pacer.request();
+                    dirty = app
+                        .frame_pacer
+                        .should_present(app.pacer_epoch.elapsed().as_millis() as u64);
+                }
             }
             Some(Event::MouseUp {
                 button: MouseButton::Left,
@@ -11216,6 +12596,20 @@ fn main() {
                                         };
                                         if let Some(drag) = &mut app.tab_drag {
                                             drag.strip_bottom = tab_bar_h();
+                                            if let Some(layout) = app.chrome_layout {
+                                                if layout.mode
+                                                    != browser_ui::chrome::ChromeMode::Strip
+                                                {
+                                                    drag.orientation = StripOrientation::Vertical;
+                                                    let rtl = app.locale.is_rtl();
+                                                    drag.tear_edge = if rtl {
+                                                        layout.sidebar.x
+                                                    } else {
+                                                        layout.sidebar.x + layout.sidebar.w
+                                                    };
+                                                    drag.tear_dir = if rtl { -1.0 } else { 1.0 };
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -11232,6 +12626,20 @@ fn main() {
                                             TabDrag::begin_group(gid, first, &members, pt.x, pt.y);
                                         if let Some(drag) = &mut app.tab_drag {
                                             drag.strip_bottom = tab_bar_h();
+                                            if let Some(layout) = app.chrome_layout {
+                                                if layout.mode
+                                                    != browser_ui::chrome::ChromeMode::Strip
+                                                {
+                                                    drag.orientation = StripOrientation::Vertical;
+                                                    let rtl = app.locale.is_rtl();
+                                                    drag.tear_edge = if rtl {
+                                                        layout.sidebar.x
+                                                    } else {
+                                                        layout.sidebar.x + layout.sidebar.w
+                                                    };
+                                                    drag.tear_dir = if rtl { -1.0 } else { 1.0 };
+                                                }
+                                            }
                                         }
                                         defer_apply = app.tab_drag.is_some();
                                     }
@@ -11282,6 +12690,10 @@ fn main() {
                             app.print_settings.range_text.push(c);
                         }
                     }
+                } else if app.tab_search_focused {
+                    if app.tab_query.len() < 128 {
+                        app.tab_query.push_str(&s);
+                    }
                 } else if app.manager_focused {
                     app.manager_query.push_str(&s);
                 } else if app.address_focused {
@@ -11324,6 +12736,7 @@ fn main() {
                     && !app.address_focused
                     && !app.find_open
                     && !app.manager_focused
+                    && !app.tab_search_focused
                 {
                     use crabby_suite_ui::{A11yKey, A11yKeyOutcome};
                     let outcome = app.a11y.handle_key(if modifiers.shift {
@@ -11392,6 +12805,9 @@ fn main() {
                                 app.autofill_open = false;
                             } else if app.print_open {
                                 app.print_open = false;
+                            } else if app.tab_search_focused {
+                                app.tab_search_focused = false;
+                                app.tab_query.clear();
                             } else if app.manager_focused {
                                 app.manager_focused = false;
                             } else if app.clear_dialog.is_some() {
@@ -11415,7 +12831,20 @@ fn main() {
                             }
                         }
                         Key::Enter => {
-                            if app.address_focused {
+                            if app.tab_search_focused {
+                                // Activate the first matching tab.
+                                let q = app.tab_query.trim().to_lowercase();
+                                let found = app.session.tabs().iter().position(|t| {
+                                    q.is_empty()
+                                        || t.title().to_lowercase().contains(&q)
+                                        || t.current.url.to_lowercase().contains(&q)
+                                });
+                                if let Some(index) = found {
+                                    app.tab_search_focused = false;
+                                    app.tab_query.clear();
+                                    app.apply(Action::Tab(index));
+                                }
+                            } else if app.address_focused {
                                 let input =
                                     app.omnibox.accept().unwrap_or_else(|| app.address.clone());
                                 app.navigate_input(&input);
@@ -11434,6 +12863,8 @@ fn main() {
                         Key::Backspace => {
                             if app.print_open {
                                 app.print_settings.range_text.pop();
+                            } else if app.tab_search_focused {
+                                app.tab_query.pop();
                             } else if app.manager_focused {
                                 app.manager_query.pop();
                             } else if app.address_focused {
@@ -11510,6 +12941,7 @@ fn main() {
                                 app.apply(Action::CloseTab(idx));
                             }
                             'l' => app.apply(Action::AddressFocus),
+                            'k' => app.apply(Action::TabSearchFocus),
                             'f' => app.apply(Action::FindToggle),
                             'd' => app.apply(Action::Star),
                             'h' => app.navigate_input(InternalPage::History.url()),
@@ -11534,7 +12966,12 @@ fn main() {
             None => {
                 // Clock wake: an animation/transition frame is
                 // due even though no input arrived.
-                if app.animations_due() {
+                if app.animations_due()
+                    || (app.frame_pacer.is_pending()
+                        && app
+                            .frame_pacer
+                            .should_present(app.pacer_epoch.elapsed().as_millis() as u64))
+                {
                     dirty = true;
                 }
             }
@@ -11554,9 +12991,25 @@ fn main() {
             // queued (wheel/drag/keyboard/clamp); handlers that
             // scroll or navigate get a bounded redraw round.
             for _ in 0..4 {
-                let mut fb = Framebuffer::new(pw, ph);
+                if fb.width() != pw || fb.height() != ph {
+                    fb.resize(pw, ph);
+                }
                 draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-                window.present(fb.pixels(), pw, ph);
+                let damage = if prev_size == (pw, ph) {
+                    browser_ui::damage::damage_between(prev_fb.pixels(), fb.pixels(), pw, ph)
+                } else {
+                    Some((0, 0, pw, ph))
+                };
+                if let Some(region) = damage {
+                    window.present_region(fb.pixels(), pw, ph, region);
+                }
+                std::mem::swap(&mut fb, &mut prev_fb);
+                prev_size = (pw, ph);
+                if app.damage.is_dirty() {
+                    app.damage.take();
+                }
+                app.frame_pacer
+                    .note_presented(app.pacer_epoch.elapsed().as_millis() as u64);
                 app.dispatch_pending_scroll_events();
                 if app.pending_scroll_requests.is_empty() {
                     break;
