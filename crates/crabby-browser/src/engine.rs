@@ -17926,8 +17926,7 @@ fn fetch_http_via_ctx(
     // size cap, where `truncated` downstream drives refusal.
     // Accepting it here would deliver, follow redirects from,
     // and cache a prefix as the complete representation.
-    let allow_short_body =
-        request.method.eq_ignore_ascii_case("HEAD") || stopped_at_cap;
+    let allow_short_body = request.method.eq_ignore_ascii_case("HEAD") || stopped_at_cap;
     let response = match parse_http_response_inner(&raw, allow_short_body) {
         Ok(response) => response,
         Err(e) => match stale_rescue(None) {
@@ -18658,10 +18657,7 @@ pub fn parse_http_response(raw: &[u8]) -> FetchResult<HttpResponse> {
     parse_http_response_inner(raw, false)
 }
 
-fn parse_http_response_inner(
-    raw: &[u8],
-    allow_short_body: bool,
-) -> FetchResult<HttpResponse> {
+fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<HttpResponse> {
     // Skip informational (1xx) heads before the final response
     // (RFC 9110 section 15.2): 100 Continue / 103 Early Hints
     // carry no body, and their headers are not the final
@@ -20307,22 +20303,19 @@ mod tests {
         // statuses keep their would-be length, and the HEAD /
         // size-cap allowance is explicit, not the default.
         assert_eq!(
-            parse_http_response(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA"
-            )
-            .unwrap()
-            .body,
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA")
+                .unwrap()
+                .body,
             b"hello"
         );
-        assert!(parse_http_response(
-            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 9999\r\n\r\n"
-        )
-        .is_ok());
-        assert!(parse_http_response_inner(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
-            true
-        )
-        .is_ok());
+        assert!(
+            parse_http_response(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 9999\r\n\r\n")
+                .is_ok()
+        );
+        assert!(
+            parse_http_response_inner(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", true)
+                .is_ok()
+        );
     }
 
     #[test]

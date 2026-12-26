@@ -6810,3 +6810,22 @@ app, the testing still owed before the app can be called done.
       only so far.
 - [ ] GUI function-picker entry + Light/Dark/Glass
       screenshots owed; no real Windows/macOS proof.
+
+## Chief cycle 2026-12-25 22:11 EST (offline proof only)
+- [ ] Real-Windows hostile-server download proof owed:
+      FTP/SFTP listing with `.. `, `CON.txt`, and
+      `file.txt:stream` entries against a real Windows
+      build (VM unit/mock tests only so far); same for
+      Notes ENEX import with device/over-long resource
+      names on Windows.
+- [ ] Real-server Browser proof owed: origin closing
+      mid-body under Content-Length (cache must stay
+      empty), HEAD and over-cap download behaviour
+      unchanged on a real network.
+- [ ] Excel/LibreOffice proof owed: formulas near the
+      64-nesting / 256-chain caps evaluate identically;
+      past-cap formulas show #VALUE! in Crabby where
+      Excel may accept longer flat chains.
+- [ ] Real shell startup proof owed with a schedule-
+      flood notifications config on Windows/macOS/Linux
+      compositors (VM unit test only so far).

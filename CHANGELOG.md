@@ -6,6 +6,43 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 22:11 EST: correctness fixes
+
+- Core/Explorer: recursive remote downloads (FTP and the
+  SFTP/SMB/WebDAV/HTTP tree walker) now require
+  Windows-legal child names. A hostile server listing a
+  directory named `.. ` (trailing space) previously joined
+  as the parent directory on Windows and could climb out
+  of the chosen download folder; ADS/drive-relative colon
+  spellings, reserved devices, and trailing-dot names are
+  likewise skipped with an error. Remote-only recursive
+  delete keeps the looser check, so a Unix server file
+  named `a:b` can still be deleted.
+- Browser: a body short of its Content-Length at EOF is
+  a truncated-message error, not a complete response --
+  it is no longer delivered, redirected from, or cached
+  as the full representation. HEAD (would-be length, no
+  wire body) and the intentional size cap keep their
+  explicit allowance.
+- Notes: attachment `safe_file_name` neutralizes Windows
+  reserved device names (`CON.txt`, `nul`, `Com1.png`,
+  superscript spellings) and bounds names to 200 bytes
+  preserving the extension, so a hostile ENEX resource
+  name imports truncated instead of aborting mid-import.
+- Office: the formula parser carries a depth budget
+  (64 nested levels, 256-deep flat chains). Hostile
+  XLSX/ODS formulas with 100,000 nested parentheses,
+  unary signs, percents, or chain terms are now the
+  ordinary #VALUE! error instead of a stack-overflow
+  abort on import.
+- Shell: notifications config validation caps app
+  entries (512), focus profiles (64), and focus
+  schedules (64), reporting one error past a cap and
+  skipping the quadratic pairwise overlap check; id
+  classification and duplicate checks are logarithmic.
+  A schedule-flood config inside the 1 MiB state cap can
+  no longer hang or OOM startup validation.
+
 ### Chief cycle 2026-12-25 21:11 EST: correctness fixes
 
 - Core: host paths spelled through a not-yet-created

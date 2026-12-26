@@ -2997,9 +2997,18 @@ mod tests {
         // server and a Windows parent-directory join.
         assert_eq!(parse_mlsd_line("type=dir; .. ").unwrap().name, ".. ");
         for bad in [
-            ".. ", ".. .", "...", ". ", " ", "C:evil.txt",
-            "file.txt:stream", "CON.txt", "evil.txt.", "a\u{1}b.txt",
-            "../evil.txt", "x/y.txt",
+            ".. ",
+            ".. .",
+            "...",
+            ". ",
+            " ",
+            "C:evil.txt",
+            "file.txt:stream",
+            "CON.txt",
+            "evil.txt.",
+            "a\u{1}b.txt",
+            "../evil.txt",
+            "x/y.txt",
         ] {
             assert!(!ftp_local_child_name_ok(bad), "{bad:?}");
         }
