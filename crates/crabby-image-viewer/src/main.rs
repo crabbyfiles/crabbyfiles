@@ -393,7 +393,10 @@ enum Action {
     Rotate,
     Info,
     Slideshow,
+    /// T-key cycle (no toolbar button any more).
     Theme,
+    /// Theme segmented control: set directly, radio semantics.
+    SetTheme(ThemeKind),
 }
 
 struct App {
@@ -1353,6 +1356,10 @@ impl App {
                 self.set_theme(next);
                 self.persist_prefs();
             }
+            Action::SetTheme(kind) => {
+                self.set_theme(kind);
+                self.persist_prefs();
+            }
         }
     }
 
@@ -2271,55 +2278,139 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
     )
 }
 
+/// Toolbar scale factor: buttons grow sub-linearly with
+/// display scale so their (fully scaled) labels keep fitting,
+/// capped at 1.15 — uncapped growth overflowed 1280 at 150%.
+/// Past the cap the title ellipsises/drops instead (see
+/// `draw_toolbar`) and labels shrink sub-linearly.
+fn toolbar_factor(scale: f32) -> f32 {
+    grown(1.0, scale, 0.6).min(1.15)
+}
+
+/// Command-pill toolbar geometry: one source for draw, hits,
+/// click and tests. Groups: Gallery/Albums/Tools/Edit ·
+/// Prev/Next · Zoom-/label/Zoom+/Fit/1:1 · Rotate/Info/Play ·
+/// Light/Dark/Glass segmented (44px segments, English labels
+/// per Media/PDF precedent). Pure in (w, scale, band_h) so
+/// geometry tests exercise the real layout at any scale.
+fn toolbar_geometry(w: f32, scale: f32, band_h: f32) -> (Vec<(Rect, Action)>, Vec<Rect>) {
+    // (action, width at 100%, group index)
+    let defs: [(Action, f32, usize); 17] = [
+        (Action::Gallery, 76.0, 0),
+        (Action::Albums, 66.0, 0),
+        (Action::Tools, 58.0, 0),
+        (Action::Edit, 60.0, 0),
+        (Action::Prev, 36.0, 1),
+        (Action::Next, 36.0, 1),
+        (Action::ZoomOut, 36.0, 2),
+        (Action::ZoomLabel, 52.0, 2),
+        (Action::ZoomIn, 36.0, 2),
+        (Action::Fit, 56.0, 2),
+        (Action::Actual, 44.0, 2),
+        (Action::Rotate, 64.0, 3),
+        (Action::Info, 52.0, 3),
+        (Action::Slideshow, 56.0, 3),
+        (Action::SetTheme(ThemeKind::Light), 44.0, 4),
+        (Action::SetTheme(ThemeKind::Dark), 44.0, 4),
+        (Action::SetTheme(ThemeKind::Glass), 44.0, 4),
+    ];
+    let f = toolbar_factor(scale);
+    let pad = 3.0 * f; // pill-track padding around each group
+    let gap = 4.0 * f; // between buttons in a group
+    let group_gap = 8.0 * f; // between group tracks
+                             // Segments sit flush inside their track (segmented look).
+    let gap_after = |i: usize| -> f32 {
+        if i + 1 >= defs.len() {
+            0.0
+        } else if defs[i].2 != defs[i + 1].2 {
+            pad + group_gap + pad
+        } else if defs[i].2 == 4 {
+            0.0
+        } else {
+            gap
+        }
+    };
+    let total: f32 = pad
+        + defs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| d.1 * f + gap_after(i))
+            .sum::<f32>()
+        + pad;
+    let bh = (band_h * 0.63).clamp(34.0, 54.0);
+    let by = (band_h - bh) / 2.0;
+    let mut x = w - total - 12.0 + pad;
+    let mut buttons = Vec::with_capacity(defs.len());
+    let mut groups: Vec<Rect> = Vec::new();
+    for (i, (action, bw, group)) in defs.into_iter().enumerate() {
+        let r = Rect::new(x, by, bw * f, bh);
+        if groups.len() == group {
+            groups.push(Rect::new(
+                r.x() - pad,
+                by - pad,
+                r.width() + pad * 2.0,
+                bh + pad * 2.0,
+            ));
+        } else {
+            let g = &mut groups[group];
+            *g = Rect::new(g.x(), g.y(), r.right() + pad - g.x(), g.height());
+        }
+        x += bw * f + gap_after(i);
+        buttons.push((r, action));
+    }
+    (buttons, groups)
+}
+
 fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
     let zoom = if app.image.is_some() {
         format!("{}%", (app.transform.scale * 100.0).round() as i64)
     } else {
         "--".into()
     };
-    let defs: [(Action, String, f32); 15] = [
-        (Action::Gallery, strings(app.locale).gallery.into(), 76.0),
-        (Action::Albums, strings(app.locale).albums.into(), 66.0),
-        (Action::Tools, strings(app.locale).tools.into(), 58.0),
-        (Action::Edit, strings(app.locale).edit.into(), 72.0),
-        (Action::Prev, "‹".into(), 36.0),
-        (Action::Next, "›".into(), 36.0),
-        (Action::ZoomOut, "-".into(), 36.0),
-        (Action::ZoomLabel, zoom, 62.0),
-        (Action::ZoomIn, "+".into(), 36.0),
-        (Action::Fit, strings(app.locale).fit.into(), 68.0),
-        (Action::Actual, "1:1".into(), 44.0),
-        (Action::Rotate, strings(app.locale).rotate.into(), 64.0),
-        (Action::Info, strings(app.locale).info.into(), 52.0),
-        (
-            Action::Slideshow,
-            if app.slideshow && !app.slide_paused {
-                strings(app.locale).pause.into()
-            } else if app.slideshow {
-                strings(app.locale).resume.into()
-            } else {
-                strings(app.locale).play.into()
-            },
-            56.0,
-        ),
-        (Action::Theme, strings(app.locale).theme.into(), 62.0),
-    ];
-    // Buttons grow sub-linearly with display scale so their
-    // (fully scaled) labels keep fitting; the row stays inside
-    // the density-scaled title band instead of a fixed 34px.
-    let factor = grown(1.0, ui_scale(), 0.6);
-    let gap = 6.0 * factor;
-    let total: f32 = defs.iter().map(|d| d.2 * factor + gap).sum();
-    let bh = (top_h() * 0.63).clamp(34.0, 54.0);
-    let by = (top_h() - bh) / 2.0;
-    let mut x = w - total - 8.0;
-    defs.into_iter()
-        .map(|(action, label, bw)| {
-            let r = Rect::new(x, by, bw * factor, bh);
-            x += bw * factor + gap;
-            (r, action, label)
-        })
+    let t = strings(app.locale);
+    let label = |action: Action| -> String {
+        match action {
+            Action::Gallery => t.gallery.into(),
+            Action::Albums => t.albums.into(),
+            Action::Tools => t.tools.into(),
+            Action::Edit => t.edit.into(),
+            Action::Prev => "‹".into(),
+            Action::Next => "›".into(),
+            Action::ZoomOut => "-".into(),
+            Action::ZoomLabel => zoom.clone(),
+            Action::ZoomIn => "+".into(),
+            Action::Fit => t.fit.into(),
+            Action::Actual => "1:1".into(),
+            Action::Rotate => t.rotate.into(),
+            Action::Info => t.info.into(),
+            Action::Slideshow => {
+                if app.slideshow && !app.slide_paused {
+                    t.pause.into()
+                } else if app.slideshow {
+                    t.resume.into()
+                } else {
+                    t.play.into()
+                }
+            }
+            Action::Theme => t.theme.into(),
+            // English segment labels (Media/PDF precedent);
+            // the a11y group label stays localized.
+            Action::SetTheme(ThemeKind::Light) => "Light".into(),
+            Action::SetTheme(ThemeKind::Dark) => "Dark".into(),
+            Action::SetTheme(ThemeKind::Glass) => "Glass".into(),
+        }
+    };
+    toolbar_geometry(w, ui_scale(), top_h())
+        .0
+        .into_iter()
+        .map(|(r, action)| (r, action, label(action)))
         .collect()
+}
+
+/// Command-pill group tracks behind the toolbar buttons
+/// (last track is the theme segmented control).
+fn toolbar_groups(w: f32) -> Vec<Rect> {
+    toolbar_geometry(w, ui_scale(), top_h()).1
 }
 
 fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
@@ -2398,6 +2489,9 @@ fn action_id(action: Action) -> &'static str {
         Action::Info => "action:info",
         Action::Slideshow => "action:slideshow",
         Action::Theme => "action:theme",
+        Action::SetTheme(ThemeKind::Light) => "action:theme-light",
+        Action::SetTheme(ThemeKind::Dark) => "action:theme-dark",
+        Action::SetTheme(ThemeKind::Glass) => "action:theme-glass",
     }
 }
 
@@ -2489,10 +2583,25 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 .checked(app.slideshow)
                 .disabled(app.items.len() < 2)
                 .shortcut("Space"),
-                Action::Theme => {
-                    HitMeta::button(format!("Theme: {}", suite::theme_name(app.theme_kind)))
-                        .access_key('t')
-                        .shortcut("T")
+                Action::Theme => HitMeta::button(strings(app.locale).theme),
+                Action::SetTheme(kind) => {
+                    // Radio segment in the localized Theme
+                    // group: one Tab stop where the old cycle
+                    // button sat, arrows move inside. Alt+T /
+                    // T shortcut rides the active segment.
+                    let mut meta = HitMeta::button(format!(
+                        "{}: {}",
+                        strings(app.locale).theme,
+                        suite::theme_name(kind)
+                    ))
+                    .role(ui::Role::RadioButton)
+                    .group(strings(app.locale).theme)
+                    .checked(app.theme_kind == kind)
+                    .selected(app.theme_kind == kind);
+                    if app.theme_kind == kind {
+                        meta = meta.access_key('t').shortcut("T");
+                    }
+                    meta
                 }
             };
             app.hits.push_semantic(r, action_id(action), meta);
@@ -3019,6 +3128,9 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
                 Action::Info,
                 Action::Slideshow,
                 Action::Theme,
+                Action::SetTheme(ThemeKind::Light),
+                Action::SetTheme(ThemeKind::Dark),
+                Action::SetTheme(ThemeKind::Glass),
             ]
             .into_iter()
             .find(|a| action_id(*a) == id)
@@ -3354,9 +3466,16 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalet
         9.5,
         crabby_suite_ui::CRAB,
     );
+    // Command-pill group tracks behind the buttons (last
+    // track is the theme segmented control).
+    for group in toolbar_groups(w) {
+        let rad = group.height() / 2.0;
+        p.rounded_rect(group, rad, Color::WHITE.with_alpha(9));
+        p.border(group, rad, 1.0, Color::WHITE.with_alpha(26));
+    }
     let buttons = toolbar(app, w);
     let title_x = 46.0;
-    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 12.0;
+    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 15.0;
     let title = app
         .current()
         .map(|i| i.name.clone())
@@ -3365,15 +3484,20 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalet
     // full rate the filename ellipsised beside the wider
     // toolbar even though the band had room for it.
     let title_size = 16.0 / grown(1.0, ui_scale(), 0.65);
-    let title = text.fit(&title, title_size, title_max.max(40.0));
-    text.draw(
-        p,
-        &title,
-        title_x,
-        top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
-        title_size,
-        ip.chrome_ink,
-    );
+    // At >=125% the capped toolbar leaves a narrow title slot:
+    // ellipsise, and drop the title entirely rather than show
+    // a stub when even that would crowd the pill tracks.
+    if ui_scale() < 1.25 || title_max >= 90.0 {
+        let title = text.fit(&title, title_size, title_max.max(40.0));
+        text.draw(
+            p,
+            &title,
+            title_x,
+            top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
+            title_size,
+            ip.chrome_ink,
+        );
+    }
     for (r, action, label) in buttons {
         let active = match action {
             Action::Gallery => app.grid,
@@ -3383,6 +3507,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalet
             Action::Info => app.info,
             Action::Slideshow => app.slideshow && !app.slide_paused,
             Action::Fit => app.fit_mode,
+            Action::SetTheme(kind) => app.theme_kind == kind,
             _ => false,
         };
         let enabled = match action {
@@ -3404,7 +3529,13 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalet
             active,
             enabled,
             r.contains(app.hover),
-            13.5,
+            // Labels shrink sub-linearly past the toolbar
+            // factor cap so they keep fitting at 150%.
+            if matches!(action, Action::SetTheme(_)) {
+                12.5
+            } else {
+                13.5 / grown(1.0, ui_scale(), 0.35)
+            },
         );
     }
 }
@@ -7331,18 +7462,58 @@ mod gui_wiring_tests {
         assert!(INFO_W < info125 && info125 < info150);
         assert!(info150 < INFO_W * 1.5);
         assert!(1280.0 - info150 > 800.0);
-        // Toolbar buttons grow enough for scaled labels while
-        // leaving room for the title at 150%.
-        let widths = [
-            68.0, 66.0, 48.0, 36.0, 36.0, 36.0, 62.0, 36.0, 44.0, 44.0, 64.0, 52.0, 56.0, 62.0,
-        ];
-        let factor150 = grown(1.0, 1.5, 0.6);
-        let total150: f32 = widths
-            .iter()
-            .map(|bw| bw * factor150 + 6.0 * factor150)
-            .sum();
-        assert!(total150 > widths.iter().sum::<f32>());
-        assert!(1280.0 - total150 - 8.0 > 180.0, "title room {total150}");
+        // Toolbar geometry from the real layout (the old
+        // guard hardcoded stale widths and missed the 150%
+        // overflow): fits 1280 and 1180 at 100/125/150% with
+        // title room, factor capped at 1.15.
+        assert_eq!(toolbar_factor(1.0), 1.0);
+        assert!((toolbar_factor(1.25) - 1.15).abs() < 0.001);
+        assert_eq!(toolbar_factor(1.5), 1.15);
+        for w in [1280.0, 1180.0] {
+            for scale in [1.0, 1.25, 1.5] {
+                let (buttons, groups) = toolbar_geometry(w, scale, 54.0);
+                assert_eq!(buttons.len(), 17, "{w}@{scale}");
+                assert_eq!(groups.len(), 5, "{w}@{scale}");
+                let first = buttons.first().unwrap().0;
+                let last = buttons.last().unwrap().0;
+                assert!(
+                    last.right() <= w - 12.0,
+                    "{w}@{scale} right {}",
+                    last.right()
+                );
+                // Title slot right of the crab mark (46px):
+                // roomy at 100%; at >=125% the capped toolbar
+                // may squeeze it out entirely, in which case
+                // draw_toolbar drops the title (room < 90) —
+                // but the pill tracks never reach the mark.
+                let title_room = first.x() - 46.0 - 15.0;
+                assert!(first.x() > 46.0, "{w}@{scale} tracks over mark");
+                if scale == 1.0 {
+                    assert!(title_room > 60.0, "{w}@{scale} title room {title_room}");
+                }
+                if w == 1280.0 && scale == 1.0 {
+                    assert!(title_room > 200.0, "1280 title room {title_room}");
+                }
+                // Buttons never overlap; each sits in its track.
+                for pair in buttons.windows(2) {
+                    assert!(
+                        pair[0].0.right() <= pair[1].0.x() + 0.01,
+                        "{w}@{scale} overlap"
+                    );
+                }
+                for (r, _) in &buttons {
+                    assert!(
+                        groups
+                            .iter()
+                            .any(|g| g.x() <= r.x() && r.right() <= g.right()),
+                        "{w}@{scale} button outside tracks"
+                    );
+                }
+                for g in &groups {
+                    assert!(g.x() >= 0.0 && g.right() <= w, "{w}@{scale} track {g:?}");
+                }
+            }
+        }
         // 100% is untouched.
         assert_eq!(grown(INFO_W, 1.0, 0.55), INFO_W);
         assert_eq!(grown(1.0, 1.0, 0.6), 1.0);
@@ -8333,6 +8504,50 @@ mod gui_wiring_tests {
         sync_a11y(&mut app, 1280.0, 800.0);
         activate_id(&mut app, "dup-group:0", vp);
         assert_eq!(app.index, keeper);
+    }
+
+    #[test]
+    fn theme_segmented_radio_hits_and_activation() {
+        let mut app = demo_app();
+        sync_a11y(&mut app, 1280.0, 800.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        // Segments replace the cycle button, in its Tab slot
+        // (right after slideshow, before the surface).
+        let pos = ids.iter().position(|id| *id == "action:slideshow").unwrap();
+        assert_eq!(
+            &ids[pos + 1..pos + 4],
+            [
+                "action:theme-light",
+                "action:theme-dark",
+                "action:theme-glass"
+            ]
+        );
+        assert!(!ids.contains(&"action:theme"));
+        // Radio semantics: one group, exactly one checked.
+        let segs: Vec<_> = app
+            .hits
+            .entries()
+            .filter(|(_, id, _)| id.starts_with("action:theme-"))
+            .collect();
+        assert_eq!(segs.len(), 3);
+        for (_, _, meta) in &segs {
+            assert_eq!(meta.role, ui::Role::RadioButton);
+            assert_eq!(meta.group.as_deref(), Some(strings(app.locale).theme));
+        }
+        let checked: Vec<&str> = segs
+            .iter()
+            .filter(|(_, _, m)| m.checked && m.selected)
+            .map(|(_, id, _)| *id)
+            .collect();
+        assert_eq!(checked.len(), 1);
+        // Activation sets the theme directly; T still cycles.
+        let vp = viewport(&app, 1280.0, 800.0);
+        activate_id(&mut app, "action:theme-dark", vp);
+        assert_eq!(app.theme_kind, ThemeKind::Dark);
+        activate_id(&mut app, "action:theme-light", vp);
+        assert_eq!(app.theme_kind, ThemeKind::Light);
+        key(&mut app, Key::Char('t'), false, vp);
+        assert_eq!(app.theme_kind, ThemeKind::Glass);
     }
 
     #[test]
