@@ -190,6 +190,7 @@ fn media_palette(kind: ThemeKind) -> MediaPalette {
 }
 
 /// WCAG contrast ratio between two opaque colors.
+#[cfg(test)]
 fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (la, lb) = (a.relative_luminance(), b.relative_luminance());
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
@@ -1246,6 +1247,7 @@ fn layout_s() -> f32 {
 /// window stays 1280x800, framebuffer (physical px) and the
 /// painter scale grow with the percent, mirroring a HiDPI
 /// window at that display scale. 100% is the historical size.
+#[cfg(test)]
 fn render_dimensions(ui_scale_pct: u16) -> (u32, u32, f32) {
     render_dimensions_for((1280, 800), ui_scale_pct)
 }
@@ -1429,7 +1431,7 @@ fn action_chip_rect(main: Rect, i: usize) -> Rect {
     // last Playlists chip out of the main column.
     // Seven Playlists chips share the row; widths trimmed so
     // the export chips stay inside the main column at 1280.
-    let widths = [64.0f32, 92.0, 84.0, 104.0, 104.0, 104.0, 110.0];
+    let widths = [60.0f32, 88.0, 118.0, 108.0, 108.0, 100.0, 104.0];
     let mut x = main.x() + 24.0 * layout_s();
     for w in &widths[..i] {
         x += w + 8.0;
@@ -1626,12 +1628,14 @@ fn group_media_cards(view: View, visible: &[Track]) -> Vec<MediaCardGroup> {
 /// max_visible). Columns grow with width (laptop 4, desktop
 /// up to 8); card height is cover tile + meta block, capped
 /// to the available height so a row never clips the player.
-fn card_grid_layout(main: Rect, panel_h: f32) -> (f32, usize, f32, f32, f32, usize) {
+fn card_grid_layout(main: Rect, panel_h: f32, count: usize) -> (f32, usize, f32, f32, f32, usize) {
     let v = layout_s();
     let top = rows_top_for(main, 0.0);
     let gap = crabby_suite_ui::density_metrics().card_gap.max(12.0 * v);
     let avail_w = (main.width() - 48.0 * v).max(120.0);
-    let cols = (((avail_w + gap) / (164.0 * v + gap)).floor() as usize).clamp(1, 8);
+    let cols = (((avail_w + gap) / (164.0 * v + gap)).floor() as usize)
+        .clamp(1, 8)
+        .min(count.max(1));
     let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
     let avail_h = (main.bottom() - panel_h - 12.0 * v - top).max(120.0);
     let card_h = (card_w - 24.0 * v + 68.0 * v).min(avail_h);
@@ -2643,7 +2647,7 @@ fn draw_main(
             0.0
         };
         let groups = group_media_cards(app.view, &visible);
-        let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, panel_h);
+        let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, panel_h, groups.len());
         if groups.is_empty() {
             draw_empty_state(
                 p,
@@ -2796,7 +2800,7 @@ fn draw_main(
         } else {
             icon_note(p, gx, gy, 10.0 * v, muted);
         }
-        let title_color = if is_current { CRAB } else { ink };
+        let title_color = if is_current { mp.accent_ink } else { ink };
         // Badge block is right-aligned to the Artist column with
         // measured pill widths, so VIDEO/CC never run under the
         // artist text at 150% (fixed offsets did).
@@ -4224,7 +4228,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 _ => 0.0,
             };
             let groups = group_media_cards(app.view, &visible);
-            let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, panel_h);
+            let (top, cols, cw, ch, gap, max_visible) =
+                card_grid_layout(main, panel_h, groups.len());
             let start = app.scroll.min(groups.len().saturating_sub(1));
             for (i, group) in groups.iter().skip(start).take(max_visible).enumerate() {
                 if card_rect(main, top, i, cols, cw, ch, gap).contains(pt) {
@@ -5515,7 +5520,7 @@ mod tests {
             (1280.0, 800.0, 4),
         ] {
             let main = main_rect(w, h);
-            let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, 0.0);
+            let (top, cols, cw, ch, gap, max_visible) = card_grid_layout(main, 0.0, 64);
             assert_eq!(cols, want, "cols at {w}x{h}");
             assert!(cw > 120.0 && ch > 120.0, "card {cw}x{ch} at {w}");
             assert!(max_visible >= cols, "at least one row at {w}");
@@ -5532,7 +5537,7 @@ mod tests {
         // Narrow window: right panel drops, grid still fits.
         let main = main_rect(900.0, 700.0);
         assert!(right_rect(900.0, 700.0).is_none());
-        let (_, cols, cw, _, gap, _) = card_grid_layout(main, 0.0);
+        let (_, cols, cw, _, gap, _) = card_grid_layout(main, 0.0, 64);
         assert!(
             cols >= 2 && cw > 100.0,
             "narrow cols {cols} cw {cw} gap {gap}"
