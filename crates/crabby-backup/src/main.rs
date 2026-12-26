@@ -3627,15 +3627,33 @@ impl App {
     }
 
     /// Write a demo file without following a planted symlink:
-    /// an existing entry must be a regular non-symlink file,
+    /// an existing entry must be a regular non-symlink
+    /// single-link file (truncating a hardlinked demo file
+    /// would rewrite the victim sharing its inode; non-Unix
+    /// std exposes no link count, the usual residual),
     /// opened no-follow on Unix; a new file is create_new.
     fn write_demo_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
         use std::io::Write;
+        let singly_linked = |md: &std::fs::Metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                md.nlink() <= 1
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = md;
+                true
+            }
+        };
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true);
         match std::fs::symlink_metadata(path) {
-            Ok(md) if md.is_file() && !md.file_type().is_symlink() => {
-                opts.truncate(true);
+            Ok(md) if md.is_file() && !md.file_type().is_symlink() && singly_linked(&md) => {
+                // No truncate at open: prove the opened handle
+                // is still the single-link file checked above,
+                // then truncate through the handle.
+                opts.truncate(false);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
@@ -3660,6 +3678,17 @@ impl App {
             Err(e) => return Err(e),
         }
         let mut file = opts.open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || !singly_linked(&opened) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "demo file {} is not a regular single-link file; refusing",
+                    path.display()
+                ),
+            ));
+        }
+        file.set_len(0)?;
         file.write_all(contents.as_bytes())
     }
 
@@ -10660,7 +10689,10 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 if let Some(parent) = conflict.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::write(
+                // Through write_demo_file, never fs::write: a
+                // planted symlink/hardlink at the conflict path
+                // must not truncate a victim for a screenshot.
+                let _ = App::write_demo_file(
                     &conflict,
                     "locally edited notes that differ from the snapshot\n",
                 );
@@ -10910,7 +10942,10 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 let root = App::demo_root();
                 let _ = std::fs::create_dir_all(&root);
                 let path = root.join("broken-jobs.txt");
-                let _ = std::fs::write(&path, "job broken\nfrobnicate yes\n");
+                // Through write_demo_file, never fs::write: a
+                // planted symlink/hardlink here must not
+                // truncate a victim for a screenshot.
+                let _ = App::write_demo_file(&path, "job broken\nfrobnicate yes\n");
                 if let Err(e) = load_jobs_file(&path) {
                     app.status = tr(
                         &app.locale,
@@ -15527,6 +15562,24 @@ mod backup3_gui_tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
         let _ = std::fs::remove_file(&link_dir);
         let _ = std::fs::remove_file(&link_file);
+        let _ = std::fs::remove_file(&victim);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn demo_writes_refuse_hardlinked_file() {
+        let root = App::demo_root();
+        let victim = root.join("backup3-hardlink-victim.txt");
+        let _ = std::fs::remove_file(&victim);
+        std::fs::write(&victim, "victim").unwrap();
+        // A demo file that is a second name for the victim:
+        // truncating it in place would rewrite the victim.
+        let hard = root.join("backup3-hardlink-file.txt");
+        let _ = std::fs::remove_file(&hard);
+        std::fs::hard_link(&victim, &hard).unwrap();
+        assert!(App::write_demo_file(&hard, "pwned").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        let _ = std::fs::remove_file(&hard);
         let _ = std::fs::remove_file(&victim);
     }
 

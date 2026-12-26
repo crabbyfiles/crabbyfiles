@@ -1193,8 +1193,8 @@ impl DrillRecord {
 
 /// Append one assessed outcome to `<job_dir>/drill-history.log`.
 /// Same posture as `history.log`: a planted symlink at the job
-/// dir or the log is refused, the file is created 0600 on
-/// Unix, and the line is fsynced before success is reported.
+/// dir or the log, or a hardlinked log, is refused, the
+/// file is created 0600 on Unix, and the line is fsynced before success is reported.
 pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> Result<(), String> {
     use std::io::Write as _;
     if !valid_id(&record.point_id) {
@@ -1229,9 +1229,11 @@ pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> R
     }
     let path = job_dir.join(DRILL_HISTORY_NAME);
     if let Ok(md) = std::fs::symlink_metadata(&path) {
-        if md.file_type().is_symlink() || !md.is_file() {
+        // Single-link too: a hardlinked log would let the
+        // append rewrite the victim sharing its inode.
+        if md.file_type().is_symlink() || !md.is_file() || !crate::is_single_link(&md) {
             return Err(format!(
-                "refusing to append drill history: {} is not a regular file",
+                "refusing to append drill history: {} is not a regular single-link file",
                 path.display()
             ));
         }
@@ -1253,6 +1255,16 @@ pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> R
         opts.custom_flags(0x0100);
     }
     let mut f = opts.open(&path).map_err(|e| e.to_string())?;
+    // Prove the opened handle is still single-link before
+    // writing: a hard link swapped in after the check above
+    // must not be appended through.
+    let opened = f.metadata().map_err(|e| e.to_string())?;
+    if !opened.is_file() || !crate::is_single_link(&opened) {
+        return Err(format!(
+            "refusing to append drill history: {} is not a regular single-link file",
+            path.display()
+        ));
+    }
     f.write_all(record.to_line().as_bytes())
         .map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
@@ -1793,6 +1805,24 @@ mod tests {
         );
         assert!(load_drill_history(&dir).is_empty());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn drill_history_refuses_hardlinked_log() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-drill-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // drill-history.log is a second name for a victim:
+        // appending would write through the shared inode.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::fs::hard_link(&victim, dir.join(DRILL_HISTORY_NAME)).unwrap();
+        assert!(
+            append_drill_record(&dir, &record("snap-1", NOW, DrillOutcomeVerdict::Passed)).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
